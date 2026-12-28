@@ -910,6 +910,8 @@ pub struct OAuthAuthorizationCode {
     pub resource_server_id: String,
     pub scopes: Vec<String>,
     pub human_access_policy_id: String,
+    /// The policy's revision when the request was approved.
+    pub human_access_policy_revision: i64,
     pub issued_at: SystemTime,
     /// At most 5 minutes after [`Self::issued_at`].
     pub expires_at: SystemTime,
@@ -931,6 +933,7 @@ impl FromRow<'_, PgRow> for OAuthAuthorizationCode {
             resource_server_id: row.try_get("resource_server_id")?,
             scopes: json(row, "scopes")?,
             human_access_policy_id: row.try_get("human_access_policy_id")?,
+            human_access_policy_revision: row.try_get("human_access_policy_revision")?,
             issued_at: required_timestamp(row, ORIGIN, "issued_at")?,
             expires_at: required_timestamp(row, ORIGIN, "expires_at")?,
             consumed_at: timestamp(row, ORIGIN, "consumed_at")?,
@@ -1013,7 +1016,13 @@ pub struct NewCliRefreshFamily {
     pub human_authentication_id: String,
     pub resource_server_id: String,
     pub approved_scopes: Vec<String>,
+    /// The consumed code's
+    /// [`OAuthAuthorizationCode::human_access_policy_revision`].
+    pub human_access_policy_revision: i64,
+    /// An upper bound of the caller's: the policy's limit applies if it is
+    /// shorter.
     pub absolute_lifetime: Duration,
+    /// As [`Self::absolute_lifetime`].
     pub idle_timeout_seconds: i32,
     /// The first credential's internal ID.
     pub credential_id: String,

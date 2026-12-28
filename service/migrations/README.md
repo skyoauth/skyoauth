@@ -3442,7 +3442,7 @@ keys are reference targets: `human_authentication_principal_key`
 | Table | Columns |
 | --- | --- |
 | `oauth_authorization_request` | `id` (primary key), `id_hash`, `hash_key_version` (unique together), `tenant_id`, `flow_kind` (always `native`), `oauth_client_id`, `browser_flow_hash`, `principal_id`, `human_authentication_id`, `provider_id`, `provider_auth_epoch`, `tenant_auth_generation`, `redirect_uri`, `pkce_challenge`, `pkce_method` (`S256`), `resource_server_id`, `scopes`, `protected_client_state`, `client_state_key_ref`, `request_digest`, `csrf_verifier`, `confirmation_status`, `created_at`, `approved_at`, `expires_at`, `consumed_at` |
-| `oauth_authorization_code` | `code_hash`, `hash_key_version` (together the primary key), `tenant_id`, `request_id`, `oauth_client_id`, `principal_id`, `human_authentication_id`, `redirect_uri`, `pkce_challenge`, `pkce_method`, `resource_server_id`, `scopes`, `human_access_policy_id`, `issued_at`, `expires_at`, `consumed_at` |
+| `oauth_authorization_code` | `code_hash`, `hash_key_version` (together the primary key), `tenant_id`, `request_id`, `oauth_client_id`, `principal_id`, `human_authentication_id`, `redirect_uri`, `pkce_challenge`, `pkce_method`, `resource_server_id`, `scopes`, `human_access_policy_id`, `human_access_policy_revision`, `issued_at`, `expires_at`, `consumed_at` |
 | `cli_refresh_family` | `id` (primary key), `tenant_id`, `oauth_client_id`, `principal_id`, `human_authentication_id`, `resource_server_id`, `approved_scopes`, `created_at`, `absolute_expires_at`, `idle_timeout_seconds`, `idle_expires_at`, `current_generation`, `revoked_at` |
 | `cli_refresh_credential` | `id` (primary key), `token_hash`, `hash_key_version` (unique together), `tenant_id`, `family_id`, `generation`, `parent_id`, `scopes`, `issued_at`, `expires_at`, `consumed_at`, `retry_request_id_hash`, `retry_payload_hash`, `retry_until`, `retry_successor_generation`, `retry_policy_revision`, `encrypted_retry_response`, `retry_encryption_key_ref` |
 
@@ -3465,7 +3465,11 @@ keys are reference targets: `human_authentication_principal_key`
   (`oauth_authorization_code_request_fkey`, onto
   `oauth_authorization_request_code_key`), one code per request (inferred),
   and its policy is the client's for that audience
-  (`oauth_authorization_code_policy_fkey`). A family names its
+  (`oauth_authorization_code_policy_fkey`). A code is inserted only for an
+  approved request, with its redirect, challenge and scopes
+  (`oauth_authorization_code_of_approved_request`, on
+  `skyoauth_check_code_request()`: a trigger, not the key, because the
+  values could exceed an index row). A family names its
   authentication with its principal and the client's policy for the
   audience (`cli_refresh_family_policy_fkey`, inferred: the snapshot's
   source), one family per authentication, client and audience. A
@@ -3485,7 +3489,8 @@ keys are reference targets: `human_authentication_principal_key`
   `skyoauth_check_authorization_request()`): `pending` to `authenticated`,
   `pending` or `authenticated` to `denied`, `authenticated` to `approved`;
   the binding is rotated only in the update that stores the
-  authentication (T40.12); a consumed request never changes; an expired
+  authentication, and that update must rotate it (T40.12); a consumed
+  request never changes; an expired
   one is not authenticated or approved, by `clock_timestamp()`. Each
   status holds what it records (`_status_check`): an approval only with
   its consumption. The status names and the internal `id` (as
@@ -3512,6 +3517,15 @@ keys are reference targets: `human_authentication_principal_key`
 - **Enabled assignment** (`_assignment_active`, the `0010` guard): when a
   request, a code or a family is written (inferred: the three audience
   references).
+- **Limits are those approved** (LT-010; ADR-004 item 12; design section
+  5.2.2): approval records the policy's revision on the code; the family is
+  created only while the policy is still at that revision, under a `FOR
+  SHARE` lock on its row, so a tightening is either seen or waits and then
+  narrows the family. It takes the shorter of the policy's limits (12 hours
+  and 1 hour where unset) and the caller's. Narrowing counts the new idle
+  timeout from the last rotation, the newest credential's `issued_at`
+  (LT-001: the earliest bound). Whoever writes a policy's limits must raise
+  its revision.
 - **One-time writes** are the repositories'. The callback and the rotation
   lock their rows and judge every deadline by `clock_timestamp()` read
   after the lock; the approval, the denial, the supersession and the code
@@ -3536,8 +3550,7 @@ keys are reference targets: `human_authentication_principal_key`
   names; a loopback redirect with an explicit port and a path; one key
   version per row; one code per request; the family's reference to the
   policy; a credential expiring at the family's idle deadline; the
-  envelope bound of 16384 bytes; narrowing the idle deadline to at most the
-  new timeout after now (the family records no last-rotation time); a purge
+  envelope bound of 16384 bytes; a purge
   that clears the envelope and its key reference and keeps the receipt;
   the assignment guard on the three tables; `clock_timestamp()` for
   `issued_at`.
@@ -3545,8 +3558,7 @@ keys are reference targets: `human_authentication_principal_key`
   request (the column stays nullable); the client-state key (OQ-ADR003-3);
   the retry envelope's key and lifecycle (OQ-ADR004-1); which events
   advance the idle deadline (OQ-LT-3; the repository advances it only at
-  rotation); the instance limits of OQ-LT-7; that the family's snapshot is
-  taken at the code exchange and within the policy's limits; that the
+  rotation); the instance limits of OQ-LT-7; that the
   request's audience, scopes and redirect are the client's.
 - **Fail closed:** an approval whose binding a new native start consumes
   while it runs consumes the request but issues no code.

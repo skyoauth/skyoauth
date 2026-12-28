@@ -69,17 +69,20 @@ macro_rules! live_authentication {
 
 /// Records a refresh family and its first credential at the code exchange
 /// (design section 5.2.2; T40.5), in the transaction that consumed the code.
-/// Both are created now by the database's clock: the family ends
-/// `absolute_lifetime` later (at most 7 days,
-/// `cli_refresh_family_absolute_lifetime_check`) and, while idle,
-/// `idle_timeout_seconds` after now (1 to 86 400), never after the absolute
-/// deadline; the first credential, at generation 1 with the approved
-/// scopes, expires at that idle deadline. The limits are the caller's
-/// snapshot of the client's policy and any stricter limit; that they are
-/// within the policy's is the caller's to check. The client must have a
-/// policy for the audience (`cli_refresh_family_policy_fkey`), whose
-/// assignment is enabled (`cli_refresh_family_assignment_active`); a
-/// second family of one authentication, client and audience is
+/// The limits are those approved at the browser (LT-010; ADR-004 item 12):
+/// the client must have a policy for the audience
+/// (`cli_refresh_family_policy_fkey`) still at
+/// `human_access_policy_revision`, the consumed code's, or it is
+/// [`RegistryError::StaleRevision`]. The statement locks the policy row
+/// (`FOR SHARE`), so a tightening either is seen here or waits for this
+/// family and then narrows it. Both rows are created now by the database's
+/// clock: the family ends after the shorter of `absolute_lifetime` and the
+/// policy's limit (12 hours if it has none) and, while idle, after the
+/// shorter of `idle_timeout_seconds` and the policy's (1 hour), never after
+/// the absolute deadline; the first credential, at generation 1 with the
+/// approved scopes, expires at that idle deadline. The assignment must be
+/// enabled (`cli_refresh_family_assignment_active`); a second family of one
+/// authentication, client and audience is
 /// [`RegistryError::AlreadyExists`]
 /// (`cli_refresh_family_authentication_client_audience_key`), as is an ID or
 /// a token hash already stored.
@@ -90,8 +93,8 @@ macro_rules! live_authentication {
 /// that authentication is live, by the conditions of
 /// [`get_live_human_authentication`](super::get_live_human_authentication):
 /// otherwise it is [`RegistryError::StaleRevision`] and nothing is written.
-/// The statement takes no lock, so a revocation or transition committing
-/// alongside it can still leave a family of a dead authentication, which
+/// The authentication is not locked, so a revocation or transition committing
+/// alongside can still leave a family of a dead authentication, which
 /// [`get_live_cli_refresh_family`] and a rotation refuse. No authorization
 /// and no audit event.
 #[cfg_attr(
@@ -106,14 +109,21 @@ pub(crate) async fn create_cli_refresh_family<'e>(
     let row = sqlx::query(concat!(
         "WITH authentication AS (SELECT a.* FROM human_authentication a \
          WHERE a.tenant_id = $2 AND a.id = $5 AND a.principal_id = $4), \
+         policy AS MATERIALIZED (SELECT revision, \
+         coalesce(refresh_absolute_limit_seconds, 43200) * interval '1 second' AS absolute_limit, \
+         coalesce(refresh_idle_timeout_seconds, 3600) AS idle_limit \
+         FROM human_access_policy \
+         WHERE tenant_id = $2 AND oauth_client_id = $3 AND resource_server_id = $6 FOR SHARE), \
+         limits AS (SELECT least($8, absolute_limit) AS absolute, \
+         least($9, idle_limit) AS idle FROM policy WHERE revision = $13), \
          created AS (INSERT INTO cli_refresh_family \
          (id, tenant_id, oauth_client_id, principal_id, human_authentication_id, \
          resource_server_id, approved_scopes, created_at, absolute_expires_at, \
          idle_timeout_seconds, idle_expires_at, current_generation) \
          SELECT $1, a.tenant_id, $3, a.principal_id, a.id, $6, $7, statement_timestamp(), \
-         statement_timestamp() + $8, $9, \
-         least(statement_timestamp() + $9 * interval '1 second', statement_timestamp() + $8), 1 \
-         FROM authentication a \
+         statement_timestamp() + l.absolute, l.idle, \
+         statement_timestamp() + least(l.idle * interval '1 second', l.absolute), 1 \
+         FROM authentication a CROSS JOIN limits l \
          JOIN human_provider p ON p.tenant_id = a.tenant_id AND p.id = a.provider_id \
          JOIN tenant_login_state s ON s.tenant_id = a.tenant_id AND s.active_provider_id = p.id \
          WHERE a.revoked_at IS NULL AND a.expires_at > statement_timestamp() \
@@ -126,7 +136,8 @@ pub(crate) async fn create_cli_refresh_family<'e>(
          c.idle_expires_at FROM created c RETURNING id) \
          SELECT ",
         family_columns!(),
-        ", EXISTS (SELECT FROM authentication) AS found \
+        ", EXISTS (SELECT FROM authentication) AS found, \
+         EXISTS (SELECT FROM policy) AS has_policy \
          FROM (SELECT) AS one LEFT JOIN created ON true"
     ))
     .bind(&new.id)
@@ -141,14 +152,17 @@ pub(crate) async fn create_cli_refresh_family<'e>(
     .bind(&new.credential_id)
     .bind(&new.token_hash.bytes)
     .bind(&new.token_hash.version)
+    .bind(new.human_access_policy_revision)
     .fetch_one(executor)
     .await?;
     if row.try_get::<Option<&str>, _>("id")?.is_some() {
         Ok(CliRefreshFamily::from_row(&row)?)
-    } else if row.try_get("found")? {
-        Err(RegistryError::StaleRevision)
-    } else {
+    } else if !row.try_get::<bool, _>("found")? {
         Err(missing_reference("cli_refresh_family_authentication_fkey"))
+    } else if !row.try_get::<bool, _>("has_policy")? {
+        Err(missing_reference("cli_refresh_family_policy_fkey"))
+    } else {
+        Err(RegistryError::StaleRevision)
     }
 }
 
@@ -433,7 +447,9 @@ pub(crate) async fn revoke_cli_refresh_family<'e>(
 /// deadline becomes at most `absolute_limit` after the family's creation,
 /// the idle timeout at most `idle_timeout_seconds`, and the idle deadline
 /// at most both the new absolute deadline and the new idle timeout after
-/// now (inferred: the family records no last-rotation time). Nothing is
+/// the last rotation, the newest credential's issue (LT-001: the earliest
+/// bound; a rotation committing alongside is not seen, which narrows more,
+/// never less). Nothing is
 /// ever extended: a limit looser than the family's leaves it as it is, and
 /// `0016` refuses a raise (`cli_refresh_family_transition`). Returns the
 /// families it wrote, by ID; a family narrowed into the past is expired. A
@@ -457,7 +473,10 @@ pub(crate) async fn narrow_cli_refresh_families<'e>(
          SET absolute_expires_at = least(absolute_expires_at, created_at + $4), \
          idle_timeout_seconds = least(idle_timeout_seconds, $5), \
          idle_expires_at = least(idle_expires_at, created_at + $4, \
-         statement_timestamp() + least(idle_timeout_seconds, $5) * interval '1 second') \
+         coalesce((SELECT max(c.issued_at) FROM cli_refresh_credential c \
+         WHERE c.tenant_id = cli_refresh_family.tenant_id \
+         AND c.family_id = cli_refresh_family.id), created_at) \
+         + least(idle_timeout_seconds, $5) * interval '1 second') \
          WHERE tenant_id = $1 AND oauth_client_id = $2 AND resource_server_id = $3 \
          AND revoked_at IS NULL RETURNING ",
         family_columns!()

@@ -35,7 +35,8 @@ macro_rules! code_columns {
         concat!(
             "encode(code_hash, 'hex') AS row_ref, code_hash, hash_key_version, tenant_id, \
              request_id, oauth_client_id, principal_id, human_authentication_id, redirect_uri, \
-             pkce_challenge, resource_server_id, scopes, human_access_policy_id, ",
+             pkce_challenge, resource_server_id, scopes, human_access_policy_id, \
+             human_access_policy_revision, ",
             micros!("issued_at"),
             ", ",
             micros!("expires_at"),
@@ -51,9 +52,7 @@ macro_rules! code_columns {
 // row's key version; authenticated, not consumed and not expired; that
 // binding not consumed and not expired; its provider the tenant's active
 // provider at the request's `auth_epoch` and `auth_generation`; and its
-// authentication not revoked and not expired. The authentication's epochs
-// are the request's: the callback's write checked them, and neither
-// changes.
+// authentication at those epochs, not revoked and not expired.
 macro_rules! live_request {
     () => {
         "tenant_id = $1 AND id_hash = $2 AND hash_key_version = $3 \
@@ -75,6 +74,8 @@ macro_rules! live_request {
          AND EXISTS (SELECT FROM human_authentication a \
          WHERE a.tenant_id = oauth_authorization_request.tenant_id \
          AND a.id = oauth_authorization_request.human_authentication_id \
+         AND a.provider_auth_epoch = oauth_authorization_request.provider_auth_epoch \
+         AND a.tenant_auth_generation = oauth_authorization_request.tenant_auth_generation \
          AND a.revoked_at IS NULL AND a.expires_at > statement_timestamp())"
     };
 }
@@ -305,7 +306,8 @@ pub(crate) async fn authenticate_authorization_request<'e>(
 /// `code.code_hash` issued now, expiring `code.lifetime` later (at most 5
 /// minutes, `oauth_authorization_code_lifetime_check`), with the request's
 /// client, redirect, challenge, audience, scopes and authentication and
-/// that policy; the code is returned. The CSRF token, the anti-framing and
+/// that policy at its current revision, the one approved (which
+/// `create_cli_refresh_family` requires); the code is returned. The CSRF token, the anti-framing and
 /// the "matches my CLI" acknowledgement are the caller's to check before.
 ///
 /// `None` otherwise, whichever condition failed; the caller denies then. Of
@@ -351,10 +353,11 @@ pub(crate) async fn approve_authorization_request<'e>(
          issued AS (INSERT INTO oauth_authorization_code \
          (code_hash, hash_key_version, tenant_id, request_id, oauth_client_id, principal_id, \
          human_authentication_id, redirect_uri, pkce_challenge, pkce_method, resource_server_id, \
-         scopes, human_access_policy_id, issued_at, expires_at) \
+         scopes, human_access_policy_id, human_access_policy_revision, issued_at, expires_at) \
          SELECT $7, $8, r.tenant_id, r.id, r.oauth_client_id, r.principal_id, \
          r.human_authentication_id, r.redirect_uri, r.pkce_challenge, r.pkce_method, \
-         r.resource_server_id, r.scopes, p.id, statement_timestamp(), statement_timestamp() + $9 \
+         r.resource_server_id, r.scopes, p.id, p.revision, statement_timestamp(), \
+         statement_timestamp() + $9 \
          FROM approved r JOIN human_access_policy p ON p.tenant_id = r.tenant_id \
          AND p.oauth_client_id = r.oauth_client_id AND p.resource_server_id = r.resource_server_id \
          WHERE EXISTS (SELECT FROM flow) RETURNING ",

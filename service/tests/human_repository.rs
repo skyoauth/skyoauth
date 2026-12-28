@@ -489,20 +489,22 @@ impl RawRequest {
     }
 }
 
-/// Inserts, as the owner, a code hashed to `byte` of the request `request`
-/// and the policy `hap_1`, copying the request's fields, issued at `issued`
-/// and expiring at `expires` (SQL).
+/// Approves, as the owner, the request `request` and inserts its code
+/// hashed to `byte` with the policy `hap_1`, copying the request's fields,
+/// issued at `issued` and expiring at `expires` (SQL).
 async fn raw_code(pool: &PgPool, request: &str, byte: u8, issued: &str, expires: &str) {
     run(
         pool,
         &format!(
-            "INSERT INTO oauth_authorization_code (code_hash, hash_key_version, tenant_id, \
+            "UPDATE oauth_authorization_request SET confirmation_status = 'approved', \
+             approved_at = now(), consumed_at = now() WHERE id = '{request}'; \
+             INSERT INTO oauth_authorization_code (code_hash, hash_key_version, tenant_id, \
              request_id, oauth_client_id, principal_id, human_authentication_id, redirect_uri, \
              pkce_challenge, pkce_method, resource_server_id, scopes, human_access_policy_id, \
-             issued_at, expires_at) \
+             human_access_policy_revision, issued_at, expires_at) \
              SELECT decode(repeat('{byte:02x}', 32), 'hex'), 'k1', tenant_id, id, \
              oauth_client_id, principal_id, human_authentication_id, redirect_uri, \
-             pkce_challenge, pkce_method, resource_server_id, scopes, 'hap_1', {issued}, \
+             pkce_challenge, pkce_method, resource_server_id, scopes, 'hap_1', 1, {issued}, \
              {expires} FROM oauth_authorization_request WHERE id = '{request}'"
         ),
     )
@@ -521,6 +523,7 @@ fn family(id: &str, authentication: &str, token: u8) -> NewCliRefreshFamily {
         human_authentication_id: authentication.into(),
         resource_server_id: "rs_1".into(),
         approved_scopes: vec!["read".into(), "write".into()],
+        human_access_policy_revision: 1,
         absolute_lifetime: Duration::from_secs(12 * 3600),
         idle_timeout_seconds: 3600,
         credential_id: format!("{id}_1"),
@@ -2559,10 +2562,12 @@ async fn the_writers_run_as_the_runtime_role() {
             .unwrap()
             .is_some()
     );
-    test_support::create_cli_refresh_family(&runtime, &family("fam_1", "ha_1", 1))
+    // The policy is at revision 2 after its disable above.
+    let mut new = family("fam_1", "ha_1", 1);
+    new.human_access_policy_revision = 2;
+    test_support::create_cli_refresh_family(&runtime, &new)
         .await
         .unwrap();
-    // The policy is at revision 2 after its disable above.
     let mut with_retry = rotation(1, "fam_1_2", 2);
     let mut retry_receipt = receipt(0x50);
     retry_receipt.policy_revision = 2;
@@ -3145,6 +3150,15 @@ async fn only_a_live_native_request_is_read_and_approved() {
         },
         RawRequest::new("nar_consumed", 7, 7),
         RawRequest::new("nar_flow_consumed", 8, 8),
+        // The request's epochs current, its authentication's not.
+        RawRequest {
+            authentication: "ha_e2",
+            ..RawRequest::new("nar_auth_epoch", 13, 13)
+        },
+        RawRequest {
+            authentication: "ha_g2",
+            ..RawRequest::new("nar_auth_generation", 14, 14)
+        },
     ];
     for raw in &dead {
         raw.insert(&pool).await;
@@ -3304,6 +3318,7 @@ async fn only_a_live_native_request_is_read_and_approved() {
         )
     );
     assert_eq!(issued.scopes, ["read"]);
+    assert_eq!(issued.human_access_policy_revision, 1);
     assert_eq!(
         issued.expires_at.duration_since(issued.issued_at).unwrap(),
         Duration::from_secs(60)
@@ -3719,7 +3734,14 @@ async fn a_refresh_family_needs_a_live_authentication_and_a_policy() {
     let stale = || -> Expected {
         Box::new(|err: &RegistryError| matches!(err, RegistryError::StaleRevision))
     };
-    let cases: [(NewCliRefreshFamily, Expected); 14] = [
+    let cases: [(NewCliRefreshFamily, Expected); 15] = [
+        // A policy no longer at the approved revision.
+        (
+            with("fam_x", "ha_3", 9, |new| {
+                new.human_access_policy_revision = 2
+            }),
+            stale(),
+        ),
         (
             family("fam_x", "ha_1", 9),
             already("cli_refresh_family_authentication_client_audience_key"),
@@ -3770,18 +3792,19 @@ async fn a_refresh_family_needs_a_live_authentication_and_a_policy() {
         ),
         (
             with("fam_x", "ha_3", 9, |new| {
-                new.absolute_lifetime = Duration::from_secs(7 * 86_400 + 1);
+                new.absolute_lifetime = Duration::ZERO
             }),
             Box::new(invariant(
                 InvariantKind::Check,
                 "cli_refresh_family_absolute_lifetime_check",
             )),
         ),
+        // A zero idle timeout fails the deadline's check first.
         (
-            with("fam_x", "ha_3", 9, |new| new.idle_timeout_seconds = 86_401),
+            with("fam_x", "ha_3", 9, |new| new.idle_timeout_seconds = 0),
             Box::new(invariant(
                 InvariantKind::Check,
-                "cli_refresh_family_idle_timeout_seconds_check",
+                "cli_refresh_family_idle_deadline_check",
             )),
         ),
         (family("fam_x", "ha_r", 9), stale()),
@@ -4228,6 +4251,168 @@ async fn a_retry_returns_the_same_response_only_within_its_window() {
     db.drop([pool]).await;
 }
 
+/// Sets the refresh limits of `hap_1` (SQL) at the next revision, as the
+/// owner: no writer changes them yet.
+fn tighten(absolute: &str, idle: &str) -> String {
+    format!(
+        "UPDATE human_access_policy SET refresh_absolute_limit_seconds = {absolute}, \
+         refresh_idle_timeout_seconds = {idle}, revision = revision + 1 WHERE id = 'hap_1'"
+    )
+}
+
+/// A family takes the policy's limits at the approved revision, or the
+/// caller's where they are stricter.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_family_takes_the_stricter_of_the_policy_and_the_caller_limits() {
+    let (db, pool) = setup().await;
+    native(&pool).await;
+    live_authentication(&pool, "ha_2").await;
+    run(&pool, &tighten("600", "60")).await;
+    for (id, authentication, token, absolute, idle, expected) in [
+        ("fam_1", "ha_1", 1, 12 * 3600, 3600, (600, 60)),
+        ("fam_2", "ha_2", 2, 300, 30, (300, 30)),
+    ] {
+        let mut new = family(id, authentication, token);
+        new.human_access_policy_revision = 2;
+        new.absolute_lifetime = Duration::from_secs(absolute);
+        new.idle_timeout_seconds = idle;
+        let created = test_support::create_cli_refresh_family(&pool, &new)
+            .await
+            .unwrap();
+        let after = |at: SystemTime| at.duration_since(created.created_at).unwrap().as_secs();
+        assert_eq!(
+            (
+                after(created.absolute_expires_at),
+                created.idle_timeout_seconds
+            ),
+            (expected.0, expected.1),
+            "{id}"
+        );
+        assert_eq!(
+            after(created.idle_expires_at),
+            u64::try_from(expected.1).unwrap(),
+            "{id}"
+        );
+    }
+    db.drop([pool]).await;
+}
+
+/// A family created while a tightening of its policy is uncommitted waits
+/// for it and is refused; one created first is narrowed by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_family_and_a_tightening_of_its_policy_serialize() {
+    let (db, pool) = setup().await;
+    native(&pool).await;
+    live_authentication(&pool, "ha_2").await;
+
+    let ((mut first, first_pid), (mut second, second_pid)) = two_connections(&pool).await;
+    let mut tightening = first.begin().await.unwrap();
+    sqlx::query(AssertSqlSafe(tighten("600", "60")))
+        .execute(&mut *tightening)
+        .await
+        .unwrap();
+    let writer = tokio::spawn(async move {
+        let new = family("fam_1", "ha_1", 1);
+        let outcome = test_support::create_cli_refresh_family(&mut second, &new).await;
+        (outcome, second)
+    });
+    wait_until_blocked(&pool, second_pid, first_pid).await;
+    tightening.commit().await.unwrap();
+    let (outcome, second) = writer.await.unwrap();
+    assert!(matches!(outcome, Err(RegistryError::StaleRevision)));
+    drop((first, second));
+
+    // The other way round: the tightening waits, and its narrowing sees the
+    // family.
+    let mut new = family("fam_2", "ha_2", 2);
+    new.human_access_policy_revision = 2;
+    new.absolute_lifetime = Duration::from_secs(600);
+    new.idle_timeout_seconds = 60;
+    let ((mut first, first_pid), (mut second, second_pid)) = two_connections(&pool).await;
+    let mut creating = first.begin().await.unwrap();
+    test_support::create_cli_refresh_family(&mut *creating, &new)
+        .await
+        .unwrap();
+    let writer = tokio::spawn(async move {
+        let mut tightening = second.begin().await.unwrap();
+        sqlx::query(AssertSqlSafe(tighten("300", "30")))
+            .execute(&mut *tightening)
+            .await
+            .unwrap();
+        let narrowed = test_support::narrow_cli_refresh_families(
+            &mut *tightening,
+            "ten_a",
+            "cli_a",
+            "rs_1",
+            Duration::from_secs(300),
+            30,
+        )
+        .await
+        .unwrap();
+        tightening.commit().await.unwrap();
+        drop(second);
+        narrowed
+    });
+    wait_until_blocked(&pool, second_pid, first_pid).await;
+    creating.commit().await.unwrap();
+    let narrowed = writer.await.unwrap();
+    assert_eq!(narrowed.len(), 1);
+    assert_eq!(narrowed[0].idle_timeout_seconds, 30);
+    drop(first);
+    db.drop([pool]).await;
+}
+
+/// The narrowed idle deadline counts from the last rotation, not from the
+/// narrowing.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn narrowing_counts_the_idle_timeout_from_the_last_rotation() {
+    let (db, pool) = setup().await;
+    native(&pool).await;
+    test_support::create_cli_refresh_family(&pool, &family("fam_1", "ha_1", 1))
+        .await
+        .unwrap();
+    run(&pool, "SELECT pg_sleep(1.1)").await;
+    let successor = rotate(&pool, &rotation(1, "fam_1_2", 2))
+        .await
+        .expect("rotated");
+    run(&pool, "SELECT pg_sleep(1.1)").await;
+    let narrowed = test_support::narrow_cli_refresh_families(
+        &pool,
+        "ten_a",
+        "cli_a",
+        "rs_1",
+        Duration::from_secs(3600),
+        600,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        narrowed[0].idle_expires_at,
+        successor.issued_at + Duration::from_secs(600)
+    );
+    // Idle longer than the new timeout already: expired at once.
+    let narrowed = test_support::narrow_cli_refresh_families(
+        &pool,
+        "ten_a",
+        "cli_a",
+        "rs_1",
+        Duration::from_secs(3600),
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        narrowed[0].idle_expires_at,
+        successor.issued_at + Duration::from_secs(1)
+    );
+    assert_eq!(live_family(&pool, "ha_1").await, None);
+    assert_eq!(rotate(&pool, &rotation(2, "fam_1_3", 3)).await, None);
+    db.drop([pool]).await;
+}
+
 /// Narrowing lowers the limits of the unrevoked families of one client and
 /// audience and never raises any; a limit narrowed into the past expires
 /// the family.
@@ -4316,7 +4501,8 @@ async fn narrowing_only_tightens_the_unrevoked_families_of_a_policy() {
     // Zero limits are refused, and nothing changes.
     for (absolute, idle, constraint) in [
         (0, 600, "cli_refresh_family_absolute_lifetime_check"),
-        (6 * 3600, 0, "cli_refresh_family_idle_timeout_seconds_check"),
+        // A zero idle timeout fails the deadline's check first.
+        (6 * 3600, 0, "cli_refresh_family_idle_deadline_check"),
     ] {
         let err = narrow("ten_a", "cli_a", absolute, idle).await.unwrap_err();
         assert!(invariant(InvariantKind::Check, constraint)(&err), "{err:?}");

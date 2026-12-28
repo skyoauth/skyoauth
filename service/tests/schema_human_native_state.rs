@@ -178,6 +178,19 @@ fn bytes(byte: &str, n: usize) -> String {
     format!("decode(repeat('{byte}', {n}), 'hex')")
 }
 
+/// Approves and consumes the authenticated request `id`, as a code of it
+/// needs.
+async fn approve(pool: &PgPool, id: &str) {
+    run(
+        pool,
+        &format!(
+            "UPDATE oauth_authorization_request SET confirmation_status = 'approved', \
+             approved_at = now(), consumed_at = now() WHERE id = '{id}'"
+        ),
+    )
+    .await;
+}
+
 /// An `INSERT` into `table` of `columns` with some replaced: each `(column,
 /// value)` of `changes` holds `value` (SQL) instead.
 fn insert(table: &str, mut columns: Vec<(&str, String)>, changes: &[(&str, &str)]) -> String {
@@ -248,6 +261,7 @@ fn code(changes: &[(&str, &str)]) -> String {
         ("resource_server_id", "'rs_1'".into()),
         ("scopes", "'[\"read\"]'".into()),
         ("human_access_policy_id", "'hap_a'".into()),
+        ("human_access_policy_revision", "1".into()),
         ("issued_at", "now()".into()),
         ("expires_at", "now() + interval '1 minute'".into()),
         ("consumed_at", "NULL".into()),
@@ -622,9 +636,18 @@ async fn a_request_moves_once_from_pending_to_approved_or_denied() {
         &update(
             "nar_a",
             &format!(
-                "{human}, confirmation_status = 'approved', approved_at = now(), \
-                 consumed_at = now()"
+                "{human}, browser_flow_hash = {binding_04}, confirmation_status = 'approved', \
+                 approved_at = now(), consumed_at = now()"
             ),
+        ),
+    )
+    .await;
+    // No authentication without the rotation.
+    guarded(
+        &pool,
+        &update(
+            "nar_a",
+            &format!("{human}, confirmation_status = 'authenticated'"),
         ),
     )
     .await;
@@ -706,7 +729,10 @@ async fn a_request_moves_once_from_pending_to_approved_or_denied() {
         &pool,
         &update(
             "nar_e",
-            &format!("{human}, confirmation_status = 'authenticated'"),
+            &format!(
+                "{human}, browser_flow_hash = {binding_04}, \
+                 confirmation_status = 'authenticated'"
+            ),
         ),
     )
     .await;
@@ -774,6 +800,27 @@ async fn a_request_moves_once_from_pending_to_approved_or_denied() {
 async fn a_code_is_one_code_of_an_authenticated_request_and_its_policy() {
     let (db, pool) = setup().await;
     let short_hash = bytes("41", 31);
+    // An authenticated request has no code until it is approved.
+    guarded(&pool, &code(&[])).await;
+    approve(&pool, "nar_b").await;
+    // A code is its request's: not another redirect, challenge or scopes.
+    for change in [
+        ("redirect_uri", "'http://127.0.0.1:9000/callback'"),
+        (
+            "pkce_challenge",
+            "'F9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM'",
+        ),
+        ("scopes", "'[\"read\", \"write\"]'"),
+    ] {
+        guarded(&pool, &code(&[change])).await;
+    }
+    refused(
+        &pool,
+        &code(&[("human_access_policy_revision", "0")]),
+        "23514",
+        "oauth_authorization_code_human_access_policy_revision_check",
+    )
+    .await;
     for (changes, constraint) in [
         (
             vec![("code_hash", short_hash.as_str())],
@@ -879,6 +926,7 @@ async fn a_code_is_one_code_of_an_authenticated_request_and_its_policy() {
         "resource_server_id = 'rs_2'",
         "scopes = '[\"write\"]'",
         "human_access_policy_id = 'hap_b'",
+        "human_access_policy_revision = 2",
         "issued_at = issued_at - interval '1 second'",
         "expires_at = expires_at + interval '1 second'",
     ] {
@@ -952,6 +1000,7 @@ async fn the_native_rows_need_an_enabled_assignment() {
     )
     .await;
     run(&pool, &assignment("enabled")).await;
+    approve(&pool, "nar_x").await;
     run(
         &pool,
         &code(&[
@@ -1481,6 +1530,7 @@ async fn a_native_transaction_names_a_request_of_its_tenant() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn no_native_state_is_ever_deleted() {
     let (db, pool) = setup().await;
+    approve(&pool, "nar_b").await;
     run(&pool, &code(&[])).await;
     for table in [
         "oauth_authorization_request",

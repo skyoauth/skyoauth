@@ -515,6 +515,9 @@ async fn catalog_pins_the_two_triggers_and_their_function() {
         if table == "service_grant_resource_server" {
             want.push("service_grant_resource_server_impersonation_frozen");
         }
+        if table == "oauth_authorization_code" {
+            want.push("oauth_authorization_code_of_approved_request");
+        }
         assert_eq!(after, want, "{table}");
         // Its assignment foreign key is one of those immediate checks.
         let deferrable: bool = sqlx::query_scalar(

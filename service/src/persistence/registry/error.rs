@@ -287,7 +287,7 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "human_access_policy_client_id_octet_length_check",
     "human_access_policy_consumer_check",
     "human_access_policy_id_check",
-    // Added by `0016`: the target of a refresh family's policy reference.
+    // Added by `0016`: the target of an authorization code's policy reference.
     "human_access_policy_id_client_audience_key",
     "human_access_policy_id_octet_length_check",
     "human_access_policy_max_ttl_check",
@@ -386,6 +386,7 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "oauth_authorization_code_expires_at_range_check",
     "oauth_authorization_code_hash_key_version_check",
     "oauth_authorization_code_hash_key_version_octet_length_check",
+    "oauth_authorization_code_human_access_policy_revision_check",
     "oauth_authorization_code_issued_at_range_check",
     "oauth_authorization_code_lifetime_check",
     "oauth_authorization_code_pkce_challenge_check",

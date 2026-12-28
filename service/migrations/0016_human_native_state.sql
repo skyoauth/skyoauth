@@ -56,6 +56,13 @@ BEGIN
             TG_TABLE_NAME
             USING ERRCODE = 'SK001';
     END IF;
+    IF OLD.human_authentication_id IS NULL
+        AND NEW.human_authentication_id IS NOT NULL
+        AND NEW.browser_flow_hash IS NOT DISTINCT FROM OLD.browser_flow_hash THEN
+        RAISE EXCEPTION 'the authentication of % is stored with a rotated flow binding',
+            TG_TABLE_NAME
+            USING ERRCODE = 'SK001';
+    END IF;
     IF NEW.confirmation_status IS DISTINCT FROM OLD.confirmation_status THEN
         IF (OLD.confirmation_status, NEW.confirmation_status) NOT IN (
             ('pending', 'authenticated'), ('pending', 'denied'),
@@ -370,12 +377,14 @@ ALTER TABLE oidc_transaction
 -- OAuthAuthorizationCode (tasks section 3; design section 5.2; ADR-004
 -- item 5; T40.3): the one-time code an approval issues, bound to the exact
 -- client, redirect, S256 challenge, audience, scopes and authentication of
--- its request, and the client's policy for that audience. The request's
--- foreign key fixes the client, audience, principal and authentication;
--- the repository copies the redirect, the challenge and the scopes from
--- the request in the statement that approves it. One code per request
--- (inferred: approval issues one code). Fixed at insert but consumed_at,
--- which is set once.
+-- its request, and the client's policy for that audience at the revision
+-- the human approved (LT-010; ADR-004 item 12: the refresh limits are
+-- snapshotted at approval). The request's foreign key fixes the client,
+-- audience, principal and authentication; the trigger below holds the
+-- redirect, the challenge and the scopes to the request's, and the request
+-- to an approved one (a trigger, not the key: the values could exceed an
+-- index row). One code per request (inferred: approval issues one code).
+-- Fixed at insert but consumed_at, which is set once.
 CREATE TABLE oauth_authorization_code (
     code_hash                bytea NOT NULL
         CONSTRAINT oauth_authorization_code_code_hash_octet_length_check
@@ -418,7 +427,8 @@ CREATE TABLE oauth_authorization_code (
     human_access_policy_id   text COLLATE "C" NOT NULL
         CONSTRAINT oauth_authorization_code_policy_id_octet_length_check
         CHECK (octet_length(human_access_policy_id) <= 255),
-    issued_at                timestamptz NOT NULL DEFAULT now()
+    human_access_policy_revision bigint NOT NULL CHECK (human_access_policy_revision >= 1),
+    issued_at               timestamptz NOT NULL DEFAULT now()
         CONSTRAINT oauth_authorization_code_issued_at_range_check
         CHECK (issued_at >= timestamptz '4714-11-24 00:00:00+00 BC'
             AND issued_at <= timestamptz '294247-01-10 04:00:54.775806+00'),
@@ -671,8 +681,8 @@ CREATE TRIGGER oauth_authorization_code_immutable
     FOR EACH ROW EXECUTE FUNCTION skyoauth_reject_immutable_change(
         'code_hash', 'hash_key_version', 'tenant_id', 'request_id', 'oauth_client_id',
         'principal_id', 'human_authentication_id', 'redirect_uri', 'pkce_challenge',
-        'pkce_method', 'resource_server_id', 'scopes', 'human_access_policy_id', 'issued_at',
-        'expires_at');
+        'pkce_method', 'resource_server_id', 'scopes', 'human_access_policy_id',
+        'human_access_policy_revision', 'issued_at', 'expires_at');
 ALTER TABLE oauth_authorization_code ENABLE ALWAYS TRIGGER oauth_authorization_code_immutable;
 
 CREATE TRIGGER cli_refresh_family_immutable
@@ -777,6 +787,44 @@ CREATE TRIGGER cli_refresh_family_assignment_active
     AFTER INSERT ON cli_refresh_family
     FOR EACH ROW EXECUTE FUNCTION skyoauth_require_active_assignment();
 ALTER TABLE cli_refresh_family ENABLE ALWAYS TRIGGER cli_refresh_family_assignment_active;
+
+-- A code is inserted only for an approved request (approval consumes it),
+-- with that request's redirect, challenge and scopes. AFTER INSERT, named
+-- to sort after "RI_" so that a missing request is the foreign key's
+-- refusal. It reads oauth_authorization_request, so it is created as the
+-- 0010 guard is, with the schema resolved at migrate time and search_path
+-- pinned.
+DO $migration$
+DECLARE
+    schema_name constant text := current_schema();
+BEGIN
+    EXECUTE format('CREATE FUNCTION %I() RETURNS trigger
+    LANGUAGE plpgsql
+    SECURITY INVOKER
+    SET search_path = pg_catalog, pg_temp
+    AS %L', 'skyoauth_check_code_request',
+        replace($body$
+BEGIN
+    IF NOT EXISTS (SELECT FROM @schema@.oauth_authorization_request r
+        WHERE r.tenant_id = NEW.tenant_id AND r.id = NEW.request_id
+            AND r.confirmation_status = 'approved'
+            AND r.redirect_uri = NEW.redirect_uri
+            AND r.pkce_challenge = NEW.pkce_challenge
+            AND r.scopes = NEW.scopes) THEN
+        RAISE EXCEPTION 'a row of % is its approved request''s', TG_TABLE_NAME
+            USING ERRCODE = 'SK001';
+    END IF;
+    RETURN NULL;
+END;
+$body$, '@schema@', quote_ident(schema_name)));
+END
+$migration$;
+
+CREATE TRIGGER oauth_authorization_code_of_approved_request
+    AFTER INSERT ON oauth_authorization_code
+    FOR EACH ROW EXECUTE FUNCTION skyoauth_check_code_request();
+ALTER TABLE oauth_authorization_code
+    ENABLE ALWAYS TRIGGER oauth_authorization_code_of_approved_request;
 
 -- Rows are kept: consumption, expiry and revocation instead, never DELETE
 -- or TRUNCATE (the 0006 guards) until the pruning job.
