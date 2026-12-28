@@ -1,7 +1,8 @@
 //! The deployment's signature algorithm policy
 //! (`docs/proposals/signature-algorithm-policy.md`, sections 2 and 3;
-//! slice 1a): six policy keys, each `allowed`, `flagged` or `refused`,
-//! with every key `allowed` by default (the user, 2026-12-04, U1 and U2).
+//! slice 1a; `blocked`, slice 4): six policy keys, each `allowed`,
+//! `flagged`, `refused` or `blocked`, with every key `allowed` by default
+//! (the user, 2026-12-04, U1 and U2).
 //!
 //! This module is pure: no I/O and no dependency on the registry. It holds
 //! the policy's two texts, the widening rule of W1 and the start's
@@ -9,8 +10,7 @@
 //! [`crate::persistence::signature_algorithms_from_lookup`], the row is
 //! written by [`crate::persistence::registry::mirror`], and a keyset key's
 //! policy key is derived by [`PublicKey::policy_key`](crate::jwk::PublicKey::policy_key).
-//! Slice 1a refuses nothing anywhere with the policy: enforcement is slice
-//! 2.
+//! The enforcement is [`crate::algorithm_enforcement`]'s (slices 2 and 4).
 //!
 //! # Keys
 //!
@@ -28,11 +28,13 @@
 //!
 //! # States
 //!
-//! `allowed`, `flagged` and `refused` (U2: refuse new only), and
-//! [`RESERVED_STATE`], `blocked`: slice 4, promoted to release scope by the
-//! owner (2026-12-12), whose text the row's `CHECK` admits ahead of its
-//! enforcement. Nothing enforces it yet, so neither text parses it: it is
-//! an unknown state, refused like any other.
+//! `allowed`, `flagged` and `refused` (U2: refuse new only), and `blocked`
+//! (slice 4, promoted to release scope by the owner, 2026-12-12): new use
+//! refused exactly as `refused` refuses it, and an operator credential
+//! already enrolled on the key refused at every admin request
+//! ([`AlgorithmState::refuses_new_use`]; the request check is
+//! `admin_http`'s). The row's `CHECK` (`0002`) admitted `blocked` before its
+//! enforcement, so it needed no migration.
 //!
 //! # The two texts
 //!
@@ -51,8 +53,10 @@
 //! # Widening (W1)
 //!
 //! A move of a key out of `refused` (to `flagged` or `allowed`) is a
-//! widening (D3: it can make a request succeed that failed before);
-//! `flagged` to `allowed` is not, and every other move is a narrowing
+//! widening (D3: it can make a request succeed that failed before), and so
+//! is a move out of `blocked` to any other state, `refused` included (an
+//! existing credential on the key would authenticate again); `flagged` to
+//! `allowed` is not, and every other move is a narrowing
 //! ([`AlgorithmPolicy::widened_keys`]). A start whose configuration widens
 //! a key against the row is refused unless
 //! `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` is exactly
@@ -65,8 +69,8 @@
 //! [`AlgorithmPolicy::check_usable`]: a policy that refuses both `ed25519`
 //! and `p256` (no operator credential or checker could be enrolled) or all
 //! six keys (no keyset key could be uploaded) refuses the start (the
-//! proposal's pick). `flagged` counts as usable, and the recovery key needs
-//! no rule.
+//! proposal's pick); a `blocked` key counts as `refused` here. `flagged`
+//! counts as usable, and the recovery key needs no rule.
 
 use std::fmt;
 
@@ -139,7 +143,7 @@ impl fmt::Display for PolicyKey {
     }
 }
 
-/// The state of a policy key (U2: these three only).
+/// The state of a policy key (U2; `blocked`, slice 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AlgorithmState {
     /// As today.
@@ -148,22 +152,21 @@ pub enum AlgorithmState {
     Flagged,
     /// New use refused (slice 2 on); existing objects keep working.
     Refused,
+    /// New use refused exactly as [`Self::Refused`] refuses it (the same
+    /// writers, errors and events), and an operator credential already
+    /// enrolled on the key refused at every admin request (slice 4). The
+    /// other existing objects (checkers, keyset versions) have no
+    /// verification path yet that could refuse them.
+    Blocked,
 }
 
 /// Every state, in the order the docs list them.
-pub const ALGORITHM_STATES: [AlgorithmState; 3] = [
+pub const ALGORITHM_STATES: [AlgorithmState; 4] = [
     AlgorithmState::Allowed,
     AlgorithmState::Flagged,
     AlgorithmState::Refused,
+    AlgorithmState::Blocked,
 ];
-
-/// The fourth state's name, `blocked` (`refused`, and existing objects on
-/// it stop verifying; `docs/proposals/crypto-agility.md`, E1): the row's
-/// `CHECK` (`0002`) admits it beside [`ALGORITHM_STATES`], so enforcing it
-/// needs no migration. Not an [`AlgorithmState`] until its enforcement
-/// lands: the setting naming it is [`PolicyTextError::UnknownState`], and a
-/// row holding it reads as no policy (fail closed).
-pub const RESERVED_STATE: &str = "blocked";
 
 impl AlgorithmState {
     /// The state's name in both texts.
@@ -172,14 +175,21 @@ impl AlgorithmState {
             Self::Allowed => "allowed",
             Self::Flagged => "flagged",
             Self::Refused => "refused",
+            Self::Blocked => "blocked",
         }
     }
 
-    /// The state named `name`, byte for byte. [`RESERVED_STATE`] is none.
+    /// The state named `name`, byte for byte.
     pub fn from_name(name: &str) -> Option<Self> {
         ALGORITHM_STATES
             .into_iter()
             .find(|state| state.name() == name)
+    }
+
+    /// Whether a new use of a key in this state is refused: `refused` and
+    /// `blocked`, which refuse it alike.
+    pub const fn refuses_new_use(self) -> bool {
+        matches!(self, Self::Refused | Self::Blocked)
     }
 }
 
@@ -225,8 +235,7 @@ pub enum PolicyTextError {
     Syntax,
     /// A key that is not one of [`POLICY_KEYS`].
     UnknownKey,
-    /// A state that is not one of [`ALGORITHM_STATES`]
-    /// ([`RESERVED_STATE`] included).
+    /// A state that is not one of [`ALGORITHM_STATES`].
     UnknownState,
     /// A key named twice.
     RepeatedKey,
@@ -246,7 +255,7 @@ impl fmt::Display for PolicyTextError {
                 "names an unknown key; the keys are ed25519, p256, p384, p521, rsa and rsa2048"
             }
             Self::UnknownState => {
-                "names an unknown state; the states are allowed, flagged and refused"
+                "names an unknown state; the states are allowed, flagged, refused and blocked"
             }
             Self::RepeatedKey => "names a key more than once",
             Self::NotCanonical => "is not the canonical text: every key once, in order",
@@ -260,10 +269,11 @@ impl std::error::Error for PolicyTextError {}
 /// which the start refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NothingUsable {
-    /// `ed25519` and `p256` both `refused`, another key not: no operator
-    /// credential or checker could be enrolled.
+    /// `ed25519` and `p256` both `refused` or `blocked`, another key not:
+    /// no operator credential or checker could be enrolled.
     Identities,
-    /// All six keys `refused`: no keyset key could be uploaded either.
+    /// All six keys `refused` or `blocked`: no keyset key could be uploaded
+    /// either.
     Everything,
 }
 
@@ -272,11 +282,11 @@ impl fmt::Display for NothingUsable {
         f.write_str(match self {
             Self::Identities => {
                 "refuses both ed25519 and p256, so no operator credential or checker could be \
-                 enrolled"
+                 enrolled (blocked counts as refused)"
             }
             Self::Everything => {
                 "refuses every key, so no operator credential, checker or keyset key could be \
-                 enrolled"
+                 enrolled (blocked counts as refused)"
             }
         })
     }
@@ -347,9 +357,9 @@ impl AlgorithmPolicy {
     }
 
     /// Parses the canonical text, byte for byte: every key once, in
-    /// canonical order (the row's `CHECK` admits nothing else but
-    /// [`RESERVED_STATE`]; a reader that finds another text, or that state,
-    /// treats the row as no policy at all).
+    /// canonical order (the row's `CHECK` admits nothing else; a reader
+    /// that finds another text, its `CHECK` dropped, treats the row as no
+    /// policy at all).
     ///
     /// # Errors
     ///
@@ -366,27 +376,30 @@ impl AlgorithmPolicy {
     }
 
     /// The keys this policy (the configured one) widens against `from`
-    /// (the row's): `refused` in `from` and not `refused` here, in
-    /// canonical order. Empty when the move is a narrowing, a removal of a
-    /// flag or no change.
+    /// (the row's), in canonical order: `refused` in `from` and `flagged`
+    /// or `allowed` here, or `blocked` in `from` and any other state here,
+    /// `refused` included. Empty when the move is a narrowing, a removal of
+    /// a flag or no change.
     pub fn widened_keys(&self, from: &Self) -> Vec<PolicyKey> {
         POLICY_KEYS
             .into_iter()
-            .filter(|&key| {
-                from.state(key) == AlgorithmState::Refused
-                    && self.state(key) != AlgorithmState::Refused
+            .filter(|&key| match from.state(key) {
+                AlgorithmState::Refused => !self.state(key).refuses_new_use(),
+                AlgorithmState::Blocked => self.state(key) != AlgorithmState::Blocked,
+                AlgorithmState::Allowed | AlgorithmState::Flagged => false,
             })
             .collect()
     }
 
     /// Whether this policy leaves every surface something usable (see the
-    /// module docs). The recovery key needs no rule: it is exempt.
+    /// module docs); a `blocked` key counts as `refused`. The recovery key
+    /// needs no rule: it is exempt.
     ///
     /// # Errors
     ///
     /// [`NothingUsable`], which the start refuses.
     pub fn check_usable(&self) -> Result<(), NothingUsable> {
-        let refused = |key| self.state(key) == AlgorithmState::Refused;
+        let refused = |key: PolicyKey| self.state(key).refuses_new_use();
         if POLICY_KEYS.into_iter().all(refused) {
             return Err(NothingUsable::Everything);
         }
@@ -434,7 +447,7 @@ pub fn acknowledgement(
 mod tests {
     use super::*;
 
-    use AlgorithmState::{Allowed, Flagged, Refused};
+    use AlgorithmState::{Allowed, Blocked, Flagged, Refused};
     use PolicyKey::{Ed25519, P256, P384, P521, Rsa, Rsa2048};
 
     fn all(state: AlgorithmState) -> AlgorithmPolicy {
@@ -460,18 +473,33 @@ mod tests {
         }
         assert_eq!(
             ALGORITHM_STATES.map(AlgorithmState::name),
-            ["allowed", "flagged", "refused"]
+            ["allowed", "flagged", "refused", "blocked"]
         );
         for state in ALGORITHM_STATES {
             assert_eq!(AlgorithmState::from_name(state.name()), Some(state));
+            assert_eq!(state.to_string(), state.name());
         }
         for name in ["", "P256", "p-256", "ed448", "rsa4096", "ES256", "rsa2048 "] {
             assert_eq!(PolicyKey::from_name(name), None, "{name:?}");
         }
-        // `blocked` is reserved, not yet a state (slice 4's enforcement).
-        assert_eq!(RESERVED_STATE, "blocked");
-        for name in [RESERVED_STATE, "Allowed", "allow", "refuse", "warn", ""] {
+        for name in [
+            "Allowed", "allow", "refuse", "warn", "block", "Blocked", "blocked ", "",
+        ] {
             assert_eq!(AlgorithmState::from_name(name), None, "{name:?}");
+        }
+    }
+
+    /// `refused` and `blocked` refuse a new use alike; `allowed` and
+    /// `flagged` accept it.
+    #[test]
+    fn refused_and_blocked_refuse_a_new_use() {
+        for (state, refuses) in [
+            (Allowed, false),
+            (Flagged, false),
+            (Refused, true),
+            (Blocked, true),
+        ] {
+            assert_eq!(state.refuses_new_use(), refuses, "{state}");
         }
     }
 
@@ -493,27 +521,20 @@ mod tests {
         }
     }
 
-    /// The row's `CHECK` admits [`RESERVED_STATE`], but no text parses it
-    /// yet: the setting is refused and the row reads as no policy.
+    /// `blocked` is parsed by both texts, for every key, as the row's
+    /// `CHECK` admits it.
     #[test]
-    fn the_reserved_state_is_parsed_by_neither_text() {
+    fn blocked_is_parsed_by_both_texts() {
         for key in POLICY_KEYS {
-            let setting = format!("{key}={RESERVED_STATE}");
-            assert_eq!(
-                AlgorithmPolicy::parse_setting(&setting),
-                Err(PolicyTextError::UnknownState),
-                "{setting}"
-            );
-            let row = DEFAULT_CANONICAL.replace(
-                &format!("{key}=allowed"),
-                &format!("{key}={RESERVED_STATE}"),
-            );
+            let setting = format!("{key}=blocked");
+            let policy = AlgorithmPolicy::parse_setting(&setting).unwrap();
+            assert_eq!(policy, AlgorithmPolicy::default().with(key, Blocked));
+            let row =
+                DEFAULT_CANONICAL.replace(&format!("{key}=allowed"), &format!("{key}=blocked"));
             assert_ne!(row, DEFAULT_CANONICAL);
-            assert_eq!(
-                AlgorithmPolicy::parse_canonical(&row),
-                Err(PolicyTextError::UnknownState),
-                "{row}"
-            );
+            assert_eq!(policy.canonical(), row);
+            assert_eq!(AlgorithmPolicy::parse_canonical(&row), Ok(policy), "{row}");
+            assert_eq!(policy.keys_in(Blocked), [key]);
         }
     }
 
@@ -599,7 +620,7 @@ mod tests {
             ("ed448=flagged", UnknownKey),
             ("rsa4096=refused", UnknownKey),
             ("x=allowed", UnknownKey),
-            ("p256=blocked", UnknownState),
+            ("p256=block", UnknownState),
             ("p256=warn", UnknownState),
             ("p256=allow", UnknownState),
             ("p256=0", UnknownState),
@@ -619,7 +640,7 @@ mod tests {
         assert_eq!(AlgorithmPolicy::parse_setting(seven), Err(RepeatedKey));
         assert_eq!(
             PolicyTextError::UnknownState.to_string(),
-            "names an unknown state; the states are allowed, flagged and refused"
+            "names an unknown state; the states are allowed, flagged, refused and blocked"
         );
         // An upper-case key is a syntax error, and the message says why.
         assert_eq!(AlgorithmPolicy::parse_setting("P256=flagged"), Err(Syntax));
@@ -649,8 +670,13 @@ mod tests {
                 "{text:?}"
             );
         }
+        let blocked = all(Blocked);
+        assert_eq!(
+            AlgorithmPolicy::parse_canonical(&blocked.canonical()),
+            Ok(blocked)
+        );
         for text in [
-            "ed25519=allowed,p256=blocked,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
+            "ed25519=allowed,p256=block,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
             "ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed,",
             "ed25519=allowed, p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
         ] {
@@ -658,21 +684,29 @@ mod tests {
         }
     }
 
-    /// A widening is a move out of `refused`; `flagged` to `allowed` and
-    /// every narrowing are not.
+    /// A widening is a move out of `refused` to `flagged` or `allowed`, or
+    /// out of `blocked` to any other state; `flagged` to `allowed` and every
+    /// narrowing are not. All sixteen moves, for every key.
     #[test]
-    fn a_widening_is_a_move_out_of_refused() {
+    fn a_widening_is_a_move_out_of_refused_or_blocked() {
         for key in POLICY_KEYS {
             let at = |state| AlgorithmPolicy::default().with(key, state);
             for (from, to, widens) in [
                 (Refused, Allowed, true),
                 (Refused, Flagged, true),
                 (Refused, Refused, false),
+                (Refused, Blocked, false),
+                (Blocked, Allowed, true),
+                (Blocked, Flagged, true),
+                (Blocked, Refused, true),
+                (Blocked, Blocked, false),
                 (Flagged, Allowed, false),
                 (Flagged, Refused, false),
                 (Flagged, Flagged, false),
+                (Flagged, Blocked, false),
                 (Allowed, Flagged, false),
                 (Allowed, Refused, false),
+                (Allowed, Blocked, false),
                 (Allowed, Allowed, false),
             ] {
                 let widened = at(to).widened_keys(&at(from));
@@ -709,7 +743,26 @@ mod tests {
             identities.with(Rsa, Flagged).check_usable(),
             Err(NothingUsable::Identities)
         );
+        // `blocked` counts as `refused`, alone or mixed with it.
+        assert_eq!(all(Blocked).check_usable(), Err(NothingUsable::Everything));
+        assert_eq!(
+            all(Refused).with(P384, Blocked).check_usable(),
+            Err(NothingUsable::Everything)
+        );
+        for (ed25519, p256) in [(Blocked, Blocked), (Blocked, Refused), (Refused, Blocked)] {
+            let identities = AlgorithmPolicy::default()
+                .with(Ed25519, ed25519)
+                .with(P256, p256);
+            assert_eq!(
+                identities.check_usable(),
+                Err(NothingUsable::Identities),
+                "{identities}"
+            );
+        }
         for usable in [
+            all(Blocked).with(P256, Flagged),
+            AlgorithmPolicy::default().with(Ed25519, Blocked),
+            AlgorithmPolicy::default().with(P256, Blocked),
             all(Flagged),
             all(Refused).with(P256, Flagged),
             all(Refused).with(Ed25519, Allowed),
@@ -734,14 +787,19 @@ mod tests {
         assert_eq!(
             NothingUsable::Identities.to_string(),
             "refuses both ed25519 and p256, so no operator credential or checker could be \
-             enrolled"
+             enrolled (blocked counts as refused)"
         );
     }
 
     /// The start's recovery-key WARN: whenever `ed25519` is not `allowed`.
     #[test]
     fn the_recovery_key_is_exempt_whenever_ed25519_is_not_allowed() {
-        for (state, exempt) in [(Allowed, false), (Flagged, true), (Refused, true)] {
+        for (state, exempt) in [
+            (Allowed, false),
+            (Flagged, true),
+            (Refused, true),
+            (Blocked, true),
+        ] {
             let policy = AlgorithmPolicy::default().with(Ed25519, state);
             assert_eq!(policy.recovery_key_exempt(), exempt, "{state}");
             // No other key says so.

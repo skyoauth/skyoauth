@@ -5100,9 +5100,89 @@ async fn set_algorithms(pool: &PgPool, key: PolicyKey, state: AlgorithmState) {
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_refused_replacement_algorithm_is_refused_at_issue_and_restore() {
+    replacement_algorithm_refused(AlgorithmState::Refused).await;
+}
+
+/// Slice 4: a `blocked` replacement algorithm is refused at the issue, the
+/// preview and the restore exactly as a `refused` one is.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_blocked_replacement_algorithm_is_refused_as_a_refused_one() {
+    replacement_algorithm_refused(AlgorithmState::Blocked).await;
+}
+
+/// The lead's ruling (c) on slice 4: blocking the algorithm of the only
+/// `security_admin`'s credential is allowed and locks it out (every admin
+/// request of it is 401), and a restore with a replacement key on an
+/// allowed algorithm is the way out: from that state, the restore of a
+/// challenge issued for a `p256` key applies, the replacement credential
+/// records `p256`, and its admin requests are served, while the blocked
+/// one stays refused.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_restore_with_an_allowed_key_ends_a_lockout_by_blocked() {
+    use std::sync::Arc;
+
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use skyoauth_service::{
+        admin_http::{AdminState, INSTANCE_OPERATIONS, admin_router, test_support},
+        operation::Clock,
+    };
+    use tower::ServiceExt as _;
+
+    struct Fixed;
+    impl Clock for Fixed {
+        fn now(&self) -> SystemTime {
+            now()
+        }
+    }
+    let (db, pool) = bootstrapped().await;
+    insert_raw_challenge(&pool, "op_p256", Some("p256")).await;
+    set_algorithms(&pool, PolicyKey::Ed25519, AlgorithmState::Blocked).await;
+    let router = admin_router(AdminState::new(pool.clone(), Arc::new(Fixed)));
+    let status_of = async |identity: &str| {
+        let request = test_support::with_admin_peer_anchored(
+            Request::get(INSTANCE_OPERATIONS)
+                .body(Body::empty())
+                .unwrap(),
+            identity,
+            &["deployment/operator-ca"],
+        );
+        router.clone().oneshot(request).await.unwrap().status()
+    };
+    // `crd_first`, the only credential (`ed25519`), is locked out.
+    assert_eq!(
+        credential_key_algorithm(&pool, "crd_first").await,
+        "ed25519"
+    );
+    assert_eq!(
+        status_of("spki-sha256:first").await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let restored = restore_on(&pool, "op_p256", &restore_request())
+        .await
+        .unwrap();
+    assert_eq!(restored.flagged_audit_event, None);
+    assert_eq!(credential_key_algorithm(&pool, "crd_new").await, "p256");
+    assert_eq!(status_of("spki-sha256:new").await, StatusCode::OK);
+    assert_eq!(
+        status_of("spki-sha256:first").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(matches!(verify(&pool).await, ChainVerdict::Intact { .. }));
+    db.drop([pool]).await;
+}
+
+/// [`a_refused_replacement_algorithm_is_refused_at_issue_and_restore`], with
+/// the refused key in `refusing_state` (`refused` or `blocked`).
+async fn replacement_algorithm_refused(refusing_state: AlgorithmState) {
     let (db, pool) = issued().await;
     insert_raw_challenge(&pool, "op_p256", Some("p256")).await;
-    set_algorithms(&pool, PolicyKey::Ed25519, AlgorithmState::Refused).await;
+    set_algorithms(&pool, PolicyKey::Ed25519, refusing_state).await;
     let (logs, guard) = Captured::start();
     let secrets = ["spki-sha256:new"];
     let before = pool_snapshot(&pool).await;
@@ -5132,7 +5212,7 @@ async fn a_refused_replacement_algorithm_is_refused_at_issue_and_restore() {
     let p256 = signature_by(&mut pool.acquire().await.unwrap(), "op_p256", &SEED).await;
     preview_with(&pool, "op_p256", &p256, now()).await.unwrap();
     // Allowed again: `op_1` restores.
-    set_algorithms(&pool, PolicyKey::P256, AlgorithmState::Refused).await;
+    set_algorithms(&pool, PolicyKey::P256, refusing_state).await;
     assert_refused(
         &pool,
         "op_p256",

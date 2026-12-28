@@ -3690,6 +3690,20 @@ mod tests {
             &[ANCHOR, "deployment/operator-CA", "deployment/operator-c"],
         ];
 
+        /// The policy row at its defaults (every key allowed, the gate
+        /// off), for the anchored tests that do not run [`seed_approval`]:
+        /// the anchored check reads the credential's key against the row,
+        /// and a checked peer is 503 without one.
+        async fn seed_policy(pool: &PgPool) {
+            sqlx::raw_sql(
+                "INSERT INTO instance_security_policy (instance_id) \
+                   VALUES ('019a9f3c-5b2e-7c41-9d8e-0123456789ab')",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
         /// The peer `identity` whose chain verified under `refs`, or, for
         /// `None`, the fake acceptor's unchecked peer.
         fn peer_of(identity: &str, refs: Option<&[&str]>) -> AdminPeer {
@@ -3725,6 +3739,7 @@ mod tests {
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
         async fn a_mismatched_anchor_is_401_before_the_write() {
             let db = Db::create().await;
+            seed_policy(db.pool()).await;
             sqlx::raw_sql(
                 "INSERT INTO admin_identity (id, status, created_at) VALUES \
                    ('adm_other', 'enabled', timestamptz 'epoch' + interval '1790000000 seconds'), \
@@ -3829,6 +3844,7 @@ mod tests {
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
         async fn a_mismatched_anchor_is_401_before_the_write_reads_the_credential() {
             let db = Db::create().await;
+            seed_policy(db.pool()).await;
             let bound = Duration::from_millis(200);
             let pool = untimed_pool(&db, 2).await;
             let state = AdminState::new(pool.clone(), Arc::new(Fixed))
@@ -3886,12 +3902,52 @@ mod tests {
         /// with its credential's own reference; a peer with no credential
         /// row is refused, never passed on to the caller's check; the
         /// unchecked peer passes, with no statement (it passes on a closed
-        /// connection too).
+        /// connection too). The credential's key is read against the
+        /// policy row in the same statement (slice 4 of the signature
+        /// algorithm policy): with no row, a checked peer whose reference
+        /// matches is 503 `auth_unavailable` (a mismatched or unknown one is
+        /// 401 still); with its key `blocked`, it is 401, the bytes of a
+        /// mismatch, while a credential on another key passes; with its
+        /// key `refused` or `flagged`, it passes (they refuse a new use
+        /// only). The unchecked peer passes whatever the row.
         #[tokio::test]
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
         async fn the_anchored_check_refuses_a_missing_credential() {
             let db = Db::create().await;
+            sqlx::raw_sql(
+                "INSERT INTO admin_credential \
+                   (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+                   VALUES ('crd_adm_p256', 'adm_probe', 'key_adm_p256', 'p256', \
+                   'deployment/operator-ca', 'enabled');",
+            )
+            .execute(db.pool())
+            .await
+            .unwrap();
             let mut connection = db.pool().acquire().await.unwrap();
+            let unavailable = Err(AdminHttpError::retry(ErrorCode::AuthUnavailable));
+            for (identity, refs, expected) in [
+                (KEY, Some(&[ANCHOR][..]), unavailable),
+                ("key_adm_p256", Some(&[ANCHOR][..]), unavailable),
+                (
+                    KEY,
+                    Some(&["deployment/other-ca"][..]),
+                    Err(AdminHttpError::UNAUTHENTICATED),
+                ),
+                (
+                    "key_unknown",
+                    Some(&[ANCHOR][..]),
+                    Err(AdminHttpError::UNAUTHENTICATED),
+                ),
+                (KEY, None, Ok(())),
+            ] {
+                let peer = peer_of(identity, refs);
+                assert_eq!(
+                    peer.check_anchor(&mut connection).await,
+                    expected,
+                    "no row: {identity} {refs:?}"
+                );
+            }
+            seed_policy(db.pool()).await;
             for (identity, refs, expected) in [
                 (KEY, Some(&[ANCHOR][..]), Ok(())),
                 (
@@ -3925,6 +3981,41 @@ mod tests {
                     "{identity} {refs:?}"
                 );
             }
+            let blocked = Err(AdminHttpError::UNAUTHENTICATED);
+            for (policy, ed25519, p256) in [
+                ("ed25519=blocked", blocked, Ok(())),
+                ("p256=blocked", Ok(()), blocked),
+                ("ed25519=refused,p256=flagged", Ok(()), Ok(())),
+                ("ed25519=blocked,p256=blocked", blocked, blocked),
+            ] {
+                let text = crate::algorithm_policy::AlgorithmPolicy::parse_setting(policy)
+                    .unwrap()
+                    .canonical();
+                sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+                    .bind(&text)
+                    .execute(db.pool())
+                    .await
+                    .unwrap();
+                for (identity, refs, expected) in [
+                    (KEY, Some(&[ANCHOR][..]), ed25519),
+                    ("key_adm_p256", Some(&[ANCHOR][..]), p256),
+                    (KEY, Some(&[][..]), Err(AdminHttpError::UNAUTHENTICATED)),
+                    (
+                        "key_unknown",
+                        Some(&[ANCHOR][..]),
+                        Err(AdminHttpError::UNAUTHENTICATED),
+                    ),
+                    (KEY, None, Ok(())),
+                    ("key_adm_p256", None, Ok(())),
+                ] {
+                    let peer = peer_of(identity, refs);
+                    assert_eq!(
+                        peer.check_anchor(&mut connection).await,
+                        expected,
+                        "{policy}: {identity} {refs:?}"
+                    );
+                }
+            }
             drop(connection);
             db.drop().await;
         }
@@ -3946,6 +4037,7 @@ mod tests {
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
         async fn a_credential_committed_after_the_check_is_not_authenticated() {
             let db = Db::create().await;
+            seed_policy(db.pool()).await;
             let pool = untimed_pool(&db, 2).await;
             let state = AdminState::new(pool.clone(), Arc::new(Fixed))
                 .with_ids(Arc::new(SequentialIds::new()));

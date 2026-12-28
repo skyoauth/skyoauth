@@ -1070,10 +1070,10 @@ fn check_algorithm_policy(
             continue;
         };
         let keys = algorithm.policy_keys();
-        let refused = |key: &PolicyKey| policy.state(*key) == AlgorithmState::Refused;
+        let refused = |key: &PolicyKey| policy.state(*key).refuses_new_use();
         if keys.iter().all(refused) {
             for key in keys {
-                warn_refused(surface, *key);
+                warn_refused(surface, *key, policy.state(*key));
             }
             return Err(SourceWriteError::AlgorithmName {
                 member: ALGORITHMS,

@@ -669,9 +669,10 @@ slice 1a)
   relayed by the lead). Each start logs one WARN per flagged key of
   the signature algorithm policy with the counts of enabled keyset
   versions, operator credentials and checkers on it, the last two read
-  from their stored `key_algorithm` (§5.2, §7.3); a count that fails is a
-  WARN, never a refusal, and in M1a the policy refuses nothing (slice 2 of
-  that proposal). `single_actor_mode` is set at install, and the
+  from their stored `key_algorithm` (§5.2, §7.3), and one WARN
+  `signature_algorithm.blocked` per blocked key with the same counts; a
+  count that fails is a WARN, never a refusal. The policy's refusals are
+  slices 2 and 4 of that proposal. `single_actor_mode` is set at install, and the
   row mirrors it. A change is deployment configuration, applied at restart
   and recorded in an audit event at startup; it is not an online write, and
   setting it is not a break-glass kind (OQ-IR-13, Decided: the interim
@@ -984,7 +985,15 @@ digits of the SHA-256 of the key's exact DER `SubjectPublicKeyInfo`.
   add or bootstrap, a checker create, a checker key rotation or re-enable,
   and the issue and restore of a recovery challenge whose replacement key
   has it. Credentials and checkers already enrolled with it keep working,
-  and the handshake does not read the policy. A flagged algorithm is
+  and the handshake does not read the policy. A `blocked` algorithm
+  (slice 4) refuses new use as a refused one does, and an operator
+  credential already enrolled with it no longer authenticates an admin
+  request: every request is 401 `unauthenticated`, on an established
+  connection too (public-api API-157), and the approve of an operation
+  that credential requested is refused as a disabled requester's is (409
+  `conflict`). The handshake still does not read the policy (a handshake
+  alert is not built). A checker on a `blocked` algorithm is not refused
+  yet: checker authentication is not built (T11.7). A flagged algorithm is
   accepted with a `use_flagged_algorithm` event (IR-059) and a WARN line,
   except at bootstrap and at the issue of a recovery challenge, which, like
   a pending request, write the WARN line only (no credential exists yet). The policy only narrows: it never makes an identity

@@ -198,14 +198,16 @@ requires revision 1 on insert and exactly +1 on every update. The
   as a fourth state of every key, so enforcing it later needs a restart,
   not a migration. Only the `CHECK`'s state alternatives change; the
   `DEFAULT` (every key `allowed`, also the state of a key added later),
-  the constraint's name and the mirror trigger are unchanged. Nothing
-  enforces `blocked` yet and no service text parses it
-  (`AlgorithmState::from_name` in `service/src/algorithm_policy.rs`): the
-  variable naming it still refuses the start, and a row holding it (raw
-  SQL only) reads as no policy, so the start and every write that needs
-  the policy fail closed. The amendment changes the checksum of `0002`
-  again: a database created from the earlier text is recreated, not
-  migrated.
+  the constraint's name and the mirror trigger are unchanged. The
+  amendment changes the checksum of `0002` again: a database created from
+  the earlier text is recreated, not migrated. Slice 4 enforces it with
+  no migration: the service parses `blocked`
+  (`AlgorithmState::from_name` in `service/src/algorithm_policy.rs`), and
+  the admin request's anchored check reads `admin_credential.key_algorithm`
+  with this column in one statement, refusing a credential whose key is
+  `blocked`. The comment in `0002` that says no service text parses it
+  predates slice 4 and is left as it is, since editing it would change the
+  checksum again.
 
 - **Instance event index** (amended in place on 2026-12-10 under the
   pre-beta exception, "Conventions"; W1 of

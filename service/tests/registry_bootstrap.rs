@@ -1500,7 +1500,8 @@ async fn seed_algorithms(pool: &PgPool, key: PolicyKey, state: AlgorithmState) {
 /// (`docs/proposals/signature-algorithm-policy.md`, slice 2): a refused
 /// credential key algorithm is `AlgorithmRefused` (`invalid_request` on
 /// the socket), writing nothing, so bootstrap stays open and the other
-/// algorithm then bootstraps. A flagged one bootstraps with its one event
+/// algorithm then bootstraps; a blocked one (slice 4) is refused the same
+/// way. A flagged one bootstraps with its one event
 /// and a WARN naming the credential and the key, never its identity: no
 /// flagged-use event at bootstrap ("Bootstrap is one event", L5).
 #[tokio::test]
@@ -1511,33 +1512,36 @@ async fn bootstrap_reads_the_signature_algorithm_policy() {
     let p256_identity = canonical_public_identity(&P256_SPKI).unwrap();
     let secrets = [p256_identity.as_str()];
 
-    let (db, pool) = migrated().await;
-    seed_algorithms(&pool, PolicyKey::P256, AlgorithmState::Refused).await;
     let (logs, guard) = Captured::start();
-    let before = state(&pool).await;
-    let mut transaction = pool.begin().await.unwrap();
-    match bootstrap_instance(&mut transaction, &p256_request).await {
-        Err(err @ BootstrapError::AlgorithmRefused) => assert_eq!(
-            err.to_string(),
-            "the credential key's algorithm is refused by the signature algorithm policy"
-        ),
-        other => panic!("expected AlgorithmRefused: {other:?}"),
+    // `blocked` (slice 4) refuses bootstrap exactly as `refused` does.
+    for refusing in [AlgorithmState::Refused, AlgorithmState::Blocked] {
+        let (db, pool) = migrated().await;
+        seed_algorithms(&pool, PolicyKey::P256, refusing).await;
+        let before = state(&pool).await;
+        let mut transaction = pool.begin().await.unwrap();
+        match bootstrap_instance(&mut transaction, &p256_request).await {
+            Err(err @ BootstrapError::AlgorithmRefused) => assert_eq!(
+                err.to_string(),
+                "the credential key's algorithm is refused by the signature algorithm policy"
+            ),
+            other => panic!("expected AlgorithmRefused: {other:?}"),
+        }
+        transaction.commit().await.unwrap();
+        assert_eq!(state(&pool).await, before);
+        assert_eq!(pool_counts(&pool).await, [1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            logs.take(&secrets),
+            [warn("refused", "bootstrap", None, "p256")]
+        );
+        let mut transaction = pool.begin().await.unwrap();
+        bootstrap_instance(&mut transaction, &key_request(INSTANCE))
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        assert_eq!(pool_counts(&pool).await, [1, 1, 1, 1, 1, 1, 0]);
+        assert_eq!(logs.take(&secrets), []);
+        db.drop([pool]).await;
     }
-    transaction.commit().await.unwrap();
-    assert_eq!(state(&pool).await, before);
-    assert_eq!(pool_counts(&pool).await, [1, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(
-        logs.take(&secrets),
-        [warn("refused", "bootstrap", None, "p256")]
-    );
-    let mut transaction = pool.begin().await.unwrap();
-    bootstrap_instance(&mut transaction, &key_request(INSTANCE))
-        .await
-        .unwrap();
-    transaction.commit().await.unwrap();
-    assert_eq!(pool_counts(&pool).await, [1, 1, 1, 1, 1, 1, 0]);
-    assert_eq!(logs.take(&secrets), []);
-    db.drop([pool]).await;
 
     let (db, pool) = migrated().await;
     seed_algorithms(&pool, PolicyKey::P256, AlgorithmState::Flagged).await;

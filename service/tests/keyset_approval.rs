@@ -2991,6 +2991,21 @@ async fn approve_flagged(
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_refused_key_is_refused_at_the_keyset_request() {
+    key_refused_at_the_keyset_request(AlgorithmState::Refused).await;
+}
+
+/// Slice 4: a `blocked` key is refused at the keyset request exactly as a
+/// `refused` one is; an enabled version on it keeps its existing use (the
+/// verifier that would drop it, T11.7, is not built).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_blocked_key_is_refused_at_the_keyset_request_as_a_refused_one() {
+    key_refused_at_the_keyset_request(AlgorithmState::Blocked).await;
+}
+
+/// [`a_refused_key_is_refused_at_the_keyset_request`], with `p256` in
+/// `refusing_state` (`refused` or `blocked`).
+async fn key_refused_at_the_keyset_request(refusing_state: AlgorithmState) {
     let (db, pool) = seeded().await;
     let keys = upload(key_a("k1")).await;
     // Created and enabled while P-256 is allowed.
@@ -3006,7 +3021,7 @@ async fn a_refused_key_is_refused_at_the_keyset_request() {
         {"kty": "EC", "kid": "p1", "crv": "P-256", "x": B_X, "y": B_Y, "alg": "ES256"},
     ]}))
     .await;
-    set_algorithms(&pool, only(PolicyKey::P256, AlgorithmState::Refused)).await;
+    set_algorithms(&pool, only(PolicyKey::P256, refusing_state)).await;
     let (logs, guard) = Captured::start();
     for (widening, n) in [(false, 1), (true, 2)] {
         set_policy(&pool, widening, false).await;

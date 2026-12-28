@@ -435,21 +435,27 @@ fn alert_line<'a>(lines: &'a str, alert: &str) -> &'a str {
 /// key, white space or any other syntax, or one that leaves nothing usable,
 /// refuses the start with exit 1 before the server connects, naming the
 /// variable and not the value, so no row is written; `flagged` counts as
-/// usable.
+/// usable, and `blocked` as `refused` (slice 4).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn an_invalid_signature_algorithm_policy_refuses_the_start_without_echoing_it() {
     let runtime = RuntimeDb::create().await;
     for (value, reason) in [
-        ("p256=blocked", "names an unknown state"),
+        ("p256=block", "names an unknown state"),
         ("p256=refused,p256=refused", "names a key more than once"),
         ("p256=refused,P256=refused", "in lowercase ASCII only"),
         ("p256 = refused", "is not a comma-separated list"),
         ("es256=refused", "names an unknown key"),
         ("value-3e9f", "is not a comma-separated list"),
         ("ed25519=refused,p256=refused", "leaves nothing usable"),
+        ("ed25519=blocked,p256=refused", "leaves nothing usable"),
+        ("ed25519=blocked,p256=blocked", "leaves nothing usable"),
         (
             "ed25519=refused,p256=refused,p384=refused,p521=refused,rsa=refused,rsa2048=refused",
+            "refuses every key",
+        ),
+        (
+            "ed25519=blocked,p256=refused,p384=blocked,p521=refused,rsa=blocked,rsa2048=refused",
             "refuses every key",
         ),
     ] {
@@ -504,8 +510,9 @@ async fn a_widening_start_needs_the_acknowledgement_it_prints() {
     assert_eq!(code, Some(1), "{text}");
     assert!(
         text.contains(
-            "SKYOAUTH_SIGNATURE_ALGORITHMS widens p256 against the row, where refused, and \
-             SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING does not acknowledge this change"
+            "SKYOAUTH_SIGNATURE_ALGORITHMS widens p256 against the row, where refused or \
+             blocked, and SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING does not acknowledge \
+             this change"
         ),
         "{text}"
     );
@@ -615,6 +622,107 @@ async fn a_widening_start_needs_the_acknowledgement_it_prints() {
             "instance_security_policy.change_algorithms"
         ]
     );
+    runtime.drop().await;
+}
+
+/// Slice 4 of the signature algorithm policy at the start: a move from
+/// `refused` into `blocked` is a narrowing, applied without the
+/// acknowledgement, and the start logs, before it listens, one WARN
+/// `signature_algorithm.blocked` per blocked key with the counts of the
+/// enabled keyset versions, operator credentials and checkers on it (a
+/// disabled credential and one on another key are not counted). Leaving
+/// `blocked`, even for `refused`, widens: refused with exit 1 and nothing
+/// written, printing the acknowledgement; with it, the start applies the
+/// change.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_blocked_key_is_counted_at_the_start_and_leaving_it_needs_the_acknowledgement() {
+    const REFUSED: &str =
+        "ed25519=refused,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
+    const BLOCKED: &str =
+        "ed25519=blocked,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
+    let runtime = RuntimeDb::create().await;
+    sqlx::raw_sql(
+        "INSERT INTO admin_identity (id, status, created_at) \
+           VALUES ('adm_a', 'enabled', timestamptz 'epoch' + interval '1790000000 seconds'); \
+         INSERT INTO admin_credential \
+           (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) VALUES \
+           ('crd_a', 'adm_a', 'spki-sha256:a', 'ed25519', 'deployment/operator-ca', 'enabled'), \
+           ('crd_b', 'adm_a', 'spki-sha256:b', 'ed25519', 'deployment/operator-ca', 'disabled'), \
+           ('crd_c', 'adm_a', 'spki-sha256:c', 'p256', 'deployment/operator-ca', 'enabled');",
+    )
+    .execute(&runtime.pool)
+    .await
+    .unwrap();
+    for (policy, stored) in [("ed25519=refused", REFUSED), ("ed25519=blocked", BLOCKED)] {
+        let mut command = server_command(Some(&runtime.url));
+        command.env("SKYOAUTH_SIGNATURE_ALGORITHMS", policy);
+        let (server, lines) = spawn_until_listening(command);
+        let text = stop(server, &lines);
+        assert_eq!(
+            algorithms(&runtime.pool).await.as_deref(),
+            Some(stored),
+            "{text}"
+        );
+        let blocked: Vec<&str> = lines
+            .lines()
+            .filter(|line| line.contains("alert=\"signature_algorithm.blocked\""))
+            .collect();
+        if stored == REFUSED {
+            assert_eq!(blocked, Vec::<&str>::new(), "{lines}");
+        } else {
+            assert_eq!(blocked.len(), 1, "{lines}");
+            assert!(blocked[0].contains(" WARN "), "{lines}");
+            assert!(
+                blocked[0].contains(
+                    "surface=\"start\" key=ed25519 keyset_versions=0 admin_credentials=1 \
+                     checkers=0"
+                ),
+                "{lines}"
+            );
+            let listening = lines.find("listening").unwrap();
+            assert!(lines.find(blocked[0]).unwrap() < listening, "{lines}");
+        }
+    }
+    let before = history(&runtime.pool).await;
+
+    let mut command = server_command(Some(&runtime.url));
+    command.env("SKYOAUTH_SIGNATURE_ALGORITHMS", "ed25519=refused");
+    let (code, text) = run_to_exit(command);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains(
+            "SKYOAUTH_SIGNATURE_ALGORITHMS widens ed25519 against the row, where refused or \
+             blocked"
+        ),
+        "{text}"
+    );
+    let marker = "set SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING to exactly ";
+    let acknowledgement = text[text.find(marker).unwrap() + marker.len()..]
+        .split(|c: char| c.is_whitespace() || c == '"')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(
+        acknowledgement.ends_with(&format!(";{BLOCKED};{REFUSED}")),
+        "{acknowledgement}"
+    );
+    assert!(!text.contains("listening"), "{text}");
+    assert_eq!(history(&runtime.pool).await, before);
+    assert_eq!(algorithms(&runtime.pool).await.as_deref(), Some(BLOCKED));
+
+    let mut command = server_command(Some(&runtime.url));
+    command
+        .env("SKYOAUTH_SIGNATURE_ALGORITHMS", "ed25519=refused")
+        .env(
+            "SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING",
+            &acknowledgement,
+        );
+    let (server, lines) = spawn_until_listening(command);
+    let matched = alert_line(&lines, "signature_algorithm.widening_acknowledged");
+    assert!(matched.contains("matched the widening"), "{matched}");
+    stop(server, &lines);
+    assert_eq!(algorithms(&runtime.pool).await.as_deref(), Some(REFUSED));
     runtime.drop().await;
 }
 

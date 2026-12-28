@@ -3104,11 +3104,26 @@ async fn set_algorithms(pool: &PgPool, key: PolicyKey, state: AlgorithmState) {
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn the_signature_algorithm_policy_gates_a_checker_key() {
+    gates_a_checker_key(AlgorithmState::Refused).await;
+}
+
+/// Slice 4: `blocked` refuses a checker key's new use exactly as `refused`
+/// does (the same errors, WARN lines and writes), and a checker enrolled
+/// before keeps its existing use (its authentication is not built).
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_blocked_algorithm_gates_a_checker_key_as_a_refused_one() {
+    gates_a_checker_key(AlgorithmState::Blocked).await;
+}
+
+/// [`the_signature_algorithm_policy_gates_a_checker_key`], with `p256` in
+/// `refusing_state` (`refused` or `blocked`) for its refusals.
+async fn gates_a_checker_key(refusing_state: AlgorithmState) {
     let (db, pool) = seeded().await;
     let ids = SequentialIds::with_seed(171);
     let sec = request(KEY_SEC, &ids);
     // `chk_2`, recorded `p256` and enabled, from before the refusal.
-    set_algorithms(&pool, PolicyKey::P256, AlgorithmState::Refused).await;
+    set_algorithms(&pool, PolicyKey::P256, refusing_state).await;
     let (logs, guard) = Captured::start();
     let secrets = [P256_IDENTITY, "d0c88e"];
     let used = SequentialIds::with_seed(172);

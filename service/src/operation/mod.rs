@@ -147,8 +147,16 @@
 //!    ([`authorize_approval_locked`]): the approver, the requester's
 //!    submitting credential, identity and role (Q5; D21; a refusal is
 //!    [`ApprovalError::Unauthorized`], [`ApprovalError::SelfApproval`] or
-//!    [`ApprovalError::RequesterNotAuthorized`]); then, for a role binding
-//!    enable only, the binding the prepared plan names
+//!    [`ApprovalError::RequesterNotAuthorized`]); then the requester's
+//!    credential key against the policy row's signature algorithm policy,
+//!    read without a lock (`docs/proposals/signature-algorithm-policy.md`,
+//!    slice 4): a key whose algorithm is `blocked` is
+//!    [`ApprovalError::RequesterNotAuthorized`], as a disabled credential
+//!    is, after a WARN `signature_algorithm.blocked`, and a policy that
+//!    cannot be read is [`ApprovalError::PolicyUnavailable`] once step 4's
+//!    checks have passed (so a mismatched echo is still
+//!    [`ApprovalError::EchoMismatch`]); then, for a
+//!    role binding enable only, the binding the prepared plan names
 //!    `FOR NO KEY UPDATE`, before the operation row in the `0005` order of
 //!    the tables (`admin_role_binding` before `administrative_operation`);
 //! 4. the operation row `FOR NO KEY UPDATE`: consumed or revoked is
@@ -920,14 +928,17 @@ pub enum ApprovalError {
     /// one, or the stored digest is not the one the preparation read.
     EchoMismatch,
     /// The requester's identity is disabled, its submitting credential is
-    /// disabled or revoked, or it no longer holds the kind's role (Q5; D21).
+    /// disabled or revoked, or it no longer holds the kind's role (Q5; D21),
+    /// or its submitting credential's key algorithm is `blocked` by the
+    /// signature algorithm policy (slice 4).
     RequesterNotAuthorized,
     /// The stored operation does not recompute to its digest, its plan is
     /// not the kind's, or it is at revision `i64::MAX`, so an approve, a
     /// cancel or a reject has no next revision for it: a data-integrity
     /// error, not a client error.
     PlanIntegrity,
-    /// There is no instance security policy row (D18).
+    /// There is no instance security policy row (D18), or its signature
+    /// algorithm policy cannot be read where the approval needs it.
     PolicyUnavailable,
     /// The policy row is not at the expected revision (D19).
     StaleRevision,

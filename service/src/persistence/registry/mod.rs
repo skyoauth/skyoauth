@@ -599,7 +599,7 @@ pub use operation::{
     OpenOperations, get_administrative_operation, list_open_administrative_operations,
 };
 pub(crate) use operation::{
-    consume_administrative_operation, insert_administrative_operation,
+    consume_administrative_operation, credential_key_policy, insert_administrative_operation,
     revoke_administrative_operation, set_widening_second_approver,
     share_available_signature_algorithm_policy,
 };

@@ -8,7 +8,11 @@ use axum::{extract::FromRequestParts, http::request::Parts};
 use sqlx::PgConnection;
 
 use super::AdminHttpError;
+use super::error::ErrorCode;
 use super::write::failed;
+use crate::algorithm_enforcement::{
+    ADMIN_REQUEST_SURFACE, CredentialKey, credential_key, warn_blocked,
+};
 use crate::identity::{IdentityError, canonical_public_identity};
 use crate::persistence::registry::RegistryError;
 
@@ -58,19 +62,25 @@ enum Anchors {
     Unchecked,
 }
 
-/// The anchored check's one statement: the stored `trust_anchor_ref` of
-/// the credential with the peer's identity. `public_identity` is `UNIQUE`
-/// (`0005_operator.sql`), so at most one row; `trust_anchor_ref` is
-/// immutable (the `admin_credential_immutable` trigger), and a missing row
-/// is refused, so one check per request binds the credential every later
+/// The anchored check's one statement: the ID, stored `trust_anchor_ref`
+/// and stored `key_algorithm` of the credential with the peer's identity,
+/// with the instance security policy row's `signature_algorithm_policy`
+/// (`NULL` without the row; the table holds at most one row, `0002`), in
+/// one snapshot. `public_identity` is `UNIQUE` (`0005_operator.sql`), so
+/// at most one row; `trust_anchor_ref` and `key_algorithm` are immutable
+/// (the `admin_credential_immutable` trigger), and a missing row is
+/// refused, so one check per request binds the credential every later
 /// statement of the request finds by the same identity, also in a `READ
 /// COMMITTED` write whose later statements see rows committed after this
 /// one. It reads every credential, a disabled or revoked
 /// one included: whether the credential is usable is
 /// [`authenticate_operator`](crate::persistence::registry::authenticate_operator)'s
-/// question, asked after this one.
-const CREDENTIAL_ANCHOR: &str =
-    "SELECT trust_anchor_ref FROM admin_credential WHERE public_identity = $1";
+/// question, asked after this one. It takes no row lock, the policy row's
+/// included.
+const CREDENTIAL_ANCHOR: &str = "SELECT c.id, c.trust_anchor_ref, c.key_algorithm, \
+     p.signature_algorithm_policy \
+     FROM admin_credential c LEFT JOIN instance_security_policy p ON true \
+     WHERE c.public_identity = $1";
 
 impl AdminPeer {
     /// The peer identity of a verified client certificate's
@@ -131,6 +141,23 @@ impl AdminPeer {
     /// wait past the transaction's bounds (`55P03`, `57014`, behind a table
     /// lock: the statement takes no row lock) is 503 `auth_unavailable`
     /// with `Retry-After: 1`. The caller rolls back on any `Err`.
+    ///
+    /// Then, for a credential whose anchor matched, the signature algorithm
+    /// policy's `blocked` state (`docs/proposals/signature-algorithm-policy.md`,
+    /// slice 4), read in the same statement: a credential whose stored
+    /// `key_algorithm` is `blocked` in the row's policy is refused, 401
+    /// `unauthenticated`, the same bytes as a mismatched anchor or a
+    /// credential that authenticates no one (the lead's ruling, against the
+    /// proposal's 403), after a WARN `signature_algorithm.blocked` naming
+    /// the credential's ID. A connection already established is refused at
+    /// its next request, not closed. A policy that cannot be read (no row,
+    /// or a stored text that is not canonical, its `CHECK` dropped) refuses
+    /// the request as a missing policy is refused elsewhere: 503
+    /// `auth_unavailable` with `Retry-After: 1`, never read as every key
+    /// `allowed`. Every admin read, write and dry run runs this check
+    /// ([`bounded_read`](super::operations::bounded_read) and
+    /// [`open_write`](super::write)), so a credential on a blocked key
+    /// reaches no route; the handshake reads no policy.
     pub(in crate::admin_http) async fn check_anchor(
         &self,
         connection: &mut PgConnection,
@@ -148,15 +175,26 @@ impl AdminPeer {
             #[cfg(any(test, feature = "test-support"))]
             Anchors::Unchecked => return Ok(()),
         };
-        let stored: Option<String> = sqlx::query_scalar(CREDENTIAL_ANCHOR)
-            .bind(&self.public_identity)
-            .fetch_optional(connection)
-            .await
-            .map_err(|err| failed(&RegistryError::from(err)))?;
+        let stored: Option<(String, String, String, Option<String>)> =
+            sqlx::query_as(CREDENTIAL_ANCHOR)
+                .bind(&self.public_identity)
+                .fetch_optional(connection)
+                .await
+                .map_err(|err| failed(&RegistryError::from(err)))?;
         // A missing row is refused, not passed on (see above).
-        match stored {
-            Some(stored) if refs.contains(stored.as_str()) => Ok(()),
-            _ => Err(AdminHttpError::UNAUTHENTICATED),
+        let Some((credential_id, anchor, key_algorithm, policy)) = stored else {
+            return Err(AdminHttpError::UNAUTHENTICATED);
+        };
+        if !refs.contains(anchor.as_str()) {
+            return Err(AdminHttpError::UNAUTHENTICATED);
+        }
+        match credential_key(&key_algorithm, policy.as_deref()) {
+            CredentialKey::Usable => Ok(()),
+            CredentialKey::Blocked(key) => {
+                warn_blocked(ADMIN_REQUEST_SURFACE, &credential_id, key);
+                Err(AdminHttpError::UNAUTHENTICATED)
+            }
+            CredentialKey::Unavailable => Err(AdminHttpError::retry(ErrorCode::AuthUnavailable)),
         }
     }
 }

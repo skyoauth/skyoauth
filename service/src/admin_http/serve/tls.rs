@@ -63,8 +63,11 @@
 //! `ApplicationVerificationFailure` (alert `access_denied`). Client
 //! authentication is mandatory, the CertificateRequest names no CA (Q14),
 //! and its `signature_algorithms` is [`VERIFY_SCHEMES`]. The signature
-//! algorithm policy refuses nothing here (Q8); slice 4's `blocked` refusal
-//! goes where the leaf's algorithm is known, keyed by its policy key.
+//! algorithm policy refuses nothing here (Q8): slice 4 refuses a `blocked`
+//! operator credential per request, in the anchored check
+//! ([`AdminPeer::check_anchor`]), and no handshake alert for it is built;
+//! one would be a defence in depth, deferred, where the leaf's algorithm is
+//! known, keyed by its policy key.
 //!
 //! # After the handshake
 //!
@@ -507,9 +510,11 @@ impl ClientCertVerifier for AdminClientVerifier {
         self.verify_chain(end_entity, intermediates, now)?;
         let spki = ParsedCertificate::try_from(end_entity)?.subject_public_key_info();
         // The leaf rule: an identity key (Ed25519 or ECDSA P-256 in its one
-        // form), whatever its issuer's family. Slice 4's `blocked` refusal
-        // of the signature algorithm policy goes here, keyed by the policy
-        // key of the algorithm this returns (Q8).
+        // form), whatever its issuer's family. A handshake refusal of a
+        // `blocked` key (signature algorithm policy, slice 4) would go here,
+        // keyed by the policy key of the algorithm this returns (Q8); it is
+        // deferred, not built: the anchored check refuses such a credential
+        // at every request.
         canonical_public_identity_with_algorithm(spki.as_ref()).map_err(|_| {
             Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
         })?;

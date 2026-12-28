@@ -2267,6 +2267,22 @@ async fn last_events(
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn the_signature_algorithm_policy_gates_an_operator_key() {
+    gates_an_operator_key(AlgorithmState::Refused).await;
+}
+
+/// Slice 4: `blocked` refuses an operator key's new use exactly as
+/// `refused` does (the same errors, WARN lines and writes); the library
+/// write of a credential enrolled before is not refused (the per-request
+/// refusal is the admin layer's, `admin_http_blocked.rs`).
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_blocked_algorithm_gates_an_operator_key_as_a_refused_one() {
+    gates_an_operator_key(AlgorithmState::Blocked).await;
+}
+
+/// [`the_signature_algorithm_policy_gates_an_operator_key`], with `p256` in
+/// `refusing_state` (`refused` or `blocked`) for its refusals.
+async fn gates_an_operator_key(refusing_state: AlgorithmState) {
     let (db, pool) = seeded().await;
     let ids = SequentialIds::with_seed(151);
     let sec = request(KEY_SEC, &ids);
@@ -2278,7 +2294,7 @@ async fn the_signature_algorithm_policy_gates_an_operator_key() {
     .unwrap();
     set_algorithms(
         &pool,
-        AlgorithmPolicy::default().with(PolicyKey::P256, AlgorithmState::Refused),
+        AlgorithmPolicy::default().with(PolicyKey::P256, refusing_state),
     )
     .await;
     let (logs, guard) = Captured::start();

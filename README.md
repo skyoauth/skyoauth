@@ -346,8 +346,8 @@ tests that need a superuser themselves (the last row):
 | Variable                                             | Meaning                                                                                                                                                                                                                                                                     |
 | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `SKYOAUTH_SINGLE_ACTOR_MODE`                         | A security-posture switch: `true` lets one `security_admin` make the gated writes alone, with no second approver. Exactly `true` or `false`; unset or empty is `false`.                                                                                                     |
-| `SKYOAUTH_SIGNATURE_ALGORITHMS`                      | The signature algorithm policy: a comma-separated list of `key=state`, for example `p256=flagged,rsa2048=refused`. The keys are `ed25519`, `p256`, `p384`, `p521`, `rsa2048` and `rsa`; the states `allowed`, `flagged` and `refused`. Unset or empty: every key `allowed`. |
-| `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` | Set only for the one start that widens the policy (a key `refused` in the row and flagged, allowed or not named in the variable above): exactly `<event>;<from>;<to>`, the value a refused start prints. Remove it after that start.                                        |
+| `SKYOAUTH_SIGNATURE_ALGORITHMS`                      | The signature algorithm policy: a comma-separated list of `key=state`, for example `p256=flagged,rsa2048=refused`. The keys are `ed25519`, `p256`, `p384`, `p521`, `rsa2048` and `rsa`; the states `allowed`, `flagged`, `refused` and `blocked`. Unset or empty: every key `allowed`. |
+| `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` | Set only for the one start that widens the policy (a key `refused` in the row and flagged, allowed or not named in the variable above, or a key `blocked` in the row and in any other state in the variable): exactly `<event>;<from>;<to>`, the value a refused start prints. Remove it after that start. |
 
 `single_actor_mode`, the audit sink and the signature algorithm policy are
 deployment configuration, read only online (IR-053;
@@ -375,8 +375,25 @@ The policy row mirrors them, and a change takes effect at the next start:
   already stored stays; `RS256` and `PS256` only when both `rsa` and
   `rsa2048` are refused), the
   approval of a pending one of these, bootstrap, and a recovery
-  challenge's issue and restore. What is already in use keeps working:
-  nothing blocks it (`blocked` is not built).
+  challenge's issue and restore. What is already in use keeps working.
+- A `blocked` key is refused for new use exactly as a `refused` one is.
+  In addition, an operator credential on it no longer authenticates:
+  every admin request it makes is 401 `unauthenticated`, the answer to a
+  disabled credential, also on a connection opened before the start that
+  blocked it, and the server logs a WARN `signature_algorithm.blocked`
+  naming the credential's ID. The TLS handshake itself still completes.
+  A pending operation that credential requested cannot be approved (409
+  `conflict`, as for a disabled requester) until its key is no longer
+  blocked. Checkers and keyset versions on a blocked key are not refused
+  yet: their verification is not built. Each start logs one WARN
+  `signature_algorithm.blocked` per blocked key, with the number of
+  enabled keyset versions, operator credentials and checkers on it.
+- Blocking the key of every `security_admin` credential is allowed and
+  locks every `security_admin` out: check the start WARN's counts first.
+  The way out is a recovery restore with a replacement key on an allowed
+  algorithm (the recovery key itself is outside the policy). The restore
+  revokes every operator credential and enrolls the replacement as an
+  instance `security_admin`.
 - A `flagged` key is accepted. An applied write that takes one into use,
   other than bootstrap, also appends a `<entity>.use_flagged_algorithm`
   audit event, and each start logs one WARN `signature_algorithm.flagged`
@@ -388,11 +405,11 @@ The policy row mirrors them, and a change takes effect at the next start:
 - `SKYOAUTH_SIGNATURE_ALGORITHMS` with an unknown key or state, a key
   named twice, white space or any other syntax stops the start: exit 1,
   an error naming the variable, never its value. So does a policy that
-  refuses both `ed25519` and `p256`, or every key. `blocked` is a
-  reserved fourth state: the database admits it, but nothing enforces it
-  yet, so naming it stops the start as an unknown state does.
+  refuses both `ed25519` and `p256`, or every key; `blocked` counts as
+  `refused` here.
 - A start that widens the policy against the row (a key `refused` there
-  and flagged, allowed or not named in the variable) stops with exit 1 and
+  and flagged, allowed or not named in the variable, or a key `blocked`
+  there and in any other state, `refused` included) stops with exit 1 and
   writes nothing, unless `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING`
   is exactly the value the refusal prints: the ID of the latest
   `change_algorithms` event (`initial` before the first), the row's policy

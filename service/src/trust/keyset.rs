@@ -1230,7 +1230,7 @@ pub(crate) fn check_key_policy(
             Ok(AlgorithmState::Flagged) => flagged.push(policy_key),
             Ok(_) => {}
             Err(error) => {
-                warn_refused(surface, policy_key);
+                warn_refused(surface, policy_key, policy.state(policy_key));
                 return Err(KeysetWriteError::Upload(JwkSetError::Key { index, error }));
             }
         }

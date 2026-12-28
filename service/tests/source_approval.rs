@@ -4164,13 +4164,26 @@ const NAME_REFUSED: &str = "AlgorithmName { member: \"algorithms\", reason: Refu
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_source_name_is_refused_only_when_added_and_every_key_is_refused() {
-    use AlgorithmState::Refused;
+    source_name_refused(AlgorithmState::Refused).await;
+}
+
+/// Slice 4: a name every policy key of which is `blocked` is refused
+/// exactly as a `refused` one is, and a stored name is kept.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_blocked_source_name_is_refused_as_a_refused_one() {
+    source_name_refused(AlgorithmState::Blocked).await;
+}
+
+/// [`a_source_name_is_refused_only_when_added_and_every_key_is_refused`],
+/// with every refused key in `refusing_state` (`refused` or `blocked`).
+async fn source_name_refused(refusing_state: AlgorithmState) {
     let (db, pool) = seeded().await;
     let stored = direct_create(&pool, &naming("src_old", &["RS256", "ES256"])).await;
     let (logs, guard) = Captured::start();
     // One RSA size refused: an RSA name still verifies the other.
     for key in [PolicyKey::Rsa, PolicyKey::Rsa2048] {
-        set_algorithms(&pool, policy_of(&[(key, Refused)])).await;
+        set_algorithms(&pool, policy_of(&[(key, refusing_state)])).await;
         let id = format!("src_{key}");
         applied(create_flagged(&pool, &format!("op_{key}"), &naming(&id, &["PS256"])).await);
     }
@@ -4178,9 +4191,9 @@ async fn a_source_name_is_refused_only_when_added_and_every_key_is_refused() {
     set_algorithms(
         &pool,
         policy_of(&[
-            (PolicyKey::Rsa, Refused),
-            (PolicyKey::Rsa2048, Refused),
-            (PolicyKey::P256, Refused),
+            (PolicyKey::Rsa, refusing_state),
+            (PolicyKey::Rsa2048, refusing_state),
+            (PolicyKey::P256, refusing_state),
         ]),
     )
     .await;
