@@ -18,14 +18,11 @@
 //! refusal of an active record after the migration (A53's M2 stage).
 
 use skyoauth_scenarios::pg::TestDb;
-use skyoauth_service::persistence::{
-    self, MIGRATOR, PgPool,
-    registry::{ActivationState, Status},
-};
+use skyoauth_service::persistence::{self, MIGRATOR, PgPool};
 use sqlx::AssertSqlSafe;
 
-use super::a53::restore_copy;
-use super::grant_fixture::{CREATE_REFUSALS, assert_stored, assert_unchanged, dormant, tenant};
+use super::a53::assert_restore_refuses_active_copies;
+use super::grant_fixture::{assert_stored, assert_unchanged, dormant, tenant};
 
 /// The version the old database is seeded at: `0004` creates the grants.
 const SEEDED_AT: i64 = 4;
@@ -156,24 +153,6 @@ async fn a53_pos_dormant_record_unchanged_across_a_forward_migration() {
 
     // It still cannot be made active, by a restore that skips triggers
     // either; the control is the same copy left dormant.
-    for (index, (status, activation_state, constraint)) in CREATE_REFUSALS.into_iter().enumerate() {
-        for replica in [false, true] {
-            let id = format!("grt_restored_{index}_{replica}");
-            let error = restore_copy(&pool, &id, status, activation_state, replica)
-                .await
-                .expect_err("an active record was stored");
-            let refused = error.as_database_error().expect("a database error");
-            assert_eq!(refused.constraint(), Some(constraint), "{id}: {error}");
-        }
-    }
-    restore_copy(
-        &pool,
-        "grt_restored_dormant",
-        Status::Disabled,
-        ActivationState::RequiresReapproval,
-        true,
-    )
-    .await
-    .unwrap();
+    assert_restore_refuses_active_copies(&pool, &stored.tenant_id).await;
     old.drop([pool]).await;
 }
