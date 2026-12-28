@@ -389,6 +389,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-28 03:45: #571 merged (c7d293f): T13.3 complete incl. tests. TEST's slice-4 updates signed (edd5bf5); CODING merges them + admin guard, then opens slice-4 PR.
 - 12-28 06:05: #572 (slice 4) reviewed and fixed (head 2905535), blocked only by a recovery_offline secret-scan flake (pair c all-zero seed matches signature padding). TEST fixes in own PR; then CODING merges main into #572.
 - 12-28 07:30: #573 flake fix merged (ece830d). CODING merging main + vicaya follow-ups into #572 (slice 4); then verdict/merge.
+- 12-28 08:15: #572 slice 4 'blocked' merged. Carry: docs P3 (d3fb527, coding's next PR); handshake alert and checker/keyset parts deferred. Release-scope leftovers: S9c PKCS#11 (owner U11), T13.11 release-time change. M2 waits for U1-U10.
 
 ## Environment facts
 
