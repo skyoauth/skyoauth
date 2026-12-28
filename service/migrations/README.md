@@ -440,7 +440,8 @@ function: every table reuses `skyoauth_reject_immutable_change(…)` from
 no revision, also `skyoauth_check_revision()`; all their triggers are
 `ENABLE ALWAYS`. `status` is `enabled` or `disabled` (inferred; the sources
 speak of disabling and re-enabling, and of an "active" assignment, read as
-`enabled`). Every column is `NOT NULL`.
+`enabled`). Every column is `NOT NULL` but
+`resource_action.max_stream_duration_seconds`.
 
 - **Keys.** `resource_server.audience` is globally unique and exact
   (IR-070) and compared byte-wise. `(resource_server_id, action_name)` is

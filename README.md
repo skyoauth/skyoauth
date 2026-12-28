@@ -889,7 +889,9 @@ members, `required_scopes`, `accepted_profiles`,
 since the service serves no short disable of an action: an update whose
 body has the `status` `disabled` disables it, and that body must hold the
 other seven members at their current values, as `remote actions get
---json` shows them (an update replaces all eight). Four checker writes
+--json` shows them (an update replaces all eight). The action bodies and
+objects changed with these members, so upgrade the operator and the
+service together. Four checker writes
 (Unix only), `remote checkers create`, `update`, `tenants add` and
 `tenants remove`, write the checker identities of a `--resource-server`
 the same way, each body the command's own: a create sends the

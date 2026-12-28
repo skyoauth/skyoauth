@@ -406,6 +406,11 @@ mod unix {
                 r#""live_check_required":0"#,
             ),
             swap(r#""stream_capable":false"#, r#""stream_capable":null"#),
+            // A duration on an action that admits no stream.
+            swap(
+                r#""max_stream_duration_seconds":null"#,
+                r#""max_stream_duration_seconds":1"#,
+            ),
             swap(
                 r#""max_stream_duration_seconds":null"#,
                 r#""max_stream_duration_seconds":0"#,
