@@ -47,7 +47,8 @@
 //! `harness::local_client_round_trip`: every table's rows and the audit chain
 //! head, which a refusal must leave as they were. `security::a22_dry_run` (the
 //! dry runs of the admin writes) is on the stage and cases of
-//! `security::a22_tls_write_refusals`. `security::rsa_fixture`
+//! `security::a22_tls_write_refusals`, its body references on that of
+//! `security::a49_workload_wire`. `security::rsa_fixture`
 //! (the unpadded base64url encoder and the RSA JWK builder) is a helper
 //! module of the A65 tests, here and in the `hermetic` target, and
 //! `security::a05_keys` (the A05 key vectors and the builders of keys and

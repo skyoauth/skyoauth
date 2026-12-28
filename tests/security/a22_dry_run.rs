@@ -4,7 +4,8 @@
 //! and writes and audits nothing. That a preview lists every row its write
 //! changes is the service's own test (`service/tests/admin_http_dry_run.rs`).
 //!
-//! **The fixture** is `security::a22_tls_write_refusals`'s ([`stage`]) and
+//! **The fixtures.** The body references of another tenant are probed on
+//! `security::a49_workload_wire`'s stage. For the rest it is `security::a22_tls_write_refusals`'s ([`stage`]) and
 //! its one well-formed case of every write route ([`cases`]); a dry run is
 //! the same request on the `/admin/v1/dry-run/` path. An operation's
 //! approve, cancel and reject have none. The requests are `oneshot` through
@@ -38,7 +39,11 @@ use skyoauth_service::{
 };
 
 use super::a22_tls_write_refusals::{
-    AUDITOR, Case, REVOKED, ROLELESS, SEC, Stage, TRUST_A, UNENROLLED, cases, stage,
+    AUDITOR, BINDING_SOURCE_ID, Case, REVOKED, ROLELESS, SEC, Stage, TRUST_A, UNENROLLED, cases,
+    stage,
+};
+use super::a49_workload_wire::{
+    self, Field, Of, RIGHTFUL, Write, references, tenant, tenant_routes, tenant_write,
 };
 use super::ledger::{assert_unchanged, ledger};
 use super::tls_fixture::{CLIENT_CA_REF, enroll, same_answer_modulo_date};
@@ -231,14 +236,13 @@ async fn run_twins(stage: &Stage, leaf: &str, tenant: &str, outcomes: &mut Outco
     }
 }
 
-/// The `GET` path of the object of `change`, a change of `twin`'s preview
-/// with an ID: the write's URI names its parents.
-fn object_path(twin: &Twin, change: &Value) -> String {
-    let kind = change["kind"].as_str().unwrap();
+/// The `GET` path of the object of `kind` and `id` that `twin`'s write
+/// changes: the write's URI names its parents, but for the credential of an
+/// enroll, whose operator is `admin`.
+fn object_path(twin: &Twin, kind: &str, id: &str, admin: Option<&str>) -> String {
     if kind == "instance_security_policy" {
         return "/admin/v1/instance-security-policy".to_owned();
     }
-    let id = change["id"].as_str().unwrap();
     // The URI up to and including `collection`'s next segment.
     let parent = |collection: &str| -> String {
         let segments: Vec<&str> = twin.write.uri.split('/').collect();
@@ -250,7 +254,10 @@ fn object_path(twin: &Twin, change: &Value) -> String {
         "trust_keyset_version" => format!("{}/versions/{id}", parent("keysets")),
         "trust_source" => format!("{}/trust-sources/{id}", parent("tenants")),
         "admin_identity" => format!("/admin/v1/operators/{id}"),
-        "admin_credential" => format!("{}/credentials/{id}", parent("operators")),
+        "admin_credential" => match admin {
+            Some(admin) => format!("/admin/v1/operators/{admin}/credentials/{id}"),
+            None => format!("{}/credentials/{id}", parent("operators")),
+        },
         "admin_role_binding" => format!("/admin/v1/operator-roles/{id}"),
         "egress_allowlist_entry" => format!("/admin/v1/egress-allowlist/{id}"),
         "resource_server" => format!("/admin/v1/resource-servers/{id}"),
@@ -270,6 +277,82 @@ fn object_path(twin: &Twin, change: &Value) -> String {
     }
 }
 
+/// The `GET` path of the object of `change`, as `write`, the write's answer,
+/// names it where the preview's ID is `null` (a created object): an enroll
+/// answers an operator and its credential, a service create the service,
+/// whose principal has its ID.
+fn changed_path(twin: &Twin, change: &Value, write: &Value) -> String {
+    let kind = change["kind"].as_str().unwrap();
+    if kind == "instance_security_policy" {
+        return object_path(twin, kind, "", None);
+    }
+    if let Some(id) = change["id"].as_str() {
+        return object_path(twin, kind, id, None);
+    }
+    let object = &write["object"];
+    let operator = object["operator"]["id"].as_str();
+    let answered = match kind {
+        "admin_identity" if operator.is_some() => &object["operator"],
+        "admin_credential" if operator.is_some() => &object["credential"],
+        _ => object,
+    };
+    object_path(twin, kind, answered["id"].as_str().unwrap(), operator)
+}
+
+/// `previewed`, a value of an applied preview at `path`, is `actual`, the
+/// same value of the object after the write: `null` for an ID that
+/// `generated` lists, and for a time of the write (`created_at`,
+/// `revoked_at`) another run's time.
+fn assert_shows(what: &str, path: &str, previewed: &Value, actual: &Value, generated: &[&str]) {
+    if generated.contains(&path) {
+        assert!(previewed.is_null(), "{what}: {path} is {previewed}");
+        assert!(actual.is_string(), "{what}: {path} stored {actual}");
+        return;
+    }
+    match (previewed, actual) {
+        (Value::Object(previewed), Value::Object(actual)) => {
+            assert_eq!(
+                previewed.keys().collect::<Vec<_>>(),
+                actual.keys().collect::<Vec<_>>(),
+                "{what}: {path}"
+            );
+            for (name, value) in previewed {
+                let path = format!("{path}.{name}");
+                assert_shows(what, &path, value, &actual[name], generated);
+            }
+        }
+        (Value::Array(previewed), Value::Array(actual)) => {
+            assert_eq!(previewed.len(), actual.len(), "{what}: {path}");
+            for (index, value) in previewed.iter().enumerate() {
+                let path = format!("{path}.{index}");
+                assert_shows(what, &path, value, &actual[index], generated);
+            }
+        }
+        (Value::Number(_), Value::Number(_))
+            if path.ends_with(".created_at") || path.ends_with(".revoked_at") => {}
+        _ => assert_eq!(previewed, actual, "{what}: {path}"),
+    }
+}
+
+/// The paths `preview` lists in `generated`, each of them `null` in `within`.
+fn generated_paths<'a>(what: &str, preview: &'a Value, within: &Value) -> Vec<&'a str> {
+    preview["generated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|path| {
+            let path = path.as_str().unwrap();
+            let pointer = format!("/{}", path.replace('.', "/"));
+            assert_eq!(
+                within.pointer(&pointer),
+                Some(&Value::Null),
+                "{what}: {path}"
+            );
+            path
+        })
+        .collect()
+}
+
 /// The preview's changes of objects that exist before the write, each as
 /// `identity`'s `GET` answers it now.
 async fn reads(stage: &Stage, identity: &str, twin: &Twin, preview: &Value) -> Vec<Value> {
@@ -278,26 +361,12 @@ async fn reads(stage: &Stage, identity: &str, twin: &Twin, preview: &Value) -> V
         if change["before"].is_null() {
             continue;
         }
-        let path = object_path(twin, change);
+        let path = changed_path(twin, change, &Value::Null);
         let answer = get_with(&stage.router, Some(identity), &path, &[]).await;
         assert_eq!(answer.status, StatusCode::OK, "GET {path}: {answer:?}");
         reads.push(answer.json());
     }
     reads
-}
-
-/// Every member name of `value`, at any depth.
-fn member_names(value: &Value, names: &mut BTreeSet<String>) {
-    match value {
-        Value::Object(members) => {
-            for (name, member) in members {
-                names.insert(name.clone());
-                member_names(member, names);
-            }
-        }
-        Value::Array(elements) => elements.iter().for_each(|e| member_names(e, names)),
-        _ => {}
-    }
 }
 
 fn names_of(value: &Value) -> BTreeSet<&str> {
@@ -311,8 +380,9 @@ fn names_of(value: &Value) -> BTreeSet<&str> {
 
 /// An applied preview shows nothing but what the caller reads: its members
 /// are API-164's; each object's `before` is what the caller's `GET` answered
-/// before the write (`read`, in the changes' order), and its `after` has no
-/// member that `GET` (or, for a created object, the write's answer) lacks.
+/// before the write (`read`, in the changes' order), and its `after` is,
+/// member by member, what that `GET` answers after the write, a created
+/// object's every member.
 async fn assert_applied(
     stage: &Stage,
     identity: &str,
@@ -338,50 +408,40 @@ async fn assert_applied(
     );
     assert_eq!(preview["dry_run"], true, "{what}");
     assert_ne!(preview["mode"], "pending", "{what}");
-    let mut answered = BTreeSet::new();
-    member_names(&write.json(), &mut answered);
+    let generated = generated_paths(&what, &preview, &preview);
+    let write = write.json();
     let changes = preview["changes"].as_array().unwrap();
     assert!(!changes.is_empty(), "{what}");
     let mut read = read.iter();
-    for change in changes {
+    for (index, change) in changes.iter().enumerate() {
         assert_eq!(
             names_of(change),
             BTreeSet::from(["after", "before", "id", "kind"]),
             "{what}"
         );
-        let after = names_of(&change["after"]);
-        if change["before"].is_null() {
-            // A service create also creates the service principal, under
-            // the service's ID, which the write's answer does not render.
-            if change["kind"] == "principal" && twin.write.uri.ends_with("/services") {
-                let services = &twin.write.uri;
-                let tenant = services.strip_suffix("/services").unwrap();
-                let id = write.json()["object"]["id"].as_str().unwrap().to_owned();
-                let path = format!("{tenant}/principals/{id}");
-                let principal = get_with(&stage.router, Some(identity), &path, &[]).await;
-                assert_eq!(principal.status, StatusCode::OK, "GET {path}");
-                member_names(&principal.json(), &mut answered);
+        let before = change["before"].as_object();
+        let object = before.map(|before| {
+            let object = read.next().unwrap();
+            for (name, value) in before {
+                assert_eq!(&object[name], value, "{what}: before.{name}");
             }
-            let unknown: Vec<&str> = after
-                .iter()
-                .copied()
-                .filter(|name| !answered.contains(*name))
-                .collect();
-            assert!(unknown.is_empty(), "{what}: created {unknown:?}: {preview}");
+            object
+        });
+        let path = changed_path(twin, change, &write);
+        let now = get_with(&stage.router, Some(identity), &path, &[]).await;
+        let Some(after) = change["after"].as_object() else {
+            assert_eq!(Some(&change["before"]), object, "{what}: a delete's before");
+            assert_eq!(now.status, StatusCode::NOT_FOUND, "GET {path}");
             continue;
+        };
+        assert_eq!(now.status, StatusCode::OK, "GET {path}: {now:?}");
+        let now = now.json();
+        if before.is_none() {
+            assert_eq!(names_of(&change["after"]), names_of(&now), "{what}");
         }
-        let object = read.next().unwrap();
-        for (name, value) in change["before"].as_object().unwrap() {
-            assert_eq!(&object[name], value, "{what}: before.{name}");
-        }
-        for name in after {
-            assert!(object.get(name).is_some(), "{what}: after.{name}");
-        }
-        if change["after"].is_null() {
-            assert_eq!(&change["before"], object, "{what}: a delete's before");
-            let path = object_path(twin, change);
-            let gone = get_with(&stage.router, Some(identity), &path, &[]).await;
-            assert_eq!(gone.status, StatusCode::NOT_FOUND, "GET {path}");
+        for (name, value) in after {
+            let path = format!("changes.{index}.after.{name}");
+            assert_shows(&what, &path, value, &now[name], &generated);
         }
     }
 }
@@ -417,29 +477,17 @@ fn assert_pending(what: &str, preview: &Value, write: &Value) {
     for name in ["tenant_id", "kind", "expected_revision"] {
         assert_eq!(previewed[name], stored[name], "{what}: {name}");
     }
-    let plan = |operation: &Value| -> serde_json::Map<String, Value> {
+    let plan = |operation: &Value| -> Value {
         serde_json::from_str(operation["plan"].as_str().unwrap()).unwrap()
     };
-    let (previewed, stored) = (plan(previewed), plan(stored));
-    assert_eq!(
-        previewed.keys().collect::<Vec<_>>(),
-        stored.keys().collect::<Vec<_>>(),
-        "{what}"
-    );
-    let generated: Vec<&str> = preview["generated"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|path| path.as_str().unwrap())
-        .collect();
-    for (name, value) in &previewed {
-        if !generated
-            .iter()
-            .any(|path| path.split('.').next() == Some(name))
-        {
-            assert_eq!(value, &stored[name], "{what}: plan.{name}");
-        }
+    let (previewed, mut expected) = (plan(previewed), plan(stored));
+    for path in generated_paths(what, preview, &previewed) {
+        let pointer = format!("/{}", path.replace('.', "/"));
+        let id = expected.pointer_mut(&pointer).expect(path);
+        assert!(id.is_string(), "{what}: {path} stored {id}");
+        *id = Value::Null;
     }
+    assert_eq!(previewed, expected, "{what}");
 }
 
 /// A dry route as [`Outcomes`] names it: `route` is a write's.
@@ -526,14 +574,29 @@ async fn a22_neg_a_dry_run_shows_nothing_of_another_tenants_objects() {
         Some((AdminRole::TrustAdmin, Some("ten_b"))),
     )
     .await;
-    let mut named = 0;
-    for twin in twins(&stage, "ten_b").into_iter().filter(on_tenant_path) {
-        // A path with an object ID names one of `ten_a`'s: the cases are
-        // built for `ten_a`'s objects.
-        if twin.write.route.matches('{').count() == 1 {
-            continue;
-        }
-        named += 1;
+    let trust_a = stage.identity(TRUST_A);
+    // A path with an object ID names one of `ten_a`'s: the cases are built
+    // for `ten_a`'s objects, but for the trust source, which the stage does
+    // not seed.
+    let named = |tenant| -> Vec<Twin> {
+        twins(&stage, tenant)
+            .into_iter()
+            .filter(on_tenant_path)
+            .filter(|twin| twin.write.route.matches('{').count() > 1)
+            .map(|mut twin| {
+                for case in [&mut twin.write, &mut twin.dry] {
+                    case.uri = case.uri.replace("tsrc_a1", BINDING_SOURCE_ID);
+                }
+                twin
+            })
+            .collect()
+    };
+    let (own, theirs) = (named("ten_a"), named("ten_b"));
+    assert!(!theirs.is_empty());
+    for (own, twin) in own.iter().zip(&theirs) {
+        // The control: the object exists, for its own tenant.
+        let found = stage.oneshot(Some(&trust_a), &own.dry, &[]).await;
+        assert_ne!(found.status, StatusCode::NOT_FOUND, "{}", own.dry.what());
         let what = twin.dry.what();
         let before = ledger(&stage.pool).await;
         let dry = stage.oneshot(Some(&identity), &twin.dry, &[]).await;
@@ -543,6 +606,53 @@ async fn a22_neg_a_dry_run_shows_nothing_of_another_tenants_objects() {
             .unwrap_or_else(|diff| panic!("{what}: not the write's answer:\n{diff}"));
         assert_unchanged(&what, &before, &ledger(&stage.pool).await);
     }
-    assert!(named > 0);
     stage.finish().await;
+}
+
+/// Each tenant's `trust_admin`, on its own path, naming in one reference of
+/// a tenant write's body (or, for a removal, its path) the other tenant's
+/// object, gets from the dry run the very answer to the same request naming
+/// a missing one, which is the write's; naming its own object, a preview.
+/// The fixture, requests and references are `security::a49_workload_refs`'s.
+#[tokio::test]
+async fn a22_neg_a_dry_run_reference_to_another_tenants_object_is_the_answer_to_a_missing_one() {
+    let fixture = a49_workload_wire::stage().await;
+    let dry_of = |(method, uri, body): &Write| -> Write {
+        let dry = uri.replacen("/admin/v1/", "/admin/v1/dry-run/", 1);
+        (method.clone(), dry, body.clone())
+    };
+    let before = ledger(&fixture.pool).await;
+    let mut probed = 0;
+    for (who, seed, own) in RIGHTFUL {
+        let other = if own == "a" { "b" } else { "a" };
+        for (method, route) in tenant_routes() {
+            for field in references(route) {
+                let tag = format!("{own}-{field:?}").to_lowercase();
+                let write_of = |letter| {
+                    let of = Of::all(own).with(*field, letter);
+                    tenant_write(&method, route, tenant(own), of, &tag)
+                };
+                let missing = fixture.write(seed, &dry_of(&write_of("z"))).await;
+                let what = format!("{who} {method} {route} {field:?}");
+                assert!(missing.status.is_client_error(), "{what}: {missing:?}");
+                let mut foreign = vec![other];
+                if *field == Field::Audience {
+                    foreign.push("n");
+                }
+                for letter in foreign {
+                    let write = write_of(letter);
+                    let dry = fixture.write(seed, &dry_of(&write)).await;
+                    assert_eq!(dry, missing, "{what}: not the answer to a missing one");
+                    let written = fixture.write(seed, &write).await;
+                    assert_eq!(dry, written, "{what}: not the write's answer");
+                    probed += 1;
+                }
+                let own = fixture.write(seed, &dry_of(&write_of(own))).await;
+                assert_eq!(own.status, StatusCode::OK, "{what}: {own:?}");
+            }
+        }
+    }
+    assert!(probed > 0);
+    assert_unchanged("the references", &before, &ledger(&fixture.pool).await);
+    fixture.drop().await;
 }
