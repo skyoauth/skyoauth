@@ -278,8 +278,8 @@ specific.
 | GET, PATCH | `.../checker-identities/{checker}` | `public_key_der` (`null` keeps the key; a value rotates it), `status`, `expected_revision` | 200 | open | as above |
 | POST | `.../checker-identities/{checker}/tenants` | `tenant_id`, `expected_revision` | 200 checker | open | 409 `tenant_disabled` |
 | DELETE | `.../checker-identities/{checker}/tenants/{tenant}` | `expected_revision` | 200 checker | direct (narrows) | 404 a tenant not in the set |
-| GET, POST | `/admin/v1/resource-servers/{rs}/actions` | create: `action_name`, `required_scopes`, `accepted_profiles`, `required_resource_dimensions`, `live_check_required`, `status` | 200 page; 201 | open | |
-| GET, PATCH | `.../actions/{action}` | the five mutable members and `expected_revision` | 200 | open | |
+| GET, POST | `/admin/v1/resource-servers/{rs}/actions` | create: `action_name`, `required_scopes`, `accepted_profiles`, `required_resource_dimensions`, `live_check_required`, `stream_capable`, `max_stream_duration_seconds`, `max_session_lease_seconds`, `status` | 200 page; 201 | open | |
+| GET, PATCH | `.../actions/{action}` | the eight mutable members and `expected_revision` | 200 | open | |
 
 A `{rs}` that does not exist is 404 `not_found` on every route under it,
 never a 409 or an empty page (**pick**): a list reads the server in its

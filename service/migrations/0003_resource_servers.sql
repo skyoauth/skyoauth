@@ -198,10 +198,9 @@ CREATE TABLE resource_server_checker_tenant (
         REFERENCES audience_tenant_assignment (tenant_id, resource_server_id)
 );
 
--- ResourceAction, M1a fields (IR-100, IR-104; T14.4). The M1b stream fields
--- (stream_capable, max_stream_duration_seconds, stream_class,
--- max_session_lease_seconds) come with M1b (T14.4; identity-registry
--- section 7.4).
+-- ResourceAction (IR-100 to IR-104; T14.4). The stream settings are the last
+-- columns, each with its fail-closed default. There is no stream_class column:
+-- its values are undefined (identity-registry OQ-IR-8).
 CREATE TABLE resource_action (
     id                            text COLLATE "C" PRIMARY KEY CHECK (id <> '')
         CONSTRAINT resource_action_id_octet_length_check
@@ -226,6 +225,22 @@ CREATE TABLE resource_action (
     live_check_required           boolean     NOT NULL,
     status                        text COLLATE "C" NOT NULL CHECK (status IN ('enabled', 'disabled')),
     revision                      bigint      NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    -- Whether a stream continuation may be admitted for the action.
+    stream_capable                boolean     NOT NULL DEFAULT false,
+    -- NULL: no bound of the action's own. At most the one-hour context
+    -- deadline of a continuation (design section 6.1.1).
+    max_stream_duration_seconds   integer
+        CONSTRAINT resource_action_max_stream_duration_seconds_check
+        CHECK (max_stream_duration_seconds BETWEEN 1 AND 3600),
+    -- IR-101 allows more than 15 only for an action explicitly classified
+    -- noncritical read-only, which no field can state yet (OQ-IR-8).
+    max_session_lease_seconds     integer     NOT NULL DEFAULT 15
+        CONSTRAINT resource_action_max_session_lease_seconds_check
+        CHECK (max_session_lease_seconds BETWEEN 1 AND 15),
+    -- IR-103: a duration bound on an action that admits no stream
+    -- contradicts itself.
+    CONSTRAINT resource_action_stream_duration_capable_check
+        CHECK (stream_capable OR max_stream_duration_seconds IS NULL),
     -- One rule per action coordinate of a resource server (inferred: the
     -- service looks up "the" persisted action, API-072).
     UNIQUE (resource_server_id, action_name)

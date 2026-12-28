@@ -55,7 +55,7 @@ DECLARE
   "audience_tenant_assignment":       {"select": true,  "insert": true,  "delete": false, "update": ["allowed_profiles", "allowed_scopes", "constraint_versions", "status", "revision"]},
   "resource_server_checker":          {"select": true,  "insert": true,  "delete": false, "update": ["public_mtls_identity", "key_algorithm", "status", "revision"]},
   "resource_server_checker_tenant":   {"select": true,  "insert": true,  "delete": true,  "update": []},
-  "resource_action":                  {"select": true,  "insert": true,  "delete": false, "update": ["required_scopes", "accepted_profiles", "required_resource_dimensions", "live_check_required", "status", "revision"]},
+  "resource_action":                  {"select": true,  "insert": true,  "delete": false, "update": ["required_scopes", "accepted_profiles", "required_resource_dimensions", "live_check_required", "stream_capable", "max_stream_duration_seconds", "max_session_lease_seconds", "status", "revision"]},
   "trust_keyset":                     {"select": true,  "insert": true,  "delete": false, "update": ["name", "status", "revision"]},
   "trust_keyset_version":             {"select": true,  "insert": true,  "delete": false, "update": ["status", "revision"]},
   "trust_source":                     {"select": true,  "insert": true,  "delete": false, "update": ["name", "exact_issuer", "discovery_url", "token_review_endpoint", "ca_bundle_ref", "ca_fingerprint", "reviewer_credential_ref", "review_timeout_ms", "audiences", "algorithms", "proof_bounds", "assertion_profile", "stale_revocation_acknowledged", "replay_mode", "status", "revision"]},

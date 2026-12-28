@@ -615,10 +615,13 @@ speak of disabling and re-enabling, and of an "active" assignment, read as
   `required_resource_dimensions`) requires nothing; an empty ceiling
   (`scopes`, `allowed_profiles`, `allowed_scopes`, `accepted_profiles`)
   allows nothing, so it fails closed.
-- **M1a fields only.** `resource_action` has no stream fields
-  (`stream_capable`, `max_stream_duration_seconds`, `stream_class`,
-  `max_session_lease_seconds`); T14.4 adds them in M1b.
-  `live_check_required` has no default (inferred): the service states it.
+- **Stream settings** (T14.4; amended in place under the pre-beta
+  exception). `stream_capable` (default false), `max_stream_duration_seconds`
+  (null, or 1 to 3600, and null unless `stream_capable`) and
+  `max_session_lease_seconds` (default 15, 1 to 15). The upper lease bound is
+  below IR-101's 300 and there is no `stream_class` column, both until
+  identity-registry OQ-IR-8 is answered. `live_check_required` has no default
+  (inferred): the service states it.
 
 The database does not enforce these rules; the service must:
 
@@ -3475,9 +3478,8 @@ Not done in `0002`:
 
 Not done in `0003`:
 
-- The M1b stream fields of `resource_action`, with the lease range of
-  IR-101 (default 15, at most 300) and `stream_class` once OQ-IR-8 defines
-  its values (T14.4; kept out of `0003` by lead decision, 2026-11-20).
+- `resource_action.stream_class` and the lease ceilings above 15 (up to 300,
+  IR-101), once OQ-IR-8 is answered (T14.4).
 - Rejecting duplicate list elements, if a source makes these lists sets.
 - Whether IR-021 (names unique within entity type and tenant) applies to
   instance-owned names such as `resource_server.name`.

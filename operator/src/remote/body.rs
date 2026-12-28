@@ -527,12 +527,15 @@ fn sent_strings(file: &[u8], members: &Members, names: &[&'static str]) -> Sent 
 /// required, and no other taken. The first, `action_name`, is immutable: a
 /// full update's members are the others (`UpdateBody`, its
 /// `expected_revision` appended by the command).
-const ACTION_MEMBERS: [&str; 6] = [
+const ACTION_MEMBERS: [&str; 9] = [
     "action_name",
     "required_scopes",
     "accepted_profiles",
     "required_resource_dimensions",
     "live_check_required",
+    "stream_capable",
+    "max_stream_duration_seconds",
+    "max_session_lease_seconds",
     "status",
 ];
 
@@ -568,17 +571,22 @@ pub(crate) enum ActionBody {
 /// (`CreateBody::into_create`, `UpdateBody::into_changes`), so an applied
 /// answer holds it as sent: the string members (`action_name`, a create's,
 /// and `status`), decoded ([`Sent`]); each list of [`ACTION_LISTS`], each
-/// element decoded, in the file's order with its duplicates; and
-/// `live_check_required`. The service stores each list as given, as `jsonb`
-/// (`service/src/persistence/registry/audience.rs`, the create and update of
-/// a resource action, each list bound as `Json`), which keeps an array's
-/// elements, their order and their number, and renders it again as the
-/// strings stored. No member is free-form JSON.
+/// element decoded, in the file's order with its duplicates; the booleans
+/// `live_check_required` and `stream_capable`; and the integers
+/// `max_stream_duration_seconds` (or `null`) and
+/// `max_session_lease_seconds`. The service stores each list as given, as
+/// `jsonb` (`service/src/persistence/registry/audience.rs`, the create and
+/// update of a resource action, each list bound as `Json`), which keeps an
+/// array's elements, their order and their number, and renders it again as
+/// the strings stored. No member is free-form JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ActionCopied {
     pub(crate) strings: Sent,
     pub(crate) lists: Vec<(&'static str, Vec<String>)>,
     pub(crate) live_check_required: bool,
+    pub(crate) stream_capable: bool,
+    pub(crate) max_stream_duration_seconds: Option<i64>,
+    pub(crate) max_session_lease_seconds: i64,
 }
 
 /// The body sent for the `--body` file `file` of an action create
@@ -614,15 +622,18 @@ pub(crate) fn action_update_body(
 /// `action_name` (when named) a string, `status` `enabled` or `disabled`
 /// (its `status` reader), each list of [`ACTION_LISTS`] an array of
 /// strings, `accepted_profiles`' each a stored profile name (its
-/// `stored_list` reader), and `live_check_required` `true` or `false`;
+/// `stored_list` reader), `live_check_required` and `stream_capable` `true`
+/// or `false`, `max_stream_duration_seconds` an integer or `null` and
+/// `max_session_lease_seconds` an integer;
 /// and each value one the table takes (`service/migrations/
 /// 0003_resource_servers.sql`, `resource_action` and its list domains,
 /// which the service checks only once it writes): `action_name` not
 /// empty, at most 2048 bytes and without whitespace or a control character
 /// ([`reads::is_destination`]), each scope a scope token
 /// ([`reads::is_scope_token`]), each dimension not empty
-/// ([`reads::is_name`]; a NUL the syntax check refuses before); else
-/// [`ActionBody::Unaccepted`].
+/// ([`reads::is_name`]; a NUL the syntax check refuses before), a duration
+/// from 1 to 3600 and only on a stream-capable action, a lease from 1 to 15;
+/// else [`ActionBody::Unaccepted`].
 fn action_body(file: &[u8], members: &Members, names: &[&'static str]) -> ActionBody {
     action_copied(file, members, names).map_or(ActionBody::Unaccepted, ActionBody::Copied)
 }
@@ -660,15 +671,33 @@ fn action_copied(file: &[u8], members: &Members, names: &[&'static str]) -> Opti
         }
         lists.push((name, list));
     }
-    let live_check_required = match value("live_check_required") {
-        b"true" => true,
-        b"false" => false,
-        _ => return None,
+    let boolean = |name: &str| match value(name) {
+        b"true" => Some(true),
+        b"false" => Some(false),
+        _ => None,
     };
+    let integer = |name: &str| {
+        whole_number(str::from_utf8(value(name)).ok()?)
+            .and_then(|integer| i64::try_from(integer).ok())
+    };
+    let live_check_required = boolean("live_check_required")?;
+    let stream_capable = boolean("stream_capable")?;
+    let max_stream_duration_seconds = match value("max_stream_duration_seconds") {
+        b"null" => None,
+        _ => Some(
+            integer("max_stream_duration_seconds")
+                .filter(|seconds| stream_capable && (1..=3600).contains(seconds))?,
+        ),
+    };
+    let max_session_lease_seconds =
+        integer("max_session_lease_seconds").filter(|seconds| (1..=15).contains(seconds))?;
     Some(ActionCopied {
         strings,
         lists,
         live_check_required,
+        stream_capable,
+        max_stream_duration_seconds,
+        max_session_lease_seconds,
     })
 }
 

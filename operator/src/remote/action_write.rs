@@ -10,7 +10,7 @@
 //!   `--body` file as [`super::body`] checks it, sent as given.
 //! - An update: `PATCH .../actions/{action}`, its body the file with
 //!   `"expected_revision":N` appended: always the full replacement of the
-//!   five mutable members. The service has no short disable of an action
+//!   eight mutable members. The service has no short disable of an action
 //!   (`service/src/admin_http/actions.rs`: `disable_resource_action` is
 //!   served by no route), so there is no `disable` command: a disable is an
 //!   update whose body's `status` is `disabled`, its other members as they
@@ -27,9 +27,10 @@
 //! [`ExpectedRevision::is_stored`]), and its `action_name` (a create's) and
 //! `status` each the body's, its `required_scopes`, `accepted_profiles` and
 //! `required_resource_dimensions` the body's lists, element for element,
-//! in order and with their duplicates, and its `live_check_required` the
-//! body's ([`ActionCopied`]: the service copies them and stores each list
-//! as given). Any other 2xx, or one of another shape, is
+//! in order and with their duplicates, and its `live_check_required`,
+//! `stream_capable`, `max_stream_duration_seconds` and
+//! `max_session_lease_seconds` the body's ([`ActionCopied`]: the service
+//! copies them and stores each list as given). Any other 2xx, or one of another shape, is
 //! [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`]: exit 5, the
 //! write may have been applied. A create or update whose body the service
 //! refuses ([`ActionBody::Unaccepted`]: a member it requires left out or in
@@ -264,8 +265,8 @@ impl ActionWrite {
 
 /// Whether the action `value` holds what the body sent that the service
 /// copies (`copied`): each string member, each list the list sent
-/// ([`holds_list`]: element for element, in order), and
-/// `live_check_required` the boolean sent.
+/// ([`holds_list`]: element for element, in order), and each boolean and
+/// integer the one sent (a duration `null` for none).
 fn holds(value: &Value, copied: &ActionCopied) -> bool {
     copied
         .strings
@@ -273,6 +274,16 @@ fn holds(value: &Value, copied: &ActionCopied) -> bool {
         .all(|(name, sent)| text(value, name) == Some(sent.as_str()))
         && (copied.lists.iter()).all(|(name, sent)| holds_list(value, name, sent))
         && value.member("live_check_required") == Some(&Value::Bool(copied.live_check_required))
+        && value.member("stream_capable") == Some(&Value::Bool(copied.stream_capable))
+        && match copied.max_stream_duration_seconds {
+            Some(seconds) => is_integer(value, "max_stream_duration_seconds", seconds),
+            None => value.member("max_stream_duration_seconds") == Some(&Value::Null),
+        }
+        && is_integer(
+            value,
+            "max_session_lease_seconds",
+            copied.max_session_lease_seconds,
+        )
 }
 
 /// Sends `write` at `remote` over one connection: the instance read, then

@@ -94,7 +94,9 @@ fn item_uri(rs: &str, id: &str) -> String {
     format!("{}/{id}", list_uri(rs))
 }
 
-/// The action object `id`, as every route answers it.
+/// The action object `id`, as every route answers it, its stream settings
+/// the columns' defaults (not stream-capable, no duration, a lease of 15
+/// seconds; [`streamed`] sets others).
 fn action(
     (id, rs, name): (&str, &str, &str),
     (scopes, profiles, dimensions): (Value, Value, Value),
@@ -104,8 +106,48 @@ fn action(
         "id": id, "resource_server_id": rs, "action_name": name,
         "required_scopes": scopes, "accepted_profiles": profiles,
         "required_resource_dimensions": dimensions, "live_check_required": live,
+        "stream_capable": false, "max_stream_duration_seconds": null,
+        "max_session_lease_seconds": 15,
         "status": status, "revision": revision,
     })
+}
+
+/// The stream settings of an action body or object: `stream_capable`,
+/// `max_stream_duration_seconds` (`None`: `null`) and
+/// `max_session_lease_seconds`.
+type Stream = (bool, Option<i64>, i64);
+
+/// Stream settings the database's checks take: each bound of the duration
+/// and of the lease, the duration `null` on a stream-capable action and
+/// not, and the columns' defaults.
+const STREAM_ACCEPTED: [Stream; 6] = [
+    (true, Some(1), 1),
+    (true, Some(3600), 15),
+    (true, None, 1),
+    (false, None, 15),
+    (false, None, 1),
+    (true, Some(60), 7),
+];
+
+/// Stream settings the database's checks refuse (400, nothing written): a
+/// lease of 0, 16 and beyond, a duration of 0, 3601 and below 0, and a
+/// duration, even in range, on an action that is not stream-capable.
+const STREAM_REFUSED: [Stream; 8] = [
+    (true, None, 0),
+    (true, None, 16),
+    (true, None, 2_147_483_647),
+    (true, Some(0), 15),
+    (true, Some(3601), 15),
+    (true, Some(-1), 15),
+    (false, Some(60), 15),
+    (false, Some(1), 1),
+];
+
+/// `body` (an action body or object) with the stream settings `stream`.
+fn streamed(body: Value, (capable, duration, lease): Stream) -> Value {
+    let body = with(body, "stream_capable", json!(capable));
+    let body = with(body, "max_stream_duration_seconds", json!(duration));
+    with(body, "max_session_lease_seconds", json!(lease))
 }
 
 /// A create body of the action `name`.
@@ -113,7 +155,9 @@ fn create_body(name: &str) -> Value {
     json!({
         "action_name": name, "required_scopes": ["read", "write"],
         "accepted_profiles": ["wif", "human_cli"], "required_resource_dimensions": ["region"],
-        "live_check_required": true, "status": "enabled",
+        "live_check_required": true, "stream_capable": false,
+        "max_stream_duration_seconds": null, "max_session_lease_seconds": 15,
+        "status": "enabled",
     })
 }
 
@@ -122,6 +166,8 @@ fn update_body(expected_revision: i64) -> Value {
     json!({
         "required_scopes": ["admin:all"], "accepted_profiles": ["human_session"],
         "required_resource_dimensions": ["region", "team"], "live_check_required": true,
+        "stream_capable": false, "max_stream_duration_seconds": null,
+        "max_session_lease_seconds": 15,
         "status": "enabled", "expected_revision": expected_revision,
     })
 }
@@ -190,7 +236,8 @@ async fn insert_operator(
 }
 
 /// The statement [`insert_action`] runs: the action `$1` of the resource
-/// server `$2` named `$3`, its lists as `jsonb` text, at revision 1.
+/// server `$2` named `$3`, its lists as `jsonb` text, at revision 1, its
+/// stream settings left to the columns' defaults.
 const INSERT_ACTION: &str = "INSERT INTO resource_action \
        (id, resource_server_id, action_name, required_scopes, accepted_profiles, \
         required_resource_dimensions, live_check_required, status) \
@@ -442,7 +489,8 @@ async fn snapshot(pool: &PgPool) -> Vec<String> {
         "SELECT id || ':' || resource_server_id || ':' || action_name || ':' \
            || required_scopes::text || ':' || accepted_profiles::text || ':' \
            || required_resource_dimensions::text || ':' || live_check_required || ':' \
-           || status || ':' || revision \
+           || stream_capable || ':' || coalesce(max_stream_duration_seconds::text, '-') \
+           || ':' || max_session_lease_seconds || ':' || status || ':' || revision \
          FROM resource_action ORDER BY id",
     ] {
         let found: Vec<String> = sqlx::query_scalar(statement).fetch_all(pool).await.unwrap();
@@ -548,6 +596,8 @@ async fn the_list_pages_one_servers_actions_and_the_single_read_answers_one() {
         r#""required_scopes":["write","admin:all"],"#,
         r#""accepted_profiles":["human_cli","human_session"],"#,
         r#""required_resource_dimensions":["region"],"live_check_required":true,"#,
+        r#""stream_capable":false,"max_stream_duration_seconds":null,"#,
+        r#""max_session_lease_seconds":15,"#,
         r#""status":"enabled","revision":1}],"next":"act_a2"}"#
     );
     assert_eq!(first.length, expected.len());
@@ -699,7 +749,8 @@ async fn estimate(pool: &PgPool, id: &str) -> i64 {
         "SELECT (octet_length(row_to_json(s)::text) \
            + octet_length(to_json(s.id)::text))::bigint \
          FROM (SELECT id, resource_server_id, action_name, required_scopes, \
-           accepted_profiles, required_resource_dimensions, live_check_required, status, \
+           accepted_profiles, required_resource_dimensions, live_check_required, \
+           stream_capable, max_stream_duration_seconds, max_session_lease_seconds, status, \
            revision FROM resource_action WHERE id = $1) AS s",
     )
     .bind(id)
@@ -798,7 +849,8 @@ async fn a_create_is_applied_and_the_path_server_is_checked_first() {
     let body = json!({
         "action_name": "read", "required_scopes": [], "accepted_profiles": [],
         "required_resource_dimensions": [], "live_check_required": false,
-        "status": "disabled",
+        "stream_capable": false, "max_stream_duration_seconds": null,
+        "max_session_lease_seconds": 15, "status": "disabled",
     });
     let disabled = applied(
         &post(&router, KEY_SEC1, &list_uri("rsrv_off"), &body).await,
@@ -848,8 +900,9 @@ async fn a_create_is_applied_and_the_path_server_is_checked_first() {
 
 /// The full replace writes every mutable member (200, revision + 1,
 /// `resource_action.update`; `.enable` or `.disable` when only the status
-/// changes; `.update` when nothing does), the gate on, on a disabled action
-/// too. A stale revision is 409 `stale_revision`; a missing resource
+/// changes; `.update` when nothing does, and when a stream setting alone
+/// changes, with an enable too), the gate on, on a disabled action too.
+/// A stale revision is 409 `stale_revision`; a missing resource
 /// server, a missing action and an action of another server are 404,
 /// before the revision and the database's checks, and write nothing.
 #[tokio::test]
@@ -901,13 +954,39 @@ async fn an_update_replaces_every_mutable_member() {
     let body = with(update_body(5), "live_check_required", json!(false));
     let object = applied(&patch(&router, KEY_SEC1, &a1, &body).await, StatusCode::OK);
     let unchecked = with(replaced.clone(), "live_check_required", json!(false));
-    assert_eq!(object, with(unchecked, "revision", json!(6)));
+    assert_eq!(object, with(unchecked.clone(), "revision", json!(6)));
+    // Each stream setting alone is an update, also with an enable (after a
+    // status-only disable): `stream_capable`, the duration, the lease, and
+    // the duration back to `null`.
+    let mut sent = with(update_body(6), "live_check_required", json!(false));
+    let mut stored = unchecked;
+    for (revision, status, stream) in [
+        (6, "enabled", (true, None, 15)),
+        (7, "enabled", (true, Some(3600), 15)),
+        (8, "enabled", (true, Some(3600), 1)),
+        (9, "disabled", (true, Some(3600), 1)),
+        (10, "enabled", (true, None, 1)),
+        (11, "disabled", (true, None, 1)),
+        (12, "enabled", (true, None, 15)),
+        (13, "disabled", (true, None, 15)),
+        (14, "enabled", (false, None, 15)),
+    ] {
+        sent = streamed(with(sent, "status", json!(status)), stream);
+        sent = with(sent, "expected_revision", json!(revision));
+        let object = applied(&patch(&router, KEY_SEC1, &a1, &sent).await, StatusCode::OK);
+        stored = streamed(with(stored, "status", json!(status)), stream);
+        stored = with(stored, "revision", json!(revision + 1));
+        assert_eq!(object, stored, "{revision}");
+        assert_eq!(read_one(&router, &a1).await, stored, "{revision}");
+    }
 
     // A disabled action, kept disabled, its lists emptied.
     let c = item_uri("rsrv_a", "act_c");
     let body = json!({
         "required_scopes": [], "accepted_profiles": [], "required_resource_dimensions": [],
-        "live_check_required": false, "status": "disabled", "expected_revision": 1,
+        "live_check_required": false, "stream_capable": false,
+        "max_stream_duration_seconds": null, "max_session_lease_seconds": 15,
+        "status": "disabled", "expected_revision": 1,
     });
     let object = applied(&patch(&router, KEY_SEC1, &c, &body).await, StatusCode::OK);
     assert_eq!(
@@ -927,6 +1006,15 @@ async fn an_update_replaces_every_mutable_member() {
             event("resource_action.enable", "act_a1", Some(3), 4),
             event("resource_action.update", "act_a1", Some(4), 5),
             event("resource_action.update", "act_a1", Some(5), 6),
+            event("resource_action.update", "act_a1", Some(6), 7),
+            event("resource_action.update", "act_a1", Some(7), 8),
+            event("resource_action.update", "act_a1", Some(8), 9),
+            event("resource_action.disable", "act_a1", Some(9), 10),
+            event("resource_action.update", "act_a1", Some(10), 11),
+            event("resource_action.disable", "act_a1", Some(11), 12),
+            event("resource_action.update", "act_a1", Some(12), 13),
+            event("resource_action.disable", "act_a1", Some(13), 14),
+            event("resource_action.update", "act_a1", Some(14), 15),
             event("resource_action.update", "act_c", Some(1), 2),
         ]
     );
@@ -935,7 +1023,7 @@ async fn an_update_replaces_every_mutable_member() {
     // action and an action of another server are 404 whatever the body's
     // revision and values.
     let before = snapshot(&pool).await;
-    for revision in [5, 7, 1] {
+    for revision in [14, 16, 1] {
         let answer = patch(&router, KEY_SEC1, &a1, &update_body(revision)).await;
         assert_error(&answer, StatusCode::CONFLICT, "stale_revision");
     }
@@ -958,6 +1046,99 @@ async fn an_update_replaces_every_mutable_member() {
         }
     }
     assert_eq!(snapshot(&pool).await, before);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The stream settings are the database's to bound: each one it takes
+/// ([`STREAM_ACCEPTED`]: the bounds 1, 15 and 3600 included) is created
+/// (201) and replaced (200) as sent, and read back so; each one it refuses
+/// ([`STREAM_REFUSED`]: a lease of 0 or 16, a duration of 0 or 3601, a
+/// duration without `stream_capable`) is 400 `invalid_request` on a create
+/// and on an update alike, writing nothing (no row, no audit event), also
+/// an update that only turns `stream_capable` off under a stored duration.
+/// An action written without them holds the columns' defaults.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_stream_settings_are_bounded_by_the_database() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let b = list_uri("rsrv_b");
+    let a1 = item_uri("rsrv_a", "act_a1");
+    // Seeded without them: the defaults.
+    let seeded = read_one(&router, &a1).await;
+    assert_eq!(seeded, seeded_objects()[1]);
+    assert_eq!(
+        streamed(seeded.clone(), (false, None, 15)),
+        seeded,
+        "the defaults"
+    );
+
+    let mut expected_events = Vec::new();
+    for (n, stream) in STREAM_ACCEPTED.into_iter().enumerate() {
+        let name = format!("stream{n}");
+        let body = streamed(create_body(&name), stream);
+        let object = applied(
+            &post(&router, KEY_SEC1, &b, &body).await,
+            StatusCode::CREATED,
+        );
+        let id = object["id"].as_str().unwrap().to_owned();
+        let created = action(
+            (&id, "rsrv_b", &name),
+            (
+                json!(["read", "write"]),
+                json!(["wif", "human_cli"]),
+                json!(["region"]),
+            ),
+            (true, "enabled", 1),
+        );
+        assert_eq!(object, streamed(created, stream), "{stream:?}");
+        assert_eq!(read_one(&router, &item_uri("rsrv_b", &id)).await, object);
+        expected_events.push(event("resource_action.create", &id, None, 1));
+    }
+    for (revision, stream) in (1..).zip(STREAM_ACCEPTED) {
+        let body = streamed(update_body(revision), stream);
+        let object = applied(&patch(&router, KEY_SEC1, &a1, &body).await, StatusCode::OK);
+        assert_eq!(object["revision"], revision + 1, "{stream:?}");
+        assert_eq!(
+            [
+                &object["stream_capable"],
+                &object["max_stream_duration_seconds"],
+                &object["max_session_lease_seconds"],
+            ],
+            [&json!(stream.0), &json!(stream.1), &json!(stream.2)],
+            "{stream:?}"
+        );
+        assert_eq!(read_one(&router, &a1).await, object);
+        expected_events.push(event(
+            "resource_action.update",
+            "act_a1",
+            Some(revision),
+            revision + 1,
+        ));
+    }
+    assert_eq!(events(&pool).await, expected_events);
+
+    // The last one taken is stream-capable with a duration: an update that
+    // only turns `stream_capable` off contradicts it.
+    let revision = 7;
+    let (_, duration, lease) = STREAM_ACCEPTED[5];
+    let before = snapshot(&pool).await;
+    let refused = STREAM_REFUSED.into_iter().chain([(false, duration, lease)]);
+    for (n, stream) in refused.enumerate() {
+        let body = streamed(create_body(&format!("refused{n}")), stream);
+        let answer = post(&router, KEY_SEC1, &b, &body).await;
+        assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+        let body = streamed(update_body(revision), stream);
+        let answer = patch(&router, KEY_SEC1, &a1, &body).await;
+        assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(events(&pool).await, expected_events);
+    // The action is as the last update left it, at that revision.
+    let object = read_one(&router, &a1).await;
+    assert_eq!(object["revision"], revision);
+    assert_eq!(object["max_stream_duration_seconds"], 60);
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
@@ -1013,6 +1194,9 @@ async fn an_action_of_a_missing_server_is_404() {
         "accepted_profiles": ["wif"],
         "required_resource_dimensions": [],
         "live_check_required": false,
+        "stream_capable": false,
+        "max_stream_duration_seconds": null,
+        "max_session_lease_seconds": 15,
         "status": "disabled",
         "expected_revision": 1,
     });
@@ -1141,6 +1325,16 @@ async fn every_refusal_writes_nothing() {
         field("live_check_required", json!("true")),
         field("live_check_required", json!(1)),
         field("live_check_required", json!(null)),
+        field("stream_capable", json!("true")),
+        field("stream_capable", json!(1)),
+        field("stream_capable", json!(null)),
+        field("max_stream_duration_seconds", json!("60")),
+        field("max_stream_duration_seconds", json!(60.5)),
+        field("max_stream_duration_seconds", json!(2_147_483_648_i64)),
+        field("max_session_lease_seconds", json!("15")),
+        field("max_session_lease_seconds", json!(null)),
+        field("max_session_lease_seconds", json!(1.5)),
+        field("max_session_lease_seconds", json!(-2_147_483_649_i64)),
         field("status", json!("paused")),
         field("status", json!("Enabled")),
         field("status", json!(null)),
@@ -1157,12 +1351,16 @@ async fn every_refusal_writes_nothing() {
         field("required_scopes", json!(["caf\u{e9}"])),
         field("required_resource_dimensions", json!([""])),
     ];
+    bad_creates.extend(STREAM_REFUSED.map(|stream| streamed(create.clone(), stream)));
     for name in [
         "action_name",
         "required_scopes",
         "accepted_profiles",
         "required_resource_dimensions",
         "live_check_required",
+        "stream_capable",
+        "max_stream_duration_seconds",
+        "max_session_lease_seconds",
         "status",
     ] {
         bad_creates.push(without(create.clone(), name));
@@ -1180,6 +1378,10 @@ async fn every_refusal_writes_nothing() {
         changed("expected_revision", json!(1.5)),
         changed("accepted_profiles", json!(["other"])),
         changed("live_check_required", json!("false")),
+        changed("stream_capable", json!(null)),
+        changed("max_stream_duration_seconds", json!("null")),
+        changed("max_session_lease_seconds", json!(null)),
+        changed("max_session_lease_seconds", json!("1")),
         changed("status", json!("paused")),
         changed("required_scopes", json!(["a b"])),
         changed("required_resource_dimensions", json!([""])),
@@ -1189,11 +1391,15 @@ async fn every_refusal_writes_nothing() {
         json!({}),
         json!([update.clone()]),
     ];
+    bad_patches.extend(STREAM_REFUSED.map(|stream| streamed(update.clone(), stream)));
     for name in [
         "required_scopes",
         "accepted_profiles",
         "required_resource_dimensions",
         "live_check_required",
+        "stream_capable",
+        "max_stream_duration_seconds",
+        "max_session_lease_seconds",
         "status",
         "expected_revision",
     ] {
@@ -1270,8 +1476,18 @@ async fn every_refusal_writes_nothing() {
         ),
         (Method::POST, list.clone(), create_body("read")),
         (Method::POST, list_uri("rsrv_none"), create_body("new")),
+        (
+            Method::POST,
+            list.clone(),
+            streamed(create.clone(), (false, Some(60), 15)),
+        ),
         (Method::PATCH, a1.clone(), update_body(1)),
         (Method::PATCH, a1.clone(), update_body(9)),
+        (
+            Method::PATCH,
+            a1.clone(),
+            streamed(update.clone(), (true, None, 16)),
+        ),
         (
             Method::PATCH,
             a1.clone(),

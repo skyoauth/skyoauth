@@ -7,10 +7,11 @@
 //!   with `"expected_revision":N` appended), with `Connection: close`, the
 //!   connection ended with `close_notify`;
 //! - the action the write applied, of the `--resource-server`: a create's
-//!   of the `action_name`, status, `live_check_required` and lists sent
-//!   (order and duplicates kept) at revision 1, an update's of the ID sent
-//!   at the next revision, of the status, `live_check_required` and lists
-//!   sent (a disable is such an update: the service serves no short one);
+//!   of the `action_name`, status, `live_check_required`, stream settings
+//!   and lists sent (order and duplicates kept) at revision 1, an update's
+//!   of the ID sent at the next revision, of the status,
+//!   `live_check_required`, stream settings and lists sent (a disable is
+//!   such an update: the service serves no short one);
 //! - a 202, whole or failed after its status line, exit 5 of that
 //!   contradiction: no action write is ever gated;
 //! - a create or full update whose body the service refuses (the status
@@ -46,13 +47,14 @@ const WAITS: Waits = Waits {
 
 /// A create's file of the fixture's action: its `action_name` (escaped
 /// otherwise than the service writes it), its lists (duplicates kept, out
-/// of order), its `live_check_required` and its status.
-const CREATE: &str = r#"{"action_name":"invoices.read\"\u00e9","required_scopes":["write:all","read","read"],"accepted_profiles":["human_cli","wif","human_cli"],"required_resource_dimensions":["tenant","region","tenant"],"live_check_required":true,"status":"enabled"}"#;
+/// of order), its `live_check_required`, its stream settings (spaced
+/// otherwise than the service writes them) and its status.
+const CREATE: &str = r#"{"action_name":"invoices.read\"\u00e9","required_scopes":["write:all","read","read"],"accepted_profiles":["human_cli","wif","human_cli"],"required_resource_dimensions":["tenant","region","tenant"],"live_check_required":true,"stream_capable" : true,"max_stream_duration_seconds" : 3600,"max_session_lease_seconds" : 7,"status":"enabled"}"#;
 
 /// An update's file: the fixture's lists (a scope escaped otherwise than
-/// the service writes it), `live_check_required` and status, the five
-/// members the service replaces.
-const UPDATE: &str = r#"{"required_scopes":["write:\u0061ll","read","read"],"accepted_profiles":["human_cli","wif","human_cli"],"required_resource_dimensions":["tenant","region","tenant"],"live_check_required":true,"status":"enabled"}"#;
+/// the service writes it), `live_check_required`, stream settings and
+/// status, the eight members the service replaces.
+const UPDATE: &str = r#"{"required_scopes":["write:\u0061ll","read","read"],"accepted_profiles":["human_cli","wif","human_cli"],"required_resource_dimensions":["tenant","region","tenant"],"live_check_required":true,"stream_capable":true,"max_stream_duration_seconds":3600,"max_session_lease_seconds":7,"status":"enabled"}"#;
 
 /// The actions of the fixture's resource server.
 const ACTIONS: &str = "/admin/v1/resource-servers/rsrv_1/actions";
@@ -222,7 +224,7 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
         let Ok(Written::Applied(object)) = wrote.result else {
             panic!("{body}: not applied");
         };
-        assert_eq!(object.members().len(), 9);
+        assert_eq!(object.members().len(), 12);
         let instance_read = format!(
             "GET /admin/v1/instance-identity HTTP/1.1\r\nHost: {host}\r\nAccept: \
              application/json\r\n\r\n"
@@ -243,10 +245,10 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
 }
 
 // Mutants: an answer of another resource server taken (for each write); a
-// create's answer of another `action_name`, status or
-// `live_check_required`, or at another revision, taken; an update's answer
-// of another action, status or `live_check_required`, or at another
-// revision, taken; a created answer's status code swapped with an
+// create's answer of another `action_name`, status, `live_check_required`
+// or stream setting, or at another revision, taken; an update's answer of
+// another action, status, `live_check_required` or stream setting, or at
+// another revision, taken; a created answer's status code swapped with an
 // update's; a create's or an update's answer of other lists than those
 // sent (reordered, one element dropped or repeated) taken.
 #[test]
@@ -287,6 +289,23 @@ fn an_answer_of_another_action_or_state_is_exit_5() {
         (
             r#""live_check_required":true"#,
             r#""live_check_required":false"#,
+        ),
+        (r#""stream_capable":true"#, r#""stream_capable":false"#),
+        (
+            r#""max_stream_duration_seconds":3600"#,
+            r#""max_stream_duration_seconds":null"#,
+        ),
+        (
+            r#""max_stream_duration_seconds":3600"#,
+            r#""max_stream_duration_seconds":3599"#,
+        ),
+        (
+            r#""max_session_lease_seconds":7"#,
+            r#""max_session_lease_seconds":15"#,
+        ),
+        (
+            r#""max_session_lease_seconds":7"#,
+            r#""max_session_lease_seconds":1"#,
         ),
         (r#""enabled""#, r#""disabled""#),
     ] {
@@ -373,8 +392,9 @@ fn a_202_to_an_action_write_contradicts_the_service() {
 
 // Mutants: a create or full update whose body the service refuses (a
 // member missing, an extra one, the status alone, `live_check_required`
-// as a string) not sent as given (or not sent); its 400 not exit 1; a 2xx
-// (success) to it, whole or failed after its status line, taken as
+// as a string, a lease or a duration out of its range, a duration without
+// `stream_capable`) not sent as given (or not sent); its 400 not exit 1; a
+// 2xx (success) to it, whole or failed after its status line, taken as
 // applied, or as another failure.
 #[test]
 fn a_success_to_a_body_the_service_refuses_is_exit_5() {
@@ -388,7 +408,47 @@ fn a_success_to_a_body_the_service_refuses_is_exit_5() {
     let with_name = UPDATE.replacen('{', r#"{"action_name":"invoices.read","#, 1);
     let applied_created = applied(&shared_body("action"));
     let applied_updated = applied(&at_2());
+    let long_lease = CREATE.replace(
+        r#""max_session_lease_seconds" : 7"#,
+        r#""max_session_lease_seconds" : 16"#,
+    );
+    let long_stream = CREATE.replace(": 3600,", ": 3601,");
+    let no_lease = UPDATE.replace(
+        r#""max_session_lease_seconds":7"#,
+        r#""max_session_lease_seconds":0"#,
+    );
+    let unstreamed = UPDATE.replace(r#""stream_capable":true"#, r#""stream_capable":false"#);
+    for refused in [&long_lease, &long_stream] {
+        assert_ne!(refused, CREATE);
+    }
+    for refused in [&no_lease, &unstreamed] {
+        assert_ne!(refused, UPDATE);
+    }
     for (write, body, status, answer) in [
+        (
+            ActionWrite::create(id("rsrv_1"), long_lease.as_bytes()).unwrap(),
+            long_lease.clone(),
+            "201 Created",
+            applied_created.clone(),
+        ),
+        (
+            ActionWrite::create(id("rsrv_1"), long_stream.as_bytes()).unwrap(),
+            long_stream.clone(),
+            "201 Created",
+            applied_created.clone(),
+        ),
+        (
+            update(&no_lease),
+            with_revision(&no_lease),
+            "200 OK",
+            applied_updated.clone(),
+        ),
+        (
+            update(&unstreamed),
+            with_revision(&unstreamed),
+            "200 OK",
+            applied_updated.clone(),
+        ),
         (
             ActionWrite::create(id("rsrv_1"), without_scopes.as_bytes()).unwrap(),
             without_scopes.clone(),

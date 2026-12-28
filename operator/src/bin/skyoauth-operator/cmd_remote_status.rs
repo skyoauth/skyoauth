@@ -2877,7 +2877,7 @@ const ACTION_PENDING: &str = contradicted!(
 /// An update is checked against the stored
 /// revision, one below `--expected-revision` read as for a resource server
 /// (not applied, written afresh at the stored revision, never repeated as
-/// it is); it replaces five members, so all five are compared, each as a
+/// it is); it replaces eight members, so all eight are compared, each as a
 /// JSON value, read with `--json`. There is no short disable: a disable is
 /// an update, reconciled as one.
 const fn action_reconcile(write: &ActionWriteFlags) -> &'static str {
@@ -2901,8 +2901,10 @@ const fn action_reconcile(write: &ActionWriteFlags) -> &'static str {
              again: check that --resource-server and --action name the action intended, review \
              its current state and write afresh at its actual revision; past it, compare its \
              required_scopes, accepted_profiles, required_resource_dimensions, \
-             live_check_required and status with the body sent, each as a JSON value: all five \
-             equal, it holds what was sent (this write or another committed it): do not run it \
+             live_check_required, stream_capable, max_stream_duration_seconds, \
+             max_session_lease_seconds and status with the body sent, each as a JSON value: all \
+             eight equal, it holds what was sent (this write or another committed it): do not \
+             run it \
              again; any differing, another write intervened: review before writing. An update is \
              never gated: no pending operation is from it, and a repeat of an applied update is \
              refused (stale_revision), so this read is enough."

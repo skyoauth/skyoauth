@@ -60,8 +60,12 @@ use crate::persistence::registry::{
 
 /// The body of a create: exactly the new action's `action_name`,
 /// `required_scopes`, `accepted_profiles` (each one of the stored profile
-/// names), `required_resource_dimensions`, `live_check_required` (a JSON
-/// boolean) and `status`, all required. The resource server is the path's:
+/// names), `required_resource_dimensions`, `live_check_required` and
+/// `stream_capable` (JSON booleans), `max_stream_duration_seconds` (an
+/// integer or `null`), `max_session_lease_seconds` (an integer) and
+/// `status`, all required. The ranges of the two integers, and that a
+/// duration needs `stream_capable`, are the database's checks (IR-103; 400,
+/// nothing written). The resource server is the path's:
 /// a `resource_server_id` member is unknown (400), as are an ID (the server
 /// generates it) and `acknowledge_widening` (the create is never gated).
 #[derive(Debug, Deserialize)]
@@ -73,6 +77,12 @@ pub(super) struct CreateBody {
     accepted_profiles: Vec<Profile>,
     required_resource_dimensions: Vec<String>,
     live_check_required: bool,
+    stream_capable: bool,
+    // Stated here so that the member is required: an `Option` alone would
+    // read a missing member as `null`.
+    #[serde(deserialize_with = "Option::deserialize")]
+    max_stream_duration_seconds: Option<i32>,
+    max_session_lease_seconds: i32,
     #[serde(deserialize_with = "status")]
     status: WireStatus,
 }
@@ -87,12 +97,15 @@ impl CreateBody {
             accepted_profiles: self.accepted_profiles,
             required_resource_dimensions: self.required_resource_dimensions,
             live_check_required: self.live_check_required,
+            stream_capable: self.stream_capable,
+            max_stream_duration_seconds: self.max_stream_duration_seconds,
+            max_session_lease_seconds: self.max_session_lease_seconds,
             status: self.status.into(),
         }
     }
 }
 
-/// The body of an update: the five mutable members, all required (a
+/// The body of an update: the eight mutable members, all required (a
 /// `PATCH` replaces them all; there is no short form), and
 /// `expected_revision`. `resource_server_id` and `action_name` are
 /// immutable, so they are unknown members here (400), as are the ID and
@@ -105,6 +118,10 @@ pub(super) struct UpdateBody {
     accepted_profiles: Vec<Profile>,
     required_resource_dimensions: Vec<String>,
     live_check_required: bool,
+    stream_capable: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
+    max_stream_duration_seconds: Option<i32>,
+    max_session_lease_seconds: i32,
     #[serde(deserialize_with = "status")]
     status: WireStatus,
     expected_revision: i64,
@@ -120,6 +137,9 @@ impl UpdateBody {
             accepted_profiles: self.accepted_profiles,
             required_resource_dimensions: self.required_resource_dimensions,
             live_check_required: self.live_check_required,
+            stream_capable: self.stream_capable,
+            max_stream_duration_seconds: self.max_stream_duration_seconds,
+            max_session_lease_seconds: self.max_session_lease_seconds,
             status: self.status.into(),
         };
         (changes, self.expected_revision)
@@ -361,6 +381,9 @@ mod tests {
             "accepted_profiles": ["wif", "human_cli"],
             "required_resource_dimensions": ["region"],
             "live_check_required": true,
+            "stream_capable": true,
+            "max_stream_duration_seconds": 3600,
+            "max_session_lease_seconds": 7,
             "status": "enabled",
         })
     }
@@ -371,6 +394,9 @@ mod tests {
             "accepted_profiles": ["human_session"],
             "required_resource_dimensions": [],
             "live_check_required": false,
+            "stream_capable": false,
+            "max_stream_duration_seconds": null,
+            "max_session_lease_seconds": 15,
             "status": "disabled",
             "expected_revision": 4,
         })
@@ -398,6 +424,9 @@ mod tests {
                 accepted_profiles: vec![Profile::Wif, Profile::HumanCli],
                 required_resource_dimensions: vec!["region".into()],
                 live_check_required: true,
+                stream_capable: true,
+                max_stream_duration_seconds: Some(3600),
+                max_session_lease_seconds: 7,
                 status: Status::Enabled,
             }
         );
@@ -410,6 +439,9 @@ mod tests {
                     accepted_profiles: vec![Profile::HumanSession],
                     required_resource_dimensions: Vec::new(),
                     live_check_required: false,
+                    stream_capable: false,
+                    max_stream_duration_seconds: None,
+                    max_session_lease_seconds: 15,
                     status: Status::Disabled,
                 },
                 4
@@ -417,11 +449,59 @@ mod tests {
         );
     }
 
+    /// The ranges of the stream settings, and that a duration needs
+    /// `stream_capable`, are the database's checks, not the body's: a body
+    /// with a value out of range or contradicting itself parses, as sent,
+    /// and is refused only when written (`tests/admin_http_resource_actions.rs`).
+    #[tokio::test]
+    async fn the_stream_ranges_are_not_the_body_check() {
+        for sent in [
+            (true, Some(0), 0),
+            (true, Some(3601), 16),
+            (false, Some(1), -1),
+            (true, Some(i32::MAX), i32::MAX),
+            (false, None, i32::MIN),
+        ] {
+            let (stream_capable, duration, lease) = sent;
+            let mut create = create_value();
+            create["stream_capable"] = json!(stream_capable);
+            create["max_stream_duration_seconds"] = json!(duration);
+            create["max_session_lease_seconds"] = json!(lease);
+            let body: CreateBody = parse(&create.to_string()).await.unwrap();
+            let create = body.into_create("rsrv_1".into());
+            assert_eq!(
+                (
+                    create.stream_capable,
+                    create.max_stream_duration_seconds,
+                    create.max_session_lease_seconds
+                ),
+                sent
+            );
+            let mut update = update_value();
+            update["stream_capable"] = json!(stream_capable);
+            update["max_stream_duration_seconds"] = json!(duration);
+            update["max_session_lease_seconds"] = json!(lease);
+            let body: UpdateBody = parse(&update.to_string()).await.unwrap();
+            let (changes, _) = body.into_changes();
+            assert_eq!(
+                (
+                    changes.stream_capable,
+                    changes.max_stream_duration_seconds,
+                    changes.max_session_lease_seconds
+                ),
+                sent
+            );
+        }
+    }
+
     /// Every member is required, any other member is refused (the ID, the
     /// resource server, the revision, the acknowledgement and, on an
     /// update, the immutable `action_name`), a profile or a status is one
-    /// of its stored names as a JSON string and `live_check_required` a
-    /// JSON boolean; the short disable of API-157 is not an update body.
+    /// of its stored names as a JSON string, `live_check_required` and
+    /// `stream_capable` JSON booleans, `max_session_lease_seconds` a JSON
+    /// integer of the `i32` range and `max_stream_duration_seconds` one or
+    /// `null` (left out it is missing, not `null`); the short disable of
+    /// API-157 is not an update body.
     #[tokio::test]
     async fn a_malformed_action_body_is_400() {
         let mut creates = Vec::new();
@@ -445,6 +525,17 @@ mod tests {
             ("live_check_required", json!("true")),
             ("live_check_required", json!(1)),
             ("live_check_required", Value::Null),
+            ("stream_capable", json!("true")),
+            ("stream_capable", json!(0)),
+            ("stream_capable", Value::Null),
+            ("max_stream_duration_seconds", json!("60")),
+            ("max_stream_duration_seconds", json!(60.5)),
+            ("max_stream_duration_seconds", json!(2_147_483_648_i64)),
+            ("max_stream_duration_seconds", json!(false)),
+            ("max_session_lease_seconds", json!("15")),
+            ("max_session_lease_seconds", json!(7.5)),
+            ("max_session_lease_seconds", json!(-2_147_483_649_i64)),
+            ("max_session_lease_seconds", Value::Null),
             ("status", json!({"enabled": null})),
             ("status", json!("Enabled")),
             ("action_name", Value::Null),
@@ -473,6 +564,10 @@ mod tests {
             ("expected_revision", Value::Null),
             ("accepted_profiles", json!(["human-cli"])),
             ("live_check_required", json!("false")),
+            ("stream_capable", Value::Null),
+            ("max_stream_duration_seconds", json!("null")),
+            ("max_session_lease_seconds", Value::Null),
+            ("max_session_lease_seconds", json!(1e1)),
             ("status", json!("retired")),
         ] {
             updates.push(with(update_value(), name, value));
@@ -498,6 +593,9 @@ mod tests {
             accepted_profiles: vec![Profile::Wif],
             required_resource_dimensions: vec!["region".into()],
             live_check_required: n.is_multiple_of(2),
+            stream_capable: n.is_multiple_of(3),
+            max_stream_duration_seconds: n.is_multiple_of(3).then_some(3600),
+            max_session_lease_seconds: 15,
             status: Status::Enabled,
             revision: 1,
         }
@@ -550,8 +648,11 @@ mod tests {
         assert_eq!(PAGE_ENVELOPE, r#"{"actions":[],"next":}"#.len());
     }
 
-    /// The object is every column of the row, in its order, the enums by
-    /// their stored names and `live_check_required` a JSON boolean.
+    /// The object is every column of the row, in the model's order (the
+    /// stream settings after `live_check_required`), the enums by their
+    /// stored names, `live_check_required` and `stream_capable` JSON
+    /// booleans, the two integers JSON integers and a duration of none
+    /// `null`.
     #[test]
     fn the_object_is_every_column() {
         let row = ResourceAction {
@@ -562,16 +663,37 @@ mod tests {
             accepted_profiles: vec![Profile::HumanSession, Profile::Wif],
             required_resource_dimensions: vec!["region".into(), "team".into()],
             live_check_required: true,
+            stream_capable: true,
+            max_stream_duration_seconds: Some(3600),
+            max_session_lease_seconds: 1,
             status: Status::Disabled,
             revision: 3,
+        };
+        assert_eq!(
+            serde_json::to_string(&ActionObject::from(row.clone())).unwrap(),
+            concat!(
+                r#"{"id":"act_1","resource_server_id":"rsrv_1","action_name":"orders.read","#,
+                r#""required_scopes":["read"],"accepted_profiles":["human_session","wif"],"#,
+                r#""required_resource_dimensions":["region","team"],"live_check_required":true,"#,
+                r#""stream_capable":true,"max_stream_duration_seconds":3600,"#,
+                r#""max_session_lease_seconds":1,"status":"disabled","revision":3}"#
+            )
+        );
+        let row = ResourceAction {
+            live_check_required: false,
+            stream_capable: false,
+            max_stream_duration_seconds: None,
+            max_session_lease_seconds: 15,
+            ..row
         };
         assert_eq!(
             serde_json::to_string(&ActionObject::from(row)).unwrap(),
             concat!(
                 r#"{"id":"act_1","resource_server_id":"rsrv_1","action_name":"orders.read","#,
                 r#""required_scopes":["read"],"accepted_profiles":["human_session","wif"],"#,
-                r#""required_resource_dimensions":["region","team"],"live_check_required":true,"#,
-                r#""status":"disabled","revision":3}"#
+                r#""required_resource_dimensions":["region","team"],"live_check_required":false,"#,
+                r#""stream_capable":false,"max_stream_duration_seconds":null,"#,
+                r#""max_session_lease_seconds":15,"status":"disabled","revision":3}"#
             )
         );
     }

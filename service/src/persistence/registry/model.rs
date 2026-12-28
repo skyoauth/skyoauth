@@ -772,7 +772,7 @@ pub struct ResourceServerCheckerChanges {
     pub status: Status,
 }
 
-/// An action rule of a resource server, M1a fields (IR-100, IR-104).
+/// An action rule of a resource server (IR-100 to IR-104).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceAction {
     pub id: String,
@@ -782,6 +782,9 @@ pub struct ResourceAction {
     pub accepted_profiles: Vec<Profile>,
     pub required_resource_dimensions: Vec<String>,
     pub live_check_required: bool,
+    pub stream_capable: bool,
+    pub max_stream_duration_seconds: Option<i32>,
+    pub max_session_lease_seconds: i32,
     pub status: Status,
     pub revision: i64,
 }
@@ -796,6 +799,9 @@ impl FromRow<'_, PgRow> for ResourceAction {
             accepted_profiles: json(row, "accepted_profiles")?,
             required_resource_dimensions: json(row, "required_resource_dimensions")?,
             live_check_required: row.try_get("live_check_required")?,
+            stream_capable: row.try_get("stream_capable")?,
+            max_stream_duration_seconds: row.try_get("max_stream_duration_seconds")?,
+            max_session_lease_seconds: row.try_get("max_session_lease_seconds")?,
             status: text(row, "status")?,
             revision: row.try_get("revision")?,
         })
@@ -814,6 +820,9 @@ pub struct NewResourceAction {
     pub accepted_profiles: Vec<Profile>,
     pub required_resource_dimensions: Vec<String>,
     pub live_check_required: bool,
+    pub stream_capable: bool,
+    pub max_stream_duration_seconds: Option<i32>,
+    pub max_session_lease_seconds: i32,
     pub status: Status,
 }
 
@@ -826,6 +835,9 @@ pub struct ResourceActionChanges {
     pub accepted_profiles: Vec<Profile>,
     pub required_resource_dimensions: Vec<String>,
     pub live_check_required: bool,
+    pub stream_capable: bool,
+    pub max_stream_duration_seconds: Option<i32>,
+    pub max_session_lease_seconds: i32,
     pub status: Status,
 }
 

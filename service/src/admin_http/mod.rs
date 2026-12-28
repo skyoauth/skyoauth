@@ -1193,16 +1193,20 @@
 //!
 //! **The create** (`POST .../actions`) takes exactly
 //! `{"action_name","required_scopes","accepted_profiles",
-//! "required_resource_dimensions","live_check_required","status"}`, all
-//! required: the resource server is the path's, so a `resource_server_id`
-//! member is unknown (400). 201 with the action; an `action_name` the
-//! server already has is 409 `conflict` (another server's is not), and a
-//! value a database check refuses (a name with a space or over 2048 bytes,
-//! a scope outside the scope syntax, an empty dimension) 400.
+//! "required_resource_dimensions","live_check_required","stream_capable",
+//! "max_stream_duration_seconds","max_session_lease_seconds","status"}`, all
+//! required (the duration may be `null`): the resource server is the path's,
+//! so a `resource_server_id` member is unknown (400). 201 with the action; an
+//! `action_name` the server already has is 409 `conflict` (another server's
+//! is not), and a value a database check refuses (a name with a space or over
+//! 2048 bytes, a scope outside the scope syntax, an empty dimension, a
+//! duration outside 1 to 3600 or set on an action that is not
+//! `stream_capable`, a lease outside 1 to 15) 400.
 //!
 //! **The update** (`PATCH .../actions/{action}`) takes exactly
 //! `{"required_scopes","accepted_profiles","required_resource_dimensions",
-//! "live_check_required","status","expected_revision"}` (`action_name` is
+//! "live_check_required","stream_capable","max_stream_duration_seconds",
+//! "max_session_lease_seconds","status","expected_revision"}` (`action_name` is
 //! immutable, so naming it is 400), replacing every mutable member: 200 at
 //! the new revision, `resource_action.update`, or `.enable` or `.disable`
 //! when only the status changes; a moved revision is 409 `stale_revision`.
@@ -1868,7 +1872,9 @@
 //! render the stored value), a resource action
 //! `{"id","resource_server_id","action_name","required_scopes",
 //! "accepted_profiles","required_resource_dimensions",
-//! "live_check_required","status","revision"}` (never a `null` member),
+//! "live_check_required","stream_capable","max_stream_duration_seconds",
+//! "max_session_lease_seconds","status","revision"}` (only the duration may
+//! be `null`),
 //! a checker `{"id","resource_server_id","public_mtls_identity",
 //! "key_algorithm","allowed_tenant_ids","status","revision"}` (its public
 //! identity the `spki-sha256:` digest the server derived, as a
