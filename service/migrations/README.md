@@ -3231,6 +3231,97 @@ bytes.
   constrain those transitions yet (a `retired` row can be set `active`
   again): decide them with the writer (M2).
 
+## What 0014 adds
+
+The human-login anchors of tasks section 3 (B1 PR 1): `application_origin`,
+`oauth_client` with its audience list `oauth_client_resource_server`,
+`human_access_policy`, `human_provider`, `tenant_login_state` and
+`human_authentication`. The tables and their repositories
+(`persistence::human`) only: no route, handler or command writes them yet.
+The provider transition (T13.9), the sole writer of the login-state pointer,
+the provider `auth_epoch` and the tenant `auth_generation`, is later work,
+so the runtime role holds `SELECT` alone on `tenant_login_state`.
+`ApplicationOriginVersion`, the session, flow, code and refresh tables and
+their keyed-hash columns come in later PRs; none of these tables holds a
+secret.
+
+| Table | Columns |
+| --- | --- |
+| `application_origin` | `id`, `tenant_id`, `canonical_origin` (globally unique), `security_status`, `security_reason`, `security_revision`, `created_at` |
+| `oauth_client` | `id`, `tenant_id`, `client_id` (globally unique), `name` (unique per tenant), `display_name`, `redirect_rules`, `allowed_scopes`, `status`, `revision` |
+| `oauth_client_resource_server` | `oauth_client_id`, `tenant_id`, `resource_server_id` |
+| `human_access_policy` | `id`, `tenant_id`, `resource_server_id`, `oauth_client_id` or `application_origin_id`, `allowed_scopes`, `max_ttl`, `required_authentication`, `refresh_absolute_limit_seconds`, `refresh_idle_timeout_seconds`, `status`, `revision` |
+| `human_provider` | `id`, `tenant_id`, `name` (unique per tenant), `issuer`, `upstream_client_id`, `client_auth_method`, `credential_ref`, `credential_revision`, `metadata`, `app_callback_config`, `native_callback_uri`, `auth_epoch`, `status`, `revision` |
+| `tenant_login_state` | `tenant_id` (primary key), `active_provider_id`, `auth_generation`, `enrollment_hold`, `revision` |
+| `human_authentication` | `id`, `tenant_id`, `principal_id`, `provider_id`, `provider_auth_epoch`, `tenant_auth_generation`, `auth_time`, `verified_auth_context`, `expires_at`, `revoked_at`, `principal_kind` (always `human`) |
+
+- **Same tenant** (IR-031): every reference is a composite foreign key with
+  the tenant. An audience goes through the tenant's
+  `audience_tenant_assignment`, as the `0004` lists do, and the `0010` guard
+  (`oauth_client_resource_server_assignment_active`,
+  `human_access_policy_assignment_active`; `HUMAN_ASSIGNMENT_ACTIVE` in the
+  registry) refuses one whose assignment is not enabled (IR-080). An
+  authentication's principal is a `human` principal of its tenant, through
+  `principal (tenant_id, id, kind)`. Nothing cascades (design section 7).
+- **Fixed at insert** (`_immutable`): every ID and `tenant_id`; an origin's
+  `canonical_origin` and `created_at`; a client's `client_id`; a policy's
+  consumer and audience (inferred: they are its identity); every column of
+  an audience row; every column of an authentication but `revoked_at`,
+  which is set once (`human_authentication_revoked_once`).
+- **Counters only increase** (`_monotonic`, on the new function
+  `skyoauth_reject_decrease()`): a provider's `auth_epoch` and
+  `credential_revision`, a tenant's `auth_generation` (ADR-003 items 14 and
+  15). Nothing here advances them.
+- **Revision** (`_revision`): 1 at insert, then exactly one more on each
+  `UPDATE`, on `oauth_client`, `human_access_policy`, `human_provider` and
+  `tenant_login_state`. An origin's compare-and-set counter is its
+  `security_revision` (`application_origin_security_revision`, on the new
+  function `skyoauth_check_origin_security()`): a new origin starts
+  disabled with reason `not_enrolled` at 1, and every `UPDATE` advances it
+  by exactly one (design section 4.2). An origin that left `not_enrolled`
+  never returns to it, so it cannot be enabled a second time without a
+  named re-enable target (T14.5).
+- **The active provider stays enabled** (`human_provider_active_enabled`,
+  23514 with that name): an ordinary write cannot disable the provider
+  `tenant_login_state` points at (design section 7.3; ADR-021 item 2). The
+  guard takes no lock on the login state; the T13.9 writer must take a
+  `FOR SHARE` lock on the provider it activates and check that it is
+  enabled, which serializes it with a concurrent disable. Both
+  transactions must run at `READ COMMITTED`, the default: a `REPEATABLE
+  READ` or `SERIALIZABLE` snapshot could miss the committed transition.
+- **Never removed** (`_no_delete`, `_no_truncate`): soft status,
+  revocation or the pointer instead. The audience list
+  `oauth_client_resource_server` has no `DELETE` guard, as the other list
+  tables have none; the runtime role holds no `DELETE` on it.
+- **Checks:** `canonical_origin` is `https://`, a host (a lower-case ASCII
+  name or a bracketed IPv6 literal) and an optional port, at most 2048
+  bytes;
+  `security_reason` is `not_enrolled` or `incident` exactly while the
+  origin is disabled; a policy has exactly one consumer; `max_ttl` is 1 to
+  300 seconds, and at most 30 for an origin's policy (token-profiles
+  section 7); the refresh limits are set only for a client's policy, the
+  absolute one 1 to 604800 seconds (7 days), the idle one 1 to 86400
+  (24 hours), and the effective idle limit is at most the effective
+  absolute one, a limit left empty standing for its default (12 hours
+  absolute, 1 hour idle; LT-006);
+  `human_authentication.expires_at` is after `auth_time`; JSON columns are
+  arrays (`redirect_rules`) or objects; IDs, names and references are
+  bounded and free of white space as in `0002` to `0013`; every
+  `timestamptz` column has its `_range_check`.
+- **Runtime grants:** `SELECT` and `INSERT` on every table but
+  `tenant_login_state` (`SELECT` only); `UPDATE` only of the columns a
+  repository writes (`security_status`, `security_reason`,
+  `security_revision`; `status` and `revision`; `revoked_at`); no `DELETE`.
+- **Left to the writing service (open):** the accepted
+  `client_auth_method` values; the form of `native_callback_uri`; the
+  shape of a redirect rule and the loopback checks; the members of
+  `required_authentication`, `metadata`, `app_callback_config` and
+  `verified_auth_context`;
+  whether a policy's audience must be one of its client's; which origin
+  security transitions are allowed; which provider columns an ordinary
+  write may change, and whether a disabled provider may be activated
+  (T13.9); the browser `HumanAuthentication` lifetime (OQ-LT-2).
+
 ## Limits
 
 - The guard triggers are a tripwire against application DML, not a
@@ -4692,3 +4783,23 @@ Follow-ups and open questions:
   assignment references it is `0010`, and for the egress check it is
   `0011` (provisional lead pick, 2026-11-22; see "What 0011 adds"). The
   syntax rule has no database backstop.
+
+### The `0014` human-login tables
+
+`skyoauth_service::persistence::human` is the typed entry point to the
+`0014` tables, with the registry's conventions and its `RegistryError`:
+caller-supplied text IDs, tenant-scoped reads and updates (another tenant's
+ID is `NotFound`), revision compare-and-set (`StaleRevision`) and named
+constraint mapping. It holds create, get and a status update for origins
+(`update_application_origin_security`, on `security_revision`), clients
+(created with their audiences in one statement), policies and providers;
+create, get and an idempotent revoke for authentications; and a read of
+the login state, with no writer (T13.9). `get_live_human_authentication`
+is the read for a live decision: in one statement, by the database's
+clock, it returns the row only if it is not revoked, not expired, its
+provider is the tenant's active one, and its epochs are that provider's
+current `auth_epoch` and the tenant's current `auth_generation`; the create
+applies the same provider and epoch conditions (`StaleRevision`). The
+writers are crate-private; integration tests reach
+them through the `#[doc(hidden)]` `human::test_support` behind the
+`test-support` feature.

@@ -99,7 +99,8 @@ const NO_DELETE: [&str; 15] = [
 ];
 
 /// The list tables: a row is deleted to shrink its owner's set.
-const LIST_TABLES: [&str; 4] = [
+const LIST_TABLES: [&str; 5] = [
+    "oauth_client_resource_server",
     "resource_server_checker_tenant",
     "service_identity_resource_server",
     "service_grant_binding",
@@ -340,6 +341,22 @@ async fn every_table_guards_truncate_and_each_delete_guard_is_pinned() {
                 "skyoauth_reject_delete",
                 DELETE,
             ),
+        ])
+        // The human-login anchors of 0014: soft status, revocation or the
+        // login-state pointer, never deleted (schema_human_anchors.rs).
+        .chain(
+            [
+                "application_origin",
+                "oauth_client",
+                "human_access_policy",
+                "human_provider",
+                "tenant_login_state",
+                "human_authentication",
+            ]
+            .iter()
+            .map(|t| trigger(t, "no_delete", "skyoauth_reject_delete", DELETE)),
+        )
+        .chain([
             trigger("schema_info", "append_only", reject, UPDATE_OR_DELETE),
             trigger("audit_event", "append_only", reject, UPDATE_OR_DELETE),
             // The recovery key history of 0005 (schema_operator.rs).

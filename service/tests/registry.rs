@@ -219,7 +219,10 @@ async fn registry_constraint_names_match_the_catalog() {
                    'service_grant_resource_server', 'consumed_assertion',
                    'admin_identity', 'admin_credential', 'admin_role_binding',
                    'egress_allowlist_entry', 'instance_security_policy', 'recovery_state',
-                   'recovery_key_history', 'administrative_operation']::regclass[]))
+                   'recovery_key_history', 'administrative_operation',
+                   'application_origin', 'oauth_client', 'oauth_client_resource_server',
+                   'human_access_policy', 'human_provider', 'tenant_login_state',
+                   'human_authentication']::regclass[]))
             OR contypid = ANY(ARRAY[
                    'skyoauth_scope_list', 'skyoauth_profile_list',
                    'skyoauth_string_list']::regtype[])

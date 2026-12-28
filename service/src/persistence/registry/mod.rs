@@ -538,8 +538,8 @@ pub use bootstrap::{
 pub(crate) use bootstrap::is_lowercase_uuid_v7;
 pub use ceilings::{CeilingRecord, LoadedCeilings, load_scope_ceilings};
 pub use error::{
-    ASSIGNMENT_ACTIVE, DISTINCT_APPROVER, EGRESS_ENTRY_ENABLED, InvariantKind, KNOWN_CONSTRAINTS,
-    PredicateProblem, RegistryError, SAME_TENANT_OPERATION,
+    ASSIGNMENT_ACTIVE, DISTINCT_APPROVER, EGRESS_ENTRY_ENABLED, HUMAN_ASSIGNMENT_ACTIVE,
+    InvariantKind, KNOWN_CONSTRAINTS, PredicateProblem, RegistryError, SAME_TENANT_OPERATION,
 };
 pub use event_actions::{AUDIT_ACTIONS, is_audit_action, is_audit_action_syntax};
 pub use events::{
@@ -589,6 +589,11 @@ pub use model::{
     UnknownValue,
 };
 pub(crate) use model::{EARLIEST_MICROSECONDS, LATEST_MICROSECONDS, floor_to_microsecond};
+// The row helpers `crate::persistence::human` reads and writes its rows
+// with, as the registry's own modules do.
+pub(in crate::persistence) use model::{
+    Origin, json, required_timestamp, since_epoch, text, timestamp,
+};
 pub use operation::{
     AdministrativeOperation, ApprovalAuthority, NewAdministrativeOperation, RolesHeld,
     authorize_approval_locked, authorize_roles_locked, get_signature_algorithm_policy,
@@ -783,7 +788,9 @@ macro_rules! micros {
         )
     };
 }
-use micros;
+// Also used by `crate::persistence::human`, as are the compare-and-set
+// below, `updated` and the model's row helpers re-exported above.
+pub(in crate::persistence) use micros;
 
 /// The value [`micros!`] gives for a time outside the readable range:
 /// `i64::MAX`, one past the latest readable microsecond.
@@ -838,7 +845,7 @@ macro_rules! tenant_compare_and_set {
         )
     };
 }
-use tenant_compare_and_set;
+pub(in crate::persistence) use tenant_compare_and_set;
 
 /// `SELECT $columns FROM $table` for one [`Page`]: `$1` is the cursor and
 /// `$2` the limit.
@@ -872,7 +879,7 @@ macro_rules! tenant_list_page {
 use tenant_list_page;
 
 /// The outcome of a [`compare_and_set!`] statement.
-fn updated<T>(row: &PgRow) -> Result<T, RegistryError>
+pub(in crate::persistence) fn updated<T>(row: &PgRow) -> Result<T, RegistryError>
 where
     T: for<'r> FromRow<'r, PgRow>,
 {
