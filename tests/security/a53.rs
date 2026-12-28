@@ -51,9 +51,8 @@
 //! Not covered here: export and import, startup with an active unsupported
 //! record and rewriting nothing on that refusal (A53's M2 stage; no such
 //! record can be stored to seed it,
-//! docs/testing/conformance-layout.md, "Restore-state cases"), and the M1b
-//! forward-migration stage (a forward migration over the repository's own
-//! migration chain from a database seeded at an earlier version).
+//! docs/testing/conformance-layout.md, "Restore-state cases"). The M1b
+//! forward-migration stage is `security::a53_migration`.
 
 use skyoauth_service::persistence::{
     PgPool,
@@ -134,7 +133,7 @@ async fn a53_neg_enabling_patch_refused() {
 
 /// Copies the stored grant `grt_imp` and its list rows to `id` with
 /// `status` and `activation_state`, in one transaction, by SQL.
-async fn restore_copy(
+pub(super) async fn restore_copy(
     pool: &PgPool,
     id: &str,
     status: Status,

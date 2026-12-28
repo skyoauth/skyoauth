@@ -702,6 +702,8 @@ mod security {
     mod a50;
     #[path = "a53.rs"]
     mod a53;
+    #[path = "a53_migration.rs"]
+    mod a53_migration;
     // A53 over the served grant routes, over real mutual TLS on the A48
     // grant stage; and across restarts of the built server: the same targets
     // as `security::a48_server_start`, whose start it shares.
