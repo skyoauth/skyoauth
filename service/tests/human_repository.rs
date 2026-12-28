@@ -3268,7 +3268,9 @@ async fn only_a_live_native_request_is_read_and_approved() {
         )(&err),
         "{err:?}"
     );
-    for id in ["nar_live", "nar_no_policy"] {
+    // A refusal writes nothing: nor does one over a consumed binding, which
+    // alone would still approve and consume the request without its code.
+    for id in ["nar_live", "nar_no_policy", "nar_flow_consumed"] {
         let unchanged = human::get_authorization_request(&pool, "ten_a", id)
             .await
             .unwrap();
@@ -4141,6 +4143,8 @@ async fn a_retry_returns_the_same_response_only_within_its_window() {
         ("fam_purged", "ha_5", half, 2, 0x33, &purged),
         ("fam_ahead", "ha_7", half, 3, 0x35, &open),
         ("fam_r", "ha_r", half, 2, 0x36, &open),
+        // An expired authentication, not revoked.
+        ("fam_old", "ha_old", half, 2, 0x37, &open),
     ] {
         raw_family(
             &pool,
