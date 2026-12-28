@@ -33,8 +33,8 @@ use skyoauth_service::persistence::{
     self, PgPool,
     registry::{
         self, ASSIGNMENT_ACTIVE, ActivationState, AudienceTenantAssignmentChanges, GrantMode,
-        InvariantKind, KNOWN_CONSTRAINTS, NewServiceGrant, NewServiceIdentity, Profile,
-        RegistryError, Status,
+        HUMAN_ASSIGNMENT_ACTIVE, InvariantKind, KNOWN_CONSTRAINTS, NewServiceGrant,
+        NewServiceIdentity, Profile, RegistryError, Status,
     },
 };
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Postgres};
@@ -112,6 +112,18 @@ const TABLES: [(&str, &str, &str, &str); 2] = [
         "grant_id",
         "grt_1",
         "service_grant_resource_server_assignment_active",
+    ),
+];
+
+/// The two tables `0014` puts the same guard on, and its triggers there.
+const HUMAN_TABLES: [(&str, &str); 2] = [
+    (
+        "human_access_policy",
+        "human_access_policy_assignment_active",
+    ),
+    (
+        "oauth_client_resource_server",
+        "oauth_client_resource_server_assignment_active",
     ),
 ];
 
@@ -423,9 +435,14 @@ async fn catalog_pins_the_two_triggers_and_their_function() {
     .await
     .unwrap();
     triggers.sort();
+    // The two triggers here, and the two that `0014` adds on the human
+    // tables (`HUMAN_ASSIGNMENT_ACTIVE`; schema_human_anchors.rs pins their
+    // firing order and refusals).
     let mut expected: Vec<(String, String, i16, bool, String)> = TABLES
         .iter()
-        .map(|(table, _, _, trigger)| {
+        .map(|(table, _, _, trigger)| (*table, *trigger))
+        .chain(HUMAN_TABLES)
+        .map(|(table, trigger)| {
             (
                 table.to_string(),
                 trigger.to_string(),
@@ -437,6 +454,9 @@ async fn catalog_pins_the_two_triggers_and_their_function() {
         .collect();
     expected.sort();
     assert_eq!(triggers, expected);
+    let mut human: Vec<&str> = HUMAN_TABLES.iter().map(|(_, trigger)| *trigger).collect();
+    human.sort_unstable();
+    assert_eq!(human, HUMAN_ASSIGNMENT_ACTIVE);
 
     // The AFTER INSERT row triggers of each table in firing (name) order:
     // the foreign-key checks, none deferrable, then the guard.
@@ -504,7 +524,7 @@ async fn catalog_pins_the_two_triggers_and_their_function() {
     let mut names: Vec<&str> = TABLES.iter().map(|(.., trigger)| *trigger).collect();
     names.sort_unstable();
     assert_eq!(names, ASSIGNMENT_ACTIVE);
-    for name in names {
+    for name in names.into_iter().chain(HUMAN_ASSIGNMENT_ACTIVE) {
         assert!(KNOWN_CONSTRAINTS.binary_search(&name).is_ok(), "{name}");
     }
     db.drop([pool]).await;

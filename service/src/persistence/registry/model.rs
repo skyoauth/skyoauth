@@ -242,8 +242,9 @@ text_enum! {
     }
 }
 
-/// Reads a text enumeration column.
-pub(super) fn text<T: FromStr<Err = UnknownValue>>(
+/// Reads a text enumeration column. Also read by
+/// [`crate::persistence::human`], as the helpers below marked so are.
+pub(in crate::persistence) fn text<T: FromStr<Err = UnknownValue>>(
     row: &PgRow,
     column: &str,
 ) -> Result<T, sqlx::Error> {
@@ -255,8 +256,11 @@ pub(super) fn text<T: FromStr<Err = UnknownValue>>(
         })
 }
 
-/// Reads a `jsonb` column.
-pub(super) fn json<T: DeserializeOwned>(row: &PgRow, column: &str) -> Result<T, sqlx::Error> {
+/// Reads a `jsonb` column (also [`crate::persistence::human`]).
+pub(in crate::persistence) fn json<T: DeserializeOwned>(
+    row: &PgRow,
+    column: &str,
+) -> Result<T, sqlx::Error> {
     Ok(row.try_get::<Json<T>, _>(column)?.0)
 }
 
@@ -359,7 +363,8 @@ pub(crate) fn floor_to_microsecond(time: SystemTime) -> SystemTime {
 /// [`LATEST_MICROSECONDS`] is an encode error, mapped to
 /// [`RegistryError::Other`](super::RegistryError::Other), before any
 /// statement runs, so every time the registry writes reads back exactly.
-pub(super) fn since_epoch(time: SystemTime) -> Result<PgInterval, sqlx::Error> {
+/// Also [`crate::persistence::human`]'s.
+pub(in crate::persistence) fn since_epoch(time: SystemTime) -> Result<PgInterval, sqlx::Error> {
     let microseconds = match floor_to_microsecond(time).duration_since(UNIX_EPOCH) {
         Ok(after) => i64::try_from(after.as_micros()).ok(),
         Err(before) => i64::try_from(before.duration().as_micros())
@@ -384,15 +389,15 @@ pub(super) fn optional_since_epoch(
 }
 
 /// Where a row came from, for [`UnreadableTimestamp`]: its table and the
-/// column holding its ID.
+/// column holding its ID. Also [`crate::persistence::human`]'s.
 #[derive(Clone, Copy)]
-pub(super) struct Origin {
+pub(in crate::persistence) struct Origin {
     table: &'static str,
     id_column: &'static str,
 }
 
 impl Origin {
-    pub(super) const fn new(table: &'static str) -> Self {
+    pub(in crate::persistence) const fn new(table: &'static str) -> Self {
         Self {
             table,
             id_column: "id",
@@ -404,7 +409,8 @@ impl Origin {
 /// [`micros!`](super::micros) as `<column>_us`, microseconds since the Unix
 /// epoch, so the crate needs no date-time dependency (inferred). A time
 /// outside the readable range is an [`UnreadableTimestamp`] naming the row.
-pub(super) fn timestamp(
+/// Also [`crate::persistence::human`]'s.
+pub(in crate::persistence) fn timestamp(
     row: &PgRow,
     origin: Origin,
     column: &'static str,
@@ -435,8 +441,9 @@ pub(super) fn timestamp(
     })
 }
 
-/// Reads a `NOT NULL` timestamp selected as [`timestamp`] expects.
-pub(super) fn required_timestamp(
+/// Reads a `NOT NULL` timestamp selected as [`timestamp`] expects (also
+/// [`crate::persistence::human`]).
+pub(in crate::persistence) fn required_timestamp(
     row: &PgRow,
     origin: Origin,
     column: &'static str,

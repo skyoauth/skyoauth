@@ -1,5 +1,6 @@
 //! PostgreSQL connection pool, schema migrations and the typed registry
-//! surface ([`registry`]).
+//! surface ([`registry`], and [`human`] for the human-login anchors of
+//! `0014`).
 //!
 //! PostgreSQL is the authoritative store. The schema is defined by the
 //! versioned SQL files in `service/migrations/` (no down migrations),
@@ -90,6 +91,7 @@
 //! errors and trace-level logs do not contain the password.
 
 mod config;
+pub mod human;
 pub mod registry;
 mod runtime_privileges;
 mod start_checks;

@@ -281,20 +281,26 @@ mod tests {
     }
 
     /// The tables of section 4 of the proposal.
-    const CLASSIFIED: [&str; 31] = [
+    const CLASSIFIED: [&str; 38] = [
         "_sqlx_migrations",
         "admin_credential",
         "admin_identity",
         "admin_role_binding",
         "administrative_operation",
+        "application_origin",
         "audience_tenant_assignment",
         "audit_chain_head",
         "audit_event",
         "audit_sink_cursor",
         "consumed_assertion",
         "egress_allowlist_entry",
+        "human_access_policy",
+        "human_authentication",
+        "human_provider",
         "instance_security_policy",
         "issuer_key_version",
+        "oauth_client",
+        "oauth_client_resource_server",
         "principal",
         "principal_binding",
         "recovery_key_history",
@@ -310,6 +316,7 @@ mod tests {
         "service_identity",
         "service_identity_resource_server",
         "tenant",
+        "tenant_login_state",
         "trust_keyset",
         "trust_keyset_version",
         "trust_source",
@@ -381,9 +388,10 @@ mod tests {
         // lease and replicas").
         let cursor = &entries["audit_sink_cursor"];
         assert!(cursor.select && !cursor.insert && !cursor.delete);
-        // Every table gets INSERT but these five (no route writes the
-        // issuer keys of 0013 yet), and SELECT but the two of the second
-        // list.
+        // Every table gets INSERT but these six (no route writes the
+        // issuer keys of 0013 yet, and only the provider transition, T13.9,
+        // will write the login state of 0014), and SELECT but the two of
+        // the second list.
         for (name, entry) in &entries {
             if ![
                 "schema_info",
@@ -391,6 +399,7 @@ mod tests {
                 "audit_chain_head",
                 "audit_sink_cursor",
                 "issuer_key_version",
+                "tenant_login_state",
             ]
             .contains(&name.as_str())
             {
@@ -401,6 +410,16 @@ mod tests {
             }
         }
         assert_eq!(entries["service_grant_binding"].update, ["grant_id"]);
+        // The login state of 0014 is read only until T13.9 lands.
+        assert_eq!(
+            entries["tenant_login_state"],
+            Entry {
+                select: true,
+                insert: false,
+                delete: false,
+                update: Vec::new(),
+            }
+        );
     }
 
     /// The `UPDATE` columns of section 4's table, written out here and not
@@ -413,7 +432,7 @@ mod tests {
     /// `service_grant_binding`'s `grant_id` is the lock-only grant of F5.
     #[test]
     fn the_grants_file_updates_exactly_the_columns_of_section_4() {
-        let pinned: [(&str, &[&str]); 31] = [
+        let pinned: [(&str, &[&str]); 38] = [
             ("_sqlx_migrations", &[]),
             ("admin_credential", &["status", "revoked_at"]),
             ("admin_identity", &["status"]),
@@ -427,6 +446,12 @@ mod tests {
                     "outcome",
                     "revision",
                 ],
+            ),
+            // The security write of `persistence::human` (0014): the
+            // origin's compare-and-set counter is `security_revision`.
+            (
+                "application_origin",
+                &["security_status", "security_reason", "security_revision"],
             ),
             (
                 "audience_tenant_assignment",
@@ -453,6 +478,10 @@ mod tests {
             ),
             ("consumed_assertion", &[]),
             ("egress_allowlist_entry", &["status", "revision"]),
+            // The status writes and the revocation of `persistence::human`.
+            ("human_access_policy", &["status", "revision"]),
+            ("human_authentication", &["revoked_at"]),
+            ("human_provider", &["status", "revision"]),
             (
                 "instance_security_policy",
                 &[
@@ -465,6 +494,8 @@ mod tests {
                 ],
             ),
             ("issuer_key_version", &[]),
+            ("oauth_client", &["status", "revision"]),
+            ("oauth_client_resource_server", &[]),
             ("principal", &["name", "status", "revision"]),
             (
                 "principal_binding",
@@ -551,6 +582,8 @@ mod tests {
             ),
             ("service_identity_resource_server", &[]),
             ("tenant", &["name", "status", "revision"]),
+            // Read only until the provider transition (T13.9) lands.
+            ("tenant_login_state", &[]),
             ("trust_keyset", &["name", "status", "revision"]),
             ("trust_keyset_version", &["status", "revision"]),
             (

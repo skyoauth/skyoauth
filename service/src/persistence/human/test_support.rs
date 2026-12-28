@@ -1,0 +1,131 @@
+//! The human-login writers that a normal build keeps crate-private, for
+//! tests only.
+//!
+//! Each writes a `0014` row with no authorization, no audit event and no
+//! rule beyond the database's checks, so it is crate-private (`pub(crate)`)
+//! and nothing in the crate calls it yet: the M3 handlers and the admin
+//! writes that authorize and audit them are later work. Tests, which are
+//! crates of their own, reach each through the wrapper of the same name
+//! here, compiled only with the `test-support` feature, which only test
+//! targets turn on.
+
+use sqlx::PgExecutor;
+
+use super::{
+    ApplicationOrigin, HumanAccessPolicy, HumanAuthentication, HumanProvider, NewApplicationOrigin,
+    NewHumanAccessPolicy, NewHumanAuthentication, NewHumanProvider, NewOAuthClient, OAuthClient,
+    OriginSecurity, authentication, config,
+};
+use crate::persistence::registry::{RegistryError, Status};
+
+/// The crate-private `create_application_origin`: an origin, not enrolled,
+/// unauthorized and unaudited. Tests only.
+pub async fn create_application_origin<'e>(
+    executor: impl PgExecutor<'e>,
+    new: &NewApplicationOrigin,
+) -> Result<ApplicationOrigin, RegistryError> {
+    config::create_application_origin(executor, new).await
+}
+
+/// The crate-private `update_application_origin_security`: an origin's
+/// security state at the expected security revision, unauthorized and
+/// unaudited. Tests only.
+pub async fn update_application_origin_security<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+    expected_security_revision: i64,
+    security: OriginSecurity,
+) -> Result<ApplicationOrigin, RegistryError> {
+    config::update_application_origin_security(
+        executor,
+        tenant_id,
+        id,
+        expected_security_revision,
+        security,
+    )
+    .await
+}
+
+/// The crate-private `create_oauth_client`: a client with its audiences,
+/// unauthorized and unaudited. Tests only.
+pub async fn create_oauth_client<'e>(
+    executor: impl PgExecutor<'e>,
+    new: &NewOAuthClient,
+) -> Result<OAuthClient, RegistryError> {
+    config::create_oauth_client(executor, new).await
+}
+
+/// The crate-private `update_oauth_client_status`, unauthorized and
+/// unaudited. Tests only.
+pub async fn update_oauth_client_status<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+    expected_revision: i64,
+    status: Status,
+) -> Result<OAuthClient, RegistryError> {
+    config::update_oauth_client_status(executor, tenant_id, id, expected_revision, status).await
+}
+
+/// The crate-private `create_human_access_policy`, unauthorized and
+/// unaudited. Tests only.
+pub async fn create_human_access_policy<'e>(
+    executor: impl PgExecutor<'e>,
+    new: &NewHumanAccessPolicy,
+) -> Result<HumanAccessPolicy, RegistryError> {
+    config::create_human_access_policy(executor, new).await
+}
+
+/// The crate-private `update_human_access_policy_status`, unauthorized and
+/// unaudited. Tests only.
+pub async fn update_human_access_policy_status<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+    expected_revision: i64,
+    status: Status,
+) -> Result<HumanAccessPolicy, RegistryError> {
+    config::update_human_access_policy_status(executor, tenant_id, id, expected_revision, status)
+        .await
+}
+
+/// The crate-private `create_human_provider`: an inactive provider,
+/// unauthorized and unaudited. Tests only.
+pub async fn create_human_provider<'e>(
+    executor: impl PgExecutor<'e>,
+    new: &NewHumanProvider,
+) -> Result<HumanProvider, RegistryError> {
+    config::create_human_provider(executor, new).await
+}
+
+/// The crate-private `update_human_provider_status`, unauthorized and
+/// unaudited. Tests only.
+pub async fn update_human_provider_status<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+    expected_revision: i64,
+    status: Status,
+) -> Result<HumanProvider, RegistryError> {
+    config::update_human_provider_status(executor, tenant_id, id, expected_revision, status).await
+}
+
+/// The crate-private `create_human_authentication`, unauthorized and
+/// unaudited. Tests only.
+pub async fn create_human_authentication<'e>(
+    executor: impl PgExecutor<'e>,
+    new: &NewHumanAuthentication,
+) -> Result<HumanAuthentication, RegistryError> {
+    authentication::create_human_authentication(executor, new).await
+}
+
+/// The crate-private `revoke_human_authentication`, unauthorized and
+/// unaudited. Tests only.
+pub async fn revoke_human_authentication<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+) -> Result<HumanAuthentication, RegistryError> {
+    authentication::revoke_human_authentication(executor, tenant_id, id).await
+}

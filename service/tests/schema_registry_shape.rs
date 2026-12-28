@@ -111,12 +111,17 @@ const fn case(
 /// The `timestamptz` columns added after `0007`, which carry the same
 /// named range check from the migration that adds them. They are not in
 /// [`RANGE_CASES`], whose rows the `0006` upgrade precondition counts.
-const LATER_RANGE_COLUMNS: [(&str, &str); 5] = [
+const LATER_RANGE_COLUMNS: [(&str, &str); 9] = [
     ("audit_sink_cursor", "lease_expires_at"),
     ("audit_sink_cursor", "updated_at"),
     ("issuer_key_version", "published_at"),
     ("issuer_key_version", "activate_after"),
     ("issuer_key_version", "valid_until"),
+    // The human-login anchors of 0014.
+    ("application_origin", "created_at"),
+    ("human_authentication", "auth_time"),
+    ("human_authentication", "expires_at"),
+    ("human_authentication", "revoked_at"),
 ];
 
 /// Every `timestamptz` column of `0001` to `0005`.
@@ -335,7 +340,9 @@ const INDEXES: [(&str, &str, &str); 18] = [
 /// The foreign keys with no index led by their columns: the leading column
 /// of their table's primary key is one of their columns and identifies the
 /// referenced row on its own.
-const UNINDEXED_FOREIGN_KEYS: [&str; 5] = [
+const UNINDEXED_FOREIGN_KEYS: [&str; 6] = [
+    // The OAuth client audience list of 0014, as the 0004 lists.
+    "oauth_client_resource_server_client_id_fkey",
     "resource_server_checker_tenant_checker_fkey",
     "service_grant_binding_grant_id_fkey",
     "service_grant_resource_server_grant_id_fkey",

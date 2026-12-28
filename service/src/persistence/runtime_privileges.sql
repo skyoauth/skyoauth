@@ -72,7 +72,14 @@ DECLARE
   "recovery_key_history":             {"select": true,  "insert": true,  "delete": false, "update": []},
   "administrative_operation":         {"select": true,  "insert": true,  "delete": false, "update": ["consumed_at", "revoked_at", "revocation_operation_id", "outcome", "revision"]},
   "consumed_assertion":               {"select": false, "insert": true,  "delete": false, "update": []},
-  "issuer_key_version":               {"select": true,  "insert": false, "delete": false, "update": []}
+  "issuer_key_version":               {"select": true,  "insert": false, "delete": false, "update": []},
+  "application_origin":               {"select": true,  "insert": true,  "delete": false, "update": ["security_status", "security_reason", "security_revision"]},
+  "oauth_client":                     {"select": true,  "insert": true,  "delete": false, "update": ["status", "revision"]},
+  "oauth_client_resource_server":     {"select": true,  "insert": true,  "delete": false, "update": []},
+  "human_access_policy":              {"select": true,  "insert": true,  "delete": false, "update": ["status", "revision"]},
+  "human_provider":                   {"select": true,  "insert": true,  "delete": false, "update": ["status", "revision"]},
+  "tenant_login_state":               {"select": true,  "insert": false, "delete": false, "update": []},
+  "human_authentication":             {"select": true,  "insert": true,  "delete": false, "update": ["revoked_at"]}
 }
 $expected$;
     entry_table text;

@@ -340,6 +340,23 @@ async fn every_table_guards_truncate_and_each_delete_guard_is_pinned() {
                 "skyoauth_reject_delete",
                 DELETE,
             ),
+        ])
+        // The human-login anchors of 0014: soft status, revocation or the
+        // login-state pointer, never deleted (schema_human_anchors.rs).
+        .chain(
+            [
+                "application_origin",
+                "oauth_client",
+                "oauth_client_resource_server",
+                "human_access_policy",
+                "human_provider",
+                "tenant_login_state",
+                "human_authentication",
+            ]
+            .iter()
+            .map(|t| trigger(t, "no_delete", "skyoauth_reject_delete", DELETE)),
+        )
+        .chain([
             trigger("schema_info", "append_only", reject, UPDATE_OR_DELETE),
             trigger("audit_event", "append_only", reject, UPDATE_OR_DELETE),
             // The recovery key history of 0005 (schema_operator.rs).

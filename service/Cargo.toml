@@ -111,7 +111,14 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # (`LATEST_CHANGE_ALGORITHMS`, the mirror's lookup of the latest
 # `change_algorithms` event, and `COUNT_KEYSET_VERSIONS_PAGE`, one page of
 # the startup count of enabled keyset versions),
-# to those tests and to the scenario tests of `skyoauth-scenarios`, and
+# to those tests and to the scenario tests of `skyoauth-scenarios`,
+# `persistence::human::test_support`, which exposes the human-login writers
+# of `0014` that nothing in the crate calls yet (`create_application_origin`,
+# `update_application_origin_security`, `create_oauth_client`,
+# `update_oauth_client_status`, `create_human_access_policy`,
+# `update_human_access_policy_status`, `create_human_provider`,
+# `update_human_provider_status`, `create_human_authentication`,
+# `revoke_human_authentication`), and
 # `ids::test_support`, the deterministic ID generator `SequentialIds`. It
 # also compiles `persistence::registry::mirror::sync`, which mirrors the
 # default signature algorithm policy (the server calls
