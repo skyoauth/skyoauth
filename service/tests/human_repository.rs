@@ -4143,8 +4143,11 @@ async fn a_retry_returns_the_same_response_only_within_its_window() {
         ("fam_purged", "ha_5", half, 2, 0x33, &purged),
         ("fam_ahead", "ha_7", half, 3, 0x35, &open),
         ("fam_r", "ha_r", half, 2, 0x36, &open),
-        // An expired authentication, not revoked.
+        // An expired authentication, not revoked; one at another provider
+        // epoch; one at another tenant generation.
         ("fam_old", "ha_old", half, 2, 0x37, &open),
+        ("fam_e2", "ha_e2", half, 2, 0x38, &open),
+        ("fam_g2", "ha_g2", half, 2, 0x39, &open),
     ] {
         raw_family(
             &pool,
