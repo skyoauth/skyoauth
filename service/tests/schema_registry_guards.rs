@@ -357,6 +357,12 @@ async fn every_table_guards_truncate_and_each_delete_guard_is_pinned() {
                 "browser_flow_binding",
                 "oidc_transaction",
                 "session",
+                // The native state of 0016: consumption, expiry or
+                // revocation (schema_human_native_state.rs).
+                "oauth_authorization_request",
+                "oauth_authorization_code",
+                "cli_refresh_family",
+                "cli_refresh_credential",
             ]
             .iter()
             .map(|t| trigger(t, "no_delete", "skyoauth_reject_delete", DELETE)),

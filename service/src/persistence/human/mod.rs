@@ -1,8 +1,11 @@
 //! Typed reads and writes of the human-login anchors of migration `0014`
 //! (B1 PR 1; tasks section 3): application origins, OAuth clients and
 //! their audiences, human access policies, human providers, tenant login
-//! states and human authentications; and of the browser state of migration
-//! `0015` (B1 PR 2): browser-flow bindings, OIDC transactions and sessions.
+//! states and human authentications; of the browser state of migration
+//! `0015` (B1 PR 2): browser-flow bindings, OIDC transactions and sessions;
+//! and of the native state of migration `0016` (B1 PR 3): native
+//! authorization requests, authorization codes, refresh families and
+//! refresh credentials.
 //!
 //! The functions follow the registry's conventions
 //! ([`crate::persistence::registry`], "Rust registry surface" in
@@ -42,6 +45,18 @@
 //! keyed-hash key, the PKCE-context key and the lifetimes' configuration
 //! are the service's, not here.
 //!
+//! For the native state: create, a stored read and a live read of a native
+//! authorization request; its callback write (the verified human stored and
+//! the flow binding rotated), its approval, which issues the one code, its
+//! denial and its supersession; a stored read and the one-time redemption
+//! of a code; and create, a stored read, a live read, rotation, the exact
+//! retry read, revocation and narrowing of a refresh family, a stored read
+//! of a refresh credential and the purge of expired retry envelopes. A
+//! request handle, a code, a refresh token and a retry request ID or
+//! payload are [`KeyedDigest`]s too; the client state and the retry
+//! envelope are opaque bytes the service protects with keys that are not
+//! here (OQ-ADR003-3, OQ-ADR004-1).
+//!
 //! # Visibility
 //!
 //! The reads are public. The writers apply a write with no authorization,
@@ -60,7 +75,17 @@
 //! authentication live, and [`get_live_oidc_transaction`] against
 //! [`get_session`] and [`get_oidc_transaction`]. A one-time consume is one
 //! conditional `UPDATE` with the conditions of its live read, and so is a
-//! touch, but for the origin, which it does not take.
+//! touch, but for the origin, which it does not take. Likewise
+//! [`get_live_authorization_request`], [`get_live_cli_refresh_family`] and
+//! [`get_live_refresh_retry`] against the stored reads.
+//!
+//! A one-time consume (of a binding, a transaction, a native request or a
+//! code) judges by the statement's time, `statement_timestamp()`: exactly
+//! one of two racing calls wins under `READ COMMITTED`, and the loser sees
+//! the winner's consumption when it gets the row. A write that waits for a
+//! row lock and then judges a deadline that the wait may pass (a session's
+//! touch, a native request's callback write, a refresh rotation) locks
+//! first and judges by `clock_timestamp()` read after the lock.
 //!
 //! # Timestamps
 //!
@@ -73,6 +98,8 @@ mod authentication;
 mod config;
 mod flow;
 mod model;
+mod native;
+mod refresh;
 mod session;
 // Off in a normal build: for tests only, the writers of this module.
 #[cfg(feature = "test-support")]
@@ -88,13 +115,23 @@ pub use config::{
 };
 pub use flow::{get_browser_flow_binding, get_live_oidc_transaction, get_oidc_transaction};
 pub use model::{
-    ApplicationOrigin, BrowserFlowBinding, FlowKind, HumanAccessPolicy, HumanAuthentication,
-    HumanProvider, KeyedDigest, NewApplicationOrigin, NewBrowserFlowBinding, NewHumanAccessPolicy,
-    NewHumanAuthentication, NewHumanProvider, NewOAuthClient, NewOidcTransaction, NewSession,
-    OAuthClient, OidcTransaction, OpaqueBytes, OriginSecurity, OriginSecurityTarget,
-    PolicyConsumer, Session, TenantLoginState,
+    ApplicationOrigin, BrowserFlowBinding, CliRefreshCredential, CliRefreshFamily,
+    CliRefreshRotation, ConfirmationStatus, FlowKind, HumanAccessPolicy, HumanAuthentication,
+    HumanProvider, KeyedDigest, NewApplicationOrigin, NewBrowserFlowBinding, NewCliRefreshFamily,
+    NewHumanAccessPolicy, NewHumanAuthentication, NewHumanProvider, NewOAuthAuthorizationCode,
+    NewOAuthAuthorizationRequest, NewOAuthClient, NewOidcTransaction, NewRefreshRetryReceipt,
+    NewSession, OAuthAuthorizationCode, OAuthAuthorizationRequest, OAuthClient, OidcTransaction,
+    OpaqueBytes, OriginSecurity, OriginSecurityTarget, PolicyConsumer, RefreshRetryReceipt,
+    RetryEnvelope, Session, TenantLoginState,
+};
+pub use native::{
+    get_authorization_code, get_authorization_request, get_live_authorization_request,
+};
+pub use refresh::{
+    get_cli_refresh_credential, get_cli_refresh_family, get_live_cli_refresh_family,
+    get_live_refresh_retry,
 };
 pub use session::{get_live_session, get_session};
-// The writers (`pub(crate)` in `config`, `authentication`, `flow` and
-// `session`) are not re-exported until a handler calls them; tests reach
-// them through `test_support`.
+// The writers (`pub(crate)` in `config`, `authentication`, `flow`,
+// `session`, `native` and `refresh`) are not re-exported until a handler
+// calls them; tests reach them through `test_support`.

@@ -1,5 +1,6 @@
-//! Typed rows of the `0014` human-login tables and the `0015` browser-state
-//! tables, and the inputs of their writes.
+//! Typed rows of the `0014` human-login tables, the `0015` browser-state
+//! tables and the `0016` native-state tables, and the inputs of their
+//! writes.
 
 use std::{
     fmt,
@@ -434,11 +435,12 @@ pub struct NewHumanAuthentication {
     pub expires_at: SystemTime,
 }
 
-/// A keyed hash the service computed over a browser secret (a flow cookie,
-/// a state, a nonce or a session ticket) and the version of the key it
-/// used (OQ-ADR003-1). `0015` stores these, never the secret (ADR-003
-/// item 2); a lookup matches the version and the bytes. Its [`Debug`]
-/// shows the version and the length, never the bytes.
+/// A keyed hash the service computed over a secret (a flow cookie, a
+/// state, a nonce, a session ticket, a native request handle, a code, a
+/// refresh token, a retry request ID or payload) and the version of the
+/// key it used (OQ-ADR003-1). `0015` and `0016` store these, never the
+/// secret (ADR-003 item 2); a lookup matches the version and the bytes. Its
+/// [`Debug`] shows the version and the length, never the bytes.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct KeyedDigest {
     /// The key version, 1 to 255 bytes.
@@ -456,8 +458,9 @@ impl fmt::Debug for KeyedDigest {
     }
 }
 
-/// Bytes `0015` stores and never reads: a protected PKCE context or a
-/// CSRF verifier. Its [`Debug`] shows the length only.
+/// Bytes `0015` and `0016` store and never read: a protected PKCE context
+/// or client state, a CSRF verifier, a request digest or an encrypted
+/// refresh-retry response. Its [`Debug`] shows the length only.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct OpaqueBytes(pub Vec<u8>);
 
@@ -740,4 +743,413 @@ pub struct NewSession {
     pub idle_timeout_seconds: i32,
     pub absolute_lifetime: Duration,
     pub csrf_verifier: OpaqueBytes,
+}
+
+/// Where a native authorization request is (ADR-004 items 2 to 5): stored
+/// as `pending`, `authenticated`, `approved` and `denied` (inferred names).
+/// It moves pending to authenticated, then to approved, or to denied from
+/// either; `0016` refuses any other move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConfirmationStatus {
+    /// Created at `/oauth/authorize`; no human yet.
+    Pending,
+    /// The issuer callback stored the verified human and rotated the flow
+    /// binding; waiting for explicit confirmation.
+    Authenticated,
+    /// Confirmed: a code was issued and the request consumed.
+    Approved,
+    /// Denied, at the confirmation or before it; consumed, no code.
+    Denied,
+}
+
+impl ConfirmationStatus {
+    /// The stored `confirmation_status`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Authenticated => "authenticated",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+        }
+    }
+
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        match row.try_get::<&str, _>("confirmation_status")? {
+            "pending" => Ok(Self::Pending),
+            "authenticated" => Ok(Self::Authenticated),
+            "approved" => Ok(Self::Approved),
+            "denied" => Ok(Self::Denied),
+            _ => Err(sqlx::Error::ColumnDecode {
+                index: "confirmation_status".into(),
+                source: "not a confirmation status".into(),
+            }),
+        }
+    }
+}
+
+/// A native authorization request (tasks section 3,
+/// `OAuthAuthorizationRequest`): one loopback authorization of a native
+/// client, bound to its native flow binding. Fixed at insert but the
+/// callback's [`Self::browser_flow_hash`], [`Self::principal_id`] and
+/// [`Self::human_authentication_id`], set together once, and the status,
+/// [`Self::approved_at`] and [`Self::consumed_at`]. Its PKCE method is
+/// always `S256`. Its two hashes share the row's key version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthAuthorizationRequest {
+    /// The opaque internal ID the references name, never a hash.
+    pub id: String,
+    /// The keyed hash of the request handle the browser carries.
+    pub id_hash: KeyedDigest,
+    pub tenant_id: String,
+    pub oauth_client_id: String,
+    /// The [`BrowserFlowBinding::id_hash`] of its current native binding.
+    pub browser_flow_hash: KeyedDigest,
+    /// Set by the callback, with [`Self::human_authentication_id`].
+    pub principal_id: Option<String>,
+    pub human_authentication_id: Option<String>,
+    pub provider_id: String,
+    pub provider_auth_epoch: i64,
+    pub tenant_auth_generation: i64,
+    /// The exact loopback redirect, port included.
+    pub redirect_uri: String,
+    /// The S256 code challenge.
+    pub pkce_challenge: String,
+    pub resource_server_id: String,
+    pub scopes: Vec<String>,
+    /// Protected by the service with the key [`Self::client_state_key_ref`]
+    /// names (OQ-ADR003-3).
+    pub protected_client_state: OpaqueBytes,
+    pub client_state_key_ref: String,
+    pub request_digest: OpaqueBytes,
+    /// Compared by the service, in constant time.
+    pub csrf_verifier: OpaqueBytes,
+    pub confirmation_status: ConfirmationStatus,
+    pub created_at: SystemTime,
+    pub approved_at: Option<SystemTime>,
+    /// At most 15 minutes after [`Self::created_at`]; the callback's
+    /// rotation keeps it (LT-024).
+    pub expires_at: SystemTime,
+    pub consumed_at: Option<SystemTime>,
+}
+
+impl FromRow<'_, PgRow> for OAuthAuthorizationRequest {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        const ORIGIN: Origin = Origin::new("oauth_authorization_request");
+        Ok(Self {
+            id: row.try_get("id")?,
+            id_hash: keyed_digest(row, "id_hash")?,
+            tenant_id: row.try_get("tenant_id")?,
+            oauth_client_id: row.try_get("oauth_client_id")?,
+            browser_flow_hash: keyed_digest(row, "browser_flow_hash")?,
+            principal_id: row.try_get("principal_id")?,
+            human_authentication_id: row.try_get("human_authentication_id")?,
+            provider_id: row.try_get("provider_id")?,
+            provider_auth_epoch: row.try_get("provider_auth_epoch")?,
+            tenant_auth_generation: row.try_get("tenant_auth_generation")?,
+            redirect_uri: row.try_get("redirect_uri")?,
+            pkce_challenge: row.try_get("pkce_challenge")?,
+            resource_server_id: row.try_get("resource_server_id")?,
+            scopes: json(row, "scopes")?,
+            protected_client_state: OpaqueBytes(row.try_get("protected_client_state")?),
+            client_state_key_ref: row.try_get("client_state_key_ref")?,
+            request_digest: OpaqueBytes(row.try_get("request_digest")?),
+            csrf_verifier: OpaqueBytes(row.try_get("csrf_verifier")?),
+            confirmation_status: ConfirmationStatus::from_row(row)?,
+            created_at: required_timestamp(row, ORIGIN, "created_at")?,
+            approved_at: timestamp(row, ORIGIN, "approved_at")?,
+            expires_at: required_timestamp(row, ORIGIN, "expires_at")?,
+            consumed_at: timestamp(row, ORIGIN, "consumed_at")?,
+        })
+    }
+}
+
+/// The input of the crate-private writer `create_authorization_request`. A
+/// new request is [`ConfirmationStatus::Pending`] with no human, created now
+/// by the database's clock and expiring `lifetime` later: the configured 10
+/// minutes by default, at most 15
+/// (`oauth_authorization_request_lifetime_check`). Its two hashes must share
+/// one key version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewOAuthAuthorizationRequest {
+    pub id: String,
+    pub id_hash: KeyedDigest,
+    pub tenant_id: String,
+    pub oauth_client_id: String,
+    pub browser_flow_hash: KeyedDigest,
+    pub provider_id: String,
+    pub provider_auth_epoch: i64,
+    pub tenant_auth_generation: i64,
+    pub redirect_uri: String,
+    pub pkce_challenge: String,
+    pub resource_server_id: String,
+    pub scopes: Vec<String>,
+    pub protected_client_state: OpaqueBytes,
+    pub client_state_key_ref: String,
+    pub request_digest: OpaqueBytes,
+    pub csrf_verifier: OpaqueBytes,
+    pub lifetime: Duration,
+}
+
+/// A one-time authorization code (tasks section 3,
+/// `OAuthAuthorizationCode`), bound to its request's exact client,
+/// redirect, S256 challenge, audience, scopes and authentication, and to
+/// the client's policy for that audience. Fixed at insert but
+/// [`Self::consumed_at`], which is set once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthAuthorizationCode {
+    /// The keyed hash of the code; with its version, the key.
+    pub code_hash: KeyedDigest,
+    pub tenant_id: String,
+    /// The [`OAuthAuthorizationRequest::id`] that issued it.
+    pub request_id: String,
+    pub oauth_client_id: String,
+    pub principal_id: String,
+    pub human_authentication_id: String,
+    pub redirect_uri: String,
+    pub pkce_challenge: String,
+    pub resource_server_id: String,
+    pub scopes: Vec<String>,
+    pub human_access_policy_id: String,
+    /// The policy's revision when the request was approved.
+    pub human_access_policy_revision: i64,
+    pub issued_at: SystemTime,
+    /// At most 5 minutes after [`Self::issued_at`].
+    pub expires_at: SystemTime,
+    pub consumed_at: Option<SystemTime>,
+}
+
+impl FromRow<'_, PgRow> for OAuthAuthorizationCode {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        const ORIGIN: Origin = Origin::with_id_column("oauth_authorization_code", "row_ref");
+        Ok(Self {
+            code_hash: keyed_digest(row, "code_hash")?,
+            tenant_id: row.try_get("tenant_id")?,
+            request_id: row.try_get("request_id")?,
+            oauth_client_id: row.try_get("oauth_client_id")?,
+            principal_id: row.try_get("principal_id")?,
+            human_authentication_id: row.try_get("human_authentication_id")?,
+            redirect_uri: row.try_get("redirect_uri")?,
+            pkce_challenge: row.try_get("pkce_challenge")?,
+            resource_server_id: row.try_get("resource_server_id")?,
+            scopes: json(row, "scopes")?,
+            human_access_policy_id: row.try_get("human_access_policy_id")?,
+            human_access_policy_revision: row.try_get("human_access_policy_revision")?,
+            issued_at: required_timestamp(row, ORIGIN, "issued_at")?,
+            expires_at: required_timestamp(row, ORIGIN, "expires_at")?,
+            consumed_at: timestamp(row, ORIGIN, "consumed_at")?,
+        })
+    }
+}
+
+/// The code an approval issues, an input of the crate-private writer
+/// `approve_authorization_request`: its keyed hash and its lifetime, the
+/// configured 60 seconds by default, at most 5 minutes
+/// (`oauth_authorization_code_lifetime_check`). Everything else is copied
+/// from the request it approves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewOAuthAuthorizationCode {
+    pub code_hash: KeyedDigest,
+    pub lifetime: Duration,
+}
+
+/// A native refresh family (tasks section 3, `CLIRefreshFamily`): the
+/// rotating refresh state of one native authentication, client and
+/// audience. Its limits are snapshotted at creation and only narrowed; its
+/// idle deadline moves on with each rotation, never past the absolute one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliRefreshFamily {
+    pub id: String,
+    pub tenant_id: String,
+    pub oauth_client_id: String,
+    /// The authentication's principal.
+    pub principal_id: String,
+    pub human_authentication_id: String,
+    pub resource_server_id: String,
+    /// The approved scope ceiling.
+    pub approved_scopes: Vec<String>,
+    pub created_at: SystemTime,
+    /// At most 7 days after [`Self::created_at`]; never extended.
+    pub absolute_expires_at: SystemTime,
+    /// Seconds, 1 to 86 400; never raised.
+    pub idle_timeout_seconds: i32,
+    /// Never after [`Self::absolute_expires_at`].
+    pub idle_expires_at: SystemTime,
+    /// The generation of the one current credential.
+    pub current_generation: i64,
+    /// The issue of that credential.
+    pub last_issued_at: SystemTime,
+    pub revoked_at: Option<SystemTime>,
+}
+
+impl FromRow<'_, PgRow> for CliRefreshFamily {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        const ORIGIN: Origin = Origin::new("cli_refresh_family");
+        Ok(Self {
+            id: row.try_get("id")?,
+            tenant_id: row.try_get("tenant_id")?,
+            oauth_client_id: row.try_get("oauth_client_id")?,
+            principal_id: row.try_get("principal_id")?,
+            human_authentication_id: row.try_get("human_authentication_id")?,
+            resource_server_id: row.try_get("resource_server_id")?,
+            approved_scopes: json(row, "approved_scopes")?,
+            created_at: required_timestamp(row, ORIGIN, "created_at")?,
+            absolute_expires_at: required_timestamp(row, ORIGIN, "absolute_expires_at")?,
+            idle_timeout_seconds: row.try_get("idle_timeout_seconds")?,
+            idle_expires_at: required_timestamp(row, ORIGIN, "idle_expires_at")?,
+            current_generation: row.try_get("current_generation")?,
+            last_issued_at: required_timestamp(row, ORIGIN, "last_issued_at")?,
+            revoked_at: timestamp(row, ORIGIN, "revoked_at")?,
+        })
+    }
+}
+
+/// The input of the crate-private writer `create_cli_refresh_family`: the
+/// family and its first credential, at generation 1. Both are created now by
+/// the database's clock. The family ends `absolute_lifetime` later (the
+/// caller's snapshot of the policy's limit: default 12 hours, at most 7
+/// days, `cli_refresh_family_absolute_lifetime_check`) and, while idle,
+/// `idle_timeout_seconds` after its last rotation (default 1 hour, at most
+/// 24), whichever comes first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewCliRefreshFamily {
+    pub id: String,
+    pub tenant_id: String,
+    pub oauth_client_id: String,
+    pub principal_id: String,
+    pub human_authentication_id: String,
+    pub resource_server_id: String,
+    pub approved_scopes: Vec<String>,
+    /// The consumed code's
+    /// [`OAuthAuthorizationCode::human_access_policy_revision`].
+    pub human_access_policy_revision: i64,
+    /// An upper bound of the caller's: the policy's limit applies if it is
+    /// shorter.
+    pub absolute_lifetime: Duration,
+    /// As [`Self::absolute_lifetime`].
+    pub idle_timeout_seconds: i32,
+    /// The first credential's internal ID.
+    pub credential_id: String,
+    /// The first credential's keyed token hash.
+    pub token_hash: KeyedDigest,
+}
+
+/// A retry response envelope: the issued response the service sealed, and
+/// the reference to the key it used (design section 5.2.2; OQ-ADR004-1).
+/// `0016` stores it and never reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryEnvelope {
+    pub encrypted_response: OpaqueBytes,
+    pub encryption_key_ref: String,
+}
+
+/// The retry receipt of a consumed refresh credential (design section
+/// 5.2.2): the keyed hashes of the request ID and the canonical payload,
+/// under the credential's key version, the non-sliding deadline, the
+/// successor's generation and the issued policy revision; and the envelope
+/// until it is purged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshRetryReceipt {
+    pub request_id_hash: KeyedDigest,
+    pub payload_hash: KeyedDigest,
+    /// At most 30 seconds after the consumption.
+    pub until: SystemTime,
+    pub successor_generation: i64,
+    pub policy_revision: i64,
+    /// `None` once purged.
+    pub envelope: Option<RetryEnvelope>,
+}
+
+/// A refresh credential (tasks section 3, `CLIRefreshCredential`): one
+/// refresh token of a family, kept as its keyed hash. Fixed at insert but
+/// [`Self::consumed_at`] and [`Self::retry`], recorded once when it is
+/// consumed, and the envelope, which is then only purged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliRefreshCredential {
+    /// The opaque internal ID the parent reference names, never a hash.
+    pub id: String,
+    pub token_hash: KeyedDigest,
+    pub tenant_id: String,
+    pub family_id: String,
+    pub generation: i64,
+    /// The credential this one succeeded; `None` exactly for generation 1.
+    pub parent_id: Option<String>,
+    pub scopes: Vec<String>,
+    pub issued_at: SystemTime,
+    pub expires_at: SystemTime,
+    pub consumed_at: Option<SystemTime>,
+    /// `None` for a plain rotation, or an unconsumed credential.
+    pub retry: Option<RefreshRetryReceipt>,
+}
+
+impl FromRow<'_, PgRow> for CliRefreshCredential {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        const ORIGIN: Origin = Origin::new("cli_refresh_credential");
+        let retry = match row.try_get::<Option<Vec<u8>>, _>("retry_request_id_hash")? {
+            None => None,
+            Some(request_id_hash) => {
+                let response: Option<Vec<u8>> = row.try_get("encrypted_retry_response")?;
+                let key_ref: Option<String> = row.try_get("retry_encryption_key_ref")?;
+                Some(RefreshRetryReceipt {
+                    request_id_hash: KeyedDigest {
+                        version: row.try_get("hash_key_version")?,
+                        bytes: request_id_hash,
+                    },
+                    payload_hash: keyed_digest(row, "retry_payload_hash")?,
+                    until: required_timestamp(row, ORIGIN, "retry_until")?,
+                    successor_generation: row.try_get("retry_successor_generation")?,
+                    policy_revision: row.try_get("retry_policy_revision")?,
+                    envelope: response
+                        .zip(key_ref)
+                        .map(|(response, key_ref)| RetryEnvelope {
+                            encrypted_response: OpaqueBytes(response),
+                            encryption_key_ref: key_ref,
+                        }),
+                })
+            }
+        };
+        Ok(Self {
+            id: row.try_get("id")?,
+            token_hash: keyed_digest(row, "token_hash")?,
+            tenant_id: row.try_get("tenant_id")?,
+            family_id: row.try_get("family_id")?,
+            generation: row.try_get("generation")?,
+            parent_id: row.try_get("parent_id")?,
+            scopes: json(row, "scopes")?,
+            issued_at: required_timestamp(row, ORIGIN, "issued_at")?,
+            expires_at: required_timestamp(row, ORIGIN, "expires_at")?,
+            consumed_at: timestamp(row, ORIGIN, "consumed_at")?,
+            retry,
+        })
+    }
+}
+
+/// The retry receipt a rotation that opted into
+/// `skyoauth_refresh_request_id` records on the credential it consumes, an
+/// input of the crate-private writer `rotate_cli_refresh_credential`. Its
+/// hashes must be under the presented credential's key version; the
+/// deadline is 30 seconds after the rotation and the successor generation
+/// the next one, both set by the writer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRefreshRetryReceipt {
+    pub request_id_hash: KeyedDigest,
+    pub payload_hash: KeyedDigest,
+    /// The revision of the client's policy the issued response used.
+    pub policy_revision: i64,
+    pub envelope: RetryEnvelope,
+}
+
+/// The input of the crate-private writer `rotate_cli_refresh_credential`:
+/// the presented token's hash, the client that presented it, the scopes of
+/// the successor (within the family's approved scopes), the successor's ID
+/// and token hash, and the receipt of an attempt that opted into the retry
+/// extension (`None` for a plain rotation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliRefreshRotation {
+    pub tenant_id: String,
+    pub oauth_client_id: String,
+    pub token_hash: KeyedDigest,
+    pub scopes: Vec<String>,
+    pub successor_id: String,
+    pub successor_token_hash: KeyedDigest,
+    pub retry: Option<NewRefreshRetryReceipt>,
 }
