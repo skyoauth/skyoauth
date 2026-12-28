@@ -29,10 +29,10 @@
 //! - **The service's host** runs the binary's socket commands (`bootstrap`,
 //!   `issue-challenge`, `preview`, `restore`, `status`) against the
 //!   service's deployment-local transport on a socket in a private
-//!   directory, its clock fixed at [`T0`].
+//!   directory, its clock at [`T0`] until each half's second recovery.
 //! - **The workstation** runs its offline commands (`keygen`,
 //!   `verify-challenge`, `sign`, `verify-response`) on the files the socket
-//!   commands read and write, `--now` the transport's [`T0`]. `keygen`
+//!   commands read and write, `--now` the transport's time. `keygen`
 //!   makes the pair `fresh` during the run, its key file and public
 //!   key file (`keys`, the module `m1a_5_keys.rs`). `sign` reads a
 //!   recovery key from a file of mode 0600: that key file, unchanged
@@ -95,11 +95,13 @@
 //! digit of its signature changed, which `verify-response` refuses
 //! (`BadSignature`) and so does the registry.
 //!
-//! Each installation restores once. A second restore on one installation
-//! would misreport: the registry finds the credentials a restore revoked by
-//! their `revoked_at`, equal to the operation's `consumed_at`
-//! (`READ_STATUS`), and the transport's clock is fixed at [`T0`], so a
-//! second restore would also list the credential the first revoked.
+//! Each installation then recovers a second time (`second`, the module
+//! `m1a_5_second.rs`): the replacement's key is lost too, the key the first
+//! restore rotated to signs, and only the replacement is revoked. The
+//! transport's clock moves [`second::LATER`] first: the registry finds the
+//! credentials a restore revoked by their `revoked_at`, equal to the
+//! operation's `consumed_at` (`READ_STATUS`), so two restores at one time
+//! would report each other's.
 //!
 //! After each refusal of the registry, the preview and the status,
 //! [`unchanged_line`] (`demo::helpers`, shared with the other journeys)
@@ -111,8 +113,9 @@
 //! The journey asserts every outcome as it goes, so it fails, whatever its
 //! golden says, if the service stops verifying the signature, accepts a
 //! replay, refuses with another code, if a refusal, the preview or the
-//! status writes anything, if the restore enrolls another replacement
-//! than the plan's, leaves the old credential usable or rotates to another
+//! status writes anything, if a restore enrolls another replacement
+//! than the plan's, revokes or reports another set than the one credential
+//! before it, leaves the old credential usable or rotates to another
 //! key, if the status reports another recovery state or restore than the
 //! registry's or shows the recovery key's hex, or if the workstation
 //! accepts another instance, an expired challenge, another key's or a
@@ -141,7 +144,8 @@
 //! signature's length, which the redaction check refuses: the transcript
 //! shows it as `[the identity of NAME]`, NAME the test key's, once the
 //! test asserted it is that key's ([`named`]). No record holds a path or a
-//! time of the machine: the times are the fixed clock's ([`T0`]).
+//! time of the machine: the times are the test clock's ([`T0`], and
+//! [`second::LATER`] after it).
 //!
 //! Every ID comes from seeded generators, so two runs give the same
 //! transcript, each random `instance_id` shown as `ID`
@@ -170,6 +174,8 @@ use skyoauth_service::persistence::{
 
 #[path = "m1a_5_keys.rs"]
 mod keys;
+#[path = "m1a_5_second.rs"]
+mod second;
 
 use keys::{TestKey, keygen, test_key, unhex};
 
@@ -180,7 +186,7 @@ use super::runner::{self, Journey, Transcript, count};
 use crate::security::{
     ledger::{audit_head, ledger},
     local_fixture::T0,
-    tls_fixture::CLIENT_CA_REF,
+    tls_fixture::{CLIENT_CA_2_REF, CLIENT_CA_REF},
 };
 
 /// The journey's ids and title (§6.1, §6.2).
@@ -201,9 +207,11 @@ const OTHER_INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-000000000055";
 const RECOVERY: &str = "recovery";
 const WRONG_SIGNER: &str = "rfc8032_test1";
 /// The committed TEST-ONLY pairs ([`test_key`]): the key the pair half
-/// rotates to, and the key `sign` refuses there. The key the Ed25519 half
-/// rotates to, which is also the pair half's bootstrap key, is the pair
-/// `keygen` makes during the run ([`keys::GENERATED`]).
+/// rotates to first, and the key `sign` refuses there, which its second
+/// recovery rotates to. The key the Ed25519 half rotates to first, which is
+/// also the pair half's bootstrap key, is the pair `keygen` makes during
+/// the run ([`keys::GENERATED`]); its second recovery rotates to
+/// [`PAIR_ROTATED`].
 const PAIR_ROTATED: &str = "b";
 const PAIR_WRONG: &str = "c";
 /// The transport's default challenge TTL, in microseconds
@@ -879,7 +887,7 @@ impl Half<'_> {
     }
 
     /// Steps 2 to 9 of the module docs for `rotation`, `wrong` the key
-    /// `sign` refuses.
+    /// `sign` refuses: the replacement it enrolled.
     #[allow(clippy::too_many_lines)]
     async fn full_rotation(
         &self,
@@ -887,7 +895,7 @@ impl Half<'_> {
         held: &mut Held,
         rotation: &Rotation<'_>,
         wrong: &TestKey,
-    ) {
+    ) -> Operator {
         let installation = self.installation;
         let pool = &self.pool;
 
@@ -1075,6 +1083,11 @@ impl Half<'_> {
         );
         self.status(t, held, &issued, rotation, (&response_file, "response"))
             .await;
+        Operator {
+            admin: issued.plan.admin_id.clone(),
+            credential: issued.plan.credential_id.clone(),
+            binding: issued.plan.binding_id.clone(),
+        }
     }
 }
 
@@ -1245,21 +1258,24 @@ async fn journey(
         credential: bootstrapped.credential,
         binding: bootstrapped.binding,
     };
-    half.full_rotation(
-        &mut t,
-        held,
-        &Rotation {
-            epoch: 1,
-            signer: recovery,
-            new: &pair,
-            current,
-            old_leaf: SECURITY_ADMIN,
-            leaf: REPLACEMENT,
-            anchor: CLIENT_CA_REF,
-        },
-        wrong,
-    )
-    .await;
+    let current = half
+        .full_rotation(
+            &mut t,
+            held,
+            &Rotation {
+                epoch: 1,
+                signer: recovery,
+                new: &pair,
+                current,
+                old_leaf: SECURITY_ADMIN,
+                leaf: REPLACEMENT,
+                anchor: CLIENT_CA_REF,
+            },
+            wrong,
+        )
+        .await;
+    half.second_rotation(&mut t, held, &pair, pair_rotated, current)
+        .await;
 
     // The pair half. 1. Bootstrap.
     let instance_id = second.start().await;
@@ -1287,24 +1303,27 @@ async fn journey(
         now,
         now_text,
     };
-    half.full_rotation(
-        &mut t,
-        held,
-        &Rotation {
-            epoch: 1,
-            signer: &pair,
-            new: pair_rotated,
-            current,
-            old_leaf: SECURITY_ADMIN,
-            leaf: REPLACEMENT,
-            anchor: CLIENT_CA_REF,
-        },
-        pair_wrong,
-    )
-    .await;
+    let current = half
+        .full_rotation(
+            &mut t,
+            held,
+            &Rotation {
+                epoch: 1,
+                signer: &pair,
+                new: pair_rotated,
+                current,
+                old_leaf: SECURITY_ADMIN,
+                leaf: REPLACEMENT,
+                anchor: CLIENT_CA_REF,
+            },
+            pair_wrong,
+        )
+        .await;
+    half.second_rotation(&mut t, held, pair_rotated, pair_wrong, current)
+        .await;
 
     t.caption(
-        "Signed offline with either key, verified by the registry: each replacement enrolled, each replay refused",
+        "Signed offline with either key: each installation recovered twice, each first replay refused",
     );
     t
 }
