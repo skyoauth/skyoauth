@@ -391,6 +391,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-28 07:30: #573 flake fix merged (ece830d). CODING merging main + vicaya follow-ups into #572 (slice 4); then verdict/merge.
 - 12-28 08:15: #572 slice 4 'blocked' merged. Carry: docs P3 (d3fb527, coding's next PR); handshake alert and checker/keyset parts deferred. Release-scope leftovers: S9c PKCS#11 (owner U11), T13.11 release-time change. M2 waits for U1-U10.
 - 12-28 08:20: assigned CODING M1b filler B2 (T14.4 stream fields + IR-103, carry d3fb527); TEST demo second-rotation follow-up.
+- 12-28 08:20: B2 plan approved (claude/action-stream-fields): option A, lease 1..=15 only until OQ-IR-8; duration 1..=3600|null; amend 0003; TEST edits protected tests on side branch, lead signs exact commit, then one PR with d3fb527.
 
 ## Environment facts
 
