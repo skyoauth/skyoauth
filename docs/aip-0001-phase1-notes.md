@@ -396,6 +396,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-28 10:36: B1 plan approved: 3 PRs, migrations 0014-0016 (C1 takes the next free number); keyed digests passed in, no key loading; no subject link/enrollment policy. TEST A53 harness signed off (b5a010b1), PR next.
 - 12-28 12:15: #578 merged. #579 (B1 PR 1) lead review sent to CODING (2 P2 + P3s). Follow-ups: A29 closed list lacks 0014's cross-tenant references (TEST); policy audience vs client list left to handler work.
 - 12-28 13:47: #579 merged (B1 PR 1, 0014). CODING on PR 2 (0015), carrying 2 P3s.
+- 12-28 15:52: #580 merged (B1 PR 2, 0015). CODING on PR 3 (0016).
 
 ## Environment facts
 
