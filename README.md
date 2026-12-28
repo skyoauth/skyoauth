@@ -402,14 +402,17 @@ The policy row mirrors them, and a change takes effect at the next start:
   locks every `security_admin` out. After bootstrap, a start that leaves
   no `security_admin` with an enabled credential on a key that is not
   blocked logs a WARN `signature_algorithm.security_admin_lockout` that
-  names the lockout and both ways out (a check that fails or runs out of
-  time is a WARN too, never a refusal). One way out is a recovery restore
-  with a replacement key on an allowed algorithm (the recovery key itself
-  is outside the policy); the restore revokes every operator credential
-  and enrolls the replacement as an instance `security_admin`. The other
-  is a start whose `SKYOAUTH_SIGNATURE_ALGORITHMS` moves the key out of
-  `blocked`, with the acknowledgement that start prints (below); the
-  credentials on it then sign in again.
+  names the lockout and the ways out (a check that fails or runs out of
+  time is a WARN too, never a refusal). A recovery restore with a
+  replacement key on an allowed algorithm always ends it (the recovery
+  key itself is outside the policy); the restore revokes every operator
+  credential and enrolls the replacement as an instance `security_admin`.
+  A start whose `SKYOAUTH_SIGNATURE_ALGORITHMS` moves the key out of
+  `blocked`, with the acknowledgement that start prints (below), ends it
+  only if an active instance `security_admin` (enabled identity and role
+  binding) still has an enabled credential on that key, which then signs
+  in again. With no active `security_admin` left at all, the restore is
+  the only way out.
 - Online, an operator disable, credential revocation or role binding
   disable (and its dry run) that would leave no `security_admin` with an
   enabled credential on a key that is not blocked is refused (409

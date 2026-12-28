@@ -755,15 +755,30 @@ async fn close_bootstrap(pool: &PgPool) {
     .unwrap();
 }
 
+/// The words of the start's lockout WARN: the lockout, the restore, and
+/// the start that unblocks with its condition.
+const LOCKOUT_WORDS: [&str; 4] = [
+    "SKYOAUTH_SIGNATURE_ALGORITHMS leaves no active security_admin with an enabled credential \
+     on a key that is not blocked: no security_admin can sign in to the admin API",
+    "A recovery restore with a replacement key on an allowed algorithm ends this",
+    "A start whose SKYOAUTH_SIGNATURE_ALGORITHMS moves a key out of blocked, with the \
+     SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING that start prints, ends it only if an \
+     active security_admin still has an enabled credential on that key",
+    "with none, the restore is the only way out",
+];
+
 /// Slice 4 at the start: when the blocked keys leave no instance
 /// `security_admin` who can sign in (an enabled one with an enabled
 /// credential on a key that is not blocked, as the narrowing writes' guard
 /// counts) and bootstrap is closed, the start logs, before it listens, one
-/// WARN `signature_algorithm.security_admin_lockout` naming the lockout and
-/// both ways out, and serves. None while bootstrap is still open, nor once
-/// a `security_admin` has an enabled credential on a key that is not
-/// blocked (one on a disabled credential does not count). A check that
-/// cannot read in time is a WARN of the same alert, not a refusal.
+/// WARN `signature_algorithm.security_admin_lockout` naming the lockout,
+/// the restore, and the unblocking start with its condition (an active
+/// `security_admin` left on a blocked key), and serves; the same WARN when
+/// no `security_admin` is active at all. None while bootstrap is still
+/// open, nor once a `security_admin` has an enabled credential on a key
+/// that is not blocked (one on a disabled credential does not count). A
+/// check that cannot read in time is a WARN of the same alert, not a
+/// refusal.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_start_whose_blocked_key_leaves_no_security_admin_warns_of_the_lockout() {
@@ -812,17 +827,30 @@ async fn a_start_whose_blocked_key_leaves_no_security_admin_warns_of_the_lockout
         lockout[0].contains("surface=\"start\" blocked_keys=ed25519"),
         "{text}"
     );
-    for words in [
-        "SKYOAUTH_SIGNATURE_ALGORITHMS blocks the key of every security_admin credential: no \
-         security_admin can sign in to the admin API",
-        "a recovery restore with a replacement key on an allowed algorithm",
-        "a start whose SKYOAUTH_SIGNATURE_ALGORITHMS moves the key out of blocked, with the \
-         SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING that start prints",
-    ] {
+    for words in LOCKOUT_WORDS {
         assert!(lockout[0].contains(words), "{words}: {text}");
     }
     let listening = lines.find("listening").unwrap();
     assert!(lines.find(lockout[0]).unwrap() < listening, "{text}");
+
+    // No active security_admin at all (both bindings disabled, as a library
+    // write may leave it when none was usable): the same WARN, which names
+    // the restore as the only way out then.
+    sqlx::raw_sql("UPDATE admin_role_binding SET status = 'disabled', revision = revision + 1")
+        .execute(&runtime.pool)
+        .await
+        .unwrap();
+    let (server, lines) = spawn_until_listening(blocked_start());
+    let text = stop(server, &lines);
+    let lockout = lockout_lines(&text);
+    assert_eq!(lockout.len(), 1, "{text}");
+    for words in LOCKOUT_WORDS {
+        assert!(lockout[0].contains(words), "{words}: {text}");
+    }
+    sqlx::raw_sql("UPDATE admin_role_binding SET status = 'enabled', revision = revision + 1")
+        .execute(&runtime.pool)
+        .await
+        .unwrap();
 
     // A security_admin with an enabled p256 credential: no lockout.
     sqlx::raw_sql(
@@ -869,7 +897,7 @@ async fn a_start_whose_blocked_key_leaves_no_security_admin_warns_of_the_lockout
         ),
         "{text}"
     );
-    assert!(!lockout[0].contains("ways out"), "{text}");
+    assert!(!lockout[0].contains("recovery restore"), "{text}");
     runtime.drop().await;
 }
 
@@ -882,7 +910,8 @@ const P256_Y: &str = "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM";
 /// unreadable by the start's count of the keyset versions on a flagged
 /// key, without being fetched: a WARN, never a refusal. The server logs the
 /// readable version on its key and the unreadable one apart, both before
-/// it listens, and serves.
+/// it listens, and serves. Under a policy with a flagged and a blocked key
+/// the unreadable version is one WARN under each key's alert.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn an_oversized_stored_keyset_is_a_warn_of_the_flagged_count_not_a_refusal() {
@@ -929,6 +958,20 @@ async fn an_oversized_stored_keyset_is_a_warn_of_the_flagged_count_not_a_refusal
     let listening = lines.find("listening").unwrap();
     assert!(lines.find(flagged[1]).unwrap() < listening, "{lines}");
     stop(server, &lines);
+
+    // A mixed policy: the unreadable version is told under each alert.
+    let mut command = server_command(Some(&runtime.url));
+    command.env("SKYOAUTH_SIGNATURE_ALGORITHMS", "p256=flagged,rsa=blocked");
+    let (server, lines) = spawn_until_listening(command);
+    let text = stop(server, &lines);
+    for alert in ["signature_algorithm.flagged", "signature_algorithm.blocked"] {
+        let unreadable: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains(&format!("alert=\"{alert}\"")))
+            .filter(|line| line.contains("unreadable_keyset_versions=1"))
+            .collect();
+        assert_eq!(unreadable.len(), 1, "{alert}: {text}");
+    }
     runtime.drop().await;
 }
 

@@ -14,6 +14,7 @@ use skyoauth_service::{
     operation::SystemClock,
 };
 use skyoauth_service::{
+    algorithm_enforcement::{BLOCKED_ALERT, FLAGGED_ALERT},
     algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey},
     audit_sink::{self, MirroredDigest, SinkConfig, SinkTask},
     ids::RandomIds,
@@ -844,7 +845,7 @@ fn log_flagged_counts(
     let identities = counted_or_warn(identities, "operator credentials and checkers", &states);
     for key in blocked {
         tracing::warn!(
-            alert = "signature_algorithm.blocked",
+            alert = BLOCKED_ALERT,
             surface = "start",
             key = %key,
             keyset_versions = versions.as_ref().map(|counts| counts.versions_on(key)),
@@ -864,7 +865,7 @@ fn log_flagged_counts(
     }
     for key in flagged {
         tracing::warn!(
-            alert = "signature_algorithm.flagged",
+            alert = FLAGGED_ALERT,
             surface = "start",
             key = %key,
             keyset_versions = versions.as_ref().map(|counts| counts.versions_on(key)),
@@ -897,8 +898,11 @@ const LOCKOUT_ALERT: &str = "signature_algorithm.security_admin_lockout";
 /// blocked key, after the mirror committed it: when bootstrap is closed and
 /// no instance `security_admin` is left who can sign in (an active one with
 /// an enabled credential on a key that is not blocked, as the narrowing
-/// writes' last-admin guard counts), it names the lockout and both ways
-/// out. `lockout` is [`registry::security_admin_lockout`]'s answer, `None`
+/// writes' last-admin guard counts), it names the lockout and the ways
+/// out: a recovery restore always, a start that moves a key out of
+/// `blocked` only while an active `security_admin` still has an enabled
+/// credential on it (with none active at all, a restore is the only way
+/// out). `lockout` is [`registry::security_admin_lockout`]'s answer, `None`
 /// when it ran out of time. A check that failed or ran out of time is a
 /// WARN of the same alert, never a refusal; no line when a usable
 /// `security_admin` is left or bootstrap is still open.
@@ -919,11 +923,13 @@ fn log_security_admin_lockout(
                 alert = LOCKOUT_ALERT,
                 surface = "start",
                 blocked_keys = %blocked,
-                "{SIGNATURE_ALGORITHMS_VAR} blocks the key of every security_admin credential: \
-                 no security_admin can sign in to the admin API. The ways out are a recovery \
-                 restore with a replacement key on an allowed algorithm, or a start whose \
-                 {SIGNATURE_ALGORITHMS_VAR} moves the key out of blocked, with the \
-                 {ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR} that start prints"
+                "{SIGNATURE_ALGORITHMS_VAR} leaves no active security_admin with an enabled \
+                 credential on a key that is not blocked: no security_admin can sign in to the \
+                 admin API. A recovery restore with a replacement key on an allowed algorithm \
+                 ends this. A start whose {SIGNATURE_ALGORITHMS_VAR} moves a key out of blocked, \
+                 with the {ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR} that start prints, ends it only \
+                 if an active security_admin still has an enabled credential on that key; with \
+                 none, the restore is the only way out"
             );
         }
         Some(Err(err)) => {
@@ -956,13 +962,13 @@ struct CountedState {
 
 /// The flagged keys' lines.
 const FLAGGED_COUNT: CountedState = CountedState {
-    alert: "signature_algorithm.flagged",
+    alert: FLAGGED_ALERT,
     words: "flagged keys",
 };
 
 /// The blocked keys' lines.
 const BLOCKED_COUNT: CountedState = CountedState {
-    alert: "signature_algorithm.blocked",
+    alert: BLOCKED_ALERT,
     words: "blocked keys",
 };
 

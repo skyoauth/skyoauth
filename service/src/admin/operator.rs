@@ -141,9 +141,11 @@
 //! that pass. The policy row is not locked: only the startup mirror writes
 //! its algorithm policy, and a mirror that blocks a key between this read
 //! and the commit leaves the state a mirror alone may leave (blocking the
-//! only `security_admin`'s key is allowed; a restore with an allowed key,
-//! or a start that moves the key out of `blocked`, is the way out). The
-//! check runs after the write, in its
+//! only `security_admin`'s key is allowed; a restore with an allowed key
+//! is the way out, and so is a start that moves the key out of `blocked`
+//! while an active `security_admin` is left on it, which this pass may
+//! remove, leaving the restore alone). The check runs after the write, in
+//! its
 //! savepoint, and locks the operator it finds `FOR SHARE` until the
 //! transaction ends, so two concurrent writes cannot each remove what the
 //! other counted on (see the registry's "Active instance `security_admin`";
