@@ -70,7 +70,7 @@ pub(super) const SYSTEM: &str = r#"{"id":"system","type":"system"}"#;
 
 /// Malformed settings: an unknown state, and text that is no
 /// comma-separated list.
-const MALFORMED: [&str; 2] = ["p256=blocked", "p256 = refused"];
+const MALFORMED: [&str; 2] = ["p256=block", "p256 = refused"];
 /// Settings that leave nothing usable: `ed25519` and `p256` both refused,
 /// and every key refused.
 const NOTHING_USABLE: [&str; 2] = [

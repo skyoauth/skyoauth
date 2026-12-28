@@ -53,7 +53,7 @@ use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use skyoauth_operator::local::{CallError, ErrorCode};
 use skyoauth_service::{
-    algorithm_policy::PolicyKey,
+    algorithm_policy::{DEFAULT_CANONICAL, PolicyKey},
     jwk::parse_stored,
     persistence::{
         PgPool,
@@ -116,10 +116,16 @@ struct Served {
 
 /// See the module docs: the stage.
 async fn served() -> Served {
+    served_with(Some(ED25519_REFUSED), NO_ED25519).await
+}
+
+/// [`served`] with the server started with `algorithms`, which the row
+/// mirrors as `mirrored`.
+async fn served_with(algorithms: Option<&str>, mirrored: &str) -> Served {
     let installation = Installation::new().await;
-    let (server, address) = installation.serve(Some(ED25519_REFUSED), None).await;
+    let (server, address) = installation.serve(algorithms, None).await;
     let (instance_id, stored, revision) = installation.policy().await.unwrap();
-    assert_eq!((stored.as_str(), revision), (NO_ED25519, 1));
+    assert_eq!((stored.as_str(), revision), (mirrored, 1));
     let key = file(
         &installation,
         "first.der",
@@ -576,4 +582,87 @@ async fn a65_neg_the_served_socket_issue_of_a_refused_replacement_key_is_refused
         Some("p256")
     );
     served.finish().await;
+}
+
+/// Slice 4: a server restarted with `p256` `blocked` refuses the
+/// bootstrapped operator, whose credential is on a P-256 key, at its reads
+/// and writes, writing nothing, with the very output the CLI prints once
+/// that operator is disabled too. An operator on an Ed25519 key, enrolled
+/// before, is served, and is the one that disables it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a65_neg_a_blocked_credential_is_refused_over_the_listener_as_a_disabled_one_is() {
+    let served = served_with(None, DEFAULT_CANONICAL).await;
+    let key = file(
+        &served.installation,
+        "second.der",
+        spki(&served.installation.tls, ED25519_ENROLLED).as_ref(),
+    );
+    let enrolled = applied_write(
+        &served,
+        &["operators", "enroll"],
+        &[
+            "--public-key",
+            &key,
+            "--trust-anchor-ref",
+            CLIENT_CA_REF,
+            "--acknowledge-widening",
+        ],
+    );
+    let second_id = text(&enrolled["operator"], "id").to_owned();
+    applied_write(
+        &served,
+        &["operator-roles", "create"],
+        &[
+            "--operator",
+            &second_id,
+            "--role",
+            "security_admin",
+            "--acknowledge-widening",
+        ],
+    );
+    let list: &[&str] = &["operators", "list"];
+    let create: &[&str] = &["tenants", "create"];
+    let tenant: &[&str] = &["--name", "blocked", "--status", "disabled"];
+    let control = served.first.run(list, &[]);
+    assert_eq!(
+        (control.code, control.stderr.as_str()),
+        (0, ""),
+        "{control:?}"
+    );
+
+    let Served {
+        installation,
+        server,
+        admin,
+        ..
+    } = served;
+    stop(server);
+    let (server, address) = installation.serve(Some("p256=blocked"), None).await;
+    let (instance_id, ..) = installation.policy().await.unwrap();
+    let workstation = |leaf| Workstation::at(&installation.tls, &address, &instance_id, leaf);
+    let (first, second) = (workstation(FIRST), workstation(ED25519_ENROLLED));
+
+    let before = ledger(&installation.pool).await;
+    let blocked = [first.run(list, &[]), first.run(create, tenant)];
+    for run in &blocked {
+        assert_eq!((run.code, run.stdout.as_str()), (1, ""), "{run:?}");
+        assert!(
+            run.stderr
+                .contains("refused by the server: unauthenticated"),
+            "{run:?}"
+        );
+    }
+    assert_unchanged(
+        "a blocked operator",
+        &before,
+        &ledger(&installation.pool).await,
+    );
+    let read = second.run(list, &[]);
+    assert_eq!((read.code, read.stderr.as_str()), (0, ""), "{read:?}");
+
+    applied(&second.run(&["operators", "disable"], &["--operator", &admin, "--json"]));
+    let disabled = [first.run(list, &[]), first.run(create, tenant)];
+    assert_eq!(blocked, disabled);
+    stop(server);
+    installation.finish().await;
 }

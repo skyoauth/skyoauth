@@ -13,10 +13,13 @@
 //! evidence. It covers slices 1a, 1b and the refusal half of slice 2: what
 //! slices 1a and 1b build (the policy, its mirror, the columns) and the
 //! refusals and flagged-use events of slice 2 (every surface that enrolls,
-//! uploads, re-enables, approves or restores a key), and nothing else: the
-//! handshake and `blocked` (slice 4) are not covered, and neither is the
-//! policy's enforcement on a client's key at the TLS handshake (deferred; the
-//! remote client loads Ed25519 and P-256 keys).
+//! uploads, re-enables, approves or restores a key), and of slice 4 the
+//! `blocked` state: the setting and the stored text naming it, the widening
+//! out of it, its refusal of new use, and (`security::a65_served`) its
+//! refusal of an enrolled operator credential's requests. Not covered here:
+//! the approve's check of a blocked requester and the start's WARN lines
+//! (the service's own tests), and the policy's enforcement on a client's
+//! key at the TLS handshake (no handshake reads the policy).
 //!
 //! The configuration is read as the server's start reads it
 //! ([`start`]): `SKYOAUTH_SIGNATURE_ALGORITHMS` with
@@ -411,7 +414,7 @@ async fn narrowed() -> (TestDb, PgPool, String) {
 // ---------------------------------------------------------------------------
 // The variable
 
-/// Each of the six keys alone in each of the three states is read as
+/// Each of the six keys alone in each of the four states is read as
 /// that state, every other key `allowed`; unset and empty are every key
 /// `allowed`; a setting naming every key in any order is mirrored as the
 /// canonical text, byte-wise key order.
@@ -426,7 +429,7 @@ async fn a65_pos_each_key_takes_each_state_and_a_key_not_named_stays_allowed() {
         assert_eq!(policy.canonical(), ALL_ALLOWED, "{unset:?}");
     }
     for key in POLICY_KEYS {
-        for state in ["allowed", "flagged", "refused"] {
+        for state in ["allowed", "flagged", "refused", "blocked"] {
             let setting = format!("{key}={state}");
             let policy = read_config(Some(&setting), None)
                 .unwrap_or_else(|err| panic!("{setting}: {err}"))
@@ -478,7 +481,7 @@ async fn a65_neg_a_malformed_setting_refuses_the_start_naming_only_the_variable(
         ("es256=refused", UnknownKey),
         ("rsa4096=refused", UnknownKey),
         ("ed448=flagged", UnknownKey),
-        ("p256=blocked", UnknownState),
+        ("p256=block", UnknownState),
         ("p256=warn", UnknownState),
         ("p256=flagged,p256=flagged", RepeatedKey),
         ("rsa=refused,p256=flagged,rsa=allowed", RepeatedKey),
@@ -1538,9 +1541,7 @@ const NOT_CANONICAL: [&str; 7] = [
     "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed\n",
 ];
 
-/// A stored text the column's `CHECK` admits (`blocked` is a stored state)
-/// that the service does not read as a policy: it is neither the default nor a
-/// setting, so it is unreadable like a text the `CHECK` would refuse.
+/// The canonical text with `p256` `blocked` (slice 4).
 const STORED_BLOCKED: &str =
     "ed25519=allowed,p256=blocked,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
 
@@ -1644,13 +1645,16 @@ async fn a65_neg_an_unreadable_stored_policy_refuses_the_start_and_writes_nothin
     db.drop([pool]).await;
 }
 
-/// A stored `blocked` row, with the column's `CHECK` in place (it admits the
-/// text, so no DDL is needed to store it), is unreadable like any other
-/// unreadable policy: every start is refused with `UnreadableAlgorithmPolicy`
-/// and writes nothing, and the stored text stays.
+/// A stored `blocked` row, with the column's `CHECK` in place, is read as
+/// the policy it says: a start that configures the same writes nothing,
+/// and every start that moves `p256` out of `blocked`, to `allowed`,
+/// `flagged` or `refused`, is refused as an unacknowledged widening of
+/// exactly `p256` and writes nothing, an acknowledgement of another
+/// transition included. The acknowledgement the refusal prints applies it,
+/// audited as `system`.
 #[tokio::test]
-async fn a65_neg_a_stored_blocked_policy_refuses_the_start_and_writes_nothing() {
-    let (mut db, pool, _) = started(None).await;
+async fn a65_neg_leaving_a_stored_blocked_policy_needs_the_acknowledgement() {
+    let (mut db, pool, instance_id) = started(None).await;
     // The CHECK admits the text: this update must succeed.
     sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
         .bind(STORED_BLOCKED)
@@ -1658,21 +1662,46 @@ async fn a65_neg_a_stored_blocked_policy_refuses_the_start_and_writes_nothing() 
         .await
         .unwrap();
     let before = ledger(&pool).await;
-    let starts = [
+    let same = start(&mut db, Some("p256=blocked"), None, 2, at(10))
+        .await
+        .served();
+    assert_eq!(
+        (same.algorithms_changed_from, same.acknowledgement),
+        (None, Acknowledgement::NotSet)
+    );
+    let wrong = ack(INITIAL_EVENT, NO_P256, ALL_ALLOWED);
+    for (seed, (algorithms, acknowledge)) in (3..).zip([
         (None, None),
+        (Some("p256=flagged"), None),
         (Some("p256=refused"), None),
-        (Some("ed25519=refused"), None),
-        (None, Some(ack(INITIAL_EVENT, NO_P256, ALL_ALLOWED))),
-    ];
-    for (seed, (algorithms, acknowledge)) in (2..).zip(starts) {
-        let refused = start(&mut db, algorithms, acknowledge.as_deref(), seed, at(seed)).await;
-        match refused {
-            Started::Mirror(MirrorError::UnreadableAlgorithmPolicy) => {}
-            other => panic!("{algorithms:?}: expected unreadable, got {other:?}"),
-        }
-        assert_unchanged("a stored blocked policy", &before, &ledger(&pool).await);
+        (None, Some(wrong.as_str())),
+    ]) {
+        let (keys, _) = start(&mut db, algorithms, acknowledge, seed, at(seed))
+            .await
+            .not_acknowledged();
+        assert_eq!(keys, [PolicyKey::P256], "{algorithms:?}");
     }
+    assert_unchanged("a stored blocked policy", &before, &ledger(&pool).await);
     assert_eq!(stored(&pool).await, STORED_BLOCKED);
+
+    let (_, printed) = start(&mut db, None, None, 7, at(20))
+        .await
+        .not_acknowledged();
+    assert_eq!(printed, ack(INITIAL_EVENT, STORED_BLOCKED, ALL_ALLOWED));
+    let outcome = start(&mut db, None, Some(&printed), 8, at(30))
+        .await
+        .served();
+    assert_eq!(outcome.acknowledgement, Acknowledgement::Applied);
+    assert_eq!(stored(&pool).await, ALL_ALLOWED);
+    assert_eq!(
+        policy_events(&pool).await.last().unwrap(),
+        &system_event(
+            "instance_security_policy.change_algorithms",
+            &instance_id,
+            Some(1),
+            30
+        )
+    );
     db.drop([pool]).await;
 }
 
@@ -5456,19 +5485,18 @@ async fn a65_neg_a_gated_trust_source_approval_after_a_narrowing_is_not_approvab
     db.drop([pool]).await;
 }
 
-/// A stored `blocked` row, with the column's `CHECK` in place, is no policy
-/// for the writes either: a keyset version create and a trust source create
-/// are refused with `PolicyUnavailable` (503 `auth_unavailable`), and so is
-/// the approval of an operation requested before, which stays pending; the
-/// ledger is unchanged.
+/// A stored `blocked` row refuses new use by the writes as `refused` does:
+/// a P-256 keyset version create is 400 `invalid_request` and a trust
+/// source naming `ES256` too, and the approval of a P-256 create requested
+/// before is 409 `not_approvable`, the operation left pending; nothing is
+/// written. The control: a source naming only `EdDSA` is still requested.
 #[tokio::test]
-async fn a65_neg_a_stored_blocked_policy_refuses_the_policy_dependent_writes() {
+async fn a65_neg_a_stored_blocked_policy_refuses_new_use_by_writes_and_approvals() {
     use skyoauth_service::admin_http::{from_approval, from_keyset_write, from_source_write};
     use skyoauth_service::operation::{ApprovalError, ApprovalScope};
-    use skyoauth_service::trust::SourceWriteError;
     let scope = ApprovalScope::Tenant(TENANT);
     let (db, pool) = ks_gated(None).await;
-    let key_a = upload(vec![ks_p256("a", false, true)]).await.unwrap();
+    let key_a = upload(vec![ks_p256("a", false, false)]).await.unwrap();
     let pending = ks_pending_op(
         ks_create(
             &pool,
@@ -5490,27 +5518,27 @@ async fn a65_neg_a_stored_blocked_policy_refuses_the_policy_dependent_writes() {
     let err = ks_create(&pool, "op_k1", "kv_k1", &key_a, Status::Enabled, at(40))
         .await
         .unwrap_err();
-    assert!(
-        matches!(err, KeysetWriteError::PolicyUnavailable),
-        "{err:?}"
-    );
-    assert_eq!(ks_http(from_keyset_write(&err)), ks_auth_unavailable());
-    let err = ts_create(&pool, "op_s1", &ts_source("src_s1", &["EdDSA"]), at(40))
+    assert_eq!(ks_key_refusal(&err), (0, JwkError::NoAllowedAlgorithm));
+    assert_eq!(ks_http(from_keyset_write(&err)), ks_invalid_request());
+    let err = ts_create(&pool, "op_s1", &ts_source("src_s1", &["ES256"]), at(40))
         .await
         .unwrap_err();
-    assert!(
-        matches!(err, SourceWriteError::PolicyUnavailable),
-        "{err:?}"
-    );
-    assert_eq!(ks_http(from_source_write(&err)), ks_auth_unavailable());
+    assert!(ts_refused(&err), "{err:?}");
+    assert_eq!(ks_http(from_source_write(&err)), ks_invalid_request());
     let err = ks_approve(&pool, scope, &pending.id, &ks_echo(&pending), at(40))
         .await
         .unwrap_err();
-    assert!(matches!(err, ApprovalError::PolicyUnavailable), "{err:?}");
-    assert_eq!(ks_http(from_approval(&err)), ks_auth_unavailable());
+    match &err {
+        ApprovalError::Keyset(inner) => {
+            assert_eq!(ks_key_refusal(inner), (0, JwkError::NoAllowedAlgorithm));
+        }
+        other => panic!("expected a keyset refusal, got {other:?}"),
+    }
+    assert_eq!(ks_http(from_approval(&err)), ks_not_approvable());
     assert!(ks_still_pending(&pool, &pending.id).await);
     assert_unchanged("a stored blocked policy", &before, &ledger(&pool).await);
     assert_eq!(stored(&pool).await, STORED_BLOCKED);
+    ks_pending_op(ts_create(&pool, "op_s2", &ts_source("src_s2", &["EdDSA"]), at(50)).await);
     db.drop([pool]).await;
 }
 
