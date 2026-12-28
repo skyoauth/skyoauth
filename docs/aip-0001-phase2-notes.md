@@ -6,7 +6,7 @@ Work plan from the lead's readiness consultation at main b60fb1c (M1a declared).
 | ID | Work (tasks) | Needs | Closes, with test WP |
 |---|---|---|---|
 | C0 | Decision record: U1-U9, lead items in §6, requirement-to-theorem map for V1-V5, core API signatures (docs) | user answers | - |
-| C1 | Migration 0014: `policy_revision` + runtime grants; digest-key config loading (T10.4, T12.6, T10.9) | T13.11 PR 2 merged, U4 | - |
+| C1 | Next free migration number (B1 takes 0014-0016): `policy_revision` + runtime grants; digest-key config loading (T10.4, T12.6, T10.9) | T13.11 PR 2 merged, U4 | - |
 | C2 | Pure JWS/JWK verification: strict JSON (duplicate members refused), header policy (none/jku/x5u/jwk/crit refused), aws-lc-rs signatures, iss/aud/exp/nbf/iat with skew (T11.5, T24.3, T20.4 inbound) | C0 | - |
 | C3 | Selected-source verifier for uploaded_jwks: tenant taken from the source, version window, disabled parent unusable (IR-052), evidence carries version IDs/revision/fingerprint (T11.6-7, T24.1-2) | C2 | - |
 | C4 | **Verus** V4 `check_signable` + V2 `decide_exchange` | C0, T2 | - |
@@ -58,7 +58,7 @@ Critical path: C2 -> C3 -> C4 -> C5 -> C6, then C11/C12 with T1 -> T9 for the li
 ## 4. M1b alongside M2 (one coding and one test session)
 - Now, no session time: the lead settles the five pre-M1b blockers: OQ-GW-15 + the §3 RouteBundle.kind and issuer-host scope (GW-116), OQ-ADR012-4, OQ-API-15, OQ-ADR021-3.
 - Worth doing as filler, because it is unblocked and shares no code with M2:
-  - B1: human-state schema and repositories with no handlers (T10.3, the M1b part of T10.9, T10.10: client, code, browser flow, refresh family, session, all keyed hashes). Number its migration after 0014.
+  - B1: human-state schema and repositories with no handlers (T10.3, the M1b part of T10.9, T10.10: client, code, browser flow, refresh family, session, all keyed hashes). It takes 0014-0016 (3 PRs; C1 takes the next free number).
   - B2: T14.4 stream fields + the IR-103 write-time rejection (carried from S10a-3).
   - Test side: the A53 M1b forward-migration harness, which also exercises 0014.
 - Defer:
