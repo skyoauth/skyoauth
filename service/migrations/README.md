@@ -3294,7 +3294,9 @@ secret.
   300 seconds, and at most 30 for an origin's policy (token-profiles
   section 7); the refresh limits are set only for a client's policy, the
   absolute one 1 to 604800 seconds (7 days), the idle one 1 to 86400
-  (24 hours) and, when both are set, at most the absolute one;
+  (24 hours), and the effective idle limit is at most the effective
+  absolute one, a limit left empty standing for its default (12 hours
+  absolute, 1 hour idle; LT-006);
   `human_authentication.expires_at` is after `auth_time`; JSON columns are
   arrays (`redirect_rules`) or objects; IDs, names and references are
   bounded and free of white space as in `0002` to `0013`; every
@@ -3307,8 +3309,7 @@ secret.
   `client_auth_method` values; the form of `native_callback_uri`; the
   shape of a redirect rule and the loopback checks; the members of
   `required_authentication`, `metadata`, `app_callback_config` and
-  `verified_auth_context`; comparing a set idle limit with the 12-hour
-  absolute default, or a set absolute limit with the 1-hour idle default;
+  `verified_auth_context`;
   whether a policy's audience must be one of its client's; which origin
   security transitions are allowed; which provider columns an ordinary
   write may change, and whether a disabled provider may be activated

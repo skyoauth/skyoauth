@@ -430,6 +430,17 @@ async fn a_policy_has_one_consumer_and_bounded_lifetimes() {
             "60, 3600, 3601, '{}'",
             "human_access_policy_refresh_idle_within_absolute_check",
         ),
+        // A limit left empty stands for its default (12 h, 1 h).
+        (
+            client,
+            "60, 3599, NULL, '{}'",
+            "human_access_policy_refresh_idle_within_absolute_check",
+        ),
+        (
+            client,
+            "60, NULL, 43201, '{}'",
+            "human_access_policy_refresh_idle_within_absolute_check",
+        ),
         (
             client,
             "60, NULL, NULL, '[]'",
@@ -440,6 +451,11 @@ async fn a_policy_has_one_consumer_and_bounded_lifetimes() {
         refused(&pool, &policy("hap_x", consumer, rest), "23514", constraint).await;
     }
 
+    // Equality with the other limit's default is accepted.
+    for rest in ["60, 3600, NULL, '{}'", "60, NULL, 43200, '{}'"] {
+        let insert = policy("hap_eq", client, rest);
+        run(&pool, &format!("BEGIN; {insert}; ROLLBACK")).await;
+    }
     // The maxima are accepted, and either limit may be left to its default.
     run(&pool, &policy("hap_1", client, "300, 604800, 86400, '{}'")).await;
     run(&pool, &policy("hap_2", origin, "30, NULL, NULL, '{}'")).await;
@@ -607,7 +623,8 @@ async fn the_counters_never_go_back() {
     for set in ["id = 'hp_z'", "tenant_id = 'ten_b'"] {
         guarded(
             &pool,
-            &format!("UPDATE human_provider SET {set}, revision = 4 WHERE id = 'hp_a2'"),
+            // A correct revision step, so only the immutability guard refuses.
+            &format!("UPDATE human_provider SET {set}, revision = revision + 1 WHERE id = 'hp_a2'"),
         )
         .await;
     }

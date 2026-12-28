@@ -460,7 +460,11 @@ async fn catalog_pins_the_two_triggers_and_their_function() {
 
     // The AFTER INSERT row triggers of each table in firing (name) order:
     // the foreign-key checks, none deferrable, then the guard.
-    for (table, _, _, trigger) in TABLES {
+    for (table, trigger) in TABLES
+        .iter()
+        .map(|(table, _, _, trigger)| (*table, *trigger))
+        .chain(HUMAN_TABLES)
+    {
         let fired: Vec<(String, bool, bool)> = sqlx::query_as(
             "SELECT t.tgname::text, t.tgisinternal, t.tgdeferrable
              FROM pg_trigger t

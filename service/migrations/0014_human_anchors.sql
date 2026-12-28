@@ -251,10 +251,11 @@ CREATE TABLE human_access_policy (
     CONSTRAINT human_access_policy_refresh_native_only_check
         CHECK (oauth_client_id IS NOT NULL
             OR num_nonnulls(refresh_absolute_limit_seconds, refresh_idle_timeout_seconds) = 0),
-    -- Between the stored values only: with one of them NULL, the default
-    -- that stands for it is the writing service's to compare (open).
+    -- The effective limits, a NULL standing for its default (LT-006: no
+    -- contradictory values; lifetimes section 2: idle within absolute).
     CONSTRAINT human_access_policy_refresh_idle_within_absolute_check
-        CHECK (refresh_idle_timeout_seconds <= refresh_absolute_limit_seconds)
+        CHECK (coalesce(refresh_idle_timeout_seconds, 3600)
+            <= coalesce(refresh_absolute_limit_seconds, 43200))
 );
 
 -- HumanProvider (tasks section 3; design sections 5.1 and 7.3; ADR-021):
