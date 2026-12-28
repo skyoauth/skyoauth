@@ -392,6 +392,7 @@ check (document an outside directory or check early). Temporary branch
 - 12-28 08:15: #572 slice 4 'blocked' merged. Carry: docs P3 (d3fb527, coding's next PR); handshake alert and checker/keyset parts deferred. Release-scope leftovers: S9c PKCS#11 (owner U11), T13.11 release-time change. M2 waits for U1-U10.
 - 12-28 08:20: assigned CODING M1b filler B2 (T14.4 stream fields + IR-103, carry d3fb527); TEST demo second-rotation follow-up.
 - 12-28 08:20: B2 plan approved (claude/action-stream-fields): option A, lease 1..=15 only until OQ-IR-8; duration 1..=3600|null; amend 0003; TEST edits protected tests on side branch, lead signs exact commit, then one PR with d3fb527.
+- 12-28 10:35: merged #574, #576 (demo second rotation), #575 (stream settings). Next: CODING B1 (plan first); TEST A53 M1b forward-migration harness (plan OK'd, keep planned).
 
 ## Environment facts
 
