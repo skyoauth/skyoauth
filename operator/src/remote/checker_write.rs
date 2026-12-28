@@ -69,6 +69,7 @@ use super::{
     credential::PublicKey,
     decide::{Remote, base64url},
     der::KeyKind,
+    dry_run::{self, Expected, Preview},
     http::{Request, Seen},
     json::Value,
     reads::Object,
@@ -303,6 +304,45 @@ impl CheckerWrite {
                 }
             }
         }
+    }
+
+    /// What the write's dry run must answer: the checker created, or the
+    /// `--checker` updated (a tenant write updates its set), a key sent in
+    /// no object; never pending.
+    fn expected(&self) -> Expected<'_> {
+        const KIND: &str = "resource_server_checker";
+        let (expected, key) = match &self.change {
+            Change::Checker {
+                stored: None, key, ..
+            } => (Expected::create(KIND), key.is_some()),
+            Change::Checker {
+                stored: Some((checker, _)),
+                key,
+                ..
+            } => (Expected::update(KIND, checker), key.is_some()),
+            Change::Tenant { checker, .. } => (Expected::update(KIND, checker), false),
+        };
+        if key {
+            expected.not_shown(&["public_key_der"])
+        } else {
+            expected
+        }
+    }
+
+    /// The write's dry run at `remote` (public-api API-164): its request
+    /// at the dry-run path, its answer checked against what the write would
+    /// do (the `dry_run` module). Nothing is changed.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`]: a refusal (exit 1), an answer that is not a dry
+    /// run's ([`ReadFailure::NotDryRun`], exit 5), else exit 6.
+    pub fn dry_run(
+        &self,
+        remote: &Remote<'_>,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<Preview, RemoteError> {
+        dry_run::run(remote, self.request(), &self.expected(), progress)
     }
 
     /// The write's answer of `status` with `body`, checked (the module

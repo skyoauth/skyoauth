@@ -127,6 +127,12 @@
 //! create) and the switch `--acknowledge-widening` (but a disable and a
 //! removal), with the write class's waits.
 //!
+//! Every remote write above but a decision also takes the switch
+//! `--dry-run` (T13.3, public-api API-164: `Conn::dry_run`), given at most
+//! once as every switch: the write's dry run is sent instead, which changes
+//! nothing. The decisions, the reads and `remote status` refuse it as a
+//! flag they do not take.
+//!
 //! The `operator` test target compiles this file too, as a module beside
 //! its own `Failure` (`operator/tests/cli/online/parse/mod.rs`), so it names
 //! `Failure` as its parent's and nothing else of the binary: the parse of
@@ -1761,6 +1767,26 @@ grant or a pending operation found by the name or the members sent is
 only a candidate, so a create is run again only with independent
 confirmation outside this command that it neither applied nor queued.
 
+--dry-run, a switch of every remote write above but approve, cancel and
+reject (which refuse it, as do the reads and remote status): the same
+checks and the same request, sent to the write's dry run
+(/admin/v1/dry-run/...), which runs the write and rolls it back, so
+nothing is changed. --acknowledge-widening is not needed for it: the
+service runs the dry run as acknowledged, and acknowledgement_required
+says whether the write itself needs the flag. The answer is printed
+after result: dry run, not applied: nothing was changed, then the write
+would apply now or would be left pending: mode, acknowledgement_required,
+events (its audit actions), changes (each change's kind, id, before and
+after: what a create makes, what an update changes, what a delete
+removes), not_shown (request members no object shows) and generated (the
+paths of IDs the write would generate, null here); or, when pending, the
+operation it would store (tenant_id, kind, expected_revision, expires_at,
+plan); with --json, one object of the answer and \"result\":\"dry_run\".
+Exit 0 either way; 1 refused, as the write would be (auth_unavailable:
+the object changed while the dry run ran; run it again); 6 any other
+failure, an answer lost included, since nothing was changed; 5 only for
+an answer that is not a dry run's, which may be the write's own.
+
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
@@ -2120,6 +2146,10 @@ pub struct Conn {
     pub json: bool,
     /// `--verbose`.
     pub verbose: bool,
+    /// `--dry-run`, which only a write that has a dry run takes (every
+    /// remote write but a decision): send the write's dry run instead,
+    /// which changes nothing (public-api API-164).
+    pub dry_run: bool,
 }
 
 /// The flags of `remote status`.
@@ -3245,6 +3275,9 @@ const CERT: &str = "--cert";
 const SERVER_NAME: &str = "--server-name";
 const JSON: &str = "--json";
 const VERBOSE: &str = "--verbose";
+/// A remote write's switch: send the write's dry run instead
+/// (public-api API-164), which changes nothing.
+const DRY_RUN: &str = "--dry-run";
 const TENANT: &str = "--tenant";
 const AFTER: &str = "--after";
 const OPERATION: &str = "--operation";
@@ -3402,6 +3435,9 @@ const CONN_FLAGS: [&str; 9] = [
 ];
 /// The connection switches of every remote command, which take no value.
 const CONN_SWITCHES: [&str; 2] = [JSON, VERBOSE];
+/// The switches of every remote write that has a dry run (all but a
+/// decision, public-api API-164): the connection's and [`DRY_RUN`].
+const WRITE_SWITCHES: [&str; 3] = [JSON, VERBOSE, DRY_RUN];
 
 /// The position of a remote command's first flag: after `remote` and its
 /// command.
@@ -3923,6 +3959,8 @@ fn remote_decide(decision: &str, arguments: &[OsString]) -> Result<Command, Fail
         _ => ("remote operations reject", &[TENANT, OPERATION]),
     };
     let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
+    // A decision has no dry run (public-api API-164): `--dry-run` is
+    // refused as any flag the command does not take.
     let Some(mut given) = Given::read_at(
         name,
         &allowed,
@@ -3983,7 +4021,7 @@ fn remote_source_write(write: &str, arguments: &[OsString]) -> Result<Command, F
     } else {
         &[ACKNOWLEDGE_WIDENING]
     };
-    let switches: Vec<&'static str> = CONN_SWITCHES.iter().chain(widening).copied().collect();
+    let switches: Vec<&'static str> = WRITE_SWITCHES.iter().chain(widening).copied().collect();
     let Some(mut given) = Given::read_at(
         name,
         &allowed,
@@ -4051,7 +4089,7 @@ fn remote_binding_write(write: &str, arguments: &[OsString]) -> Result<Command, 
     } else {
         &[ACKNOWLEDGE_WIDENING]
     };
-    let switches: Vec<&'static str> = CONN_SWITCHES.iter().chain(widening).copied().collect();
+    let switches: Vec<&'static str> = WRITE_SWITCHES.iter().chain(widening).copied().collect();
     let Some(mut given) = Given::read_at(
         name,
         &allowed,
@@ -4174,7 +4212,7 @@ fn remote_grant_write(
     } else {
         &[ACKNOWLEDGE_WIDENING]
     };
-    let switches: Vec<&'static str> = CONN_SWITCHES.iter().chain(widening).copied().collect();
+    let switches: Vec<&'static str> = WRITE_SWITCHES.iter().chain(widening).copied().collect();
     let Some(mut given) = Given::read_at(name, &allowed, &switches, arguments, first_position)?
     else {
         return Ok(Command::Help);
@@ -4251,7 +4289,7 @@ fn remote_server_write(write: &str, arguments: &[OsString]) -> Result<Command, F
     let Some(mut given) = Given::read_at(
         name,
         &allowed,
-        &CONN_SWITCHES,
+        &WRITE_SWITCHES,
         arguments,
         REMOTE_READ_FIRST_POSITION,
     )?
@@ -4304,7 +4342,7 @@ fn remote_assignment_write(write: &str, arguments: &[OsString]) -> Result<Comman
     let Some(mut given) = Given::read_at(
         name,
         &allowed,
-        &CONN_SWITCHES,
+        &WRITE_SWITCHES,
         arguments,
         REMOTE_READ_FIRST_POSITION,
     )?
@@ -4356,7 +4394,7 @@ fn remote_action_write(write: &str, arguments: &[OsString]) -> Result<Command, F
     let Some(mut given) = Given::read_at(
         name,
         &allowed,
-        &CONN_SWITCHES,
+        &WRITE_SWITCHES,
         arguments,
         REMOTE_READ_FIRST_POSITION,
     )?
@@ -4450,7 +4488,7 @@ fn remote_checker_write(
     };
     let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
     let Some(mut given) =
-        Given::read_at(name, &allowed, &CONN_SWITCHES, arguments, first_position)?
+        Given::read_at(name, &allowed, &WRITE_SWITCHES, arguments, first_position)?
     else {
         return Ok(Command::Help);
     };
@@ -4514,7 +4552,7 @@ fn remote_tenant_write(write: &str, arguments: &[OsString]) -> Result<Command, F
     let Some(mut given) = Given::read_at(
         name,
         &allowed,
-        &CONN_SWITCHES,
+        &WRITE_SWITCHES,
         arguments,
         REMOTE_READ_FIRST_POSITION,
     )?
@@ -4572,7 +4610,7 @@ fn remote_principal_write(write: &str, arguments: &[OsString]) -> Result<Command
     let Some(mut given) = Given::read_at(
         name,
         &allowed,
-        &CONN_SWITCHES,
+        &WRITE_SWITCHES,
         arguments,
         REMOTE_READ_FIRST_POSITION,
     )?
@@ -4666,7 +4704,7 @@ fn remote_service_write(
     };
     let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
     let Some(mut given) =
-        Given::read_at(name, &allowed, &CONN_SWITCHES, arguments, first_position)?
+        Given::read_at(name, &allowed, &WRITE_SWITCHES, arguments, first_position)?
     else {
         return Ok(Command::Help);
     };
@@ -4726,7 +4764,7 @@ fn remote_keyset_parent_write(write: &str, arguments: &[OsString]) -> Result<Com
         ),
     };
     let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
-    let switches: Vec<&'static str> = CONN_SWITCHES
+    let switches: Vec<&'static str> = WRITE_SWITCHES
         .iter()
         .chain(&[ACKNOWLEDGE_WIDENING])
         .copied()
@@ -4778,7 +4816,7 @@ fn remote_policy_write(arguments: &[OsString]) -> Result<Command, Failure> {
         .chain(&[WIDENING_SECOND_APPROVER, EXPECTED_REVISION])
         .copied()
         .collect();
-    let switches: Vec<&'static str> = CONN_SWITCHES
+    let switches: Vec<&'static str> = WRITE_SWITCHES
         .iter()
         .chain(&[ACKNOWLEDGE_WIDENING])
         .copied()
@@ -4840,7 +4878,7 @@ fn remote_egress_write(write: &str, arguments: &[OsString]) -> Result<Command, F
     } else {
         &[ACKNOWLEDGE_WIDENING]
     };
-    let switches: Vec<&'static str> = CONN_SWITCHES.iter().chain(widening).copied().collect();
+    let switches: Vec<&'static str> = WRITE_SWITCHES.iter().chain(widening).copied().collect();
     let Some(mut given) = Given::read_at(
         name,
         &allowed,
@@ -4916,7 +4954,7 @@ fn remote_role_write(write: &str, arguments: &[OsString]) -> Result<Command, Fai
     } else {
         &[ACKNOWLEDGE_WIDENING]
     };
-    let switches: Vec<&'static str> = CONN_SWITCHES.iter().chain(widening).copied().collect();
+    let switches: Vec<&'static str> = WRITE_SWITCHES.iter().chain(widening).copied().collect();
     let Some(mut given) = Given::read_at(
         name,
         &allowed,
@@ -4968,7 +5006,7 @@ fn remote_operator_write(family: &str, arguments: &[OsString]) -> Result<Command
     let Some(mut given) = Given::read_at(
         name,
         &allowed,
-        &CONN_SWITCHES,
+        &WRITE_SWITCHES,
         arguments,
         REMOTE_READ_FIRST_POSITION,
     )?
@@ -5008,7 +5046,7 @@ fn remote_enroll_write(family: &str, arguments: &[OsString]) -> Result<Command, 
         )
     };
     let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
-    let switches: Vec<&'static str> = CONN_SWITCHES
+    let switches: Vec<&'static str> = WRITE_SWITCHES
         .iter()
         .chain(&[ACKNOWLEDGE_WIDENING])
         .copied()
@@ -5067,7 +5105,7 @@ fn remote_keyset_write(write: &str, arguments: &[OsString]) -> Result<Command, F
     } else {
         &[ACKNOWLEDGE_WIDENING]
     };
-    let switches: Vec<&'static str> = CONN_SWITCHES.iter().chain(widening).copied().collect();
+    let switches: Vec<&'static str> = WRITE_SWITCHES.iter().chain(widening).copied().collect();
     let Some(mut given) = Given::read_at(
         name,
         &allowed,
@@ -5466,6 +5504,7 @@ impl Given {
             idle_wait: self.remote_wait(IDLE_WAIT, idle_default, min_wait)?,
             json: self.take(JSON).is_some(),
             verbose: self.take(VERBOSE).is_some(),
+            dry_run: self.take(DRY_RUN).is_some(),
             endpoint,
             server_name,
             instance_id,

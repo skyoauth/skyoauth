@@ -43,6 +43,7 @@ use super::{
     client::{Deadline, ReadFailure, RemoteError, Session, Step, read_route},
     config::PathValue,
     decide::Remote,
+    dry_run::{self, Expected, Preview},
     http::{Request, Seen},
     json::{Value, member_in},
     reads::Object,
@@ -105,6 +106,31 @@ impl OperatorWrite {
             None => Request::operator_disable(&self.operator),
             Some(credential) => Request::credential_revoke(&self.operator, credential),
         }
+    }
+
+    /// What the write's dry run must answer: the `--operator` or the
+    /// `--credential` updated; never pending.
+    fn expected(&self) -> Expected<'_> {
+        match &self.credential {
+            None => Expected::update("admin_identity", &self.operator),
+            Some(credential) => Expected::update("admin_credential", credential),
+        }
+    }
+
+    /// The write's dry run at `remote` (public-api API-164): its request
+    /// at the dry-run path, its answer checked against what the write would
+    /// do (the `dry_run` module). Nothing is changed.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`]: a refusal (exit 1), an answer that is not a dry
+    /// run's ([`ReadFailure::NotDryRun`], exit 5), else exit 6.
+    pub fn dry_run(
+        &self,
+        remote: &Remote<'_>,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<Preview, RemoteError> {
+        dry_run::run(remote, self.request(), &self.expected(), progress)
     }
 
     /// The re-read's request: the single-object `GET` of the operator or

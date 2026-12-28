@@ -352,6 +352,13 @@ pub enum ReadFailure {
     /// status to it contradicts it (S10b-1, S10b-2, S10b-3, S10b-4,
     /// S10b-5, S10b-6, S10b-7, S10b-8, S10b-10).
     UnacceptedBody,
+    /// The answer to a dry run (public-api API-164) is not a dry run's: a
+    /// 2xx other than 200 (a write's 201 or 202), or a 200 whose body is
+    /// not an object of the service's compact JSON whose first member is
+    /// `"dry_run":true` (a write's own answer, say). The service answers
+    /// every dry run 200 with such a body, so this one may be a write's
+    /// and the write may have been applied ([`super::Preview`]).
+    NotDryRun,
 }
 
 /// Why a remote read did not answer.
@@ -581,6 +588,11 @@ impl ReadFailure {
                 "it was answered with a 2xx (success) status although its body lacks a member \
                  the service requires, or holds one in a form it refuses or one it does not \
                  take, which the service never accepts",
+            ),
+            Self::NotDryRun => f.write_str(
+                "its answer is not a dry run's (a 2xx other than 200, or a 200 whose body does \
+                 not begin with \"dry_run\":true): the server may have taken it as the write \
+                 itself and applied it",
             ),
         }
     }
@@ -900,6 +912,39 @@ impl<S: Transport> Session<S> {
             self.close();
         }
         Ok(body)
+    }
+
+    /// Sends the dry run `request` ([`Request::dry_run`], public-api
+    /// API-164), the connection's last, as [`Self::read`] sends a read: its
+    /// 2xx status and body, whose status and shape the caller checks
+    /// ([`super::dry_run`]). A dry run changes nothing, so its failures are
+    /// a read's, never a write's: no probe before it and no check of the
+    /// time left, a catalogue error a refusal (exit 1, a 503
+    /// `auth_unavailable` included, which a dry run answers when the object
+    /// it read changed under it), every other failure, sent or not,
+    /// [`RemoteError::RequestFailed`] or [`RemoteError::RequestTotalWait`]
+    /// (exit 6), never [`RemoteError::is_unknown`].
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`] of the request: a catalogue error (exit 1), else
+    /// exit 6.
+    pub(crate) fn dry_run(
+        &mut self,
+        request: &Request,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<(u16, Body), RemoteError> {
+        let phase = Phase::Request;
+        progress(Step::Request);
+        let mut received = Vec::new();
+        let response = self.exchange(phase, request, true, &mut received)?;
+        progress(Step::Response(response.status));
+        if !(200..300).contains(&response.status) {
+            return Err(refusal(phase, response.status, response.body));
+        }
+        let answer = (response.status, Body(response.body.to_vec()));
+        self.close();
+        Ok(answer)
     }
 
     /// Sends the write `request`, the connection's last, after a response

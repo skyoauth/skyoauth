@@ -309,8 +309,10 @@ the value kept whole (an `=` in it, a leading `--`), the argument counted
 as one; refused as a value given apart is (empty, twice); a name before
 the `=` that is no flag of the command is refused as before; and a value
 given as the next argument still may not begin with `--`. A switch, a
-flag that takes no value (`--json`, `--verbose`, and
-`--acknowledge-widening`, taken by the writes that can widen), has no
+flag that takes no value (`--json`, `--verbose`,
+`--acknowledge-widening`, taken by the writes that can widen, and
+`--dry-run`, taken by every write but the decisions: [T13.3, the
+writes' dry run, as built](#t133-the-writes-dry-run-as-built)), has no
 `=` form: `--json=1` is not a flag of the command (exit 2).
 
 - **IDs are flags** (lead ruling, 2026-12-17): D1 takes no positional
@@ -3556,6 +3558,72 @@ Beyond the note, accepted by the lead (PR 5d's review):
   not known before, whatever its reference; such a credential means the
   key is registered (by this write or by another), never credited to this
   invocation without independent confirmation.
+
+### T13.3, the writes' dry run, as built
+
+`--dry-run` is a switch of every remote write that has a dry run route
+([the dry-run proposal](dry-run-and-diff.md), section 6; public-api
+API-164): every write command above but `operations approve`, `cancel`
+and `reject`, which have no dry run and refuse the switch as a flag they
+do not have, as the reads and `remote status` do. The library is
+`operator/src/remote/dry_run.rs`; each write module has a `dry_run`
+beside its send.
+
+- **The request.** The write's own checks and request, unchanged: the
+  same method and body, the path under `/admin/v1/dry-run` instead of
+  `/admin/v1` (`http::Request::dry_run`). `--acknowledge-widening` is
+  sent exactly when given, as the write sends it, and never required: the
+  service runs a dry run as acknowledged and answers
+  `acknowledgement_required`, so a body that takes no acknowledgement
+  still refuses the flag (exit 2). The send is a read's: one connection,
+  the instance read first, no quiet probe and no deadline check of the
+  write class (a dry run changes nothing, so a retry is safe); the waits
+  are still the write class's.
+- **The answer.** Only a 200 whose body is a JSON object beginning with
+  `"dry_run":true` is a dry run's. Any other 2xx (the write's 201, 200
+  or 202 envelope), or a 200 that is not such an object, is exit 5: the
+  server may have taken the request as the write itself, so the output
+  says to read what it changes before writing again. A dry run's body is
+  then parsed strictly (`dry_run::Expected`), else exit 6: the members of
+  the applied or the pending preview exactly and in order; `mode` of the
+  vocabulary (`success`, `success_widening`, `success_single_actor`,
+  `pending`); `events` non-empty, each an audit action; `not_shown` the
+  write's own list; `generated` sorted, each path at a `null`; each
+  change exactly `kind`, `id`, `before` and `after` (in any order: the
+  service sorts them), of the kinds and the count the write changes, its
+  `id` the path's object (the policy's, the instance ID), a create's
+  `before` and a delete's `after` `null`, an update's two sides the same
+  non-empty member names; a pending preview's `operation` exactly
+  `tenant_id`, `kind`, `expected_revision`, `expires_at` and `plan`, of
+  the write's kind, tenant and revision, its plan an object; and
+  `acknowledgement_required` the toggle's for the policy update, else
+  `mode` other than `success`. A pending preview is allowed only where
+  the write can be left pending (never a disable, a short disable, a
+  removal from a grant's set, a dormant grant create or a write that is
+  never gated). The body's bound is
+  `MAX_DRY_RUN_BODY_BYTES` (twice a write's answer and 64 KiB), since a
+  preview carries an object before and after.
+- **The output.** The first line, `result: dry run, not applied: nothing
+  was changed; the write would apply now` (or `would be left pending for
+  a distinct security_admin's approval`), then each member as `NAME:
+  value`, the values escaped as every other output is: `changes: N`, then
+  `changes[I].kind`, `id`, `before` and `after`; a pending preview's
+  `operation.NAME` per member. `--json` prints the answer's members and
+  `"result":"dry_run"`. Exit 0, pending included.
+- **The errors.** A refusal is exit 1, as the write's (without the
+  write's reconcile hints, since nothing was attempted); a 503
+  `auth_unavailable` adds that nothing was changed and that the dry run
+  may be run again. Every other failure, an answer lost or cut off
+  included, is exit 6 (nothing was changed), never the write's "outcome
+  unknown": the only exit 5 is the answer that is not a dry run's.
+- **Tests.** The library's unit tests (`remote/dry_run/tests.rs`: the
+  path, each shape, a write's answer refused) and the binary's
+  (`operator/tests/cli/remote_dry_run.rs`: every write takes the switch,
+  every other command refuses it, the two tables are exactly the help's
+  commands; against the canned TLS server, the request, the previews,
+  the exits). A run against the real service is not in this package: the
+  binary tests of a served instance live in the root `tests/security`
+  harness.
 
 ## S9c, the signer seam
 

@@ -69,6 +69,7 @@ use super::{
     client::{Deadline, ReadFailure, RemoteError, Session, Step},
     config::{ExpectedRevision, PathValue},
     decide::{Remote, has_bounds},
+    dry_run::{self, Expected, Preview},
     http::{Request, Seen},
     json::{self, Value},
     reads::Object,
@@ -243,6 +244,48 @@ impl SourceWrite {
                 expected_revision,
             } => Request::trust_source_disable(tenant, source, *expected_revision),
         }
+    }
+
+    /// What the write's dry run must answer: the source created or the
+    /// `--source` updated, or the operation a create or an update (but the
+    /// short disable, never gated) would leave pending.
+    fn expected(&self) -> Expected<'_> {
+        let tenant = Some(&self.tenant);
+        match &self.target {
+            Target::Create { .. } => {
+                Expected::create("trust_source").or_pending(CREATE_KIND, tenant, 0)
+            }
+            Target::Update {
+                source,
+                expected_revision,
+                short_disable,
+                ..
+            } => {
+                let update = Expected::update("trust_source", source);
+                if *short_disable {
+                    update
+                } else {
+                    update.or_pending(UPDATE_KIND, tenant, expected_revision.get())
+                }
+            }
+            Target::Disable { source, .. } => Expected::update("trust_source", source),
+        }
+    }
+
+    /// The write's dry run at `remote` (public-api API-164): its request
+    /// at the dry-run path, its answer checked against what the write would
+    /// do (the `dry_run` module). Nothing is changed.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`]: a refusal (exit 1), an answer that is not a dry
+    /// run's ([`ReadFailure::NotDryRun`], exit 5), else exit 6.
+    pub fn dry_run(
+        &self,
+        remote: &Remote<'_>,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<Preview, RemoteError> {
+        dry_run::run(remote, self.request(), &self.expected(), progress)
     }
 
     /// The write's answer of `status` with `body`, checked (the module

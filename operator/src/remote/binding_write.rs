@@ -85,6 +85,7 @@ use super::{
     client::{Deadline, ReadFailure, RemoteError, Session, Step},
     config::{ExpectedRevision, PathValue},
     decide::Remote,
+    dry_run::{self, Change, Expected, Preview},
     http::{Request, Seen},
     json::{self, Value},
     reads::{
@@ -326,6 +327,57 @@ impl BindingWrite {
                 Request::binding_delete(tenant, binding, *expected_revision, *acknowledge_widening)
             }
         }
+    }
+
+    /// What the write's dry run must answer: the binding created, the
+    /// `--binding` updated or deleted, or the operation a create, a delete
+    /// or an update (but the short disable, never gated) would leave
+    /// pending.
+    fn expected(&self) -> Expected<'_> {
+        const KIND: &str = "principal_binding";
+        let tenant = Some(&self.tenant);
+        match &self.target {
+            Target::Create { .. } => {
+                Expected::create(KIND).or_pending(BINDING_CREATE_KIND, tenant, 0)
+            }
+            Target::Update {
+                binding,
+                expected_revision,
+                ..
+            } if !self.is_short_disable() => Expected::update(KIND, binding).or_pending(
+                BINDING_UPDATE_KIND,
+                tenant,
+                expected_revision.get(),
+            ),
+            Target::Update { binding, .. } | Target::Disable { binding, .. } => {
+                Expected::update(KIND, binding)
+            }
+            Target::Delete {
+                binding,
+                expected_revision,
+                ..
+            } => Expected::applied(vec![Change::Delete(KIND, binding)]).or_pending(
+                BINDING_DELETE_KIND,
+                tenant,
+                expected_revision.get(),
+            ),
+        }
+    }
+
+    /// The write's dry run at `remote` (public-api API-164): its request
+    /// at the dry-run path, its answer checked against what the write would
+    /// do (the `dry_run` module). Nothing is changed.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`]: a refusal (exit 1), an answer that is not a dry
+    /// run's ([`ReadFailure::NotDryRun`], exit 5), else exit 6.
+    pub fn dry_run(
+        &self,
+        remote: &Remote<'_>,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<Preview, RemoteError> {
+        dry_run::run(remote, self.request(), &self.expected(), progress)
     }
 
     /// The write's answer of `status` with `body`, checked (the module

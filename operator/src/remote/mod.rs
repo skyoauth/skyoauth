@@ -266,6 +266,15 @@
 //!   keyset or the pending operation of [`KEYSET_PARENT_CREATE_KIND`] or
 //!   [`KEYSET_PARENT_ENABLE_KIND`] ([`TRUST_KEYSET_KINDS`]), whose approve
 //!   answers the keyset of its plan.
+//! - T13.3, the dry runs (public-api API-164): each write above but a
+//!   decision has a `dry_run` method (`--dry-run`), which sends the same
+//!   request at its path under `/admin/v1/dry-run` (its 2xx at most
+//!   [`MAX_DRY_RUN_BODY_BYTES`]) after the instance read, as a read is
+//!   sent, and checks the 200 against what the write would do (the
+//!   `dry_run` module): a [`Preview`], applied or pending. Nothing is changed:
+//!   every failure is exit 1 (a refusal) or 6, but an answer that is not a
+//!   dry run's, which may be a write's ([`ReadFailure::NotDryRun`], exit
+//!   5).
 //! - The rule of the binary's result writer ([`output`]): an empty output
 //!   is not written, an output that cannot be written is exit 3 but never
 //!   lowers a 5, and a committed write that no channel could report is 5.
@@ -289,6 +298,8 @@ mod credential;
 mod decide;
 #[cfg(unix)]
 mod der;
+#[cfg(unix)]
+mod dry_run;
 #[cfg(unix)]
 mod egress_write;
 #[cfg(unix)]
@@ -371,6 +382,8 @@ pub use decide::{
 #[cfg(unix)]
 pub use der::KeyKind;
 #[cfg(unix)]
+pub use dry_run::Preview;
+#[cfg(unix)]
 pub use egress_write::{
     EGRESS_CREATE_KIND, EGRESS_ENABLE_KIND, EgressBodyTooLarge, EgressWrite, write_egress,
 };
@@ -383,8 +396,8 @@ pub use grant_write::{
 };
 #[cfg(unix)]
 pub use http::{
-    MAX_INSTANCE_IDENTITY_BODY_BYTES, MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES,
-    MAX_WRITE_BODY_BYTES, Malformed, Method, Request,
+    MAX_DRY_RUN_BODY_BYTES, MAX_INSTANCE_IDENTITY_BODY_BYTES, MAX_OBJECT_BODY_BYTES,
+    MAX_PAGE_BODY_BYTES, MAX_WRITE_BODY_BYTES, Malformed, Method, Request,
 };
 #[cfg(unix)]
 pub use json::{MAX_DEPTH, Value};

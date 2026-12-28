@@ -86,6 +86,7 @@ use super::{
     client::{Deadline, ReadFailure, RemoteError, Session, Step},
     config::{ExpectedRevision, KeysetName, PathValue},
     decide::Remote,
+    dry_run::{self, Expected, Preview},
     http::{Request, Seen},
     json::{self, Value},
     reads::{MAX_ID_BYTES, Object, is_stored_id},
@@ -270,6 +271,42 @@ impl KeysetParentWrite {
             None => Request::keyset_create(&self.tenant, body),
             Some((keyset, _)) => Request::keyset_update(&self.tenant, keyset, body),
         }
+    }
+
+    /// What the write's dry run must answer: the keyset created or the
+    /// `--keyset` updated, or the operation a create or an update to
+    /// `enabled` (the one that may enable it) would leave pending.
+    fn expected(&self) -> Expected<'_> {
+        let tenant = Some(&self.tenant);
+        match &self.keyset {
+            None => {
+                Expected::create("trust_keyset").or_pending(KEYSET_PARENT_CREATE_KIND, tenant, 0)
+            }
+            Some((keyset, expected_revision)) => {
+                let update = Expected::update("trust_keyset", keyset);
+                if self.sent.enabled {
+                    update.or_pending(KEYSET_PARENT_ENABLE_KIND, tenant, expected_revision.get())
+                } else {
+                    update
+                }
+            }
+        }
+    }
+
+    /// The write's dry run at `remote` (public-api API-164): its request
+    /// at the dry-run path, its answer checked against what the write would
+    /// do (the `dry_run` module). Nothing is changed.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`]: a refusal (exit 1), an answer that is not a dry
+    /// run's ([`ReadFailure::NotDryRun`], exit 5), else exit 6.
+    pub fn dry_run(
+        &self,
+        remote: &Remote<'_>,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<Preview, RemoteError> {
+        dry_run::run(remote, self.request(), &self.expected(), progress)
     }
 
     /// The write's answer of `status` with `body`, checked (the module

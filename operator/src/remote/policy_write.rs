@@ -39,6 +39,7 @@ use super::{
     client::{Deadline, ReadFailure, RemoteError, Session, Step},
     config::{ExpectedRevision, InstanceId},
     decide::Remote,
+    dry_run::{self, Change, Expected, Id, Preview},
     http::{Request, Seen},
     json::{self, Value},
     reads::Object,
@@ -103,6 +104,35 @@ impl PolicyWrite {
             self.expected_revision,
             self.acknowledge_widening,
         )
+    }
+
+    /// What the write's dry run must answer: the policy updated (named by
+    /// its `instance_id`, the `--instance-id`), or the operation the toggle
+    /// would leave pending; whatever the mode, the acknowledgement required
+    /// exactly when the toggle turns `widening_second_approver` off.
+    fn expected(&self) -> Expected<'_> {
+        Expected::applied(vec![Change::Update(
+            "instance_security_policy",
+            Id::Instance,
+        )])
+        .or_pending(POLICY_UPDATE_KIND, None, self.expected_revision.get())
+        .acknowledgement(!self.widening_second_approver)
+    }
+
+    /// The write's dry run at `remote` (public-api API-164): its request
+    /// at the dry-run path, its answer checked against what the write would
+    /// do (the `dry_run` module). Nothing is changed.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`]: a refusal (exit 1), an answer that is not a dry
+    /// run's ([`ReadFailure::NotDryRun`], exit 5), else exit 6.
+    pub fn dry_run(
+        &self,
+        remote: &Remote<'_>,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<Preview, RemoteError> {
+        dry_run::run(remote, self.request(), &self.expected(), progress)
     }
 
     /// The write's answer of `status` with `body`, checked against the

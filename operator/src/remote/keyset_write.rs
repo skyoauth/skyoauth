@@ -62,6 +62,7 @@ use super::{
     client::{Deadline, ReadFailure, RemoteError, Session, Step},
     config::{ExpectedRevision, PathValue},
     decide::Remote,
+    dry_run::{self, Expected, Preview},
     http::{Request, Seen},
     json::{self, Value},
     reads::{self, MAX_ID_BYTES, Object, is_stored_id},
@@ -246,6 +247,46 @@ impl KeysetWrite {
                 *acknowledge_widening,
             ),
         }
+    }
+
+    /// What the write's dry run must answer: the version created (its
+    /// `public_jwks` in no object) or the `--version` updated, or the
+    /// operation a create or an enable (a disable is never gated) would
+    /// leave pending.
+    fn expected(&self) -> Expected<'_> {
+        let tenant = Some(&self.tenant);
+        match &self.target {
+            Target::Create { .. } => Expected::create("trust_keyset_version")
+                .not_shown(&["public_jwks"])
+                .or_pending(KEYSET_CREATE_KIND, tenant, 0),
+            Target::Status {
+                version,
+                enabled: true,
+                expected_revision,
+                ..
+            } => Expected::update("trust_keyset_version", version).or_pending(
+                KEYSET_ENABLE_KIND,
+                tenant,
+                expected_revision.get(),
+            ),
+            Target::Status { version, .. } => Expected::update("trust_keyset_version", version),
+        }
+    }
+
+    /// The write's dry run at `remote` (public-api API-164): its request
+    /// at the dry-run path, its answer checked against what the write would
+    /// do (the `dry_run` module). Nothing is changed.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`]: a refusal (exit 1), an answer that is not a dry
+    /// run's ([`ReadFailure::NotDryRun`], exit 5), else exit 6.
+    pub fn dry_run(
+        &self,
+        remote: &Remote<'_>,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<Preview, RemoteError> {
+        dry_run::run(remote, self.request(), &self.expected(), progress)
     }
 
     /// The write's answer of `status` with `body`, checked (the module
