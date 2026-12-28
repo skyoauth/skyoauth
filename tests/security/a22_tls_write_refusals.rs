@@ -656,7 +656,7 @@ impl Case {
     /// checker's tenant route names a `{tenant}` too, but on the instance's,
     /// and the tenant's own `PATCH` (`/admin/v1/tenants/{tenant}`) is an
     /// instance `security_admin`'s.
-    fn is_tenant(&self) -> bool {
+    pub(super) fn is_tenant(&self) -> bool {
         self.route.starts_with("/admin/v1/tenants/{tenant}/")
     }
 }

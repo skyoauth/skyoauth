@@ -9,7 +9,7 @@
 //! **What is asserted.** For each command of [`rows`], the dry run the
 //! binary prints with `--json` is the router's answer to the same request
 //! (the command's body as the binary sends it: no `acknowledge_widening`),
-//! then `"result":"dry_run"`, the times of each run apart; the text output
+//! then `"result":"dry_run"`, a created row\'s `created_at` apart; the text output
 //! says whether the write would apply now or be left pending, as the
 //! answer's `mode` does; exit 0 and nothing on standard error. The rows
 //! name every route of `ADMIN_DRY_RUN_ROUTES`. After each the tables and
@@ -40,7 +40,8 @@ use skyoauth_service::admin_http::{
 use skyoauth_service::persistence::registry::{self, AdminRole, NewAdminRoleBinding, Status};
 
 use super::{
-    a22_binary::Workstation,
+    a22_binary::{Workstation, refused},
+    a22_dry_run::dry_route,
     a22_tls_write_refusals::{
         ASSIGNMENT_ID, BINDING_IDS, BINDING_SOURCE_ID, CHECKERS, Case, EGRESS_ID,
         GRANT_BINDING_IDS, GRANT_IDS, INSTANCE_ID, PRINCIPAL_ID, RESOURCE_SERVER_ID, SEC,
@@ -616,28 +617,19 @@ fn rows(stage: &Stage) -> Vec<Row> {
     rows
 }
 
-/// `value` with every time of a run (`created_at`, `expires_at` and the
-/// like) replaced by `null`.
-fn timeless(value: &mut Value) {
-    match value {
-        Value::Object(members) => {
-            for (name, member) in members {
-                if name.ends_with("_at") && !member.is_null() {
-                    *member = Value::Null;
-                } else {
-                    timeless(member);
-                }
-            }
+/// Replaces with `null` the one value of a preview that each run generates,
+/// the `created_at` of a row it creates, after checking that it is a time.
+/// Every other date is the fixture's or the caller's, and is compared.
+fn unstamp(preview: &mut Value) {
+    let changes = preview.get_mut("changes").and_then(Value::as_array_mut);
+    for change in changes.into_iter().flatten() {
+        if !change["before"].is_null() {
+            continue;
         }
-        Value::Array(items) => items.iter_mut().for_each(timeless),
-        // A pending operation's plan is JSON in a string.
-        Value::String(text) if text.starts_with('{') => {
-            if let Ok(mut plan) = serde_json::from_str::<Value>(text) {
-                timeless(&mut plan);
-                *text = plan.to_string();
-            }
+        if let Some(created) = change["after"].get_mut("created_at") {
+            assert!(created.is_i64(), "created_at {created}");
+            *created = Value::Null;
         }
-        _ => {}
     }
 }
 
@@ -664,8 +656,7 @@ async fn dry_runs(stage: Stage, policy: &[&'static str]) -> Vec<(String, String)
         }
         let what = row.words.join(" ");
         let request = row.request();
-        let tenants = request.route.starts_with("/admin/v1/tenants/{tenant}/");
-        let (leaf, workstation) = if tenants {
+        let (leaf, workstation) = if request.is_tenant() {
             (TRUST_A, &trust_a)
         } else {
             (SEC, &sec)
@@ -675,17 +666,7 @@ async fn dry_runs(stage: Stage, policy: &[&'static str]) -> Vec<(String, String)
             let written = stage.oneshot(Some(&identity), write, &[]).await;
             assert_eq!(written.status, StatusCode::OK, "{what}: {written:?}");
         }
-        let dry_route = ADMIN_DRY_RUN_ROUTES
-            .iter()
-            .find(|(method, route)| {
-                *method == request.method
-                    && *route
-                        == request
-                            .route
-                            .replacen("/admin/v1/", "/admin/v1/dry-run/", 1)
-            })
-            .unwrap_or_else(|| panic!("{what}: no dry run"));
-        routes.insert((dry_route.0.to_string(), dry_route.1));
+        routes.insert(dry_route(request.method.clone(), request.route));
 
         let before = ledger(&stage.pool).await;
         let answer = stage.oneshot(Some(&identity), &request, &[]).await;
@@ -693,7 +674,7 @@ async fn dry_runs(stage: Stage, policy: &[&'static str]) -> Vec<(String, String)
         let mut expected = answer.json();
         let mode = expected["mode"].as_str().unwrap().to_owned();
         expected["result"] = json!("dry_run");
-        timeless(&mut expected);
+        unstamp(&mut expected);
 
         let dir = PrivateDir::new();
         let mut arguments = row.arguments(&dir);
@@ -720,7 +701,7 @@ async fn dry_runs(stage: Stage, policy: &[&'static str]) -> Vec<(String, String)
             "{what}: {run:?}"
         );
         let mut printed: Value = serde_json::from_str(&run.stdout).unwrap();
-        timeless(&mut printed);
+        unstamp(&mut printed);
         assert_eq!(printed, expected, "{what}");
 
         assert_unchanged(&what, &before, &ledger(&stage.pool).await);
@@ -811,18 +792,22 @@ async fn a22_neg_the_binary_prints_no_preview_of_a_refused_dry_run() {
     for (leaf, code) in [(SEC, "stale_revision"), (TRUST_A, "forbidden")] {
         let workstation = Workstation::at(&stage.tls, address, INSTANCE_ID, leaf);
         let words: &[&str] = &["egress-allowlist", "disable"];
-        let write = workstation.run(words, stale);
         let dry = workstation.run(words, &[stale, &["--dry-run"]].concat());
-        for (run, name) in [
-            (&write, "remote egress-allowlist disable"),
-            (&dry, "remote egress-allowlist disable --dry-run"),
-        ] {
-            assert_eq!((run.code, run.stdout.as_str()), (1, ""), "{run:?}");
-            assert!(
-                run.stderr.contains(name) && run.stderr.contains(code),
-                "{leaf}: {run:?}"
-            );
-        }
+        assert_eq!(
+            dry,
+            refused("egress-allowlist disable --dry-run", code),
+            "{leaf}"
+        );
+        // The write's own refusal, which a stale revision follows with its
+        // hint.
+        let write = workstation.run(words, stale);
+        let head = refused("egress-allowlist disable", code);
+        assert_eq!(
+            (write.code, write.stdout.as_str()),
+            (head.code, ""),
+            "{write:?}"
+        );
+        assert!(write.stderr.starts_with(&head.stderr), "{write:?}");
     }
     assert_unchanged("refused", &before, &ledger(&stage.pool).await);
     stage.finish().await;
