@@ -2562,9 +2562,10 @@ async fn the_writers_run_as_the_runtime_role() {
             .unwrap()
             .is_some()
     );
-    // The policy is at revision 2 after its disable above.
+    // The family takes the revision the consumed code was approved under,
+    // 2 after the policy's disable above.
     let mut new = family("fam_1", "ha_1", 1);
-    new.human_access_policy_revision = 2;
+    new.human_access_policy_revision = issued.human_access_policy_revision;
     test_support::create_cli_refresh_family(&runtime, &new)
         .await
         .unwrap();
@@ -4410,6 +4411,46 @@ async fn narrowing_counts_the_idle_timeout_from_the_last_rotation() {
     );
     assert_eq!(live_family(&pool, "ha_1").await, None);
     assert_eq!(rotate(&pool, &rotation(2, "fam_1_3", 3)).await, None);
+    db.drop([pool]).await;
+}
+
+/// A narrowing that waits for a rotation counts from that rotation's issue:
+/// limits looser than the family's leave its new idle deadline as it is.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_narrowing_that_waited_for_a_rotation_counts_from_it() {
+    let (db, pool) = setup().await;
+    native(&pool).await;
+    let created = test_support::create_cli_refresh_family(&pool, &family("fam_1", "ha_1", 1))
+        .await
+        .unwrap();
+    assert_eq!(created.last_issued_at, created.created_at);
+    run(&pool, "SELECT pg_sleep(1.1)").await;
+    let ((mut first, first_pid), (mut second, second_pid)) = two_connections(&pool).await;
+    let mut tx = first.begin().await.unwrap();
+    let successor =
+        test_support::rotate_cli_refresh_credential(&mut *tx, &rotation(1, "fam_1_2", 2))
+            .await
+            .unwrap()
+            .expect("rotated");
+    let writer = tokio::spawn(async move {
+        test_support::narrow_cli_refresh_families(
+            &mut second,
+            "ten_a",
+            "cli_a",
+            "rs_1",
+            Duration::from_secs(6 * 3600),
+            7200,
+        )
+        .await
+        .unwrap()
+    });
+    wait_until_blocked(&pool, second_pid, first_pid).await;
+    tx.commit().await.unwrap();
+    let narrowed = writer.await.unwrap();
+    assert_eq!(narrowed[0].last_issued_at, successor.issued_at);
+    assert_eq!(narrowed[0].idle_expires_at, successor.expires_at);
+    drop(first);
     db.drop([pool]).await;
 }
 

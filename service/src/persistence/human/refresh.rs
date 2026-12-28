@@ -22,6 +22,8 @@ macro_rules! family_columns {
             ", idle_timeout_seconds, ",
             micros!("idle_expires_at"),
             ", current_generation, ",
+            micros!("last_issued_at"),
+            ", ",
             micros!("revoked_at")
         )
     };
@@ -119,10 +121,11 @@ pub(crate) async fn create_cli_refresh_family<'e>(
          created AS (INSERT INTO cli_refresh_family \
          (id, tenant_id, oauth_client_id, principal_id, human_authentication_id, \
          resource_server_id, approved_scopes, created_at, absolute_expires_at, \
-         idle_timeout_seconds, idle_expires_at, current_generation) \
+         idle_timeout_seconds, idle_expires_at, current_generation, last_issued_at) \
          SELECT $1, a.tenant_id, $3, a.principal_id, a.id, $6, $7, statement_timestamp(), \
          statement_timestamp() + l.absolute, l.idle, \
-         statement_timestamp() + least(l.idle * interval '1 second', l.absolute), 1 \
+         statement_timestamp() + least(l.idle * interval '1 second', l.absolute), 1, \
+         statement_timestamp() \
          FROM authentication a CROSS JOIN limits l \
          JOIN human_provider p ON p.tenant_id = a.tenant_id AND p.id = a.provider_id \
          JOIN tenant_login_state s ON s.tenant_id = a.tenant_id AND s.active_provider_id = p.id \
@@ -321,7 +324,8 @@ pub(crate) async fn rotate_cli_refresh_credential<'e>(
          AND k.fam_client = $4 AND $5::jsonb <@ k.fam_scopes AND ",
         live_authentication!("k", "k.now"),
         "), advanced AS (UPDATE cli_refresh_family f \
-         SET current_generation = g.fam_gen + 1, idle_expires_at = g.next_idle \
+         SET current_generation = g.fam_gen + 1, idle_expires_at = g.next_idle, \
+         last_issued_at = g.now \
          FROM gate g WHERE f.id = g.fam RETURNING f.id), \
          consumed AS (UPDATE cli_refresh_credential c SET consumed_at = g.now, \
          retry_request_id_hash = $9, retry_payload_hash = $10, \
@@ -447,9 +451,9 @@ pub(crate) async fn revoke_cli_refresh_family<'e>(
 /// deadline becomes at most `absolute_limit` after the family's creation,
 /// the idle timeout at most `idle_timeout_seconds`, and the idle deadline
 /// at most both the new absolute deadline and the new idle timeout after
-/// the last rotation, the newest credential's issue (LT-001: the earliest
-/// bound; a rotation committing alongside is not seen, which narrows more,
-/// never less). Nothing is
+/// the last rotation, [`CliRefreshFamily::last_issued_at`] (LT-001: the
+/// earliest bound). It is read from the row written, so a rotation this
+/// waited for counts, under `READ COMMITTED`. Nothing is
 /// ever extended: a limit looser than the family's leaves it as it is, and
 /// `0016` refuses a raise (`cli_refresh_family_transition`). Returns the
 /// families it wrote, by ID; a family narrowed into the past is expired. A
@@ -473,10 +477,7 @@ pub(crate) async fn narrow_cli_refresh_families<'e>(
          SET absolute_expires_at = least(absolute_expires_at, created_at + $4), \
          idle_timeout_seconds = least(idle_timeout_seconds, $5), \
          idle_expires_at = least(idle_expires_at, created_at + $4, \
-         coalesce((SELECT max(c.issued_at) FROM cli_refresh_credential c \
-         WHERE c.tenant_id = cli_refresh_family.tenant_id \
-         AND c.family_id = cli_refresh_family.id), created_at) \
-         + least(idle_timeout_seconds, $5) * interval '1 second') \
+         last_issued_at + least(idle_timeout_seconds, $5) * interval '1 second') \
          WHERE tenant_id = $1 AND oauth_client_id = $2 AND resource_server_id = $3 \
          AND revoked_at IS NULL RETURNING ",
         family_columns!()

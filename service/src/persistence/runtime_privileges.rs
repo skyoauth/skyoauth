@@ -509,6 +509,7 @@ mod tests {
                     "idle_timeout_seconds",
                     "idle_expires_at",
                     "current_generation",
+                    "last_issued_at",
                     "revoked_at",
                 ],
             ),

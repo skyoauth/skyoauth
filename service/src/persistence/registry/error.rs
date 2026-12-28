@@ -247,6 +247,7 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "cli_refresh_family_idle_deadline_check",
     "cli_refresh_family_idle_expires_at_range_check",
     "cli_refresh_family_idle_timeout_seconds_check",
+    "cli_refresh_family_last_issued_at_range_check",
     "cli_refresh_family_pkey",
     "cli_refresh_family_policy_fkey",
     "cli_refresh_family_principal_id_octet_length_check",

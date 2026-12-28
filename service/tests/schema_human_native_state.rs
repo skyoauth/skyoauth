@@ -1113,11 +1113,25 @@ async fn a_family_rotates_while_live_and_its_limits_only_narrow() {
         |id: &str, set: &str| format!("UPDATE cli_refresh_family SET {set} WHERE id = '{id}'");
     // One generation at a time, never back.
     guarded(&pool, &update("fam_a", "current_generation = 3")).await;
+    // The last issue moves only with the generation, forward, up to now.
+    guarded(
+        &pool,
+        &update("fam_a", "last_issued_at = clock_timestamp()"),
+    )
+    .await;
+    for issued in [
+        "last_issued_at - interval '1 second'",
+        "clock_timestamp() + interval '1 minute'",
+    ] {
+        let set = format!("current_generation = 2, last_issued_at = {issued}");
+        guarded(&pool, &update("fam_a", &set)).await;
+    }
     run(
         &pool,
         &update(
             "fam_a",
-            "current_generation = 2, idle_expires_at = now() + interval '30 minutes'",
+            "current_generation = 2, last_issued_at = clock_timestamp(), \
+             idle_expires_at = now() + interval '30 minutes'",
         ),
     )
     .await;
@@ -1172,6 +1186,7 @@ async fn a_family_rotates_while_live_and_its_limits_only_narrow() {
         "revoked_at = NULL",
         "revoked_at = revoked_at + interval '1 second'",
         "current_generation = 3",
+        "current_generation = 3, last_issued_at = clock_timestamp()",
         "idle_expires_at = idle_expires_at - interval '1 minute'",
         "absolute_expires_at = absolute_expires_at - interval '1 minute'",
         "idle_timeout_seconds = 60",

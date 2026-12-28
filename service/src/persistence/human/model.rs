@@ -976,6 +976,8 @@ pub struct CliRefreshFamily {
     pub idle_expires_at: SystemTime,
     /// The generation of the one current credential.
     pub current_generation: i64,
+    /// The issue of that credential.
+    pub last_issued_at: SystemTime,
     pub revoked_at: Option<SystemTime>,
 }
 
@@ -995,6 +997,7 @@ impl FromRow<'_, PgRow> for CliRefreshFamily {
             idle_timeout_seconds: row.try_get("idle_timeout_seconds")?,
             idle_expires_at: required_timestamp(row, ORIGIN, "idle_expires_at")?,
             current_generation: row.try_get("current_generation")?,
+            last_issued_at: required_timestamp(row, ORIGIN, "last_issued_at")?,
             revoked_at: timestamp(row, ORIGIN, "revoked_at")?,
         })
     }

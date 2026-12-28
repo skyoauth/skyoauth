@@ -84,7 +84,8 @@ $$;
 
 -- Rejects a change of a refresh family but its rotation, its narrowing and
 -- its revocation: no change of a revoked family's deadlines or generation;
--- current_generation moving up by exactly one; a rotation or an advance of
+-- current_generation moving up by exactly one; last_issued_at changed only
+-- with it, never back and never past now; a rotation or an advance of
 -- the idle deadline only for a live family (not revoked, before both
 -- deadlines), to at most the idle timeout after now; the absolute deadline
 -- and the idle timeout never raised (LT-005, LT-010, LT-011: limits are
@@ -102,15 +103,23 @@ CREATE FUNCTION skyoauth_check_refresh_family() RETURNS trigger
 BEGIN
     IF OLD.revoked_at IS NOT NULL
         AND ROW(NEW.current_generation, NEW.idle_expires_at, NEW.absolute_expires_at,
-                NEW.idle_timeout_seconds)
+                NEW.idle_timeout_seconds, NEW.last_issued_at)
             IS DISTINCT FROM ROW(OLD.current_generation, OLD.idle_expires_at,
-                OLD.absolute_expires_at, OLD.idle_timeout_seconds) THEN
+                OLD.absolute_expires_at, OLD.idle_timeout_seconds, OLD.last_issued_at) THEN
         RAISE EXCEPTION 'a revoked row of % is not changed', TG_TABLE_NAME
             USING ERRCODE = 'SK001';
     END IF;
     IF NEW.current_generation <> OLD.current_generation
         AND NEW.current_generation <> OLD.current_generation + 1 THEN
         RAISE EXCEPTION 'current_generation of % moves up by one', TG_TABLE_NAME
+            USING ERRCODE = 'SK001';
+    END IF;
+    IF NEW.last_issued_at <> OLD.last_issued_at
+        AND (NEW.current_generation = OLD.current_generation
+            OR NEW.last_issued_at < OLD.last_issued_at
+            OR NEW.last_issued_at > clock_timestamp()) THEN
+        RAISE EXCEPTION 'last_issued_at of % moves forward, with the generation, up to now',
+            TG_TABLE_NAME
             USING ERRCODE = 'SK001';
     END IF;
     IF NEW.current_generation <> OLD.current_generation
@@ -501,7 +510,14 @@ CREATE TABLE cli_refresh_family (
             AND idle_expires_at <= timestamptz '294247-01-10 04:00:54.775806+00'),
     -- The generation of the one current credential.
     current_generation       bigint NOT NULL DEFAULT 1 CHECK (current_generation >= 1),
-    revoked_at               timestamptz
+    -- The issue of that credential, kept on the row a narrowing writes: a
+    -- narrowing that waited for a rotation reads this from the new row,
+    -- while its snapshot does not show the successor.
+    last_issued_at           timestamptz NOT NULL DEFAULT now()
+        CONSTRAINT cli_refresh_family_last_issued_at_range_check
+        CHECK (last_issued_at >= timestamptz '4714-11-24 00:00:00+00 BC'
+            AND last_issued_at <= timestamptz '294247-01-10 04:00:54.775806+00'),
+    revoked_at              timestamptz
         CONSTRAINT cli_refresh_family_revoked_at_range_check
         CHECK (revoked_at >= timestamptz '4714-11-24 00:00:00+00 BC'
             AND revoked_at <= timestamptz '294247-01-10 04:00:54.775806+00'),

@@ -3443,7 +3443,7 @@ keys are reference targets: `human_authentication_principal_key`
 | --- | --- |
 | `oauth_authorization_request` | `id` (primary key), `id_hash`, `hash_key_version` (unique together), `tenant_id`, `flow_kind` (always `native`), `oauth_client_id`, `browser_flow_hash`, `principal_id`, `human_authentication_id`, `provider_id`, `provider_auth_epoch`, `tenant_auth_generation`, `redirect_uri`, `pkce_challenge`, `pkce_method` (`S256`), `resource_server_id`, `scopes`, `protected_client_state`, `client_state_key_ref`, `request_digest`, `csrf_verifier`, `confirmation_status`, `created_at`, `approved_at`, `expires_at`, `consumed_at` |
 | `oauth_authorization_code` | `code_hash`, `hash_key_version` (together the primary key), `tenant_id`, `request_id`, `oauth_client_id`, `principal_id`, `human_authentication_id`, `redirect_uri`, `pkce_challenge`, `pkce_method`, `resource_server_id`, `scopes`, `human_access_policy_id`, `human_access_policy_revision`, `issued_at`, `expires_at`, `consumed_at` |
-| `cli_refresh_family` | `id` (primary key), `tenant_id`, `oauth_client_id`, `principal_id`, `human_authentication_id`, `resource_server_id`, `approved_scopes`, `created_at`, `absolute_expires_at`, `idle_timeout_seconds`, `idle_expires_at`, `current_generation`, `revoked_at` |
+| `cli_refresh_family` | `id` (primary key), `tenant_id`, `oauth_client_id`, `principal_id`, `human_authentication_id`, `resource_server_id`, `approved_scopes`, `created_at`, `absolute_expires_at`, `idle_timeout_seconds`, `idle_expires_at`, `current_generation`, `last_issued_at`, `revoked_at` |
 | `cli_refresh_credential` | `id` (primary key), `token_hash`, `hash_key_version` (unique together), `tenant_id`, `family_id`, `generation`, `parent_id`, `scopes`, `issued_at`, `expires_at`, `consumed_at`, `retry_request_id_hash`, `retry_payload_hash`, `retry_until`, `retry_successor_generation`, `retry_policy_revision`, `encrypted_retry_response`, `retry_encryption_key_ref` |
 
 - **No secret is stored** (tasks section 3 "One-time state"; ADR-003 item
@@ -3497,7 +3497,8 @@ keys are reference targets: `human_authentication_principal_key`
   `session.internal_ref`) are inferred.
 - **Refresh** (`cli_refresh_family_transition`, on
   `skyoauth_check_refresh_family()`): the generation moves up by exactly
-  one; a rotation or an advance of the idle deadline only for a live
+  one; `last_issued_at` changes only with it, never back and never past
+  now; a rotation or an advance of the idle deadline only for a live
   family, to at most the idle timeout after `clock_timestamp()`; the
   absolute deadline and the idle timeout are never raised (LT-005, LT-010,
   LT-011); a revoked family never changes again. The receipt
@@ -3506,8 +3507,8 @@ keys are reference targets: `human_authentication_principal_key`
   at all, for the next generation; the envelope is then only cleared.
 - **Fixed at insert** (`_immutable`): every column but a request's callback
   columns, status, `approved_at` and `consumed_at`; a code's
-  `consumed_at`; a family's deadlines, idle timeout, generation and
-  `revoked_at`; a credential's `consumed_at`, receipt and envelope. **Set
+  `consumed_at`; a family's deadlines, idle timeout, generation,
+  `last_issued_at` and `revoked_at`; a credential's `consumed_at`, receipt and envelope. **Set
   once** (`_set_once`, `_consumed_once`, `_revoked_once`).
 - **Not dated in the future** (`_not_future`): `skyoauth_reject_future_row()`
   of `0015` for a `created_at`, and the new
@@ -3523,8 +3524,9 @@ keys are reference targets: `human_authentication_principal_key`
   SHARE` lock on its row, so a tightening is either seen or waits and then
   narrows the family. It takes the shorter of the policy's limits (12 hours
   and 1 hour where unset) and the caller's. Narrowing counts the new idle
-  timeout from the last rotation, the newest credential's `issued_at`
-  (LT-001: the earliest bound). Whoever writes a policy's limits must raise
+  timeout from the last rotation, the family's `last_issued_at` (LT-001:
+  the earliest bound), read from the row it writes, so a rotation it waited
+  for counts. Whoever writes a policy's limits must raise
   its revision.
 - **One-time writes** are the repositories'. The callback and the rotation
   lock their rows and judge every deadline by `clock_timestamp()` read
@@ -3543,7 +3545,8 @@ keys are reference targets: `human_authentication_principal_key`
   `human_authentication_id`, `confirmation_status`, `approved_at` and
   `consumed_at`; the code's `consumed_at`; the family's
   `absolute_expires_at`, `idle_timeout_seconds`, `idle_expires_at`,
-  `current_generation` and `revoked_at`; the credential's `consumed_at`,
+  `current_generation`, `last_issued_at` and `revoked_at`; the credential's
+  `consumed_at`,
   receipt and envelope columns; no `DELETE`.
 - **Inferred, beyond the sources:** the internal `id` of the request and
   the credential; the request's `created_at` and `flow_kind`; the status
