@@ -133,7 +133,7 @@ async fn a53_neg_enabling_patch_refused() {
 
 /// Copies the stored grant `grt_imp` and its list rows to `id` with
 /// `status` and `activation_state`, in one transaction, by SQL.
-pub(super) async fn restore_copy(
+async fn restore_copy(
     pool: &PgPool,
     id: &str,
     status: Status,
@@ -180,19 +180,19 @@ pub(super) async fn restore_copy(
     transaction.commit().await
 }
 
-#[tokio::test]
-async fn a53_neg_the_database_refuses_to_store_an_active_record() {
-    let (db, pool) = tenant().await;
-    let stored = assert_stored(&pool, &dormant("grt_imp")).await;
+/// Copies of `grt_imp` restored into `pool`'s database, with and without
+/// `session_replication_role = replica`: every active one is refused by its
+/// constraint and reads as absent, and the dormant control is stored.
+pub(super) async fn assert_restore_refuses_active_copies(pool: &PgPool, tenant_id: &str) {
     for (index, (status, activation_state, constraint)) in CREATE_REFUSALS.into_iter().enumerate() {
         for replica in [false, true] {
             let id = format!("grt_restored_{index}_{replica}");
-            let error = restore_copy(&pool, &id, status, activation_state, replica)
+            let error = restore_copy(pool, &id, status, activation_state, replica)
                 .await
                 .expect_err("an active record was stored");
             let refused = error.as_database_error().expect("a database error");
             assert_eq!(refused.constraint(), Some(constraint), "{id}: {error}");
-            let read = registry::get_service_grant(&pool, &stored.tenant_id, &id).await;
+            let read = registry::get_service_grant(pool, tenant_id, &id).await;
             assert!(matches!(read, Err(RegistryError::NotFound)), "{read:?}");
         }
     }
@@ -200,7 +200,7 @@ async fn a53_neg_the_database_refuses_to_store_an_active_record() {
     for replica in [false, true] {
         let id = format!("grt_dormant_{replica}");
         restore_copy(
-            &pool,
+            pool,
             &id,
             Status::Disabled,
             ActivationState::RequiresReapproval,
@@ -208,8 +208,15 @@ async fn a53_neg_the_database_refuses_to_store_an_active_record() {
         )
         .await
         .unwrap();
-        let read = registry::get_service_grant(&pool, &stored.tenant_id, &id).await;
+        let read = registry::get_service_grant(pool, tenant_id, &id).await;
         assert_eq!(read.unwrap().status, Status::Disabled);
     }
+}
+
+#[tokio::test]
+async fn a53_neg_the_database_refuses_to_store_an_active_record() {
+    let (db, pool) = tenant().await;
+    let stored = assert_stored(&pool, &dormant("grt_imp")).await;
+    assert_restore_refuses_active_copies(&pool, &stored.tenant_id).await;
     db.drop([pool]).await;
 }

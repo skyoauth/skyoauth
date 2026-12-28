@@ -28,9 +28,11 @@
 //! vacuously (layout §1.2, "Loud failure"), and scenario tests are never
 //! `#[ignore]`d.
 //!
-//! One test of this package sets `session_replication_role`
-//! (`security::a53`, `a53_neg_the_database_refuses_to_store_an_active_record`),
-//! so a role that is not a superuser needs `GRANT SET ON PARAMETER
+//! Two tests of this package set `session_replication_role`
+//! (`security::a53`, `a53_neg_the_database_refuses_to_store_an_active_record`,
+//! and `security::a53_migration`,
+//! `a53_pos_dormant_record_unchanged_across_a_forward_migration`), so a role
+//! that is not a superuser needs `GRANT SET ON PARAMETER
 //! session_replication_role TO <role>`, as the replica-role tests of
 //! `service/tests` do; without it they fail with SQLSTATE 42501
 //! (README.md).
