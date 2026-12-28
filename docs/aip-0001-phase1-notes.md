@@ -398,6 +398,8 @@ check (document an outside directory or check early). Temporary branch
 - 12-28 13:47: #579 merged (B1 PR 1, 0014). CODING on PR 2 (0015), carrying 2 P3s.
 - 12-28 15:52: #580 merged (B1 PR 2, 0015). CODING on PR 3 (0016).
 
+- 12-28 ~21:15: #581 merged (4bfd05e, 0016). B1 (M1b schema, 0014-0016) is DONE. M2 waits on owner U1-U10.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
