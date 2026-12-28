@@ -336,7 +336,7 @@ deterministic (measured; the journey's module docs give the counts).
 M1a-5 as built (`demo::m1a_5`): both sides are the built
 `skyoauth-operator`. The service's host runs `bootstrap`,
 `issue-challenge`, `preview`, `restore` and `status` against the
-service's `LocalTransport`, bound in a private directory on a fixed clock;
+service's `LocalTransport`, bound in a private directory on a test clock;
 the workstation runs `verify-challenge`, `sign` (on a seed file holding
 the committed test key) and `verify-response` on files. Who is an operator
 is shown by `remote status`; the recovery state is a library read and the
@@ -346,8 +346,10 @@ workstation), `verify-response` and the registry refuse a response signed
 with another key, the preview enrols nothing, the restore revokes the old
 credential and rotates the recovery key, and the same response sent again
 is refused with `not_restorable`, the ledger unchanged; `status
---reconcile restore` then reports the restore. No seed, challenge or
-signature is shown.
+--reconcile restore` then reports the restore. Each installation then
+recovers a second time, the clock moved an hour: the key the first restore
+rotated to signs, and only the first replacement is revoked. No seed,
+challenge or signature is shown.
 Not shown: the socket's JSON lines, a hardware signer, the macOS and
 Windows legs of A64 (deferred: the first release is Linux only, tasks §8,
 "Platforms of the first release"), the bootstrap half of A32 and a

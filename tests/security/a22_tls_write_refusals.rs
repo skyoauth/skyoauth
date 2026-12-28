@@ -373,6 +373,9 @@ pub(super) async fn stage(ids: Option<Arc<dyn IdGenerator>>) -> Stage {
             accepted_profiles: vec![Profile::Wif],
             required_resource_dimensions: Vec::new(),
             live_check_required: false,
+            stream_capable: false,
+            max_stream_duration_seconds: None,
+            max_session_lease_seconds: 15,
             status: Status::Enabled,
         },
     )
@@ -799,7 +802,8 @@ fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String
                 "required_scopes": ["read"],
                 "accepted_profiles": ["wif"],
                 "required_resource_dimensions": [],
-                "live_check_required": false,
+                "live_check_required": false, "stream_capable": false,
+"max_stream_duration_seconds": null, "max_session_lease_seconds": 15,
                 "status": "enabled",
             })
             .to_string(),
@@ -813,7 +817,8 @@ fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String
                 "required_scopes": ["read"],
                 "accepted_profiles": ["wif"],
                 "required_resource_dimensions": [],
-                "live_check_required": false,
+                "live_check_required": false, "stream_capable": false,
+"max_stream_duration_seconds": null, "max_session_lease_seconds": 15,
                 "status": "disabled",
                 "expected_revision": 1,
             })

@@ -82,8 +82,11 @@
 //!   `required_scopes` (as a resource server's `scopes`),
 //!   `accepted_profiles` (as its `allowed_profiles`),
 //!   `required_resource_dimensions` (an array of non-empty strings),
-//!   `live_check_required` (`true` or `false`), `status` and `revision` (an
-//!   integer of at least 1). No member is ever `null`.
+//!   `live_check_required` and `stream_capable` (`true` or `false`),
+//!   `max_stream_duration_seconds` (an integer of 1 to 3600, or `null`, and
+//!   `null` unless `stream_capable` is `true`),
+//!   `max_session_lease_seconds` (an integer of 1 to 15), `status` and
+//!   `revision` (an integer of at least 1). No other member is ever `null`.
 //! - A checker identity (S10b-4): `id` and `resource_server_id` (the
 //!   resource server asked for; each 1 to [`MAX_ID_BYTES`] bytes),
 //!   `public_mtls_identity` (as a credential's `public_identity`,
@@ -219,6 +222,12 @@ enum Kind {
     /// `integer` column's `CHECK (max_ttl BETWEEN 1 AND 300)`,
     /// `service/migrations/0004_trust_binding_grant.sql`, read as an `i32`).
     Ttl,
+    /// An integer of 1 to 15: an action's `max_session_lease_seconds` (its
+    /// column's check, `service/migrations/0003_resource_servers.sql`).
+    LeaseSeconds,
+    /// An integer of 1 to 3600, or `null`: an action's
+    /// `max_stream_duration_seconds` (its column's check, the same file).
+    StreamSecondsOrNull,
     /// `true` or `false`.
     Bool,
     /// `true`, `false` or `null`.
@@ -453,12 +462,14 @@ const TENANT_ASSIGNMENT: [(&str, Kind); 8] = [
 
 /// The action object's members (`service/src/admin_http/objects.rs`,
 /// `ActionObject`; `service/migrations/0003_resource_servers.sql`
-/// l.201-228): its `resource_server_id` a stored row's ID, its
+/// `resource_action`): its `resource_server_id` a stored row's ID, its
 /// `action_name` non-empty, at most 2048 bytes and with no whitespace or
 /// control character (an egress destination's column checks,
-/// [`is_destination`]), its three lists those of their domains, and no
-/// member ever `null` (the service renders every stored action).
-const ACTION: [(&str, Kind); 9] = [
+/// [`is_destination`]), its three lists those of their domains, its stream
+/// settings within their column checks, and no member but
+/// `max_stream_duration_seconds` ever `null` (the service renders every
+/// stored action).
+const ACTION: [(&str, Kind); 12] = [
     ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
     ("resource_server_id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
     ("action_name", Kind::Destination),
@@ -466,9 +477,21 @@ const ACTION: [(&str, Kind); 9] = [
     ("accepted_profiles", Kind::Profiles),
     ("required_resource_dimensions", Kind::Names),
     ("live_check_required", Kind::Bool),
+    ("stream_capable", Kind::Bool),
+    ("max_stream_duration_seconds", Kind::StreamSecondsOrNull),
+    ("max_session_lease_seconds", Kind::LeaseSeconds),
     ("status", Kind::OneOf(&["enabled", "disabled"])),
     ("revision", Kind::Positive),
 ];
+
+/// Whether an action's members, each already of its kind ([`ACTION`]), are a
+/// row the table stores: a duration only on a stream-capable action
+/// (`resource_action_stream_duration_capable_check`).
+fn is_stored_action(members: &[(String, Value)]) -> bool {
+    let member = |name: &str| json::member_in(members, name);
+    member("stream_capable") == Some(&Value::Bool(true))
+        || member("max_stream_duration_seconds") == Some(&Value::Null)
+}
 
 /// The checker identity object's members (`service/src/admin_http/objects.rs`,
 /// `CheckerObject`; `service/migrations/0003_resource_servers.sql`
@@ -1338,7 +1361,7 @@ impl Object {
         action: &PathValue,
     ) -> Result<Self, RemoteError> {
         let pinned = [(RESOURCE_SERVER_ID, &text(server))];
-        one(body, &ACTION, &pinned, action, |_| true)
+        one(body, &ACTION, &pinned, action, is_stored_action)
     }
 
     /// The checker identity `checker` of the resource server `server`, from
@@ -1566,7 +1589,8 @@ impl Object {
     /// [`super::action_write`]); checked borrowed.
     pub(crate) fn is_action(value: &Value, server: &PathValue) -> bool {
         let pinned = [(RESOURCE_SERVER_ID, &text(server))];
-        matches!(value, Value::Object(members) if fits(members, &ACTION, &pinned))
+        matches!(value, Value::Object(members)
+            if fits(members, &ACTION, &pinned) && is_stored_action(members))
     }
 
     /// Whether `value` is a checker identity object of the resource server
@@ -1843,7 +1867,7 @@ impl Page {
         after: Option<&PathValue>,
     ) -> Result<Self, RemoteError> {
         let pinned = [(RESOURCE_SERVER_ID, &text(server))];
-        advancing(body, ACTIONS, &ACTION, &pinned, after, |_| true)
+        advancing(body, ACTIONS, &ACTION, &pinned, after, is_stored_action)
     }
 
     /// A page of the checker identities of the resource server `server`
@@ -2327,7 +2351,8 @@ fn is(value: &Value, kind: Kind) -> bool {
             | Kind::NonEmptyUpToOrNull(_)
             | Kind::TimeOrNull
             | Kind::ScopesOrNull
-            | Kind::JsonbObjectOrNull,
+            | Kind::JsonbObjectOrNull
+            | Kind::StreamSecondsOrNull,
             Value::Null,
         )
         | (Kind::Bool | Kind::BoolOrNull, Value::Bool(_))
@@ -2347,6 +2372,18 @@ fn is(value: &Value, kind: Kind) -> bool {
         }
         (Kind::PositiveI32OrNull, Value::Number(text)) => {
             is_integer(text) && text.parse::<i32>().is_ok_and(|number| number > 0)
+        }
+        (Kind::LeaseSeconds, Value::Number(text)) => {
+            is_integer(text)
+                && text
+                    .parse::<i32>()
+                    .is_ok_and(|seconds| (1..=15).contains(&seconds))
+        }
+        (Kind::StreamSecondsOrNull, Value::Number(text)) => {
+            is_integer(text)
+                && text
+                    .parse::<i32>()
+                    .is_ok_and(|seconds| (1..=3600).contains(&seconds))
         }
         (Kind::Ttl, Value::Number(text)) => {
             is_integer(text)

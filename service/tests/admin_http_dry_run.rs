@@ -1180,7 +1180,9 @@ async fn each_dry_run_previews_its_writes_rows() {
             &fill(routes::RESOURCE_ACTIONS, &[&rs]),
             json!({"action_name": "deploy", "required_scopes": ["read", "write"],
                    "accepted_profiles": profiles, "required_resource_dimensions": ["region"],
-                   "live_check_required": true, "status": "enabled"}),
+                   "live_check_required": true, "stream_capable": true,
+                   "max_stream_duration_seconds": 600, "max_session_lease_seconds": 10,
+                   "status": "enabled"}),
         )
         .await;
     writes
@@ -1190,8 +1192,9 @@ async fn each_dry_run_previews_its_writes_rows() {
             &fill(routes::RESOURCE_ACTION, &[&rs, &id(&action)]),
             json!({"required_scopes": ["read"], "accepted_profiles": ["wif"],
                    "required_resource_dimensions": ["region", "team"],
-                   "live_check_required": true, "status": "enabled",
-                   "expected_revision": revision(&action)}),
+                   "live_check_required": true, "stream_capable": false,
+                   "max_stream_duration_seconds": null, "max_session_lease_seconds": 15,
+                   "status": "enabled", "expected_revision": revision(&action)}),
         )
         .await;
     let checker = writes

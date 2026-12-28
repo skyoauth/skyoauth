@@ -880,14 +880,18 @@ the same exit codes; none is gated or takes
 `--acknowledge-widening`. Two action writes (Unix only), `remote actions
 create` and `update`, write the actions of a `--resource-server` the same
 way (create and update the `--body` file: a create's takes the
-`action_name`, an update's the five mutable members, `required_scopes`,
-`accepted_profiles`, `required_resource_dimensions`,
-`live_check_required` and `status`; update an `--action` at an
+`action_name` and every member below, an update's the eight mutable
+members, `required_scopes`, `accepted_profiles`,
+`required_resource_dimensions`, `live_check_required`, `stream_capable`,
+`max_stream_duration_seconds` (`null` for none),
+`max_session_lease_seconds` and `status`; update an `--action` at an
 `--expected-revision`), with the same exit codes; there is no `disable`,
 since the service serves no short disable of an action: an update whose
 body has the `status` `disabled` disables it, and that body must hold the
-other four members at their current values, as `remote actions get
---json` shows them (an update replaces all five). Four checker writes
+other seven members at their current values, as `remote actions get
+--json` shows them (an update replaces all eight). The action bodies and
+objects changed with these members, so upgrade the operator and the
+service together. Four checker writes
 (Unix only), `remote checkers create`, `update`, `tenants add` and
 `tenants remove`, write the checker identities of a `--resource-server`
 the same way, each body the command's own: a create sends the

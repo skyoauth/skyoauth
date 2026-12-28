@@ -762,6 +762,20 @@ fn a_tenant_assignment_body_is_read_as_the_service_reads_it() {
     ));
 }
 
+/// An action update's members, a create's after its `action_name`: the
+/// lists (with escapes, duplicates and out of order), the booleans, the
+/// stream settings (a duration and a lease), then `status`.
+const ACTION_REST: [&str; 8] = [
+    r#""required_scopes":["b","a\u0021","b"]"#,
+    r#""accepted_profiles":["wif","wif","human_session"]"#,
+    r#""required_resource_dimensions":["region","t\u0065am"]"#,
+    r#""live_check_required" : false"#,
+    r#""stream_capable": true"#,
+    r#""max_stream_duration_seconds" : 3600"#,
+    r#""max_session_lease_seconds":7"#,
+    r#""status":"enabled""#,
+];
+
 // Mutants: an action's body read as another family's (a tenant
 // assignment's or a resource server's members taken, `action_name` not
 // copied, or taken in an update); a required member not required (each in
@@ -771,19 +785,13 @@ fn a_tenant_assignment_body_is_read_as_the_service_reads_it() {
 // scope token, an empty dimension, an action_name empty, over 2048 bytes
 // or with whitespace or a control character), or a bound off by one; a
 // list's escapes not decoded, its order or
-// duplicates not kept; `live_check_required` not taken as sent; a short
-// disable taken, which the service does not have for an action; the body
-// changed, or the update's revision dropped.
+// duplicates not kept; `live_check_required` or a stream setting not taken
+// as sent; a short disable taken, which the service does not have for an
+// action; the body changed, or the update's revision dropped.
 #[test]
 fn an_action_body_is_read_as_the_service_reads_it() {
     let name = r#""action_name":"orders.\u0072ead""#;
-    let rest = [
-        r#""required_scopes":["b","a\u0021","b"]"#,
-        r#""accepted_profiles":["wif","wif","human_session"]"#,
-        r#""required_resource_dimensions":["region","t\u0065am"]"#,
-        r#""live_check_required" : false"#,
-        r#""status":"enabled""#,
-    ];
+    let rest = ACTION_REST;
     let whole = |members: &[&str]| members.join(",");
     let copied = |strings: Sent, live_check_required: bool| {
         ActionBody::Copied(ActionCopied {
@@ -803,6 +811,9 @@ fn an_action_body_is_read_as_the_service_reads_it() {
                 ),
             ],
             live_check_required,
+            stream_capable: true,
+            max_stream_duration_seconds: Some(3600),
+            max_session_lease_seconds: 7,
         })
     };
     let create = |members: &str| {
@@ -895,8 +906,8 @@ fn an_action_body_is_read_as_the_service_reads_it() {
         (3, r#""live_check_required":0"#),
         (3, r#""live_check_required":null"#),
         (3, r#""live_check_required":[false]"#),
-        (4, r#""status":"Disabled""#),
-        (4, r#""status":null"#),
+        (7, r#""status":"Disabled""#),
+        (7, r#""status":null"#),
     ] {
         let mut members = rest.to_vec();
         members[index] = refused;
@@ -917,6 +928,9 @@ fn an_action_body_is_read_as_the_service_reads_it() {
         r#""accepted_profiles":[]"#,
         r#""required_resource_dimensions":[]"#,
         r#""live_check_required":true"#,
+        r#""stream_capable":false"#,
+        r#""max_stream_duration_seconds":null"#,
+        r#""max_session_lease_seconds":15"#,
         r#""status":"disabled""#,
     ];
     assert_eq!(
@@ -928,6 +942,9 @@ fn an_action_body_is_read_as_the_service_reads_it() {
                 .map(|name| (*name, Vec::new()))
                 .collect(),
             live_check_required: true,
+            stream_capable: false,
+            max_stream_duration_seconds: None,
+            max_session_lease_seconds: 15,
         })
     );
     // The values the table refuses (`resource_action` and its list domains,
@@ -978,6 +995,103 @@ fn an_action_body_is_read_as_the_service_reads_it() {
             taken,
             "{action_name}"
         );
+    }
+}
+
+// Mutants: a stream setting not taken as sent (`stream_capable` the other
+// boolean, a duration or a lease another number, a `null` duration taken
+// as a number or refused); a value the table refuses taken (a lease of 0,
+// 16 or out of every range, a duration of 0, 3601 or negative, a duration
+// on an action that is not stream-capable), or a bound off by one (1, 15,
+// 3600 refused); a value in a form the service refuses taken (a string, a
+// fraction, an exponent, `-0`, a boolean or `null` for an integer, a
+// number or `null` for `stream_capable`, a `null` lease); a stream member
+// left out taken, on a create as on an update.
+#[test]
+fn an_action_bodys_stream_settings_are_read_as_its_table_takes_them() {
+    let name = r#""action_name":"orders.read""#;
+    // The body with `stream_capable`, the duration and the lease as given.
+    let read = |stream: [&str; 3]| {
+        let mut members = ACTION_REST;
+        members[4] = stream[0];
+        members[5] = stream[1];
+        members[6] = stream[2];
+        let members = members.join(",");
+        let create = action_create_body(format!("{{{name},{members}}}").as_bytes()).unwrap();
+        let file = format!("{{{members}}}");
+        let update = action_update_body(file.as_bytes(), revision("2").unwrap()).unwrap();
+        let settings = |body: ActionBody| match body {
+            ActionBody::Copied(copied) => Some((
+                copied.stream_capable,
+                copied.max_stream_duration_seconds,
+                copied.max_session_lease_seconds,
+            )),
+            ActionBody::Unaccepted => None,
+        };
+        let (create, update) = (settings(create.1), settings(update.1));
+        assert_eq!(create, update, "{members}");
+        create
+    };
+    let capable = |value: &str| format!(r#""stream_capable":{value}"#);
+    let duration = |value: &str| format!(r#""max_stream_duration_seconds":{value}"#);
+    let lease = |value: &str| format!(r#""max_session_lease_seconds":{value}"#);
+    for (stream, taken) in [
+        (["true", "1", "1"], Some((true, Some(1), 1))),
+        (["true", "3600", "15"], Some((true, Some(3600), 15))),
+        (["true", "null", "15"], Some((true, None, 15))),
+        (["false", "null", "1"], Some((false, None, 1))),
+        (["false", " null ", " 15 "], Some((false, None, 15))),
+        (["true", "60", "7"], Some((true, Some(60), 7))),
+        // The lease out of range, or in a form the service refuses.
+        (["true", "null", "0"], None),
+        (["true", "null", "16"], None),
+        (["true", "null", "-1"], None),
+        (["true", "null", "-0"], None),
+        (["true", "null", "4294967311"], None),
+        (["true", "null", "18446744073709551631"], None),
+        (["true", "null", "15.0"], None),
+        (["true", "null", "1e1"], None),
+        (["true", "null", r#""15""#], None),
+        (["true", "null", "null"], None),
+        (["true", "null", "true"], None),
+        // The duration out of range, or in a form the service refuses.
+        (["true", "0", "15"], None),
+        (["true", "3601", "15"], None),
+        (["true", "-1", "15"], None),
+        (["true", "4294970896", "15"], None),
+        (["true", "60.5", "15"], None),
+        (["true", "6e1", "15"], None),
+        (["true", r#""60""#, "15"], None),
+        (["true", r#""null""#, "15"], None),
+        (["true", "false", "15"], None),
+        // A duration, even in range, without `stream_capable`.
+        (["false", "60", "15"], None),
+        (["false", "1", "1"], None),
+        (["false", "3600", "15"], None),
+        // `stream_capable` in a form the service refuses.
+        (["null", "null", "15"], None),
+        (["1", "null", "15"], None),
+        (["\"true\"", "60", "15"], None),
+        (["[true]", "60", "15"], None),
+    ] {
+        let members = [capable(stream[0]), duration(stream[1]), lease(stream[2])];
+        let members = [
+            members[0].as_str(),
+            members[1].as_str(),
+            members[2].as_str(),
+        ];
+        assert_eq!(read(members), taken, "{stream:?}");
+    }
+    // Each stream member left out, on a create and on an update.
+    for index in 4..7 {
+        let mut members = ACTION_REST.to_vec();
+        members.remove(index);
+        let members = members.join(",");
+        let create = action_create_body(format!("{{{name},{members}}}").as_bytes()).unwrap();
+        assert_eq!(create.1, ActionBody::Unaccepted, "{index}");
+        let file = format!("{{{members}}}");
+        let update = action_update_body(file.as_bytes(), revision("2").unwrap()).unwrap();
+        assert_eq!(update.1, ActionBody::Unaccepted, "{index}");
     }
 }
 

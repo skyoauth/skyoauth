@@ -1230,14 +1230,17 @@ fn write_body(method: &Method, route: &str, pending: &PendingOperation) -> Strin
         json!({
             "required_scopes": ["read"], "accepted_profiles": ["wif"],
             "required_resource_dimensions": [], "live_check_required": false,
-            "status": "disabled", "expected_revision": 1,
+            "stream_capable": false, "max_stream_duration_seconds": null,
+            "max_session_lease_seconds": 15, "status": "disabled", "expected_revision": 1,
         })
         .to_string()
     } else if route.ends_with("/actions") {
         json!({
             "action_name": "read", "required_scopes": ["read"],
             "accepted_profiles": ["wif"], "required_resource_dimensions": [],
-            "live_check_required": false, "status": "enabled",
+            "live_check_required": false, "stream_capable": false,
+            "max_stream_duration_seconds": null, "max_session_lease_seconds": 15,
+            "status": "enabled",
         })
         .to_string()
     } else if route.ends_with("/resource-servers") {

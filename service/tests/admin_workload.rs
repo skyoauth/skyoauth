@@ -224,6 +224,9 @@ fn action(id: &str, action_name: &str) -> NewResourceAction {
         accepted_profiles: vec![Profile::Wif],
         required_resource_dimensions: vec!["project".into()],
         live_check_required: true,
+        stream_capable: false,
+        max_stream_duration_seconds: None,
+        max_session_lease_seconds: 15,
         status: Status::Enabled,
     }
 }
@@ -869,6 +872,9 @@ async fn call(
                     accepted_profiles: vec![Profile::Wif],
                     required_resource_dimensions: vec!["project".into()],
                     live_check_required: true,
+                    stream_capable: true,
+                    max_stream_duration_seconds: Some(60),
+                    max_session_lease_seconds: 5,
                     status: Status::Enabled,
                 },
             )
@@ -885,6 +891,9 @@ async fn call(
                     accepted_profiles: vec![Profile::Wif],
                     required_resource_dimensions: vec!["project".into()],
                     live_check_required: false,
+                    stream_capable: false,
+                    max_stream_duration_seconds: None,
+                    max_session_lease_seconds: 15,
                     status: Status::Enabled,
                 },
             )
@@ -1538,23 +1547,46 @@ async fn an_update_names_its_action_from_what_it_changes() {
         assert_eq!(done.row.status, status, "{revision}");
         actions.push(done.event.action);
     }
-    // An action: status only, then another column with an enable.
+    // An action: status only, then another column with an enable; then,
+    // after each disable, one stream setting alone with an enable (an
+    // update, not an enable).
     let act = registry::get_resource_action(&mut **tx, "act_2")
         .await
         .unwrap();
-    for (revision, live_check_required, status) in
-        [(1, true, Status::Disabled), (2, false, Status::Enabled)]
-    {
+    for (revision, live_check_required, stream, status) in [
+        (1, true, (false, None, 15), Status::Disabled),
+        (2, false, (false, None, 15), Status::Enabled),
+        (3, false, (false, None, 15), Status::Disabled),
+        (4, false, (true, None, 15), Status::Enabled),
+        (5, false, (true, None, 15), Status::Disabled),
+        (6, false, (true, Some(3600), 15), Status::Enabled),
+        (7, false, (true, Some(3600), 15), Status::Disabled),
+        (8, false, (true, Some(3600), 1), Status::Enabled),
+    ] {
+        let (stream_capable, max_stream_duration_seconds, max_session_lease_seconds) = stream;
         let changes = ResourceActionChanges {
             required_scopes: act.required_scopes.clone(),
             accepted_profiles: act.accepted_profiles.clone(),
             required_resource_dimensions: act.required_resource_dimensions.clone(),
             live_check_required,
+            stream_capable,
+            max_stream_duration_seconds,
+            max_session_lease_seconds,
             status,
         };
         let done = admin::update_resource_action(tx, &sec, "act_2", revision, &changes)
             .await
             .unwrap();
+        let row = &done.row;
+        assert_eq!(
+            (
+                row.stream_capable,
+                row.max_stream_duration_seconds,
+                row.max_session_lease_seconds
+            ),
+            stream,
+            "{revision}"
+        );
         actions.push(done.event.action);
     }
     transaction.commit().await.unwrap();
@@ -1586,6 +1618,12 @@ async fn an_update_names_its_action_from_what_it_changes() {
             "resource_server_checker.enable",
             "resource_server_checker.update",
             "resource_server_checker.enable",
+            "resource_action.disable",
+            "resource_action.update",
+            "resource_action.disable",
+            "resource_action.update",
+            "resource_action.disable",
+            "resource_action.update",
             "resource_action.disable",
             "resource_action.update",
         ]
@@ -1758,6 +1796,9 @@ async fn a_status_only_enable_is_enable() {
         accepted_profiles: row.accepted_profiles.clone(),
         required_resource_dimensions: row.required_resource_dimensions.clone(),
         live_check_required: row.live_check_required,
+        stream_capable: row.stream_capable,
+        max_stream_duration_seconds: row.max_stream_duration_seconds,
+        max_session_lease_seconds: row.max_session_lease_seconds,
         status: Status::Enabled,
     };
     let done = committed(&pool, async |tx| {

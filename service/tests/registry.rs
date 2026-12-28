@@ -128,6 +128,9 @@ fn new_action(id: &str, resource_server_id: &str, action_name: &str) -> NewResou
         accepted_profiles: vec![Profile::Wif],
         required_resource_dimensions: vec!["project".into()],
         live_check_required: true,
+        stream_capable: false,
+        max_stream_duration_seconds: None,
+        max_session_lease_seconds: 15,
         status: Status::Enabled,
     }
 }
@@ -706,6 +709,9 @@ async fn an_expected_revision_of_i64_max_is_stale_or_not_found() {
         accepted_profiles: vec![Profile::HumanCli],
         required_resource_dimensions: vec![],
         live_check_required: false,
+        stream_capable: false,
+        max_stream_duration_seconds: None,
+        max_session_lease_seconds: 15,
         status: Status::Disabled,
     };
 
@@ -1231,6 +1237,9 @@ async fn concurrent_updates_from_one_revision_have_exactly_one_winner() {
                 accepted_profiles: vec![Profile::HumanCli],
                 required_resource_dimensions: vec![],
                 live_check_required: false,
+                stream_capable: false,
+                max_stream_duration_seconds: None,
+                max_session_lease_seconds: 15,
                 status: Status::Enabled,
             };
             registry::test_support::update_resource_action(&pool, "act_1", 1, &changes).await
@@ -1676,6 +1685,9 @@ async fn resource_actions_update_by_revision_and_name_their_constraints() {
     assert_eq!(created.revision, 1);
     assert_eq!(created.required_resource_dimensions, ["project"]);
     assert!(created.live_check_required);
+    assert!(!created.stream_capable);
+    assert_eq!(created.max_stream_duration_seconds, None);
+    assert_eq!(created.max_session_lease_seconds, 15);
     assert_eq!(
         registry::get_resource_action(&pool, "act_1").await.unwrap(),
         created
@@ -1687,6 +1699,9 @@ async fn resource_actions_update_by_revision_and_name_their_constraints() {
         accepted_profiles: vec![Profile::HumanCli, Profile::HumanSession],
         required_resource_dimensions: vec![],
         live_check_required: false,
+        stream_capable: true,
+        max_stream_duration_seconds: Some(3600),
+        max_session_lease_seconds: 1,
         status: Status::Disabled,
     };
     let updated = registry::test_support::update_resource_action(&pool, "act_1", 1, &changes)
@@ -1701,6 +1716,9 @@ async fn resource_actions_update_by_revision_and_name_their_constraints() {
     assert_eq!(updated.accepted_profiles, changes.accepted_profiles);
     assert!(updated.required_resource_dimensions.is_empty());
     assert!(!updated.live_check_required);
+    assert!(updated.stream_capable);
+    assert_eq!(updated.max_stream_duration_seconds, Some(3600));
+    assert_eq!(updated.max_session_lease_seconds, 1);
     assert_eq!(updated.status, Status::Disabled);
     assert_stale(registry::test_support::update_resource_action(&pool, "act_1", 1, &changes).await);
     assert_not_found(
@@ -1755,6 +1773,46 @@ async fn resource_actions_update_by_revision_and_name_their_constraints() {
         InvariantKind::Check,
         "skyoauth_string_list_check",
     );
+    // The stream settings' checks are named, so each refusal maps to its
+    // own constraint (`KNOWN_CONSTRAINTS`).
+    for (stream_capable, duration, lease, constraint) in [
+        (
+            true,
+            Some(0),
+            15,
+            "resource_action_max_stream_duration_seconds_check",
+        ),
+        (
+            true,
+            Some(3601),
+            15,
+            "resource_action_max_stream_duration_seconds_check",
+        ),
+        (
+            true,
+            None,
+            0,
+            "resource_action_max_session_lease_seconds_check",
+        ),
+        (
+            true,
+            None,
+            16,
+            "resource_action_max_session_lease_seconds_check",
+        ),
+        (
+            false,
+            Some(60),
+            15,
+            "resource_action_stream_duration_capable_check",
+        ),
+    ] {
+        let mut bad_stream = new_action("act_2", "rs_1", "projects.list");
+        bad_stream.stream_capable = stream_capable;
+        bad_stream.max_stream_duration_seconds = duration;
+        bad_stream.max_session_lease_seconds = lease;
+        assert_invariant(create(bad_stream).await, InvariantKind::Check, constraint);
+    }
     db.drop([pool]).await;
 }
 

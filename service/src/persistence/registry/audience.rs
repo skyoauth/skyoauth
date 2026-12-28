@@ -67,7 +67,8 @@ macro_rules! checker_columns {
 macro_rules! action_columns {
     () => {
         "id, resource_server_id, action_name, required_scopes, accepted_profiles, \
-         required_resource_dimensions, live_check_required, status, revision"
+         required_resource_dimensions, live_check_required, stream_capable, \
+         max_stream_duration_seconds, max_session_lease_seconds, status, revision"
     };
 }
 
@@ -828,8 +829,9 @@ pub(crate) async fn create_resource_action<'e>(
     Ok(sqlx::query_as(concat!(
         "INSERT INTO resource_action \
          (id, resource_server_id, action_name, required_scopes, accepted_profiles, \
-         required_resource_dimensions, live_check_required, status) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ",
+         required_resource_dimensions, live_check_required, stream_capable, \
+         max_stream_duration_seconds, max_session_lease_seconds, status) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING ",
         action_columns!()
     ))
     .bind(&new.id)
@@ -839,6 +841,9 @@ pub(crate) async fn create_resource_action<'e>(
     .bind(Json(&new.accepted_profiles))
     .bind(Json(&new.required_resource_dimensions))
     .bind(new.live_check_required)
+    .bind(new.stream_capable)
+    .bind(new.max_stream_duration_seconds)
+    .bind(new.max_session_lease_seconds)
     .bind(new.status.as_str())
     .fetch_one(executor)
     .await?)
@@ -969,7 +974,8 @@ pub(crate) async fn update_resource_action<'e>(
     let row = sqlx::query(compare_and_set!(
         "resource_action",
         "required_scopes = $3, accepted_profiles = $4, required_resource_dimensions = $5, \
-         live_check_required = $6, status = $7",
+         live_check_required = $6, stream_capable = $7, max_stream_duration_seconds = $8, \
+         max_session_lease_seconds = $9, status = $10",
         action_columns!()
     ))
     .bind(id)
@@ -978,6 +984,9 @@ pub(crate) async fn update_resource_action<'e>(
     .bind(Json(&changes.accepted_profiles))
     .bind(Json(&changes.required_resource_dimensions))
     .bind(changes.live_check_required)
+    .bind(changes.stream_capable)
+    .bind(changes.max_stream_duration_seconds)
+    .bind(changes.max_session_lease_seconds)
     .bind(changes.status.as_str())
     .fetch_one(executor)
     .await?;
