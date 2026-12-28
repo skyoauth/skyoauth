@@ -50,6 +50,10 @@ impl Half<'_> {
         t.caption(
             "An hour later the replacement's key is lost too: a second recovery on the same installation",
         );
+        t.note(format!(
+            "new.der: now the next replacement's public key; REF: now {}; --epoch: now {}",
+            rotation.anchor, rotation.epoch
+        ));
         let issued = later.issue(t, held, &rotation, "challenge-2").await;
         t.caption("The key the first restore rotated to signs it on the workstation");
         let (response, _) = later.signed(t, held, &issued, &rotation, "response-2");
