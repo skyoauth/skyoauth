@@ -6,7 +6,11 @@
 //! lowercase or uppercase hexadecimal, or as base64 (standard and URL-safe,
 //! padded and not), alone or in its PKCS #8 DER; nor any ML-DSA-87 seed or
 //! P-384 scalar of the four TEST-ONLY pairs (`recovery_pair.test-key.json`),
-//! in the same encodings. The hybrid pair's chain (`pair/` of each
+//! in the same encodings, except a secret that is one byte repeated: the
+//! ML-DSA-87 seeds of the pairs `c` (all zeros) and `d` (all ones), edge
+//! cases the chain never signs with, which a run of equal bytes in other
+//! data (the zero padding of a signature) can match. Their P-384 scalars
+//! are scanned for. The hybrid pair's chain (`pair/` of each
 //! artifact, its dump included) is scanned the same way. The generated
 //! pair's secret is not scanned for: it never left the emit job, whose
 //! `keygen` wrote its key file to a private directory and removed it. The
@@ -36,12 +40,28 @@ fn pair_secrets(name: &str) -> [(String, Vec<u8>); 2] {
     ]
 }
 
-/// The secret encodings `bytes` holds: "<key> as <encoding>" each.
-pub(super) fn seeds_in(bytes: &[u8]) -> Vec<String> {
+/// Every secret of the test keys and pairs: (its name, its bytes).
+fn test_secrets() -> Vec<(String, Vec<u8>)> {
     let mut seeds: Vec<(String, Vec<u8>)> = (TEST_KEYS.iter())
         .flat_map(|name| seed_and_pkcs8(name, &from_hex(&test_key(name).0)))
         .collect();
     seeds.extend(PAIR_TEST_KEYS.iter().flat_map(|name| pair_secrets(name)));
+    seeds
+}
+
+/// Whether `secret` is one byte repeated: finding it says nothing, as other
+/// data holds such runs (the zero padding of a signature holds the pair
+/// `c`'s all-zero seed), so it is not scanned for.
+fn is_one_repeated_byte(secret: &[u8]) -> bool {
+    secret.windows(2).all(|pair| pair[0] == pair[1])
+}
+
+/// The secret encodings `bytes` holds: "<key> as <encoding>" each. A
+/// secret that is one byte repeated is not looked for
+/// ([`is_one_repeated_byte`]).
+pub(super) fn seeds_in(bytes: &[u8]) -> Vec<String> {
+    let mut seeds = test_secrets();
+    seeds.retain(|(_, secret)| !is_one_repeated_byte(secret));
     found(bytes, &seeds)
 }
 
@@ -54,6 +74,13 @@ fn public_key_file_hex(bytes: &[u8]) -> String {
 
 #[test]
 fn a64_neg_the_chains_dump_and_artifacts_hold_no_private_seed() {
+    // Exactly these are left out of the scan, so the list cannot grow
+    // unseen.
+    let unscanned: Vec<String> = (test_secrets().into_iter())
+        .filter(|(_, secret)| is_one_repeated_byte(secret))
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(unscanned, ["c ML-DSA-87 seed", "d ML-DSA-87 seed"]);
     let dump = std::fs::read(artifact("emit", "database.sql")).unwrap();
     // The registry's rows: the recovery key of epoch 1, a `bytea` in
     // hexadecimal, and the challenge's plan with its new recovery key.
