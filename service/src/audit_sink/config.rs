@@ -3,7 +3,6 @@
 use std::{
     ffi::{OsStr, OsString},
     fmt,
-    io::Read as _,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::Path,
     sync::Arc,
@@ -20,6 +19,7 @@ use tokio_rustls::rustls::{
     server::ParsedCertificate,
 };
 
+use crate::config_file::{MAX_FILE_SIZE, read_regular_file};
 use crate::persistence::registry::push_string;
 
 /// Environment variable holding the sink's endpoint, `host:port`: a DNS
@@ -113,9 +113,6 @@ impl std::error::Error for PreviousConfigError {}
 /// The domain separator of [`SinkConfig::digest`], followed by one 0x00
 /// byte.
 const DIGEST_DOMAIN: &[u8] = b"skyoauth.audit-sink.v1";
-
-/// The largest file the audit sink variables may name, 1 MiB.
-pub(crate) const MAX_FILE_SIZE: u64 = 1024 * 1024;
 
 /// The labels a certificate file's PEM sections may carry.
 const CERTIFICATE_LABELS: &[&str] = &["CERTIFICATE"];
@@ -607,24 +604,6 @@ fn parse_name(name: &str) -> Option<Name> {
     let lower = name.to_ascii_lowercase();
     DnsName::try_from(lower.as_str()).ok()?;
     Some(Name::Dns(lower))
-}
-
-/// Reads the regular file at `path`, at most one byte more than
-/// [`MAX_FILE_SIZE`], so that a larger file shows: `None` when it cannot be
-/// read or is not a regular file (opening a FIFO blocks until a writer
-/// comes, and a device need not end). A symbolic link to a regular file is
-/// read.
-pub(crate) fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
-    if !std::fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(MAX_FILE_SIZE + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    Some(bytes)
 }
 
 /// Whether every line of `pem` that holds `-----BEGIN` is, but for trailing

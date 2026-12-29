@@ -73,10 +73,9 @@ pub use config::{
 };
 // The PEM file reading the admin listener's configuration shares
 // (`admin_http/config/listener.rs`, `docs/proposals/s7-admin-listener.md`
-// 2(b): "PEM read as `audit_sink/config.rs` reads it").
-pub(crate) use config::{
-    MAX_FILE_SIZE, PemCertificatesError, pem_certificates, pem_private_key, read_regular_file,
-};
+// 2(b): "PEM read as `audit_sink/config.rs` reads it"); the file reader
+// itself is `crate::config_file`'s.
+pub(crate) use config::{PemCertificatesError, pem_certificates, pem_private_key};
 pub use forward::{Cycle, Forwarder, ForwarderInitError, SinkStatus};
 pub use frame::FrameError;
 pub use task::{MirroredDigest, SinkTask};

@@ -40,9 +40,8 @@ use tokio_rustls::rustls::{
 
 use super::super::serve::{ServeLimits, tls};
 use super::server_key::{ServerKeyKind, server_key_kind};
-use crate::audit_sink::{
-    MAX_FILE_SIZE, PemCertificatesError, pem_certificates, pem_private_key, read_regular_file,
-};
+use crate::audit_sink::{PemCertificatesError, pem_certificates, pem_private_key};
+use crate::config_file::{MAX_FILE_SIZE, read_regular_file};
 use crate::persistence::registry::is_valid_trust_anchor_ref;
 
 /// Environment variable holding the admin listener's address, `host:port`,
