@@ -119,13 +119,18 @@ the C1 controls U+0080 to U+009F.
   ran out`; a late signature ends its handshake, exit 6, nothing sent (on
   a decision's second connection, the write not sent): `the TLS handshake
   failed: --pkcs11-object: the token did not sign the handshake within
-  --total-wait`. Late results are dropped unread. Because the token's open
+  --total-wait`. A late result is forgotten, never read or dropped on the
+  thread that made it. Because the token's open
   now counts against the total wait, a decision at its least total wait
   has only the second's margin over the write's idle wait left for the
   open and the reads: a slow token then ends it with the write not sent
   (exit 6); a longer `--total-wait` gives it room.
 - A call that never returns is left in the module, and the process exits
-  with it there (exit 6 at the deadline, not later). Once a wait has run
+  with it there (exit 6 at the deadline, not later). One exception: a
+  module whose load, or a `dlopen` it makes itself, never returns holds
+  the dynamic loader's lock, which the process's exit needs. The refusal
+  is then printed at the deadline, but the process does not end while that
+  call lasts (seen with glibc). Once a wait has run
   out, no module call starts (each of the open's calls is made only while
   it is not given up on, and a given-up token signs nothing more; a call
   already started is left to end), the session is never closed and the
@@ -136,6 +141,9 @@ the C1 controls U+0080 to U+009F.
   signing thread never holds it; the open leaks its last handle rather
   than wiping it as the process ends). The module's own exit handlers may
   still run while its call is in flight: that is the vendor's.
+- One narrow race remains, which does not change the command's outcome: a
+  call that passed its check just before the open was given up on may start
+  after the refusal is returned.
 - Not bounded: the module and PIN file checks (local files, as the key
   file's), and the close and finalize when the key is dropped once the
   command is done: a module that hangs in `C_Finalize` holds the end of a

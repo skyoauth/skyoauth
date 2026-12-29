@@ -362,8 +362,8 @@ pub use body::{
 pub use checker_write::{CheckerVerb, CheckerWrite, write_checker};
 #[cfg(unix)]
 pub use client::{
-    Body, Handshake, InstanceIdentity, NotSent, ReadFailure, RemoteError, Step, Waits,
-    read_instance_identity, read_route,
+    Body, CommandDeadline, Handshake, InstanceIdentity, NotSent, ReadFailure, RemoteError, Step,
+    Waits, read_instance_identity, read_route,
 };
 pub use config::{
     APPROVE_IDLE_WAIT, APPROVE_REQUEST_DEADLINE, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint,

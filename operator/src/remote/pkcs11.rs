@@ -61,8 +61,12 @@
 //! thread, each waited for until the deadline at most (as `super::client`
 //! resolves a name). A late open is [`CredentialError::TotalWait`], a late
 //! signature [`SignerTimedOut`]: exit 6, nothing sent, and the late result
-//! is dropped unread. A call that never returns is left in the module: the
-//! process ends with it there. Once a wait has run out, by construction:
+//! is forgotten, never dropped on the thread that made it. A call that never
+//! returns is left in the module: the process ends with it there, unless the
+//! call holds the dynamic loader's lock (a module whose load, or a `dlopen`
+//! it makes itself, never returns), which the process's exit needs: the
+//! refusal is printed, but the process does not end while that call lasts.
+//! Once a wait has run out, by construction:
 //!
 //! - no module call starts (each call of the open is made only while the
 //!   open is not given up on, and a given-up token signs nothing more); a
@@ -76,6 +80,10 @@
 //!   is never given it, and the opening thread holds only a shared handle
 //!   to it, whose last holder ([`Pkcs11Key::open`]) then leaks it rather
 //!   than wiping it as the process ends.
+//!
+//! One narrow race remains, which does not change the command's outcome: a
+//! call that passed its `live` check just before the open was given up on
+//! may start after the refusal is returned.
 //!
 //! Not bounded: the module file's check and the PIN file's read (steps 1
 //! and 2, local files, as the key file's), and the close of the session
@@ -723,7 +731,7 @@ impl Signer for TokenSigner {
     /// The token's signature, made on a helper thread and waited for until
     /// `end` at most. A late one is given up on: the token is marked
     /// abandoned, so it signs nothing more and is never closed or finalized
-    /// (`Started`'s drop), and the late result is dropped unread.
+    /// (`Started`'s drop), and the late result is forgotten.
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
         if self.token.abandoned.load(Ordering::SeqCst) {
             return Err(SignerFailed::error());
@@ -786,7 +794,7 @@ enum Waited<T> {
     /// It returned in time, with this; `None` too when it panicked.
     Done(Option<T>),
     /// It had not returned when the wait ran out: it is left to end on its
-    /// own, or with the process, its result dropped unread.
+    /// own, or with the process, its result forgotten.
     Late,
     /// No thread could be started: nothing was called.
     NotStarted,
@@ -801,9 +809,12 @@ where
     T: Send + 'static,
     F: FnOnce() -> Option<T> + Send + 'static,
 {
-    let (sender, receiver) = mpsc::channel();
+    // With no room in the channel, a result is handed over or the send fails:
+    // none is ever left queued, to be dropped with the channel on this thread
+    // after the wait ran out.
+    let (sender, receiver) = mpsc::sync_channel(0);
     let spawned = thread::Builder::new()
-        .name("pkcs11-sign".to_owned())
+        .name("pkcs11-call".to_owned())
         .spawn(move || {
             let done = call();
             // Nobody waits any more: a late result is left as it is, never

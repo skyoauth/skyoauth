@@ -337,10 +337,12 @@ fn a_signature_is_waited_for_until_the_deadline_at_most() {
     // wait ran out, not after.
     let (release, released) = mpsc::channel::<()>();
     let captured = Arc::clone(&held);
+    let result = Arc::new(());
+    let returned = Arc::clone(&result);
     let started = Instant::now();
     let waited = within(Duration::from_millis(200), move || {
         let _held = &captured;
-        released.recv().ok().map(|()| 1_u8)
+        released.recv().ok().map(|()| returned)
     });
     let took = started.elapsed();
     assert_eq!(waited, Waited::Late);
@@ -355,6 +357,10 @@ fn a_signature_is_waited_for_until_the_deadline_at_most() {
         assert!(Instant::now() < until, "the late call kept its captures");
         thread::sleep(Duration::from_millis(10));
     }
+    // The late result is forgotten, never dropped on either thread: a key
+    // opened too late is not closed or finalized.
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(Arc::strong_count(&result), 2);
 }
 
 // Mutant: the module's path taken relative to the working directory, or

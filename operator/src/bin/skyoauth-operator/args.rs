@@ -708,8 +708,12 @@ ECDSA P-256 pair whose public key must be the first --cert certificate's.
 file, owned by the effective user, of mode 0600 exactly): one line of at
 most 256 bytes, its one final newline not part of the PIN. The PIN is
 never taken from the command line, the environment or a prompt, and never
-printed; this client's copies of it are wiped once it has logged in (the
-module's own are not covered). A PIN the token refuses is not tried again,
+printed; this client's copies of it are wiped once the key is opened (the
+module's own are not covered), or left to the process's exit when the
+open is given up on. A module that has not opened the key when
+--total-wait runs out is exit 6, before any connection. The token signs
+once at each open, to check the key pair, and once at each handshake: a
+token that asks for a touch asks for each. A PIN the token refuses is not tried again,
 so as not to lock the token. Each refusal names its flag: a module or PIN
 file not as required is exit 3, a module, token, PIN or key object refused
 exit 1, both before any connection; a token that does not sign during the

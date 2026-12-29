@@ -134,6 +134,52 @@ pub struct Waits {
     pub idle: Duration,
 }
 
+/// A command's one deadline (`--total-wait`), and its `--idle-wait`: the
+/// [`Waits`] of each transport are taken from it as the transport starts.
+#[derive(Debug, Clone, Copy)]
+pub struct CommandDeadline {
+    /// `None` when the clock cannot add the total wait: no deadline.
+    end: Option<Instant>,
+    total: Duration,
+    idle: Duration,
+}
+
+impl CommandDeadline {
+    /// The deadline of `total` from `now`.
+    #[must_use]
+    pub fn starting(now: Instant, total: Duration, idle: Duration) -> Self {
+        Self {
+            end: now.checked_add(total),
+            total,
+            idle,
+        }
+    }
+
+    /// When the command gives up; `None` for no deadline.
+    #[must_use]
+    pub fn end(&self) -> Option<Instant> {
+        self.end
+    }
+
+    /// The waits of a transport that starts now: what is left of the total
+    /// wait, so that the time spent before it (the credential, the body) is
+    /// not given again.
+    #[must_use]
+    pub fn waits(&self) -> Waits {
+        self.waits_at(Instant::now())
+    }
+
+    /// [`Self::waits`] at `now`.
+    pub(crate) fn waits_at(&self, now: Instant) -> Waits {
+        Waits {
+            total: self
+                .end
+                .map_or(self.total, |end| end.saturating_duration_since(now)),
+            idle: self.idle,
+        }
+    }
+}
+
 /// A step of the command, as `--verbose` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

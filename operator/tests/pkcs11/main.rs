@@ -31,6 +31,10 @@
 //!   certificate's key is exit 1;
 //! - a token that cannot sign once the handshake has begun (its store
 //!   deleted after the server accepts) is exit 6, nothing sent;
+//! - a generated pair whose private key object has
+//!   `CKA_ALWAYS_AUTHENTICATE` is exit 1;
+//! - in one process, the library opens the key again after it was dropped,
+//!   and after an open that refused its object: the module was finalized;
 //! - a cancel's two handshakes are signed by the token (exit 0); a token
 //!   that stops answering (its `generation` file made a FIFO with no
 //!   writer, [`stall`]) once the cancel's second connection is accepted is
@@ -68,6 +72,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cryptoki::{
+    context::{CInitializeArgs, CInitializeFlags, Pkcs11},
+    mechanism::Mechanism,
+    object::{Attribute, AttributeType},
+    session::UserType,
+    types::AuthPin,
+};
 use rustls::{
     RootCertStore, ServerConfig, ServerConnection, StreamOwned,
     crypto::aws_lc_rs,
@@ -77,6 +88,7 @@ use rustls::{
     version::TLS13,
 };
 use serde_json::Value;
+use skyoauth_operator::remote::Pkcs11Key;
 
 /// Where the SoftHSM2 module may be, in order: Debian and Ubuntu's link,
 /// then the paths it links to on x86-64 and arm64. The first that exists
@@ -1086,6 +1098,145 @@ fn a_token_that_does_not_sign_ends_the_handshake_with_nothing_sent() {
     }
 }
 
+/// Where a child process of this test binary finds what it works on
+/// ([`Store::child`]).
+const CHILD_MODULE: &str = "PKCS11_TEST_MODULE";
+const CHILD_PIN_FILE: &str = "PKCS11_TEST_PIN_FILE";
+const CHILD_ALWAYS: &str = "PKCS11_TEST_ALWAYS_AUTHENTICATE";
+
+impl Store {
+    /// Runs the test `name` of this binary, ignored otherwise, in a child
+    /// process that sees this store's `SOFTHSM2_CONF`: what calls the module
+    /// itself needs it in its environment.
+    fn child(&self, name: &str, always_authenticate: bool) {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--ignored", "--nocapture"])
+            .env("SOFTHSM2_CONF", &self.conf)
+            .env(CHILD_MODULE, module())
+            .env(CHILD_PIN_FILE, &self.pin_file)
+            .env(CHILD_ALWAYS, always_authenticate.to_string())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{name}: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+// Generates on the token a P-256 pair labelled `OBJECT`, its private key
+// object with `CKA_ALWAYS_AUTHENTICATE` as asked: the attribute can be set
+// only as the key is made.
+#[test]
+#[ignore = "a child process of the_key_that_always_authenticates_is_refused"]
+fn child_generates_a_pair() {
+    let module = PathBuf::from(std::env::var_os(CHILD_MODULE).unwrap());
+    let always = std::env::var(CHILD_ALWAYS).unwrap() == "true";
+    let context = Pkcs11::new(module).unwrap();
+    context
+        .initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK))
+        .unwrap();
+    let slot = context
+        .get_slots_with_token()
+        .unwrap()
+        .into_iter()
+        .find(|slot| context.get_token_info(*slot).unwrap().label() == TOKEN)
+        .unwrap();
+    let session = context.open_rw_session(slot).unwrap();
+    session
+        .login(UserType::User, Some(&AuthPin::new(PIN.to_owned().into())))
+        .unwrap();
+    let common = [
+        Attribute::Token(true),
+        Attribute::Label(OBJECT.as_bytes().to_vec()),
+        Attribute::Id(vec![0x0c]),
+    ];
+    let public = [
+        &common[..],
+        &[
+            Attribute::Verify(true),
+            // The OID of P-256.
+            Attribute::EcParams(vec![
+                0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+            ]),
+        ],
+    ]
+    .concat();
+    let private = [
+        &common[..],
+        &[
+            Attribute::Private(true),
+            Attribute::Sign(true),
+            Attribute::AlwaysAuthenticate(always),
+        ],
+    ]
+    .concat();
+    let (_, key) = session
+        .generate_key_pair(&Mechanism::EccKeyPairGen, &public, &private)
+        .unwrap();
+    assert_eq!(
+        session
+            .get_attributes(key, &[AttributeType::AlwaysAuthenticate])
+            .unwrap(),
+        [Attribute::AlwaysAuthenticate(always)]
+    );
+}
+
+// Mutants: `CKA_ALWAYS_AUTHENTICATE` not read, or ignored (the open's test
+// signature would then fail with another message).
+#[test]
+fn the_key_that_always_authenticates_is_refused() {
+    for (always, message) in [
+        (
+            true,
+            "--pkcs11-object: the private key object needs the PIN again for each signature \
+             (CKA_ALWAYS_AUTHENTICATE), which the client never gives: it logs in once and wipes \
+             the PIN",
+        ),
+        // The control: the same pair without the attribute is opened, and
+        // refused only as not the certificate's.
+        (
+            false,
+            "--pkcs11-object: the key is not the key of the first --cert certificate",
+        ),
+    ] {
+        let store = Store::new();
+        store.child("child_generates_a_pair", always);
+        let cert = store.cert("client_p256");
+        assert_eq!(store.refused(&cert), failed(1, message), "{always}");
+    }
+}
+
+// Opens the key, drops it, and opens it again, then after an open that
+// refused: a module not finalized in between would refuse to be initialized.
+// The test's own handle keeps the library loaded, so that unloading it cannot
+// hide a missing finalize.
+#[test]
+#[ignore = "a child process of the_module_is_finalized_as_the_key_is_dropped"]
+fn child_opens_the_key_again() {
+    let module = PathBuf::from(std::env::var_os(CHILD_MODULE).unwrap());
+    let pin_file = PathBuf::from(std::env::var_os(CHILD_PIN_FILE).unwrap());
+    let loaded = Pkcs11::new(&module).unwrap();
+    let open = |object: &str| Pkcs11Key::open(&module, TOKEN, object, &pin_file, None);
+    drop(open(OBJECT).unwrap());
+    drop(open(OBJECT).unwrap());
+    assert!(open("absent").is_err());
+    drop(open(OBJECT).unwrap());
+    drop(loaded);
+}
+
+// Mutants: the module not finalized when the key is dropped, or when a step
+// after `C_Initialize` refuses.
+#[test]
+fn the_module_is_finalized_as_the_key_is_dropped() {
+    let mut store = Store::new();
+    store.import("client_ed25519", OBJECT, true);
+    store.child("child_opens_the_key_again", false);
+}
+
 /// The cancel of the fixture's pending instance operation, as the server
 /// answers it.
 const CANCELLED: &str = r#"{"id":"op_instance_1","outcome":"cancelled"}"#;
@@ -1126,12 +1277,8 @@ fn a_token_that_does_not_sign_within_the_total_wait_ends_the_decision_with_nothi
         CANCELLED.to_owned(),
         || {},
     );
-    let run = store.finish(cancel(
-        &store,
-        &server.endpoint,
-        &cert,
-        TOTAL_WAIT + Duration::from_secs(10),
-    ));
+    // Far more than it takes: a loaded runner must not fail it.
+    let run = store.finish(cancel(&store, &server.endpoint, &cert, 2 * TOTAL_WAIT));
     assert_eq!(
         (run.code, run.stdout.as_str()),
         (
