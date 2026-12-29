@@ -11,7 +11,8 @@ load_image "$NODE_IMAGE"
 # The Gateway API CRDs come first: minkgw's chart does not carry them. A git
 # commit names their content, so fetching it is a pinned download.
 git init --quiet "$work/gateway-api"
-git -C "$work/gateway-api" fetch --quiet --depth 1 https://github.com/kubernetes-sigs/gateway-api "$GATEWAY_API_COMMIT"
+stage "fetch the Gateway API CRDs"
+timeout 120 git -C "$work/gateway-api" fetch --quiet --depth 1 https://github.com/kubernetes-sigs/gateway-api "$GATEWAY_API_COMMIT"
 git -C "$work/gateway-api" checkout --quiet FETCH_HEAD -- config/crd/experimental
 for crd in "$work"/gateway-api/config/crd/experimental/gateway*.yaml; do
   printf -- '---\n'

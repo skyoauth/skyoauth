@@ -1925,7 +1925,7 @@ jobs:
         if: failure()
         run: |
           docker exec skyoauth-k3s kubectl get pods,services,gatewayclasses,gateways,httproutes -A -o wide || true
-          docker exec skyoauth-k3s kubectl -n minkgw-system logs deployment --all-containers --tail 100 || true
+          docker exec skyoauth-k3s kubectl -n minkgw-system logs deployment/minkgw-controller --all-containers --tail 100 || true
           docker exec skyoauth-k3s kubectl logs -l gateway.networking.k8s.io/gateway-name=skyoauth --tail 100 || true
           docker logs --tail 100 skyoauth-k3s || true
 

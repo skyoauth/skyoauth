@@ -31,6 +31,10 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 kube() { docker exec -i "$name" kubectl "$@"; }
+# stage TEXT...: says what comes next, so a stall is visible in the log.
+stage() { echo "up.sh: $*" >&2; }
+# fetch CURL ARGUMENTS...: a registry request that cannot stall for ever.
+fetch() { curl -fsS --connect-timeout 10 --max-time 120 "$@"; }
 # retry SECONDS COMMAND...: until it succeeds, or fail after SECONDS.
 retry() {
   local deadline=$((SECONDS + $1))
@@ -48,7 +52,8 @@ retry() {
 # pull REFERENCE: pulls `repo:tag@digest` by digest and names it `repo:tag`.
 pull() {
   local tagged="${1%@*}" digest="${1#*@}"
-  docker pull --quiet --platform linux/amd64 "${tagged%:*}@$digest" >/dev/null
+  stage "pull $tagged"
+  timeout 300 docker pull --quiet --platform linux/amd64 "${tagged%:*}@$digest" >/dev/null
   docker tag "${tagged%:*}@$digest" "$tagged"
 }
 
@@ -67,12 +72,14 @@ install_chart() {
     repository="${repository#ghcr.io/}" host=ghcr.io auth="https://ghcr.io/token?service=ghcr.io"
   fi
   local registry="https://$host/v2/$repository" token layer
-  token="$(curl -fsS "$auth&scope=repository:$repository:pull" | jq -r .token)"
-  curl -fsS -H "Authorization: Bearer $token" -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+  stage "chart $3: token and manifest"
+  token="$(fetch "$auth&scope=repository:$repository:pull" | jq -r .token)"
+  fetch -H "Authorization: Bearer $token" -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
     -o "$work/manifest.json" "$registry/manifests/$4"
   echo "${4#sha256:}  $work/manifest.json" | sha256sum --check --quiet
   layer="$(jq -er '.layers[] | select(.mediaType | endswith("chart.content.v1.tar+gzip")) | .digest' "$work/manifest.json")"
-  curl -fsSL -H "Authorization: Bearer $token" -o "$work/chart.tgz" "$registry/blobs/$layer"
+  stage "chart $3: download"
+  fetch -L -H "Authorization: Bearer $token" -o "$work/chart.tgz" "$registry/blobs/$layer"
   echo "${layer#sha256:}  $work/chart.tgz" | sha256sum --check --quiet
   {
     printf 'apiVersion: helm.cattle.io/v1\nkind: HelmChart\n'
@@ -102,6 +109,7 @@ docker create --name "$name" --privileged --tmpfs /run --tmpfs /var/run \
   --publish 127.0.0.1::30080 --publish 127.0.0.1::30081 ${SKYOAUTH_K3S_DOCKER_ARGS:-} "${K3S_IMAGE%@*}" server \
   --disable=traefik,metrics-server,servicelb,local-storage ${SKYOAUTH_K3S_EXTRA_ARGS:-} >/dev/null
 docker cp "$work/agent" "$name:/var/lib/rancher/k3s/"
+stage "start the cluster"
 docker start "$name" >/dev/null
 retry 180 kube wait --for=condition=Ready node --all --timeout=1s
 
@@ -117,15 +125,19 @@ docker build --quiet --build-arg "BASE=${NODE_IMAGE%@*}" --tag skyoauth-referenc
 docker save --platform linux/amd64 skyoauth-reference-backend:local | docker exec -i "$name" ctr images import - >/dev/null
 kube apply -f - <"$here/backend.yaml" >/dev/null
 retry 180 kube wait --for=condition=Available deployment/reference-backend --timeout=1s
-# serves URL [CURL ARGUMENTS]: the answer is 200, not merely no error.
+# serves URL [CURL ARGUMENTS]: the answer is a whole 200: curl succeeds and
+# the status is 200.
 serves() {
-  [ "$(curl -sS --max-time 5 --noproxy '*' -o /dev/null -w '%{http_code}' "$@")" = 200 ]
+  local status
+  status="$(curl -sS --max-time 5 --noproxy '*' -o /dev/null -w '%{http_code}' "$@")" || return 1
+  [ "$status" = 200 ]
 }
 # A programmed Gateway can still be ahead of its node port or its routes, and a
 # route has no condition `kubectl wait` reads: call through both until they serve.
 gateway="$(docker port "$name" 30080/tcp | head -1)"
 # The capture has its own node port.
 capture="$(docker port "$name" 30081/tcp | head -1)"
+stage "call through the gateway"
 retry 60 serves "http://$gateway/smoke"
 retry 60 serves "http://$gateway/skyoauth.test.v1.EchoService/Echo" \
   -H 'Content-Type: application/json' -d '{}'
