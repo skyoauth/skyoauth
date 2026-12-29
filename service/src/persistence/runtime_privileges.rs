@@ -281,7 +281,7 @@ mod tests {
     }
 
     /// The tables of section 4 of the proposal.
-    const CLASSIFIED: [&str; 45] = [
+    const CLASSIFIED: [&str; 46] = [
         "_sqlx_migrations",
         "admin_credential",
         "admin_identity",
@@ -307,6 +307,7 @@ mod tests {
         "oauth_client",
         "oauth_client_resource_server",
         "oidc_transaction",
+        "policy_revision",
         "principal",
         "principal_binding",
         "recovery_key_history",
@@ -439,7 +440,7 @@ mod tests {
     /// `service_grant_binding`'s `grant_id` is the lock-only grant of F5.
     #[test]
     fn the_grants_file_updates_exactly_the_columns_of_section_4() {
-        let pinned: [(&str, &[&str]); 45] = [
+        let pinned: [(&str, &[&str]); 46] = [
             ("_sqlx_migrations", &[]),
             ("admin_credential", &["status", "revoked_at"]),
             ("admin_identity", &["status"]),
@@ -549,6 +550,9 @@ mod tests {
             ("oauth_client", &["status", "revision"]),
             ("oauth_client_resource_server", &[]),
             ("oidc_transaction", &["consumed_at"]),
+            // The snapshots of `0017`: no writer yet, so no `UPDATE`, not
+            // even of `invalidated_at`.
+            ("policy_revision", &[]),
             ("principal", &["name", "status", "revision"]),
             (
                 "principal_binding",

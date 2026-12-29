@@ -1587,6 +1587,59 @@ async fn a_disable_only_update_is_direct_and_an_enable_is_gated() {
     db.drop([pool]).await;
 }
 
+/// A binding that a policy snapshot names since the delete's request has
+/// issued: the approve is refused by its reference check, 409
+/// `not_approvable`, nothing is written and it stays pending.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_delete_whose_binding_issued_since_the_request_is_not_approvable() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(90);
+    let delete = pending(&pool, &ids, &Write::Delete("bnd_off")).await;
+    // The snapshot names `bnd_off`; its grant is one of another binding, so
+    // that no grant's binding row names `bnd_off`.
+    registry::test_support::create_service_grant(
+        &pool,
+        &NewServiceGrant {
+            id: "grt_other".into(),
+            tenant_id: "ten_a".into(),
+            name: "grant-other".into(),
+            actor_principal_id: "wld_1".into(),
+            target_service_id: None,
+            mode: GrantMode::Direct,
+            scopes: strings(&["read"]),
+            default_scopes: None,
+            resource_constraints: object(json!({"version": 1})),
+            max_ttl: 300,
+            valid_until: None,
+            status: Status::Disabled,
+            activation_state: ActivationState::NotRequired,
+            allowed_binding_ids: strings(&["bnd_1"]),
+            resource_server_ids: strings(&["rs_1"]),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO policy_revision (id, tenant_id, profile, resource_server_id, \
+         dependency_revisions, selected_binding_id, grant_id, effective_scopes, \
+         effective_constraints, snapshot_digest) VALUES ('pr_1', 'ten_a', 'wif', 'rs_1', \
+         '[{}]', 'bnd_off', 'grt_other', '[\"read\"]', '{}', decode(repeat('01', 32), 'hex'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let prepared = prepare(&pool, KEY_SEC2, &delete.id).await.unwrap();
+    assert_refused_and_pending(
+        &pool,
+        &[(&delete, &prepared)],
+        "Binding(Registry(Guard))",
+        (409, "not_approvable"),
+    )
+    .await;
+    db.drop([pool]).await;
+}
+
 /// A disabled, direct grant create of `wld_1` naming the binding `binding`
 /// only, audience `rs_1`.
 fn grant_naming(name: &str, binding: &str) -> GrantCreate {

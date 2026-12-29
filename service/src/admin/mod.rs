@@ -540,8 +540,12 @@
 //!   `docs/proposals/workload-admin-routes.md`); the delete of a disabled grant
 //!   that is not an impersonation grant ([`workload::delete_service_grant`];
 //!   D3: "DELETE of a disabled, unreferenced binding or grant"; nothing in
-//!   the schema references a grant but its own binding and audience rows,
-//!   so such a grant is unreferenced, inferred); a binding create
+//!   the schema references a grant but its own binding and audience rows
+//!   and the `0017` policy snapshots, inferred; a grant or binding that a
+//!   snapshot names has issued and is disable-only: each delete's reference
+//!   check, after the acknowledgement and tenant checks and before anything
+//!   is queued or written, refuses it with 409, as the snapshot's foreign key
+//!   does when the `DELETE` runs); a binding create
 //!   ([`workload::create_principal_binding`]), enabled or disabled (inferred:
 //!   as a grant create; D3 names "binding create" with no exception); a
 //!   binding update that is not disable-only, an enable and a write that
@@ -612,11 +616,12 @@
 //! (`docs/proposals/workload-admin-routes.md`, "The binding delete"). A
 //! binding is deleted only when disabled and unreferenced (ADR-008 item 3;
 //! public-api section 7.1: "no grant, approval or audit-required record
-//! references it"). The database checks the status (`0006`) and a grant's
-//! binding row (its foreign key); the rest is the service's. After the
-//! gate and the tenant row, [`workload::delete_principal_binding`] locks
-//! the binding `FOR UPDATE` at the expected revision and then reads, in a
-//! statement of its own, a grant's binding row naming it and an open
+//! references it"). The database checks the status (`0006`), a grant's
+//! binding row and a `0017` policy snapshot (their foreign keys); the rest
+//! is the service's. After the gate and the tenant row,
+//! [`workload::delete_principal_binding`] locks the binding `FOR UPDATE` at
+//! the expected revision and then reads, in a statement of its own, a
+//! grant's binding row or a policy snapshot naming it and an open
 //! operation of the tenant (neither consumed nor revoked, an expired one
 //! included) of kind `service_grant_create` whose plan's
 //! `allowed_binding_ids` holds it or `service_grant_binding_add` whose

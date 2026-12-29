@@ -1694,7 +1694,8 @@
 //! revision (409 `stale_revision`), an enabled or impersonation grant (409
 //! `conflict`, before the gate, so before the 422), the acknowledgement
 //! (422), the policy row and the mode, the tenant's status (409
-//! `tenant_disabled`). Applied: 200 with the grant as it was at the
+//! `tenant_disabled`), a `0017` policy snapshot naming the grant (409
+//! `conflict`, nothing queued). Applied: 200 with the grant as it was at the
 //! expected revision, `service_grant.delete`, no size bound; pending: 202
 //! with a `service_grant_delete` operation, whose plan carries the whole
 //! grant, so the operation's own size bound refuses it (400) for a grant

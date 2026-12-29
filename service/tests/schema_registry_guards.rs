@@ -363,6 +363,9 @@ async fn every_table_guards_truncate_and_each_delete_guard_is_pinned() {
                 "oauth_authorization_code",
                 "cli_refresh_family",
                 "cli_refresh_credential",
+                // The policy snapshots of 0017: invalidated once, never
+                // deleted (schema_policy_revision.rs).
+                "policy_revision",
             ]
             .iter()
             .map(|t| trigger(t, "no_delete", "skyoauth_reject_delete", DELETE)),
