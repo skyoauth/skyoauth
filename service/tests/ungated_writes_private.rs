@@ -848,12 +848,14 @@ admin/workload.rs | async fn write_action( | append_event | 1
 admin/workload.rs | async fn write_action( | update_resource_action | 1
 admin/workload.rs | async fn write_action( | write_action | 1
 admin/workload.rs | async fn write_assignment( | append_event | 1
+admin/workload.rs | async fn write_assignment( | disable_status | 1
 admin/workload.rs | async fn write_assignment( | update_audience_tenant_assignment | 1
 admin/workload.rs | async fn write_assignment( | write_assignment | 1
 admin/workload.rs | async fn write_checker( | append_event | 1
 admin/workload.rs | async fn write_checker( | update_resource_server_checker | 1
 admin/workload.rs | async fn write_checker( | write_checker | 1
 admin/workload.rs | async fn write_resource_server( | append_event | 1
+admin/workload.rs | async fn write_resource_server( | disable_status | 1
 admin/workload.rs | async fn write_resource_server( | update_resource_server | 1
 admin/workload.rs | async fn write_resource_server( | write_resource_server | 1
 admin/workload.rs | pub async fn add_resource_server_checker_tenant( | add_resource_server_checker_tenant | 2

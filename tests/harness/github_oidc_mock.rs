@@ -29,8 +29,8 @@ use serde_json::{Value, json};
 use skyoauth_scenarios::{
     fixtures,
     github_oidc::{
-        DEFAULT_KID, DEFAULT_RSA_ENTRY, DISCOVERY_PATH, Fetches, GITHUB_ISSUER, GithubClaims,
-        GithubOidc, JWKS_PATH, OTHER_RSA_ENTRY, REPOSITORY, WORKFLOW_REF,
+        DEFAULT_KID, DISCOVERY_PATH, Fetches, GITHUB_ISSUER, GithubClaims, GithubOidc, JWKS_PATH,
+        REPOSITORY, ROTATION_KEY, SIGNING_KEY, UNRELATED_KEY, WORKFLOW_REF,
     },
     jws::{RsaKey, b64url, b64url_decode},
     mock_http::{DEADLINE, Gate, Logged, Reply, Response},
@@ -247,7 +247,7 @@ fn signing_is_deterministic_and_only_the_signed_bytes_verify() {
         "another payload under the signature"
     );
 
-    let other = RsaKey::fixture("other", OTHER_RSA_ENTRY);
+    let other = RsaKey::fixture("other", UNRELATED_KEY);
     assert!(!verifies(&token, &other.public_jwk()), "another key");
 }
 
@@ -286,8 +286,8 @@ fn contact_markers_are_never_counted_as_connections() {
 #[should_panic(expected = "already has a key")]
 fn the_builder_refuses_a_second_key_of_one_kid() {
     let _ = GithubOidc::builder()
-        .key(RsaKey::fixture("one", DEFAULT_RSA_ENTRY))
-        .key(RsaKey::fixture("one", OTHER_RSA_ENTRY));
+        .key(RsaKey::fixture("one", SIGNING_KEY))
+        .key(RsaKey::fixture("one", ROTATION_KEY));
 }
 
 #[test]
@@ -337,8 +337,8 @@ fn another_path_or_method_is_refused_and_counted() {
 #[test]
 fn rotation_publishes_and_signs_with_another_key() {
     let mock = GithubOidc::start();
-    let second = RsaKey::fixture("gh-mock-rsa-8192", OTHER_RSA_ENTRY);
-    assert_eq!(second.bits(), 8192);
+    let second = RsaKey::fixture("gh-mock-rsa-3072", ROTATION_KEY);
+    assert_eq!(second.bits(), 3072);
     mock.add_key(second, false);
     let kids = |mock: &GithubOidc| -> Vec<Value> {
         get(&mock.jwks_uri()).json()["keys"]
@@ -351,19 +351,19 @@ fn rotation_publishes_and_signs_with_another_key() {
     assert_eq!(kids(&mock), [DEFAULT_KID]);
 
     // Signed by a key the issuer does not publish.
-    mock.set_signing_key("gh-mock-rsa-8192");
+    mock.set_signing_key("gh-mock-rsa-3072");
     let unpublished = mock.mint(&mock.push_claims(IAT));
-    assert_eq!(parts(&unpublished).0["kid"], "gh-mock-rsa-8192");
+    assert_eq!(parts(&unpublished).0["kid"], "gh-mock-rsa-3072");
     assert!(!verifies(&unpublished, &served_key(&mock, DEFAULT_KID)));
 
-    mock.publish("gh-mock-rsa-8192");
-    mock.publish("gh-mock-rsa-8192");
-    assert_eq!(kids(&mock), [DEFAULT_KID, "gh-mock-rsa-8192"]);
+    mock.publish("gh-mock-rsa-3072");
+    mock.publish("gh-mock-rsa-3072");
+    assert_eq!(kids(&mock), [DEFAULT_KID, "gh-mock-rsa-3072"]);
     let rotated = mock.mint(&mock.push_claims(IAT));
-    assert!(verifies(&rotated, &served_key(&mock, "gh-mock-rsa-8192")));
+    assert!(verifies(&rotated, &served_key(&mock, "gh-mock-rsa-3072")));
 
     mock.unpublish(DEFAULT_KID);
-    assert_eq!(kids(&mock), ["gh-mock-rsa-8192"]);
+    assert_eq!(kids(&mock), ["gh-mock-rsa-3072"]);
     mock.set_signing_key(DEFAULT_KID);
     assert_eq!(mock.signing_kid(), DEFAULT_KID);
     assert_eq!(mock.fetches().jwks, 5);

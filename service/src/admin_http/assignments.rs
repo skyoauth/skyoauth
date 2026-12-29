@@ -16,9 +16,12 @@
 //! the [`crate::admin`] assignment write, which
 //! takes its ID from the state's generator and decides everything else: the
 //! authorization again (locked), the tenant check, the revision check, the
-//! class of an update (status-only or not, from the stored row) and the
+//! class of an update (status-only or not, from the stored row), the form
+//! of `constraint_versions` (a create, or an update that is not
+//! disable-only; [`crate::admin`], "Constraint schemas") and the
 //! audit event. So a missing resource server is 404 before the library's
-//! refusals (a missing or disabled tenant, a stale revision), and the
+//! refusals (a missing or disabled tenant, a stale revision, a
+//! `constraint_versions` not in its form), and the
 //! update of another server's assignment writes nothing. None is gated (a
 //! create is not in IR-052, and a re-enable is in D3's open group).
 //!
@@ -63,10 +66,11 @@ use crate::persistence::registry::{
 
 /// The body of a create: exactly the new assignment's `tenant_id`,
 /// `allowed_profiles` (each one of the stored profile names),
-/// `allowed_scopes`, `constraint_versions` (a list of any JSON values) and
-/// `status`, all required. The resource server is the path's: a
-/// `resource_server_id` member is unknown (400), as are an ID (the server
-/// generates it) and `acknowledge_widening` (the create is never gated).
+/// `allowed_scopes`, `constraint_versions` (a list of any JSON values here;
+/// the writer checks its form) and `status`, all required. The resource
+/// server is the path's: a `resource_server_id` member is unknown (400), as
+/// are an ID (the server generates it) and `acknowledge_widening` (the
+/// create is never gated).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CreateBody {
@@ -153,7 +157,11 @@ const PAGE_ENVELOPE: usize = 33;
 const NO_IDS: [IdKind; 0] = [];
 
 /// `POST /admin/v1/resource-servers/{rs}/tenant-assignments`: the create of
-/// an assignment of `{rs}`, 201 with the assignment. Never gated.
+/// an assignment of `{rs}`, 201 with the assignment. Never gated. A
+/// `constraint_versions` that is not a list of positive integers, strictly
+/// increasing and including `1`, is 400 `invalid_request`
+/// ([`AdminWriteError::InvalidConstraintSchema`], after the tenant check
+/// and before the ID is generated), in a dry run too.
 pub(super) async fn create<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
@@ -192,7 +200,11 @@ pub(super) async fn create<R: Runner>(
 /// disable ([`disable_audience_tenant_assignment`], status-only: it writes
 /// `status` and the revision alone, and answers a stored
 /// `constraint_versions` it cannot render as `null`), each 200 with the
-/// assignment at its new revision. Never gated.
+/// assignment at its new revision. Never gated. A full replace that is not
+/// disable-only refuses a `constraint_versions` not in its form with 400
+/// `invalid_request` ([`AdminWriteError::InvalidConstraintSchema`], after
+/// the tenant check); a disable-only replace and the short disable do not
+/// check it. A dry run answers the same.
 pub(super) async fn update<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,

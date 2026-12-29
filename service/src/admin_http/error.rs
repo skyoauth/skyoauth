@@ -331,6 +331,16 @@ pub fn from_admin_write(err: &AdminWriteError) -> AdminHttpError {
         // refusal by the stored state, which a removal must change first.
         AdminWriteError::ListSetTooLarge => code(ErrorCode::InvalidRequest),
         AdminWriteError::ListSetFull => code(ErrorCode::Conflict),
+        // The constraint schemas (`crate::admin`, "Constraint schemas"): a
+        // `constraint_versions` not in its form is a refusal of the
+        // request's value; an action dimension the server's schema does not
+        // define, and a schema that drops one an enabled action requires,
+        // are refusals by the stored state, which another write (of the
+        // schema, or of the action) must change first.
+        AdminWriteError::InvalidConstraintSchema => code(ErrorCode::InvalidRequest),
+        AdminWriteError::UnknownResourceDimension | AdminWriteError::RequiredDimensionInUse => {
+            code(ErrorCode::Conflict)
+        }
         // A missing row is effectively unreachable after the
         // authorization: bootstrap writes the policy row in the transaction
         // that enrolls the first operator, so no request before it is
@@ -613,6 +623,9 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | AdminWriteError::SecondApproverRequired
             | AdminWriteError::ListSetTooLarge
             | AdminWriteError::ListSetFull
+            | AdminWriteError::InvalidConstraintSchema
+            | AdminWriteError::UnknownResourceDimension
+            | AdminWriteError::RequiredDimensionInUse
             | AdminWriteError::Id(_)),
         ) => from_admin_write(err),
         // Every other variant, named so that a new one fails the build.
@@ -631,6 +644,9 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | AdminWriteError::SecondApproverRequired
             | AdminWriteError::ListSetTooLarge
             | AdminWriteError::ListSetFull
+            | AdminWriteError::InvalidConstraintSchema
+            | AdminWriteError::UnknownResourceDimension
+            | AdminWriteError::RequiredDimensionInUse
             | AdminWriteError::PublicKey(_)
             | AdminWriteError::Id(_)),
         )
@@ -649,6 +665,9 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | AdminWriteError::SecondApproverRequired
             | AdminWriteError::ListSetTooLarge
             | AdminWriteError::ListSetFull
+            | AdminWriteError::InvalidConstraintSchema
+            | AdminWriteError::UnknownResourceDimension
+            | AdminWriteError::RequiredDimensionInUse
             | AdminWriteError::PublicKey(_)
             | AdminWriteError::Id(_)),
         ) => from_admin_write(err),
@@ -665,6 +684,9 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | AdminWriteError::SecondApproverRequired
             | AdminWriteError::ListSetTooLarge
             | AdminWriteError::ListSetFull
+            | AdminWriteError::InvalidConstraintSchema
+            | AdminWriteError::UnknownResourceDimension
+            | AdminWriteError::RequiredDimensionInUse
             | AdminWriteError::PublicKey(_)
             | AdminWriteError::Id(_)),
         ) => from_admin_write(err),
@@ -1055,7 +1077,7 @@ mod tests {
                 .into_iter()
                 .map(|(err, expected)| (AdminWriteError::Registry(err), expected)),
         );
-        check(from_admin_write, rows, 17);
+        check(from_admin_write, rows, 20);
     }
 
     /// Every [`AdminWriteError`] but a registry error, with its response.
@@ -1076,6 +1098,9 @@ mod tests {
             (AdminWriteError::AlgorithmRefused, INVALID),
             (AdminWriteError::ListSetTooLarge, INVALID),
             (AdminWriteError::ListSetFull, CONFLICT),
+            (AdminWriteError::InvalidConstraintSchema, INVALID),
+            (AdminWriteError::UnknownResourceDimension, CONFLICT),
+            (AdminWriteError::RequiredDimensionInUse, CONFLICT),
             (AdminWriteError::Id(IdError::SourceFailed), SERVER),
             (AdminWriteError::Id(IdError::Exhausted), SERVER),
         ]

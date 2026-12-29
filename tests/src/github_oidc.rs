@@ -39,10 +39,10 @@
 //! (`nbf` = `iat` − 600 s, `exp` = `iat` + 300 s) follow the reference's
 //! example token, which may not be what GitHub issues today.
 //!
-//! The keys are committed test-only RSA leaves of `_tls/tls.test-key.json`
-//! (`jws::RsaKey::fixture`): by default `client_rsa2048` as
-//! [`DEFAULT_KID`]; [`OTHER_RSA_ENTRY`] is a second, unrelated key for
-//! rotation and wrong-key cases.
+//! The keys are the committed test-only RSA keys of
+//! `_oidc/oidc.test-key.json` (`jws::RsaKey::fixture`): by default
+//! [`SIGNING_KEY`] as [`DEFAULT_KID`]; [`ROTATION_KEY`] is the next key of
+//! a rotation and [`UNRELATED_KEY`] one the issuer never holds.
 
 use std::sync::{Arc, Mutex};
 
@@ -57,10 +57,12 @@ use crate::{
 pub const GITHUB_ISSUER: &str = "https://token.actions.githubusercontent.com";
 /// The `kid` of the default signing key.
 pub const DEFAULT_KID: &str = "gh-mock-rsa-2048";
-/// The fixture entry of the default signing key.
-pub const DEFAULT_RSA_ENTRY: &str = "client_rsa2048";
-/// The fixture entry of a second RSA key, unrelated to the default one.
-pub const OTHER_RSA_ENTRY: &str = "client_rsa8192";
+/// The fixture name of the default signing key, RSA 2048.
+pub const SIGNING_KEY: &str = "signing";
+/// The fixture name of the key a rotation moves to, RSA 3072.
+pub const ROTATION_KEY: &str = "rotation";
+/// The fixture name of a key the issuer never holds, RSA 2048.
+pub const UNRELATED_KEY: &str = "unrelated";
 /// The served discovery path, after the enterprise slug if any.
 pub const DISCOVERY_PATH: &str = "/.well-known/openid-configuration";
 /// The served JWKS path, after the enterprise slug if any (GitHub's).
@@ -127,7 +129,7 @@ impl GithubOidcBuilder {
     }
 
     /// Publishes `key`; the first key added signs. Without any, the
-    /// default key ([`DEFAULT_KID`], [`DEFAULT_RSA_ENTRY`]). Its `kid` must
+    /// default key ([`DEFAULT_KID`], [`SIGNING_KEY`]). Its `kid` must
     /// be new.
     pub fn key(mut self, key: RsaKey) -> Self {
         assert_new_kid(&self.keys, &key);
@@ -143,7 +145,7 @@ impl GithubOidcBuilder {
             .unwrap_or_default();
         let issuer = format!("{}{prefix}", self.issuer);
         let keys = if self.keys.is_empty() {
-            vec![RsaKey::fixture(DEFAULT_KID, DEFAULT_RSA_ENTRY)]
+            vec![RsaKey::fixture(DEFAULT_KID, SIGNING_KEY)]
         } else {
             self.keys
         };
