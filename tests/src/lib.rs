@@ -20,6 +20,7 @@
 
 pub mod fixtures;
 pub mod github_oidc;
+pub mod jwk;
 pub mod jws;
 pub mod mock_http;
 pub mod pg;
