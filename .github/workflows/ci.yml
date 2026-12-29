@@ -1771,7 +1771,7 @@ jobs:
   # Environment `envoy-k3s`, leg string `scenarios-envoy-k3s/x86_64`
   # (docs/testing/conformance-layout.md §1.1): one k3s server in a container
   # with Envoy Gateway, every image and the chart pinned by digest
-  # (tests/integration/env/pins.env). So far the environment has no
+  # (the pins.env files of tests/integration/env/). So far the environment has no
   # PostgreSQL and no backend, and the target only smoke tests, so there is
   # no scenario count step yet.
   scenarios-envoy-k3s:
@@ -1801,7 +1801,7 @@ jobs:
         with:
           tool: cargo-nextest@0.9.151
 
-      # Appends SKYOAUTH_IT_ENVOY to $GITHUB_ENV. The runner is discarded
+      # Appends SKYOAUTH_IT_GATEWAY to $GITHUB_ENV. The runner is discarded
       # with the job, so nothing stops the cluster.
       - name: Start the environment
         run: tests/integration/env/up.sh

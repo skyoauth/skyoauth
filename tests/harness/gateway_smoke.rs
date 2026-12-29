@@ -1,6 +1,7 @@
-//! Smoke test of the `envoy-k3s` environment: Envoy Gateway has programmed
-//! the gateway of `tests/integration/env/gateway.yaml`, and Envoy serves it.
-//! Not a conformance scenario: no registry entry lists it.
+//! Smoke test of the `envoy-k3s` environment: the gateway that
+//! `tests/integration/env/up.sh` installed serves its routes. It holds for any
+//! gateway behind that script's seam. Not a conformance scenario: no registry
+//! entry lists it.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -8,8 +9,8 @@ use std::time::Duration;
 
 /// Sends `GET path` to the gateway and returns the status code and the body.
 fn get(path: &str) -> (u16, String) {
-    let address = std::env::var("SKYOAUTH_IT_ENVOY")
-        .expect("SKYOAUTH_IT_ENVOY is not set: run tests/integration/env/up.sh");
+    let address = std::env::var("SKYOAUTH_IT_GATEWAY")
+        .expect("SKYOAUTH_IT_GATEWAY is not set: run tests/integration/env/up.sh");
     let mut stream = TcpStream::connect(&address).expect("connect to the gateway");
     let limit = Some(Duration::from_secs(10));
     stream
@@ -39,13 +40,13 @@ fn get(path: &str) -> (u16, String) {
 }
 
 #[test]
-fn envoy_smoke_direct_response_through_the_gateway() {
-    assert_eq!(get("/smoke"), (200, "skyoauth-envoy-smoke".to_owned()));
+fn gateway_smoke_direct_response_through_the_gateway() {
+    assert_eq!(get("/smoke"), (200, "skyoauth-gateway-smoke".to_owned()));
 }
 
 // The control of the test above: the answer comes from the route, not from
 // whatever listens on the port.
 #[test]
-fn envoy_smoke_a_path_with_no_route_is_not_found() {
+fn gateway_smoke_a_path_with_no_route_is_not_found() {
     assert_eq!(get("/no-such-route").0, 404);
 }

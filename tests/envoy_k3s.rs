@@ -4,5 +4,5 @@
 //! against the cluster `tests/integration/env/up.sh` starts. Every test needs
 //! the variables that script prints and fails without them.
 
-#[path = "harness/envoy_smoke.rs"]
-mod envoy_smoke;
+#[path = "harness/gateway_smoke.rs"]
+mod gateway_smoke;

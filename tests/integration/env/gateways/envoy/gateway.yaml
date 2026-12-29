@@ -1,6 +1,6 @@
-# The gateway of the envoy-k3s environment: one HTTP listener, served on
+# The Envoy Gateway of the envoy-k3s environment: one HTTP listener, served on
 # node port 30080, and one route that Envoy answers itself, for the smoke
-# test (tests/harness/envoy_smoke.rs).
+# test (tests/harness/gateway_smoke.rs).
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyProxy
 metadata: {name: skyoauth, namespace: envoy-gateway-system}
@@ -43,7 +43,7 @@ spec:
   directResponse:
     statusCode: 200
     contentType: text/plain
-    body: {type: Inline, inline: skyoauth-envoy-smoke}
+    body: {type: Inline, inline: skyoauth-gateway-smoke}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
