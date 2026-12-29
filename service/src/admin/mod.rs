@@ -794,7 +794,8 @@
 //! the ID and before the insert, so it locks and checks a server committed
 //! meanwhile, or gives that refusal itself), and a list holding an empty
 //! name, which no schema defines, to the column's domain. A resource server update
-//! takes the same lock after the form check and then refuses a schema whose
+//! takes the same lock after the form check, checks the revision again
+//! under it, and then refuses a schema whose
 //! version 1 leaves out a name an enabled action of the server requires
 //! with [`AdminWriteError::RequiredDimensionInUse`]; disabled actions do not
 //! count. Each reads the other's rows in a statement after the lock, so

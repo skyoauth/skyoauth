@@ -591,8 +591,14 @@ mod unix {
     }
 
     const CONFLICT: &str = "an action of this action_name exists on the resource server \
-                            already, enabled or not; if an earlier create may have committed, \
-                            find it by its action_name (remote actions list)";
+                            already, enabled or not (if an earlier create may have committed, \
+                            find it by its action_name in every page of remote actions list --json), or \
+                            required_resource_dimensions names a dimension that version 1 of \
+                            the resource server's constraint_versions does not define (remote \
+                            resource-servers get --json)";
+    const UNDEFINED: &str = "required_resource_dimensions names a dimension that version 1 of \
+                             the resource server's constraint_versions does not define (remote \
+                             resource-servers get --json)";
     const STALE: &str = "if an earlier attempt of this write may have committed, read the \
                          action and compare its revision and values before writing again \
                          (remote actions get)";
@@ -606,6 +612,7 @@ mod unix {
         for (command, (status, code), hint) in [
             ("create", ("409 Conflict", "conflict"), Some(CONFLICT)),
             ("update", ("409 Conflict", "stale_revision"), Some(STALE)),
+            ("update", ("409 Conflict", "conflict"), Some(UNDEFINED)),
             ("create", ("400 Bad Request", "invalid_request"), None),
             ("update", ("400 Bad Request", "invalid_request"), None),
             ("create", ("404 Not Found", "not_found"), None),

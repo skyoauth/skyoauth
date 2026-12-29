@@ -568,6 +568,9 @@ mod unix {
     const STALE: &str = "if an earlier attempt of this write may have committed, read the \
                          resource server and compare its revision and values before writing \
                          again (remote resource-servers get)";
+    const IN_USE: &str = "an enabled action of this resource server requires a dimension that \
+                          version 1 of the new constraint_versions does not define (remote \
+                          actions list --json)";
 
     // Mutants: a refusal printed without its hint, or with another's; a
     // hint on a refusal that has none (`not_found`, `forbidden`,
@@ -578,6 +581,7 @@ mod unix {
         for (command, (status, code), hint) in [
             ("create", ("409 Conflict", "conflict"), Some(CONFLICT)),
             ("update", ("409 Conflict", "stale_revision"), Some(STALE)),
+            ("update", ("409 Conflict", "conflict"), Some(IN_USE)),
             ("disable", ("409 Conflict", "stale_revision"), Some(STALE)),
             ("create", ("400 Bad Request", "invalid_request"), None),
             ("update", ("404 Not Found", "not_found"), None),
