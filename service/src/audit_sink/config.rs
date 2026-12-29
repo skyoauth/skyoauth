@@ -114,6 +114,9 @@ impl std::error::Error for PreviousConfigError {}
 /// byte.
 const DIGEST_DOMAIN: &[u8] = b"skyoauth.audit-sink.v1";
 
+/// The domain separator of [`SinkConfig::identity`].
+const IDENTITY_DOMAIN: &[u8] = b"skyoauth.audit-sink.identity.v1";
+
 /// The labels a certificate file's PEM sections may carry.
 const CERTIFICATE_LABELS: &[&str] = &["CERTIFICATE"];
 /// The labels the key file's one PEM section may carry: PKCS#8, SEC 1 and
@@ -489,6 +492,23 @@ impl SinkConfig {
         hasher.update(DIGEST_DOMAIN);
         hasher.update([0]);
         hasher.update(self.canonical_json().as_bytes());
+        hasher.finalize().into()
+    }
+
+    /// The sink identity: SHA-256 over `skyoauth.audit-sink.identity.v1`,
+    /// one 0x00 byte and the JCS JSON of `{endpoint, server_name}`, as
+    /// [`digest`](Self::digest) writes the two. No TLS material: a renewed
+    /// CA or client certificate keeps it (IR-053).
+    pub fn identity(&self) -> [u8; 32] {
+        let mut out = String::from("{\"endpoint\":");
+        push_string(&mut out, &self.endpoint_text());
+        out.push_str(",\"server_name\":");
+        push_string(&mut out, &self.server_name.text());
+        out.push('}');
+        let mut hasher = Sha256::new();
+        hasher.update(IDENTITY_DOMAIN);
+        hasher.update([0]);
+        hasher.update(out.as_bytes());
         hasher.finalize().into()
     }
 
@@ -1848,6 +1868,42 @@ mod tests {
             fixture.private_key("client_p256_sec1").into_bytes(),
         );
         assert_eq!(digest(&mutual, &sec1), with_client);
+
+        // The sink identity is the parsed endpoint and server name alone: no
+        // TLS material changes it, another spelling of either does not, and
+        // another port, host or server name does.
+        let identity = |vars: &[(&str, &str)], files: &HashMap<&'static str, Vec<u8>>| {
+            read(vars, files).unwrap().unwrap().identity()
+        };
+        let same = identity(&minimal, &base_files);
+        assert_ne!(same, base);
+        assert_eq!(identity(&mutual, &base_files), same);
+        let mut other_ca = base_files.clone();
+        other_ca.insert(CA_PATH, fixture.certificate("unrelated_ca").into_bytes());
+        assert_eq!(identity(&minimal, &other_ca), same);
+        assert_eq!(
+            identity(
+                &[
+                    (ENDPOINT_VAR, "SINK.Example:6514"),
+                    (CA_FILE_VAR, CA_PATH),
+                    (SERVER_NAME_VAR, "sink.example"),
+                ],
+                &base_files
+            ),
+            same
+        );
+        for vars in [
+            [(ENDPOINT_VAR, "sink.example:6515"), (CA_FILE_VAR, CA_PATH)],
+            [(ENDPOINT_VAR, "sink2.example:6514"), (CA_FILE_VAR, CA_PATH)],
+        ] {
+            assert_ne!(identity(&vars, &base_files), same, "{vars:?}");
+        }
+        let named = [
+            (ENDPOINT_VAR, ENDPOINT),
+            (CA_FILE_VAR, CA_PATH),
+            (SERVER_NAME_VAR, "other.example"),
+        ];
+        assert_ne!(identity(&named, &base_files), same);
 
         // Covered: the port, the host, the server name, the CAs, the
         // client chain and its order.

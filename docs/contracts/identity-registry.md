@@ -700,7 +700,15 @@ slice 1a)
   with that event, and the events before it are not sent to the new sink;
   those the old sink had not received stay in the database chain (IR-055;
   inferred). With more than one such change after the acknowledged sequence,
-  the stream starts with the earliest (the lead, 2026-12-25). Only when the deployment supplies the previous sink's settings
+  the stream starts with the earliest (the lead, 2026-12-25): the earliest
+  sink-changed record not yet sent, which may be a renewal's (more events,
+  never fewer; lead decision, 2026-12-29). A sink is
+  identified by its endpoint (host and port) and effective server name: a
+  configuration with the same two and other TLS material, such as a renewed
+  CA or client certificate, is the same sink, so the forwarder keeps its
+  position and nothing is skipped, and a new or emptied receiver at that
+  endpoint and name gets only what was not yet acknowledged (lead decision,
+  2026-12-29, #583). Only when the deployment supplies the previous sink's settings
   (`SKYOAUTH_AUDIT_SINK_PREVIOUS_*`) is the old sink drained, best-effort, so
   it may never receive that event. The forwarder sends periodic heartbeat
   frames carrying the chain's head sequence and hash, so that a receiver

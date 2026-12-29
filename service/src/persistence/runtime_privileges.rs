@@ -479,6 +479,7 @@ mod tests {
                     "acked_sequence",
                     "acked_hash",
                     "config_digest",
+                    "sink_identity",
                     "lease_owner",
                     "lease_expires_at",
                     "updated_at",
