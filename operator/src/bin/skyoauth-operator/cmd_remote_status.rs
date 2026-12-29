@@ -21,6 +21,10 @@
 //! Each message is the library's: a flag and the kind of a failure, never
 //! a path, the endpoint, the server name or a byte of a file or of the
 //! response. The key is wiped when it is dropped, in [`ClientTls::new`].
+//! With `--key-source pkcs11` the key stays on the token
+//! ([`Pkcs11Key`], [`ClientTls::with_pkcs11`]): the module and PIN files
+//! are checked after `--cert`, then the token is opened, every refusal
+//! before any connection.
 //! `--verbose` writes each step's name, as it starts, to standard error,
 //! one line `skyoauth-operator: step: <name>` each (`response` with the
 //! HTTP status), never a header or a body; standard output holds the
@@ -212,18 +216,19 @@
 use std::{
     io::{self, Write as _},
     ops::ControlFlow,
+    time::Instant,
 };
 
 use skyoauth_operator::remote::{
     ActionWrite, AssignmentWrite, BindingWrite, BodyError, CertificateChain, CheckerWrite,
-    ClientKey, ClientTls, CredentialError, CredentialFlag, Decision, DecisionKind, EgressWrite,
-    EnrollWrite, GrantWrite, KeysetParentWrite, KeysetWrite, Object, OperatorWrite, Page,
-    PolicyWrite, Preview, PrincipalWrite, ReadFailure, Remote, RemoteError, Request, Reread,
-    RoleWrite, ServerWrite, ServiceWrite, SourceWrite, Step, TenantWrite, Value, Waits, Written,
-    decide, read_body, read_instance_identity, read_keyset_body, read_public_key, read_route,
-    reread_operator, write_action, write_binding, write_checker, write_egress, write_enroll,
-    write_grant, write_keyset, write_keyset_parent, write_operator, write_policy, write_principal,
-    write_resource_server, write_role, write_service, write_source, write_tenant,
+    ClientKey, ClientTls, CommandDeadline, CredentialError, CredentialFlag, Decision, DecisionKind,
+    EgressWrite, EnrollWrite, GrantWrite, KeysetParentWrite, KeysetWrite, Object, OperatorWrite,
+    Page, Pkcs11Key, PolicyWrite, Preview, PrincipalWrite, ReadFailure, Remote, RemoteError,
+    Request, Reread, RoleWrite, ServerWrite, ServiceWrite, SourceWrite, Step, TenantWrite, Value,
+    Written, decide, read_body, read_instance_identity, read_keyset_body, read_public_key,
+    read_route, reread_operator, write_action, write_binding, write_checker, write_egress,
+    write_enroll, write_grant, write_keyset, write_keyset_parent, write_operator, write_policy,
+    write_principal, write_resource_server, write_role, write_service, write_source, write_tenant,
     write_tenant_assignment,
 };
 
@@ -231,21 +236,21 @@ use crate::{
     Failure, Outcome,
     args::{
         ActionWriteFlags, AssignmentWriteFlags, BindingWriteFlags, CheckerWriteFlags, Conn, Decide,
-        EgressWriteFlags, GrantList, GrantWriteFlags, KeysetWriteFlags, OperatorWriteFlags,
-        PrincipalWriteFlags, Read, RemoteActionWrite, RemoteAssignmentWrite, RemoteBindingWrite,
-        RemoteCheckerWrite, RemoteDecide, RemoteEgressWrite, RemoteEnrollWrite, RemoteGrantWrite,
-        RemoteKeysetParentWrite, RemoteKeysetWrite, RemoteOperatorWrite, RemotePolicyWrite,
-        RemotePrincipalWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite, RemoteServiceWrite,
-        RemoteSourceWrite, RemoteStatus, RemoteTenantWrite, RoleWriteFlags, ServerWriteFlags,
-        ServiceWriteFlags, SourceWriteFlags, TenantWriteFlags,
+        EgressWriteFlags, GrantList, GrantWriteFlags, KeySource, KeysetWriteFlags,
+        OperatorWriteFlags, PrincipalWriteFlags, Read, RemoteActionWrite, RemoteAssignmentWrite,
+        RemoteBindingWrite, RemoteCheckerWrite, RemoteDecide, RemoteEgressWrite, RemoteEnrollWrite,
+        RemoteGrantWrite, RemoteKeysetParentWrite, RemoteKeysetWrite, RemoteOperatorWrite,
+        RemotePolicyWrite, RemotePrincipalWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite,
+        RemoteServiceWrite, RemoteSourceWrite, RemoteStatus, RemoteTenantWrite, RoleWriteFlags,
+        ServerWriteFlags, ServiceWriteFlags, SourceWriteFlags, TenantWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
 
 pub fn run(flags: &RemoteStatus) -> Outcome {
     let conn = &flags.conn;
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     match read_instance_identity(
@@ -253,7 +258,7 @@ pub fn run(flags: &RemoteStatus) -> Outcome {
         &conn.endpoint,
         &conn.server_name,
         &conn.instance_id,
-        waits(conn),
+        deadline.waits(),
         &mut |step| progress(conn, step),
     ) {
         Ok(identity) => Outcome {
@@ -280,8 +285,8 @@ pub fn run(flags: &RemoteStatus) -> Outcome {
 pub fn run_read(flags: &RemoteRead) -> Outcome {
     let conn = &flags.conn;
     let read = &flags.read;
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let request = match read {
@@ -353,7 +358,7 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
         &conn.server_name,
         &conn.instance_id,
         &request,
-        waits(conn),
+        deadline.waits(),
         &mut |step| progress(conn, step),
     )
     .and_then(|body| {
@@ -519,8 +524,8 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
 /// checks, then the decision on a second connection; its answer printed.
 pub fn run_decide(flags: &RemoteDecide) -> Outcome {
     let conn = &flags.conn;
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let decision = Decision {
@@ -543,7 +548,7 @@ pub fn run_decide(flags: &RemoteDecide) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     match decide(&remote, &decision, &mut review, &mut |step| {
         progress(conn, step);
@@ -562,8 +567,8 @@ pub fn run_decide(flags: &RemoteDecide) -> Outcome {
 pub fn run_source_write(flags: &RemoteSourceWrite) -> Outcome {
     let conn = &flags.conn;
     let name = flags.write.name();
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let tenant = flags.tenant.clone();
@@ -608,7 +613,7 @@ pub fn run_source_write(flags: &RemoteSourceWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         name,
@@ -953,8 +958,8 @@ fn source_written(write: &SourceWriteFlags, error: RemoteError) -> Failure {
 pub fn run_keyset_write(flags: &RemoteKeysetWrite) -> Outcome {
     let conn = &flags.conn;
     let name = flags.write.name();
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let (tenant, keyset) = (flags.tenant.clone(), flags.keyset.clone());
@@ -990,7 +995,7 @@ pub fn run_keyset_write(flags: &RemoteKeysetWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         name,
@@ -1314,8 +1319,8 @@ fn keyset_written(write: &KeysetWriteFlags, error: RemoteError) -> Failure {
 /// keyset version write's, the applied policy as `get` prints it.
 pub fn run_policy_write(flags: &RemotePolicyWrite) -> Outcome {
     let conn = &flags.conn;
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let write = PolicyWrite::update(
@@ -1328,7 +1333,7 @@ pub fn run_policy_write(flags: &RemotePolicyWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         RemotePolicyWrite::NAME,
@@ -1470,8 +1475,8 @@ pub fn run_egress_write(flags: &RemoteEgressWrite) -> Outcome {
             expected_revision,
         } => EgressWrite::disable(entry.clone(), *expected_revision),
     };
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let remote = Remote {
@@ -1479,7 +1484,7 @@ pub fn run_egress_write(flags: &RemoteEgressWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         name,
@@ -1738,8 +1743,8 @@ pub fn run_role_write(flags: &RemoteRoleWrite) -> Outcome {
             expected_revision,
         } => RoleWrite::disable(binding.clone(), *expected_revision),
     };
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let remote = Remote {
@@ -1747,7 +1752,7 @@ pub fn run_role_write(flags: &RemoteRoleWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         flags.write.name(),
@@ -1978,8 +1983,8 @@ pub fn run_operator_write(flags: &RemoteOperatorWrite) -> Outcome {
             credential,
         } => OperatorWrite::revoke(operator.clone(), credential.clone()),
     };
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let remote = Remote {
@@ -1987,7 +1992,7 @@ pub fn run_operator_write(flags: &RemoteOperatorWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         flags.write.name(),
@@ -2011,6 +2016,11 @@ pub fn run_operator_write(flags: &RemoteOperatorWrite) -> Outcome {
         )
         .into(),
         Err(RemoteError::Refused("stale_revision")) => {
+            // The re-read's transport has what is left now.
+            let remote = Remote {
+                waits: deadline.waits(),
+                ..remote
+            };
             stale_reread(conn, &remote, &write, &flags.write)
         }
         Err(error) => operator_written(&flags.write, error).into(),
@@ -2164,8 +2174,8 @@ fn operator_written(write: &OperatorWriteFlags, error: RemoteError) -> Failure {
 /// as a role binding write's, the applied object as `get` prints it.
 pub fn run_enroll_write(flags: &RemoteEnrollWrite) -> Outcome {
     let conn = &flags.conn;
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let key = match read_public_key(&flags.public_key) {
@@ -2184,7 +2194,7 @@ pub fn run_enroll_write(flags: &RemoteEnrollWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         flags.name(),
@@ -2354,8 +2364,8 @@ fn enroll_written(flags: &RemoteEnrollWrite, error: RemoteError) -> Failure {
 pub fn run_server_write(flags: &RemoteServerWrite) -> Outcome {
     let conn = &flags.conn;
     let name = flags.write.name();
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let built = match &flags.write {
@@ -2384,7 +2394,7 @@ pub fn run_server_write(flags: &RemoteServerWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         name,
@@ -2570,8 +2580,8 @@ fn server_written(write: &ServerWriteFlags, sent: &ServerWrite, error: RemoteErr
 pub fn run_assignment_write(flags: &RemoteAssignmentWrite) -> Outcome {
     let conn = &flags.conn;
     let name = flags.write.name();
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let server = &flags.server;
@@ -2613,7 +2623,7 @@ pub fn run_assignment_write(flags: &RemoteAssignmentWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         name,
@@ -2786,8 +2796,8 @@ fn assignment_written(
 pub fn run_action_write(flags: &RemoteActionWrite) -> Outcome {
     let conn = &flags.conn;
     let name = flags.write.name();
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let server = &flags.server;
@@ -2813,7 +2823,7 @@ pub fn run_action_write(flags: &RemoteActionWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         name,
@@ -2966,8 +2976,8 @@ fn action_written(write: &ActionWriteFlags, sent: &ActionWrite, error: RemoteErr
 /// status `disabled` and no key is one.
 pub fn run_checker_write(flags: &RemoteCheckerWrite) -> Outcome {
     let conn = &flags.conn;
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let server = &flags.server;
@@ -3025,7 +3035,7 @@ pub fn run_checker_write(flags: &RemoteCheckerWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         flags.write.name(),
@@ -3328,8 +3338,8 @@ pub fn run_tenant_write(flags: &RemoteTenantWrite) -> Outcome {
         Ok(write) => write,
         Err(error) => return Failure::Io(format!("{name}: {error}")).into(),
     };
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let remote = Remote {
@@ -3337,7 +3347,7 @@ pub fn run_tenant_write(flags: &RemoteTenantWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         name,
@@ -3561,8 +3571,8 @@ pub fn run_principal_write(flags: &RemotePrincipalWrite) -> Outcome {
         Ok(write) => write,
         Err(error) => return Failure::Io(format!("{name}: {error}")).into(),
     };
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let remote = Remote {
@@ -3570,7 +3580,7 @@ pub fn run_principal_write(flags: &RemotePrincipalWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         name,
@@ -3790,8 +3800,8 @@ fn principal_written(
 pub fn run_service_write(flags: &RemoteServiceWrite) -> Outcome {
     let conn = &flags.conn;
     let name = flags.write.name();
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let tenant = flags.tenant.clone();
@@ -3837,7 +3847,7 @@ pub fn run_service_write(flags: &RemoteServiceWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         name,
@@ -4143,8 +4153,8 @@ fn service_written(write: &ServiceWriteFlags, sent: &ServiceWrite, error: Remote
 pub fn run_binding_write(flags: &RemoteBindingWrite) -> Outcome {
     let conn = &flags.conn;
     let name = flags.write.name();
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let tenant = flags.tenant.clone();
@@ -4199,7 +4209,7 @@ pub fn run_binding_write(flags: &RemoteBindingWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         name,
@@ -4587,8 +4597,8 @@ fn binding_written(write: &BindingWriteFlags, sent: &BindingWrite, error: Remote
 pub fn run_grant_write(flags: &RemoteGrantWrite) -> Outcome {
     let conn = &flags.conn;
     let name = flags.write.name();
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let tenant = flags.tenant.clone();
@@ -4691,7 +4701,7 @@ pub fn run_grant_write(flags: &RemoteGrantWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         name,
@@ -5361,8 +5371,8 @@ pub fn run_keyset_parent_write(flags: &RemoteKeysetParentWrite) -> Outcome {
         Ok(write) => write,
         Err(error) => return Failure::Io(format!("{name}: {error}")).into(),
     };
-    let tls = match client(conn) {
-        Ok(tls) => tls,
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
         Err(failure) => return failure.into(),
     };
     let remote = Remote {
@@ -5370,7 +5380,7 @@ pub fn run_keyset_parent_write(flags: &RemoteKeysetParentWrite) -> Outcome {
         endpoint: &conn.endpoint,
         server_name: &conn.server_name,
         instance_id: &conn.instance_id,
-        waits: waits(conn),
+        waits: deadline.waits(),
     };
     let written = match sent(
         name,
@@ -5887,13 +5897,6 @@ fn refused(command: &str, error: RemoteError) -> Failure {
     }
 }
 
-const fn waits(conn: &Conn) -> Waits {
-    Waits {
-        total: conn.total_wait,
-        idle: conn.idle_wait,
-    }
-}
-
 /// With `--verbose`, `step`'s line on standard error.
 fn progress(conn: &Conn, step: Step) {
     if conn.verbose {
@@ -5906,20 +5909,44 @@ fn progress(conn: &Conn, step: Step) {
     }
 }
 
-/// Reads and checks `--ca`, `--cert` and `--key`, in that order, and
-/// builds the client's TLS configuration of them.
-fn client(conn: &Conn) -> Result<ClientTls, Failure> {
+/// Reads and checks `--ca`, `--cert` and the key's source, in that order,
+/// and builds the client's TLS configuration of them: `--key`'s file, or
+/// with `--key-source pkcs11` the token's key (`--pkcs11-module`, then
+/// `--pkcs11-pin-file`, then the token, its login and the key objects).
+/// With it, the command's deadline: `--total-wait` is one deadline from
+/// here, before the credential is read, so the token's open (bounded by
+/// it), the command's preparation and the connections share it.
+fn client(conn: &Conn) -> Result<(ClientTls, CommandDeadline), Failure> {
+    let deadline = CommandDeadline::starting(Instant::now(), conn.total_wait, conn.idle_wait);
     let ca = CertificateChain::load(&conn.ca, CredentialFlag::Ca).map_err(failure)?;
     let cert = CertificateChain::load(&conn.cert, CredentialFlag::Cert).map_err(failure)?;
-    let key = ClientKey::load(&conn.key).map_err(failure)?;
-    ClientTls::with_system_clock(&ca, &cert, key).map_err(failure)
+    let tls = match &conn.key {
+        KeySource::File(path) => {
+            let key = ClientKey::load(path).map_err(failure)?;
+            ClientTls::with_system_clock(&ca, &cert, key).map_err(failure)?
+        }
+        KeySource::Pkcs11(flags) => {
+            let key = Pkcs11Key::open(
+                &flags.module,
+                &flags.token,
+                &flags.object,
+                &flags.pin_file,
+                deadline.end(),
+            )
+            .map_err(failure)?;
+            ClientTls::with_pkcs11(&ca, &cert, key).map_err(failure)?
+        }
+    };
+    Ok((tls, deadline))
 }
 
 /// The failure of a credential file: exit 3 for the file, 1 for its
-/// contents.
+/// contents; 6 for a token not opened within `--total-wait` (nothing was
+/// sent).
 fn failure(error: CredentialError) -> Failure {
     match error {
         CredentialError::Io { .. } => Failure::Io(error.to_string()),
         CredentialError::Refused { .. } => Failure::Refused(error.to_string()),
+        CredentialError::TotalWait { .. } => Failure::Unchanged(error.to_string()),
     }
 }
