@@ -11,7 +11,8 @@
 # once the cluster is ready. It must leave a Gateway `default/skyoauth` whose
 # HTTP listener is served on node port 30080 and answers `GET /smoke` with
 # 200 and the body `skyoauth-gateway-smoke`, and any path with no route with
-# 404. Tests, and a backend, know nothing else about it.
+# 404. Tests, and a backend, know nothing else about it. It may also have a
+# check.sh, for the external-auth tests of that gateway (see the end).
 #
 #   SKYOAUTH_GATEWAY         which gateway (default envoy)
 #   SKYOAUTH_K3S_NAME        container name (default skyoauth-k3s)
@@ -106,7 +107,8 @@ done
 pull "$K3S_IMAGE"
 # shellcheck disable=SC2086 # one argument per word
 docker create --name "$name" --privileged --tmpfs /run --tmpfs /var/run \
-  --publish 127.0.0.1::30080 --publish 127.0.0.1::30081 ${SKYOAUTH_K3S_DOCKER_ARGS:-} "${K3S_IMAGE%@*}" server \
+  --publish 127.0.0.1::30080 --publish 127.0.0.1::30081 --publish 127.0.0.1::30082 \
+  ${SKYOAUTH_K3S_DOCKER_ARGS:-} "${K3S_IMAGE%@*}" server \
   --disable=traefik,metrics-server,servicelb,local-storage ${SKYOAUTH_K3S_EXTRA_ARGS:-} >/dev/null
 docker cp "$work/agent" "$name:/var/lib/rancher/k3s/"
 stage "start the cluster"
@@ -143,7 +145,15 @@ retry 60 serves "http://$gateway/skyoauth.test.v1.EchoService/Echo" \
   -H 'Content-Type: application/json' -d '{}'
 retry 60 serves "http://$capture/streams"
 
-for address in "SKYOAUTH_IT_GATEWAY=$gateway" "SKYOAUTH_IT_CAPTURE=$capture"; do
+addresses=("SKYOAUTH_IT_GATEWAY=$gateway" "SKYOAUTH_IT_CAPTURE=$capture")
+# A gateway's check.sh deploys what its external-auth tests need, once the
+# backend's image is loaded, and adds that to the addresses.
+if [ -f "$gateway_dir/check.sh" ]; then
+  # shellcheck source=gateways/minkgw/check.sh
+  . "$gateway_dir/check.sh"
+fi
+
+for address in "${addresses[@]}"; do
   if [ -n "${GITHUB_ENV:-}" ]; then
     echo "$address" >>"$GITHUB_ENV"
   fi

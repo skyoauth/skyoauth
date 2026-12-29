@@ -1,0 +1,242 @@
+// A stand-in for SkyOAuth's Check (envoy.service.auth.v3.Authorization), for
+// testing how a gateway calls an external authorization service. It decides
+// nothing about identity: a request header picks its answer. The service is
+// not under test, so no conformance scenario rests on it. Never a release
+// artifact. Run by Node's type stripping, without a build.
+//
+// :9001  Check over mTLS, trusting the gateway's client CA
+// :9002  Check over mTLS, trusting another CA, so the gateway's certificate
+//        is refused
+// :8082  GET /checks: the requests :9001 and :9002 were asked about
+//        GET /handshakes: the key exchange of each connection to :9001
+
+import { readFileSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
+import { createSecureServer } from "node:http2";
+import { connect, createServer as createTcpServer } from "node:net";
+import type { AddressInfo } from "node:net";
+import type { TLSSocket } from "node:tls";
+
+import { create, createFileRegistry } from "@bufbuild/protobuf";
+import {
+  FieldDescriptorProto_Label as Label,
+  FieldDescriptorProto_Type as Type,
+  FileDescriptorProtoSchema,
+} from "@bufbuild/protobuf/wkt";
+import { Code, ConnectError } from "@connectrpc/connect";
+import type { HandlerContext } from "@connectrpc/connect";
+import { connectNodeAdapter } from "@connectrpc/connect-node";
+
+import { offeredGroups, selectedGroup } from "./handshake.ts";
+
+/** The answer a request asks for in this header; without it, allow. */
+const ANSWER_HEADER = "x-check-standin";
+/** Longer than the gateway's 5000 ms limit on one call. */
+const SLEEP_MILLISECONDS = 7000;
+const KEPT = 256;
+
+// The part of the protocol the stand-in reads and writes, with the field
+// numbers of envoy/service/auth/v3, described here so nothing is generated.
+type Field = [name: string, number: number, type: Type | string, repeated?: boolean];
+const camel = (name: string) => name.replace(/_(.)/g, (_, c: string) => c.toUpperCase());
+function message(name: string, fields: Field[], extra: object = {}) {
+  return {
+    name,
+    field: fields.map(([field, number, type, repeated]) => ({
+      name: field,
+      jsonName: camel(field),
+      number,
+      label: repeated ? Label.REPEATED : Label.OPTIONAL,
+      ...(typeof type === "string" ? { type: Type.MESSAGE, typeName: type } : { type }),
+    })),
+    ...extra,
+  };
+}
+const PACKAGE = ".envoy.service.auth.v3";
+const descriptor = create(FileDescriptorProtoSchema, {
+  name: "envoy/service/auth/v3/standin.proto",
+  package: PACKAGE.slice(1),
+  syntax: "proto3",
+  messageType: [
+    message("Peer", [["certificate", 5, Type.STRING]]),
+    message(
+      "HttpRequest",
+      [
+        ["method", 2, Type.STRING],
+        ["headers", 3, `${PACKAGE}.HttpRequest.HeadersEntry`, true],
+        ["path", 4, Type.STRING],
+        ["host", 5, Type.STRING],
+        ["scheme", 6, Type.STRING],
+        ["protocol", 10, Type.STRING],
+      ],
+      {
+        nestedType: [
+          message(
+            "HeadersEntry",
+            [
+              ["key", 1, Type.STRING],
+              ["value", 2, Type.STRING],
+            ],
+            { options: { mapEntry: true } },
+          ),
+        ],
+      },
+    ),
+    message("Request", [["http", 2, `${PACKAGE}.HttpRequest`]]),
+    message("AttributeContext", [
+      ["source", 1, `${PACKAGE}.Peer`],
+      ["request", 4, `${PACKAGE}.Request`],
+    ]),
+    message("CheckRequest", [["attributes", 1, `${PACKAGE}.AttributeContext`]]),
+    message("Status", [["code", 1, Type.INT32]]),
+    // envoy.type.v3.HttpStatus: its enum's values are the status codes.
+    message("HttpStatus", [["code", 1, Type.INT32]]),
+    message("DeniedHttpResponse", [
+      ["status", 1, `${PACKAGE}.HttpStatus`],
+      ["body", 3, Type.STRING],
+    ]),
+    message("OkHttpResponse", []),
+    message(
+      "CheckResponse",
+      [
+        ["status", 1, `${PACKAGE}.Status`],
+        ["denied_response", 2, `${PACKAGE}.DeniedHttpResponse`],
+        ["ok_response", 3, `${PACKAGE}.OkHttpResponse`],
+      ],
+      { oneofDecl: [{ name: "http_response" }] },
+    ),
+  ],
+  service: [
+    {
+      name: "Authorization",
+      method: [
+        {
+          name: "Check",
+          inputType: `${PACKAGE}.CheckRequest`,
+          outputType: `${PACKAGE}.CheckResponse`,
+        },
+      ],
+    },
+  ],
+});
+for (const field of descriptor.messageType.find((m) => m.name === "CheckResponse")!.field) {
+  if (field.name !== "status") field.oneofIndex = 0;
+}
+const authorization = createFileRegistry(descriptor, () => undefined).getService(
+  "envoy.service.auth.v3.Authorization",
+);
+if (authorization === undefined) throw new Error("the service is not described");
+
+interface CheckRequest {
+  attributes?: {
+    source?: { certificate: string };
+    request?: {
+      http?: {
+        method: string;
+        headers: Record<string, string>;
+        path: string;
+        host: string;
+        scheme: string;
+        protocol: string;
+      };
+    };
+  };
+}
+
+const checks: object[] = [];
+const handshakes: { offered?: string[]; selected?: string }[] = [];
+function keep<T>(list: T[], item: T): void {
+  list.push(item);
+  if (list.length > KEPT) list.shift();
+}
+
+/** Set by the server from the connection's client certificate. */
+const CLIENT_HEADER = "x-standin-client";
+
+async function check(request: CheckRequest, context: HandlerContext): Promise<object> {
+  const http = request.attributes?.request?.http;
+  keep(checks, { ...http, client: context.requestHeader.get(CLIENT_HEADER) });
+  switch (http?.headers[ANSWER_HEADER]) {
+    case "deny":
+      return {
+        status: { code: 7 },
+        httpResponse: {
+          case: "deniedResponse",
+          value: { status: { code: 403 }, body: "standin-denied" },
+        },
+      };
+    case "sleep":
+      await new Promise((resolve) => setTimeout(resolve, SLEEP_MILLISECONDS));
+      break;
+    case "malformed":
+      return {};
+    case "error":
+      throw new ConnectError("standin-error", Code.Unavailable);
+  }
+  return { status: { code: 0 }, httpResponse: { case: "okResponse", value: {} } };
+}
+
+const handler = connectNodeAdapter({
+  routes: (router) => {
+    router.service(authorization, { check });
+  },
+});
+
+const CERTS = process.env.CHECK_CERTS ?? "/certs";
+const certificate = (name: string) => readFileSync(`${CERTS}/${name}`);
+
+/** Check over mTLS with client certificates of `clientCa` only. */
+function server(clientCa: string) {
+  return createSecureServer(
+    {
+      cert: certificate("tls.crt"),
+      key: certificate("tls.key"),
+      ca: certificate(clientCa),
+      requestCert: true,
+      rejectUnauthorized: true,
+    },
+    (request, response) => {
+      const peer = (request.socket as TLSSocket).getPeerCertificate();
+      // The handler sees headers only: the subject rides in one, set here over
+      // whatever the caller sent.
+      request.headers[CLIENT_HEADER] = String(peer.subject?.CN);
+      handler(request, response);
+    },
+  );
+}
+
+// :9001 is a tap in front of the server, so that the two hellos can be read.
+const trusted = server("client-ca.crt");
+trusted.listen(9000, "127.0.0.1", () => {
+  const { port } = trusted.address() as AddressInfo;
+  createTcpServer((gateway) => {
+    const handshake: { offered?: string[]; selected?: string } = {};
+    let fromClient = Buffer.alloc(0);
+    let fromServer = Buffer.alloc(0);
+    keep(handshakes, handshake);
+    const upstream = connect(port, "127.0.0.1");
+    gateway.on("data", (chunk: Buffer) => {
+      if (handshake.offered !== undefined) return;
+      fromClient = Buffer.concat([fromClient, chunk]).subarray(0, 1 << 16);
+      handshake.offered = offeredGroups(fromClient);
+    });
+    upstream.on("data", (chunk: Buffer) => {
+      if (handshake.selected !== undefined) return;
+      fromServer = Buffer.concat([fromServer, chunk]).subarray(0, 1 << 16);
+      handshake.selected = selectedGroup(fromServer);
+      if (handshake.selected !== undefined) console.log("handshake", JSON.stringify(handshake));
+    });
+    gateway.on("error", () => upstream.destroy());
+    upstream.on("error", () => gateway.destroy());
+    gateway.pipe(upstream).pipe(gateway);
+  }).listen(9001);
+});
+
+server("other-client-ca.crt").listen(9002);
+
+createHttpServer((request, response) => {
+  const found = { "/checks": checks, "/handshakes": handshakes }[request.url ?? ""];
+  if (found === undefined) return void response.writeHead(404).end();
+  response.writeHead(200, { "content-type": "application/json" });
+  response.end(JSON.stringify(found));
+}).listen(8082);
