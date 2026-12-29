@@ -24,6 +24,8 @@ Work plan from the lead's readiness consultation at main b60fb1c (M1a declared).
 
 - 12-29 14:14 merged: #618 (9615113, WP1 C policy_revision). Merging main into #621 (WP1 A), then #619 (WP1 D), #620 (T3; fix in review). WP1 B next.
 
+- 12-29 14:43 merged: #621 (9c877ae, WP1 A fixtures). #619 (WP1 D) merging main; then #620 (T3). CODING on WP1 PR B (claude/constraint-schema-writers; demo-denials P3 edit needs sign-off).
+
 ## 1. Coding lane (one PR each, in order; C7 and C14 can move earlier to fill gaps)
 | ID | Work (tasks) | Needs | Closes, with test WP |
 |---|---|---|---|
