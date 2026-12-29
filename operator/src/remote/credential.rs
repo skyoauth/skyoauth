@@ -539,6 +539,16 @@ pub enum ContentProblem {
     ObjectKind,
     /// The private key object may not sign (`--pkcs11-object`).
     NotForSigning,
+    /// The private and public key objects both have a `CKA_ID`, and the two
+    /// differ (`--pkcs11-object`).
+    ObjectIdMismatch,
+    /// The token did not sign the probe with the private key object
+    /// (`--pkcs11-object`).
+    ProbeNotSigned,
+    /// The probe's signature by the private key object does not verify
+    /// with the public key object's key: the two are not one key pair
+    /// (`--pkcs11-object`).
+    PairMismatch,
 }
 
 /// Why a credential file is refused, named by its flag. Carries no path,
@@ -691,6 +701,16 @@ impl fmt::Display for CredentialError {
                         "the key objects are not an Ed25519 or ECDSA P-256 key pair of one kind"
                     }
                     ContentProblem::NotForSigning => "the private key object may not sign",
+                    ContentProblem::ObjectIdMismatch => {
+                        "the private and public key objects have different IDs (CKA_ID)"
+                    }
+                    ContentProblem::ProbeNotSigned => {
+                        "the token did not sign a test message with the private key object"
+                    }
+                    ContentProblem::PairMismatch => {
+                        "the private and public key objects are not one key pair: a test \
+                         signature does not verify"
+                    }
                 })
             }
         }
@@ -909,16 +929,18 @@ pub(super) fn read_pin(path: &Path) -> Result<AuthPin, CredentialError> {
 }
 
 /// The PIN of a PIN file's `bytes`: the line without its one final
-/// newline.
+/// newline, UTF-8 text with no control character (`char::is_control`: the
+/// C0 controls, DEL and the C1 controls U+0080 to U+009F).
 fn pin_text(bytes: &[u8]) -> Result<&str, ContentProblem> {
     let line = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     if line.is_empty() {
         return Err(ContentProblem::PinEmpty);
     }
-    if line.iter().any(u8::is_ascii_control) {
+    let text = std::str::from_utf8(line).map_err(|_| ContentProblem::PinForm)?;
+    if text.chars().any(char::is_control) {
         return Err(ContentProblem::PinForm);
     }
-    std::str::from_utf8(line).map_err(|_| ContentProblem::PinForm)
+    Ok(text)
 }
 
 /// Checks the PKCS#11 module at `path` (`--pkcs11-module`) before it is

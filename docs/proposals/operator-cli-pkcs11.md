@@ -32,7 +32,10 @@ The PIN file is checked as the key file is: a regular file, not a symbolic
 link, owned by the effective user, of mode 0600 exactly, at most 256 bytes,
 the same file at its check and its opening (exit 3 otherwise). It holds one
 line of UTF-8 text: the PIN, then at most one final LF; an empty PIN, a
-second line, a CR or any other control character is refused (exit 1).
+second line, or any control character in the PIN is refused (exit 1). A
+control character is one Rust's `char::is_control` names (Unicode's `Cc`):
+the C0 controls U+0000 to U+001F (CR and TAB included), DEL U+007F, and
+the C1 controls U+0080 to U+009F.
 
 ## Behaviour
 
@@ -43,6 +46,19 @@ second line, a CR or any other control character is refused (exit 1).
   others **(pick)**; it is checked again once opened, and must be the same
   file (exit 3 otherwise). The help says so. A file that does not load as a
   module is exit 1.
+- Residual: the check and the load are two steps. The file is checked, then
+  loaded by its path (`dlopen` through `libloading`), not from the file
+  descriptor that was checked, so a module swapped in between them is
+  loaded unchecked. A user who can write the module's directory can do
+  that; the directories are not checked, so keep the module where only root
+  can write (the vendor's install path). A load from the checked
+  descriptor (`/proc/self/fd/N`) would need code outside `cryptoki`'s API
+  and is not done.
+- From its initialization on, the module is finalized on every path: the
+  key's drop, or a refusal at any later step, closes the session
+  (`C_CloseSession`) and then calls `C_Finalize`; `cryptoki`'s context does
+  not finalize on its own drop. A process that exits without the drops
+  (a signal) does neither.
 - The PIN (the lead's addition) is read into a buffer wiped on drop and
   copied once, straight into a `secrecy` string (`cryptoki`'s `AuthPin`,
   zeroized on drop), which is dropped right after the one login. It is
@@ -60,6 +76,16 @@ second line, a CR or any other control character is refused (exit 1).
   point) give the SPKI, which must be the canonical Ed25519 or P-256 form and
   match the first certificate's key, as for a file key **(pick: not
   `CKA_PUBLIC_KEY_INFO`, which SoftHSM2 leaves empty for generated keys)**.
+- The two objects must be one key pair, which their label alone does not
+  say (the security review, 2026-12-29): when both have a `CKA_ID` that is
+  not empty, the two IDs are equal; and at the open, before any
+  connection, the private object signs a fixed test message and the
+  signature must verify with the public object's key (`aws-lc-rs`, already
+  a dependency). Otherwise a private key of one pair beside the public key
+  of another would pass the open and fail only in the handshake, as the
+  server's refusal. The test message cannot stand for a TLS 1.3 handshake
+  signature, whose signed content begins with 64 spaces. Each refusal
+  names `--pkcs11-object` (exit 1).
 - One session and one login per process; each handshake signs once.
 - A module, token, object or PIN failure ends the command before any
   connection, with fixed text that names the flag (exit 1, exit 3 for the
@@ -91,7 +117,11 @@ rustls::sign::{Signer, SigningKey};`, and stays under every other remote
 ban. A second impl or import there, either line in any other file, or any
 other signer name in the adapter is refused, and the scan's own test shows
 each of those refusals. The scan also requires the module and PIN file
-checks in `remote/credential.rs`, so that dropping one fails it.
+checks in `remote/credential.rs`, so that dropping one fails it; and in the
+adapter, the call of the module check and then of the PIN read, each
+exactly once, before the one `Pkcs11::new(module)` (no other constructor of
+the context), and exactly one `.login(`. Its test shows each refusal, the
+module check deleted from the adapter among them.
 
 ## Tests
 
@@ -100,8 +130,13 @@ a temporary directory per test, imports the TLS fixture's keys, and runs the
 built binary, its environment's `SOFTHSM2_CONF` naming that store, against
 an in-process `rustls` TLS 1.3 server that requires the client certificate:
 an Ed25519 and a P-256 key each sign a real handshake, and each refusal
-(module, token, PIN file, key objects, a key that is not the certificate's,
-a token that stops signing) has its exit code and text, with no PIN printed.
+(module, token, PIN file, key objects, a private key object beside another
+key's public key object, of one ID or of two, a key that is not the
+certificate's, a token that stops signing) has its exit code and text, with
+no PIN printed. The mismatched objects are made by importing one key, then
+removing its private key object's file from SoftHSM2's store (the one new
+object file without the label in plain text), and importing the other key's
+private key object alone.
 SoftHSM2 2.6.1 signs both kinds. An owner other than root or the user is
 covered by the library's unit test of the module check only: the target
 runs unprivileged and makes no file of another owner. The target has

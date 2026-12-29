@@ -135,6 +135,98 @@ fn a_key_object_is_ed25519_or_p256() {
     }
 }
 
+// Mutants: the probe's verification always true, or with the other kind's
+// algorithm, the key taken with its SPKI prefix, or the raw ECDSA form
+// verified instead of the DER the token's answer is encoded to.
+#[test]
+fn the_probe_verifies_with_the_pair_alone() {
+    use aws_lc_rs::{
+        rand::SystemRandom,
+        signature::{
+            ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair,
+            Ed25519KeyPair, KeyPair as _,
+        },
+    };
+    let spki = |prefix: &[u8], key: &[u8]| [prefix, key].concat();
+    let ed = Ed25519KeyPair::generate().unwrap();
+    let ed_other = Ed25519KeyPair::generate().unwrap();
+    let ed_spki = spki(&ED25519_SPKI_PREFIX, ed.public_key().as_ref());
+    let ed_other_spki = spki(&ED25519_SPKI_PREFIX, ed_other.public_key().as_ref());
+    let ed_probe = ed.sign(PROBE).as_ref().to_vec();
+    let random = SystemRandom::new();
+    let p256_pkcs8 =
+        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &random).unwrap();
+    let p256 =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, p256_pkcs8.as_ref()).unwrap();
+    let p256_other = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+    let p256_spki = spki(&P256_SPKI_PREFIX, p256.public_key().as_ref());
+    let p256_other_spki = spki(&P256_SPKI_PREFIX, p256_other.public_key().as_ref());
+    let p256_probe = p256.sign(&random, PROBE).unwrap().as_ref().to_vec();
+
+    assert!(verifies(KeyKind::Ed25519, &ed_spki, PROBE, &ed_probe));
+    assert!(verifies(KeyKind::EcdsaP256, &p256_spki, PROBE, &p256_probe));
+    for (kind, spki, message, signature) in [
+        (KeyKind::Ed25519, &ed_other_spki, PROBE, &ed_probe),
+        (
+            KeyKind::Ed25519,
+            &ed_spki,
+            &b"another message"[..],
+            &ed_probe,
+        ),
+        (KeyKind::EcdsaP256, &ed_spki, PROBE, &ed_probe),
+        (KeyKind::EcdsaP256, &p256_other_spki, PROBE, &p256_probe),
+        (
+            KeyKind::EcdsaP256,
+            &p256_spki,
+            &b"another message"[..],
+            &p256_probe,
+        ),
+        (KeyKind::Ed25519, &p256_spki, PROBE, &p256_probe),
+    ] {
+        assert!(
+            !verifies(kind, spki, message, signature),
+            "{kind:?} {}",
+            spki.len()
+        );
+    }
+    assert!(!verifies(
+        KeyKind::Ed25519,
+        &ed_spki[..10],
+        PROBE,
+        &ed_probe
+    ));
+    assert!(!verifies(KeyKind::Ed25519, &[], PROBE, &ed_probe));
+    // A token's answer is the raw `r || s`: it verifies once encoded as
+    // DER, as for the handshake, and not as it is.
+    let fixed =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, p256_pkcs8.as_ref()).unwrap();
+    let raw = fixed.sign(&random, PROBE).unwrap().as_ref().to_vec();
+    assert_eq!(raw.len(), 64);
+    assert!(!verifies(KeyKind::EcdsaP256, &p256_spki, PROBE, &raw));
+    let der = ecdsa_der(&raw).unwrap();
+    assert!(verifies(KeyKind::EcdsaP256, &p256_spki, PROBE, &der));
+    // The probe is no TLS 1.3 signed content, which begins with 64 spaces.
+    assert!(!PROBE.starts_with(b" "));
+}
+
+// Mutants: an empty `CKA_ID` taken as an ID (two objects with none would
+// differ from one with one), or the first attribute taken whatever its
+// type.
+#[test]
+fn a_key_object_id_is_one_that_is_not_empty() {
+    assert_eq!(
+        id_of(&[
+            Attribute::Sign(true),
+            Attribute::Id(vec![1, 2]),
+            Attribute::Id(vec![3]),
+        ]),
+        Some(&[1_u8, 2][..])
+    );
+    assert_eq!(id_of(&[Attribute::Id(Vec::new())]), None);
+    assert_eq!(id_of(&[Attribute::Sign(true)]), None);
+    assert_eq!(id_of(&[]), None);
+}
+
 // Mutant: a signing failure that names no flag, or shows the token's
 // answer.
 #[test]

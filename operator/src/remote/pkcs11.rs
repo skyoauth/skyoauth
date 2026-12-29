@@ -16,7 +16,9 @@
 //!    held in a `secrecy` string wiped on drop; a failure is exit 3, a PIN
 //!    that is not one line exit 1.
 //! 3. The module is loaded and initialized: it runs inside this process
-//!    with its privileges. Every later refusal is exit 1.
+//!    with its privileges. Every later refusal is exit 1, and from here
+//!    on the module is finalized on every path, after its session (if
+//!    any) is closed, once the key is dropped or a step refuses.
 //! 4. `--pkcs11-token`: exactly one present token has the label.
 //! 5. One read-only session, and one login as the user with the PIN, tried
 //!    once: a refused PIN is never retried, since a retry could lock the
@@ -24,11 +26,15 @@
 //! 6. `--pkcs11-object`: exactly one private key object and exactly one
 //!    public key object have the label; both are Ed25519 (`CKK_EC_EDWARDS`
 //!    on edwards25519) or both ECDSA P-256 (`CKK_EC` on `secp256r1`); the
-//!    private one may sign (`CKA_SIGN`). The canonical
-//!    `SubjectPublicKeyInfo` (tasks §13) is built from the public object's
-//!    `CKA_EC_PARAMS` and `CKA_EC_POINT` (a token need not give
-//!    `CKA_PUBLIC_KEY_INFO`), and must then match the first `--cert`
-//!    certificate (`super::tls`, `ClientTls::with_pkcs11`).
+//!    private one may sign (`CKA_SIGN`); when both have a `CKA_ID` that is
+//!    not empty, the two are equal. The canonical `SubjectPublicKeyInfo`
+//!    (tasks §13) is built from the public object's `CKA_EC_PARAMS` and
+//!    `CKA_EC_POINT` (a token need not give `CKA_PUBLIC_KEY_INFO`), and
+//!    must then match the first `--cert` certificate (`super::tls`,
+//!    `ClientTls::with_pkcs11`).
+//! 7. The two objects are one key pair: the private one signs a fixed test
+//!    message, and the signature must verify with the public key (with
+//!    `aws-lc-rs`). The label alone does not tie them together.
 //!
 //! # Signing
 //!
@@ -54,6 +60,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_ASN1, ED25519, UnparsedPublicKey, VerificationAlgorithm,
+};
 use cryptoki::{
     context::{CInitializeArgs, CInitializeFlags, Pkcs11},
     error::{Error as TokenError, RvError},
@@ -105,20 +114,50 @@ const SEQUENCE: u8 = 0x30;
 const INTEGER: u8 = 0x02;
 const OCTET_STRING: u8 = 0x04;
 
-/// The client's key on a PKCS#11 token: the logged-in session, the private
-/// key object's handle, its kind and its canonical public key. Dropping it
-/// closes the session and, with it, the module's context. `Debug` prints
-/// the type's name only.
+/// The test message the private key object signs at the open, verified
+/// with the public key object's key ([`Pkcs11Key::open`], step 7). A TLS
+/// 1.3 handshake signature covers 64 spaces and a context string first, so
+/// this signature can never stand for one.
+const PROBE: &[u8] = b"skyoauth-operator: the PKCS#11 key pair check";
+
+/// The client's key on a PKCS#11 token: the module's context with the
+/// logged-in session, the private key object's handle, its kind and its
+/// canonical public key. Once the last of it and of its signers is
+/// dropped, the session is closed and then the module finalized
+/// (its private `Started`). `Debug` prints the type's name only.
 pub struct Pkcs11Key {
     token: Arc<Token>,
     kind: KeyKind,
     spki: Vec<u8>,
 }
 
-/// The session the whole process signs with, and the private key object.
+/// The module and session the whole process signs with, and the private
+/// key object.
 struct Token {
-    session: Mutex<Session>,
+    started: Mutex<Started>,
     key: ObjectHandle,
+}
+
+/// The module's context, initialized, and its one session once opened.
+/// Dropping it closes the session (`C_CloseSession`, the session's own
+/// drop), then finalizes the module (`C_Finalize`): on every path once the
+/// module is initialized, a refusal's included. `cryptoki`'s context has no
+/// drop of its own that finalizes: it is a shared handle to the loaded
+/// library, unloaded when its last clone (the session holds one) is
+/// dropped.
+struct Started {
+    session: Option<Session>,
+    context: Pkcs11,
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        drop(self.session.take());
+        // `finalize` takes the context by value: a clone of the handle,
+        // the module still loaded until the field is dropped. A failure to
+        // finalize changes nothing the command did: it is not reported.
+        let _ = self.context.clone().finalize();
+    }
 }
 
 impl fmt::Debug for Pkcs11Key {
@@ -162,9 +201,25 @@ impl Pkcs11Key {
         context
             .initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK))
             .map_err(module_failed)?;
+        // From here on, every return finalizes the module (`Started`'s
+        // drop), after closing the session once there is one.
+        let mut started = Started {
+            session: None,
+            context,
+        };
         let mut found = Vec::new();
-        for slot in context.get_slots_with_token().map_err(module_failed)? {
-            if context.get_token_info(slot).map_err(module_failed)?.label() == token {
+        for slot in started
+            .context
+            .get_slots_with_token()
+            .map_err(module_failed)?
+        {
+            if started
+                .context
+                .get_token_info(slot)
+                .map_err(module_failed)?
+                .label()
+                == token
+            {
                 found.push(slot);
             }
         }
@@ -183,9 +238,12 @@ impl Pkcs11Key {
                 ));
             }
         };
-        let session = context
-            .open_ro_session(slot)
-            .map_err(|_| refused(CredentialFlag::Pkcs11Token, ContentProblem::SessionRefused))?;
+        let session =
+            started
+                .session
+                .insert(started.context.open_ro_session(slot).map_err(|_| {
+                    refused(CredentialFlag::Pkcs11Token, ContentProblem::SessionRefused)
+                })?);
         let login = session.login(UserType::User, Some(&pin));
         drop(pin);
         login.map_err(|error| {
@@ -198,10 +256,10 @@ impl Pkcs11Key {
                 },
             )
         })?;
-        let (key, kind, spki) = key_pair(&session, object)?;
+        let (key, kind, spki) = key_pair(session, object)?;
         Ok(Self {
             token: Arc::new(Token {
-                session: Mutex::new(session),
+                started: Mutex::new(started),
                 key,
             }),
             kind,
@@ -281,6 +339,7 @@ fn key_pair(
                 AttributeType::KeyType,
                 AttributeType::EcParams,
                 AttributeType::Sign,
+                AttributeType::Id,
             ],
         )
         .map_err(unreadable)?;
@@ -291,6 +350,7 @@ fn key_pair(
                 AttributeType::KeyType,
                 AttributeType::EcParams,
                 AttributeType::EcPoint,
+                AttributeType::Id,
             ],
         )
         .map_err(unreadable)?;
@@ -311,6 +371,12 @@ fn key_pair(
     if !may_sign {
         return Err(refused(flag, ContentProblem::NotForSigning));
     }
+    if let (Some(private_id), Some(public_id)) =
+        (id_of(&private_attributes), id_of(&public_attributes))
+        && private_id != public_id
+    {
+        return Err(refused(flag, ContentProblem::ObjectIdMismatch));
+    }
     let point = public_attributes
         .iter()
         .find_map(|attribute| match attribute {
@@ -321,7 +387,39 @@ fn key_pair(
     let spki = spki_of(public_kind, point)
         .filter(|spki| canonical_kind(spki) == Some(public_kind))
         .ok_or_else(|| refused(flag, ContentProblem::PublicKeyForm))?;
+    // Step 7: the two objects are one key pair. The label alone does not
+    // say so: a private key of one pair beside the public key of another
+    // would otherwise fail only in the handshake, as the server's refusal.
+    let probe = token_signature(session, private, public_kind, PROBE)
+        .ok_or_else(|| refused(flag, ContentProblem::ProbeNotSigned))?;
+    if !verifies(public_kind, &spki, PROBE, &probe) {
+        return Err(refused(flag, ContentProblem::PairMismatch));
+    }
     Ok((private, public_kind, spki))
+}
+
+/// The `CKA_ID` of a key object of `attributes`, if it has one that is
+/// not empty.
+fn id_of(attributes: &[Attribute]) -> Option<&[u8]> {
+    attributes.iter().find_map(|attribute| match attribute {
+        Attribute::Id(id) if !id.is_empty() => Some(id.as_slice()),
+        _ => None,
+    })
+}
+
+/// Whether `signature`, as TLS sends it (DER for ECDSA), is `message`'s
+/// signature by the key of the canonical `SubjectPublicKeyInfo` `spki` of
+/// kind `kind`.
+fn verifies(kind: KeyKind, spki: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let (algorithm, prefix): (&'static dyn VerificationAlgorithm, usize) = match kind {
+        KeyKind::Ed25519 => (&ED25519, ED25519_SPKI_PREFIX.len()),
+        KeyKind::EcdsaP256 => (&ECDSA_P256_SHA256_ASN1, P256_SPKI_PREFIX.len()),
+    };
+    spki.get(prefix..).is_some_and(|key| {
+        UnparsedPublicKey::new(algorithm, key)
+            .verify(message, signature)
+            .is_ok()
+    })
 }
 
 /// The refusal of a key object whose kind [`kind_of`] did not find: its
@@ -407,30 +505,46 @@ impl fmt::Debug for TokenSigner {
 
 impl Signer for TokenSigner {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
-        let session = self
+        let started = self
             .token
-            .session
+            .started
             .lock()
             .map_err(|_| SignerFailed::error())?;
-        match self.kind {
-            KeyKind::Ed25519 => session
-                .sign(
-                    &Mechanism::Eddsa(EddsaParams::new(EddsaSignatureScheme::Pure)),
-                    self.token.key,
-                    message,
-                )
-                .ok()
-                .filter(|signature| signature.len() == ED25519_SIGNATURE_BYTES),
-            KeyKind::EcdsaP256 => session
-                .sign(&Mechanism::Ecdsa, self.token.key, &Sha256::digest(message))
-                .ok()
-                .and_then(|signature| ecdsa_der(&signature)),
-        }
-        .ok_or_else(SignerFailed::error)
+        started
+            .session
+            .as_ref()
+            .and_then(|session| token_signature(session, self.token.key, self.kind, message))
+            .ok_or_else(SignerFailed::error)
     }
 
     fn scheme(&self) -> SignatureScheme {
         self.scheme
+    }
+}
+
+/// The signature, as TLS sends it, of `message` by the private key object
+/// `key` of kind `kind` in `session`: Ed25519 with `CKM_EDDSA` over the
+/// message, ECDSA with `CKM_ECDSA` over its SHA-256, the token's `r || s`
+/// encoded as DER. `None` when the token fails or answers another length.
+fn token_signature(
+    session: &Session,
+    key: ObjectHandle,
+    kind: KeyKind,
+    message: &[u8],
+) -> Option<Vec<u8>> {
+    match kind {
+        KeyKind::Ed25519 => session
+            .sign(
+                &Mechanism::Eddsa(EddsaParams::new(EddsaSignatureScheme::Pure)),
+                key,
+                message,
+            )
+            .ok()
+            .filter(|signature| signature.len() == ED25519_SIGNATURE_BYTES),
+        KeyKind::EcdsaP256 => session
+            .sign(&Mechanism::Ecdsa, key, &Sha256::digest(message))
+            .ok()
+            .and_then(|signature| ecdsa_der(&signature)),
     }
 }
 

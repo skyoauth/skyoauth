@@ -727,6 +727,9 @@ fn every_error() -> Vec<CredentialError> {
             ContentProblem::ObjectUnreadable,
             ContentProblem::ObjectKind,
             ContentProblem::NotForSigning,
+            ContentProblem::ObjectIdMismatch,
+            ContentProblem::ProbeNotSigned,
+            ContentProblem::PairMismatch,
         ] {
             errors.push(CredentialError::Refused { flag, problem });
         }
@@ -853,6 +856,10 @@ fn a_pin_is_one_line_of_text() {
         (b"12\x0034", ContentProblem::PinForm),
         (b"12\x7f34", ContentProblem::PinForm),
         (b"12\xff34", ContentProblem::PinForm),
+        // The C1 controls, in UTF-8: NEL (U+0085), U+0080 and U+009F.
+        (b"12\xc2\x8534", ContentProblem::PinForm),
+        (b"\xc2\x80", ContentProblem::PinForm),
+        (b"12\xc2\x9f\n", ContentProblem::PinForm),
     ] {
         assert_eq!(pin_text(bytes), Err(problem), "{bytes:?}");
     }

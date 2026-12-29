@@ -24,8 +24,11 @@
 //!   exit 1; a wrong PIN is exit 1 and tried once, so the right PIN still
 //!   logs in after it;
 //! - the key objects: none, two private keys or no public key with the
-//!   label, and a P-384, P-521 or RSA pair, are exit 1; a pair that is not
-//!   the first certificate's key is exit 1;
+//!   label, and a P-384, P-521 or RSA pair, are exit 1; a private key
+//!   object beside the public key object of another key, of one ID (the
+//!   test signature does not verify) or of two, is exit 1, and the pair
+//!   itself imported the same way is taken; a pair that is not the first
+//!   certificate's key is exit 1;
 //! - a token that cannot sign once the handshake has begun (its store
 //!   deleted after the server accepts) is exit 6, nothing sent;
 //!
@@ -293,26 +296,85 @@ impl Store {
     /// [`TOKEN`] as the objects labelled `label`, the public key too
     /// unless `public` is false.
     fn import(&mut self, name: &str, label: &str, public: bool) {
+        let id = format!("{:04x}", self.next_id);
+        self.next_id += 1;
+        self.import_as(name, label, public, &id);
+    }
+
+    /// [`Self::import`] with the objects' ID `id` (hexadecimal), which may
+    /// be another pair's (`--force`).
+    fn import_as(&mut self, name: &str, label: &str, public: bool, id: &str) {
         let pem = entry(&self.fixture, name, "private_key");
         self.hidden.extend(
             pem.lines()
                 .filter(|line| !line.starts_with("-----"))
                 .map(str::to_owned),
         );
-        let id = format!("{:04x}", self.next_id);
         let file = self
             .dir
             .file(&format!("key-{id}.pem"), pem.as_bytes(), 0o600);
-        self.next_id += 1;
         let file = file.to_str().unwrap();
         let mut arguments = vec![
-            "--import", file, "--token", TOKEN, "--label", label, "--id", &id, "--pin", PIN,
+            "--import", file, "--token", TOKEN, "--label", label, "--id", id, "--pin", PIN,
+            "--force",
         ];
         if !public {
             arguments.push("--no-public-key");
         }
         self.util(&arguments);
         fs::remove_file(file).unwrap();
+    }
+
+    /// The object files of the store's one token: SoftHSM2's file store
+    /// keeps each object in a file of its own, `UUID.object`, beside the
+    /// token's own `token.object`.
+    fn object_files(&self) -> Vec<PathBuf> {
+        let tokens: Vec<PathBuf> = fs::read_dir(self.dir.0.join("tokens"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let [token] = tokens.as_slice() else {
+            panic!("not one token directory: {tokens:?}");
+        };
+        let mut files: Vec<PathBuf> = fs::read_dir(token)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "object")
+                    && !path.ends_with("token.object")
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Imports the key of the fixture's entry `name` as the objects
+    /// labelled [`OBJECT`] of ID `id`, then removes its private key
+    /// object, so that only its public key object stays. The private one
+    /// is the new object file that does not hold the label: SoftHSM2
+    /// encrypts a private object's attributes, its label included, and
+    /// keeps a public object's in plain text.
+    fn import_public_only(&mut self, name: &str, id: &str) {
+        let before = self.object_files();
+        self.import_as(name, OBJECT, true, id);
+        let added: Vec<PathBuf> = self
+            .object_files()
+            .into_iter()
+            .filter(|path| !before.contains(path))
+            .collect();
+        let (public, private): (Vec<&PathBuf>, Vec<&PathBuf>) = added.iter().partition(|path| {
+            fs::read(path)
+                .unwrap()
+                .windows(OBJECT.len())
+                .any(|window| window == OBJECT.as_bytes())
+        });
+        assert_eq!(
+            (public.len(), private.len()),
+            (1, 1),
+            "not one public and one private object file: {added:?}"
+        );
+        fs::remove_file(private[0]).unwrap();
     }
 
     /// The fixture's certificate `name`, written to a file.
@@ -725,6 +787,53 @@ fn the_key_objects_are_one_pair_of_a_kind_the_client_signs_with() {
             ),
             "{client}"
         );
+    }
+}
+
+// Mutants: the key objects paired by their label alone (the test signature
+// not made, or not verified); their IDs not compared, or an ID compared
+// with none.
+#[test]
+fn the_private_and_public_key_objects_are_one_key_pair() {
+    for (private, public) in [
+        ("client_ed25519_mismatched_key", "client_ed25519"),
+        ("client_rsa_ca_p256", "client_p256"),
+    ] {
+        // Of one ID: the test signature does not verify.
+        let mut store = Store::new();
+        store.import_public_only(public, "0a");
+        store.import_as(private, OBJECT, false, "0a");
+        let cert = store.cert(public);
+        assert_eq!(
+            store.refused(&cert),
+            failed(
+                1,
+                "--pkcs11-object: the private and public key objects are not one key pair: a \
+                 test signature does not verify"
+            ),
+            "{private}"
+        );
+        // Of two IDs: refused before the test signature.
+        let mut store = Store::new();
+        store.import_public_only(public, "0a");
+        store.import_as(private, OBJECT, false, "0b");
+        assert_eq!(
+            store.refused(&store.cert(public)),
+            failed(
+                1,
+                "--pkcs11-object: the private and public key objects have different IDs (CKA_ID)"
+            ),
+            "{private}"
+        );
+        // The pair itself, its private object and its public object
+        // imported apart under one ID, is taken: the removal of the other
+        // private object leaves the store as SoftHSM2 reads it.
+        let mut store = Store::new();
+        store.import_public_only(public, "0a");
+        store.import_as(public, OBJECT, false, "0a");
+        let (run, chain) = store.served_with(&store.cert(public), &module());
+        assert_eq!(run, read_ok(), "{public}");
+        assert_eq!(chain.len(), 1, "{public}");
     }
 }
 
