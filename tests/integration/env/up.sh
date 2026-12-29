@@ -107,7 +107,7 @@ done
 pull "$K3S_IMAGE"
 # shellcheck disable=SC2086 # one argument per word
 docker create --name "$name" --privileged --tmpfs /run --tmpfs /var/run \
-  --publish 127.0.0.1::30080 --publish 127.0.0.1::30081 --publish 127.0.0.1::30082 \
+  --publish 127.0.0.1::30080 --publish 127.0.0.1::30081 --publish 127.0.0.1::30082 --publish 127.0.0.1::30083 \
   ${SKYOAUTH_K3S_DOCKER_ARGS:-} "${K3S_IMAGE%@*}" server \
   --disable=traefik,metrics-server,servicelb,local-storage ${SKYOAUTH_K3S_EXTRA_ARGS:-} >/dev/null
 docker cp "$work/agent" "$name:/var/lib/rancher/k3s/"

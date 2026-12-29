@@ -12,13 +12,13 @@ use serde_json::Value;
 
 use crate::http::{request, request_as};
 
-const PATH: &str = "/skyoauth.test.v1.EchoService/Echo";
+pub(crate) const PATH: &str = "/skyoauth.test.v1.EchoService/Echo";
 const MESSAGE: &str = r#"{"message":"skyoauth-check"}"#;
-const MARKER: &str = "x-skyoauth-check";
+pub(crate) const MARKER: &str = "x-skyoauth-check";
 
 /// Calls the backend through the listener of `case`, asking the stand-in for
 /// `answer`, and returns the response and the marker that names the call.
-fn call(case: &str, answer: Option<&str>) -> ((u16, String), String) {
+pub(crate) fn call(case: &str, answer: Option<&str>) -> ((u16, String), String) {
     let marker = format!(
         "{case}-{}-{}",
         answer.unwrap_or("allow"),
@@ -45,20 +45,20 @@ fn call(case: &str, answer: Option<&str>) -> ((u16, String), String) {
 }
 
 /// A JSON array the stand-in or the backend's capture serves.
-fn list(variable: &str, path: &str) -> Vec<Value> {
+pub(crate) fn list(variable: &str, path: &str) -> Vec<Value> {
     let (status, body) = request(variable, "GET", path, &[], "");
     assert_eq!(status, 200, "{path}");
     serde_json::from_str(&body).expect("a JSON array")
 }
 
 /// What the stand-in was asked about the call `marker` names, if it was.
-fn asked(marker: &str) -> Option<Value> {
+pub(crate) fn asked(marker: &str) -> Option<Value> {
     list("SKYOAUTH_IT_CHECK", "/checks")
         .into_iter()
         .find(|check| check["headers"][MARKER] == marker)
 }
 
-fn reached_backend(marker: &str) -> bool {
+pub(crate) fn reached_backend(marker: &str) -> bool {
     list("SKYOAUTH_IT_CAPTURE", "/streams")
         .iter()
         .any(|stream| stream.as_str().expect("a string").contains(marker))
