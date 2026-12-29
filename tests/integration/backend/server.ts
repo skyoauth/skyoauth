@@ -19,6 +19,8 @@ import {
 } from "@bufbuild/protobuf/wkt";
 import { connectNodeAdapter } from "@connectrpc/connect-node";
 
+import { Streams } from "./streams.ts";
+
 // skyoauth.test.v1.EchoService, described here so that nothing is generated.
 const text = {
   name: "message",
@@ -64,25 +66,15 @@ const backend = createHttpServer(
   }),
 );
 
-// Every connection's bytes, oldest first. A test reads them right after its
-// request, so old connections and the start of a long one can be dropped.
-const streams: Buffer[][] = [];
-const KEPT_STREAMS = 256;
-const KEPT_BYTES = 1 << 20;
+// A test reads the streams right after its request.
+const streams = new Streams();
 
 backend.listen(0, "127.0.0.1", () => {
   const { port } = backend.address() as AddressInfo;
   createTcpServer((gateway) => {
-    const received: Buffer[] = [];
-    let bytes = 0;
-    streams.push(received);
-    if (streams.length > KEPT_STREAMS) streams.shift();
+    const received = streams.open();
     const upstream = connect(port, "127.0.0.1");
-    gateway.on("data", (chunk: Buffer) => {
-      received.push(chunk);
-      bytes += chunk.length;
-      while (bytes > KEPT_BYTES) bytes -= received.shift()!.length;
-    });
+    gateway.on("data", (chunk: Buffer) => streams.receive(received, chunk));
     gateway.on("error", () => upstream.destroy());
     upstream.on("error", () => gateway.destroy());
     gateway.pipe(upstream).pipe(gateway);
@@ -94,9 +86,7 @@ createHttpServer((request, response) => {
     response.writeHead(404, { "content-length": 0 }).end();
     return;
   }
-  const body = Buffer.from(
-    JSON.stringify(streams.map((s) => Buffer.concat(s).toString("latin1"))),
-  );
+  const body = Buffer.from(JSON.stringify(streams.latin1()));
   response
     .writeHead(200, { "content-type": "application/json", "content-length": body.length })
     .end(body);

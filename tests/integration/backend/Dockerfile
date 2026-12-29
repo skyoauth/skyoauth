@@ -4,7 +4,7 @@
 ARG BASE
 FROM ${BASE}
 WORKDIR /app
-COPY package.json server.ts ./
+COPY package.json server.ts streams.ts ./
 COPY node_modules ./node_modules
 USER node
 CMD ["node", "server.ts"]

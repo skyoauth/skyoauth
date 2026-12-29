@@ -115,6 +115,8 @@ port="$(docker port "$name" 30080/tcp | head -1)"
 retry 60 curl -fsS --max-time 5 --noproxy '*' "http://$port/smoke"
 retry 60 curl -fsS --max-time 5 --noproxy '*' -H 'Content-Type: application/json' -d '{}' \
   "http://$port/skyoauth.test.v1.EchoService/Echo"
+# The capture has its own node port.
+retry 60 curl -fsS --max-time 5 --noproxy '*' "http://$(docker port "$name" 30081/tcp | head -1)/streams"
 
 for target in GATEWAY:30080 CAPTURE:30081; do
   address="SKYOAUTH_IT_${target%:*}=$(docker port "$name" "${target#*:}/tcp" | head -1)"
