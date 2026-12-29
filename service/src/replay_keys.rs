@@ -29,6 +29,13 @@
 //! refusal: the server logs a WARN, and the key may be removed from the
 //! file.
 //!
+//! The writer of single-use proofs (M2 WP9) must refuse a proof whose
+//! lifetime is longer than [`ReplayKeys::max_proof_ttl`]: a drain is only
+//! as long as that. No two entries may hold the same key, whose digests of
+//! one proof would be one row twice ([`ReplayKeysError::DuplicateKey`]),
+//! and a `cutover_at` more than 30 days ahead is refused, being far more
+//! likely a mistake (milliseconds, say) than a plan.
+//!
 //! What the service cannot check, and the deployment must keep:
 //!
 //! - `cutover_at` is no earlier than the stop of the last replica that
@@ -36,8 +43,8 @@
 //!   safe: it only lengthens the drain);
 //! - a version ID is never reused with other key bytes, and a retiring key
 //!   is not dropped from the file before its drain ends;
-//! - every replica's key files agree (the same versions, bytes and
-//!   `cutover_at`).
+//! - every replica's files agree (the same versions, bytes, `cutover_at`
+//!   and `max_proof_ttl_seconds`).
 //!
 //! These keys are separate from the session and token hash keys
 //! (OQ-ADR003-1). They are never stored in the database or exported (U4).
@@ -55,10 +62,9 @@
 //! value, a path or key material; `Debug` shows counts and the proof
 //! lifetime only. A key's bytes are held only inside its
 //! [`aws_lc_rs::hmac::Key`], whose context the crate cleans up when it is
-//! dropped; the buffer the key file was read into is overwritten with
-//! zeros once the key is built, best effort (`zeroize` is no dependency,
-//! and the reader's own intermediate buffers are not wiped, as for the
-//! audit sink's and the admin listener's private keys).
+//! dropped; the one buffer the key file is read into, allocated at its
+//! bound, is overwritten with zeros once the key is built, best effort
+//! (`zeroize` is no dependency).
 
 use std::{
     ffi::OsString,
@@ -74,7 +80,7 @@ use serde::{
     de::{MapAccess, Visitor, value::MapAccessDeserializer},
 };
 
-use crate::config_file::{MAX_FILE_SIZE, read_regular_file};
+use crate::config_file::{MAX_FILE_SIZE, read_regular_file, read_secret_file};
 use crate::persistence::registry::MAX_ASSERTION_SET;
 
 /// Environment variable holding the absolute path of the replay digest
@@ -100,6 +106,10 @@ const SKEW_CEILING_SECONDS: u64 = 120;
 const KEY_LENGTH: std::ops::RangeInclusive<usize> = 32..=64;
 /// The longest version ID.
 const MAX_VERSION_LENGTH: usize = 64;
+/// The furthest ahead of the start a `cutover_at` may be, 30 days.
+const MAX_CUTOVER_AHEAD_SECONDS: u64 = 30 * 86_400;
+/// What each key digests at the start, so that two entries of one key show.
+const PROBE: &[u8] = b"skyoauth replay key probe";
 
 /// A key's place in the file, which an error names instead of its version
 /// or path.
@@ -152,9 +162,11 @@ pub enum ReplayKeysError {
     KeyFileUnreadable(KeyPosition),
     /// The key's file does not hold 32 to 64 bytes.
     KeyLength(KeyPosition),
-    /// The retiring key's `drain_until` overflows (or is past what the
-    /// system clock can represent).
-    DrainOutOfRange(KeyPosition),
+    /// The key is that of an earlier entry: the same bytes, or bytes that
+    /// differ only in trailing zeros (one HMAC key).
+    DuplicateKey(KeyPosition),
+    /// The retiring key's `cutover_at` is more than 30 days ahead.
+    CutoverTooFar(KeyPosition),
 }
 
 impl fmt::Display for ReplayKeysError {
@@ -211,10 +223,15 @@ impl fmt::Display for ReplayKeysError {
                 KEY_LENGTH.start(),
                 KEY_LENGTH.end()
             ),
-            Self::DrainOutOfRange(key) => write!(
+            Self::DuplicateKey(key) => write!(
                 f,
-                "the drain deadline of {key} in the file named by {VAR} (cutover_at plus \
-                 max_proof_ttl_seconds plus {SKEW_CEILING_SECONDS} seconds) is out of range"
+                "{key} in the file named by {VAR} is the same key as one before it (bytes \
+                 that differ only in trailing zeros are one key)"
+            ),
+            Self::CutoverTooFar(key) => write!(
+                f,
+                "the cutover_at of {key} in the file named by {VAR} is more than 30 days \
+                 ahead (it is in seconds since the Unix epoch)"
             ),
         }
     }
@@ -395,15 +412,20 @@ impl ReplayKeys {
     pub fn from_lookup(
         lookup: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Option<Self>, ReplayKeysError> {
-        Self::from_lookup_with(lookup, read_regular_file)
+        Self::from_lookup_with(lookup, SystemTime::now(), read_regular_file, |path| {
+            read_secret_file(path, *KEY_LENGTH.end())
+        })
     }
 
-    /// [`ReplayKeys::from_lookup`] with the file reader passed in: `None`
-    /// from `read` means the file cannot be read (a reader returns at most
-    /// one byte more than 1 MiB).
+    /// [`ReplayKeys::from_lookup`] with the time and the readers of the
+    /// keys file and of a key file passed in: `None` from a reader means
+    /// the file cannot be read (a reader returns at most one byte more than
+    /// the file's bound).
     fn from_lookup_with(
         lookup: impl Fn(&str) -> Option<OsString>,
+        now: SystemTime,
         read: impl Fn(&Path) -> Option<Vec<u8>>,
+        read_key: impl Fn(&Path) -> Option<Vec<u8>>,
     ) -> Result<Option<Self>, ReplayKeysError> {
         let Some(path) = lookup(REPLAY_KEYS_FILE_VAR).filter(|value| !value.is_empty()) else {
             return Ok(None);
@@ -454,14 +476,21 @@ impl ReplayKeys {
                 return Err(ReplayKeysError::KeyFileNotAbsolute(position));
             }
         }
+        let latest = now
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
+            .saturating_add(MAX_CUTOVER_AHEAD_SECONDS);
         let drains = entries
             .retiring
             .iter()
             .enumerate()
             .map(|(index, entry)| {
-                drain_until(entry.cutover_at, ttl).ok_or(ReplayKeysError::DrainOutOfRange(
-                    KeyPosition::Retiring(index + 1),
-                ))
+                (entry.cutover_at <= latest)
+                    .then(|| drain_until(entry.cutover_at, ttl))
+                    .flatten()
+                    .ok_or(ReplayKeysError::CutoverTooFar(KeyPosition::Retiring(
+                        index + 1,
+                    )))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -469,7 +498,7 @@ impl ReplayKeys {
             KeyPosition::Current,
             entries.current.version,
             &entries.current.key_file,
-            &read,
+            &read_key,
         )?;
         let retiring = entries
             .retiring
@@ -479,16 +508,33 @@ impl ReplayKeys {
             .map(|(index, (entry, drain_until))| {
                 let position = KeyPosition::Retiring(index + 1);
                 Ok(RetiringKey {
-                    key: key(position, entry.version, &entry.key_file, &read)?,
+                    key: key(position, entry.version, &entry.key_file, &read_key)?,
                     drain_until,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let mut probes = vec![current.digest(PROBE)];
+        for (index, retiring) in retiring.iter().enumerate() {
+            let probe = retiring.key.digest(PROBE);
+            if probes.contains(&probe) {
+                return Err(ReplayKeysError::DuplicateKey(KeyPosition::Retiring(
+                    index + 1,
+                )));
+            }
+            probes.push(probe);
+        }
         Ok(Some(Self {
             max_proof_ttl_seconds: ttl,
             current,
             retiring,
         }))
+    }
+
+    /// The longest lifetime of a proof that may be consumed
+    /// (`max_proof_ttl_seconds`): the writer of single-use proofs refuses a
+    /// longer one, since a drain is only as long as this.
+    pub fn max_proof_ttl(&self) -> Duration {
+        Duration::from_secs(self.max_proof_ttl_seconds)
     }
 
     /// The current key, under which every consumption writes.
@@ -602,8 +648,62 @@ mod tests {
             let var = OsString::from(format!("{DIR}/keys.json"));
             ReplayKeys::from_lookup_with(
                 |name| (name == REPLAY_KEYS_FILE_VAR).then(|| var.clone()),
+                at(NOW),
+                |path| files.read(path),
                 |path| files.read(path),
             )
+        }
+    }
+
+    /// The time the tests read the keys at.
+    const NOW: u64 = 1_798_761_600;
+
+    // Mutants: one key under two versions taken (every consumption would
+    // then fail on two rows of one digest), and keys that HMAC pads alike.
+    #[test]
+    fn two_entries_of_one_key_are_refused() {
+        let json = config(serde_json::json!({
+            "current": {"version": "r3", "key_file": file("a.key")},
+            "retiring": [
+                {"version": "r2", "key_file": file("b.key"), "cutover_at": 5},
+                {"version": "r1", "key_file": file("c.key"), "cutover_at": 5},
+            ],
+        }));
+        let padded = [bytes(0x11, 32), vec![0]].concat();
+        for (b, c, position) in [
+            (bytes(0x11, 32), bytes(0x33, 32), 1),
+            (bytes(0x22, 32), bytes(0x11, 32), 2),
+            (bytes(0x22, 32), bytes(0x22, 32), 2),
+            (bytes(0x22, 32), padded, 2),
+        ] {
+            let files = Files::default()
+                .with("a.key", bytes(0x11, 32))
+                .with("b.key", b)
+                .with("c.key", c);
+            assert_eq!(
+                files.parse(&json).unwrap_err(),
+                ReplayKeysError::DuplicateKey(KeyPosition::Retiring(position))
+            );
+        }
+    }
+
+    // Mutants: no bound on a cutover ahead of the start, or the bound off by
+    // one.
+    #[test]
+    fn a_cutover_more_than_thirty_days_ahead_is_refused() {
+        for (cutover_at, taken) in [
+            (NOW + 30 * 86_400, true),
+            (NOW + 30 * 86_400 + 1, false),
+            (NOW * 1000, false),
+        ] {
+            let parsed = key_files().parse(&full(cutover_at));
+            match taken {
+                true => assert!(parsed.unwrap().is_some()),
+                false => assert_eq!(
+                    parsed.unwrap_err(),
+                    ReplayKeysError::CutoverTooFar(KeyPosition::Retiring(1))
+                ),
+            }
         }
     }
 
@@ -639,8 +739,12 @@ mod tests {
     #[test]
     fn an_unset_or_empty_variable_is_no_keys() {
         for value in [None, Some(OsString::new())] {
-            let keys =
-                ReplayKeys::from_lookup_with(|_| value.clone(), |_| panic!("nothing is read"));
+            let keys = ReplayKeys::from_lookup_with(
+                |_| value.clone(),
+                at(NOW),
+                |_| panic!("nothing is read"),
+                |_| panic!("nothing is read"),
+            );
             assert!(keys.unwrap().is_none());
         }
     }
@@ -717,7 +821,13 @@ mod tests {
         ];
         for (value, contents, expected) in cases {
             assert_eq!(
-                ReplayKeys::from_lookup_with(lookup(value), read_as(contents)).unwrap_err(),
+                ReplayKeys::from_lookup_with(
+                    lookup(value),
+                    at(NOW),
+                    read_as(contents),
+                    |_| panic!("no key file is read")
+                )
+                .unwrap_err(),
                 expected,
                 "{value}"
             );
@@ -918,7 +1028,7 @@ mod tests {
                 .map(|index| {
                     serde_json::json!({
                         "version": format!("old{index}"),
-                        "key_file": file("r1.key"),
+                        "key_file": file(&format!("old{index}.key")),
                         "cutover_at": 1000,
                     })
                 })
@@ -928,13 +1038,20 @@ mod tests {
                 "retiring": retiring,
             }))
         };
-        let keys = key_files()
+        // Each retiring entry has a key of its own.
+        let files = || {
+            (0..=MAX_RETIRING_KEYS).fold(key_files(), |files, index| {
+                let fill = 0x30 + u8::try_from(index).unwrap();
+                files.with(&format!("old{index}.key"), bytes(fill, 32))
+            })
+        };
+        let keys = files()
             .parse(&with_retiring(MAX_RETIRING_KEYS))
             .unwrap()
             .unwrap();
         assert_eq!(keys.keys_at(at(0)).count(), MAX_ASSERTION_SET);
         assert_eq!(
-            key_files()
+            files()
                 .parse(&with_retiring(MAX_RETIRING_KEYS + 1))
                 .unwrap_err(),
             ReplayKeysError::TooManyRetiring
@@ -1021,7 +1138,7 @@ mod tests {
         }));
         assert_eq!(
             Files::default().parse(&json).unwrap_err(),
-            ReplayKeysError::DrainOutOfRange(KeyPosition::Retiring(1))
+            ReplayKeysError::CutoverTooFar(KeyPosition::Retiring(1))
         );
     }
 
@@ -1049,7 +1166,8 @@ mod tests {
                 Some(UNIX_EPOCH + Duration::from_secs(beyond))
             );
         }
-        // Through the file: the second retiring key's drain overflows.
+        // Through the file: the second retiring key's cutover is out of
+        // range, so no drain is computed from it.
         let json = config(serde_json::json!({
             "current": {"version": "r3", "key_file": file("r2.key")},
             "retiring": [
@@ -1059,7 +1177,7 @@ mod tests {
         }));
         assert_eq!(
             key_files().parse(&json).unwrap_err(),
-            ReplayKeysError::DrainOutOfRange(KeyPosition::Retiring(2))
+            ReplayKeysError::CutoverTooFar(KeyPosition::Retiring(2))
         );
     }
 
@@ -1143,7 +1261,7 @@ mod tests {
         let secret_files = || {
             Files::default()
                 .with("markerkey.key", KEY_TEXT)
-                .with("other.key", KEY_TEXT)
+                .with("other.key", "othermarkerothermarkerothermarker")
         };
         let good = config(serde_json::json!({
             "max_proof_ttl_seconds": 4321,

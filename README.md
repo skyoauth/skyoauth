@@ -758,8 +758,11 @@ The file is one JSON object:
 - A `version` is 1 to 64 characters of `A`-`Z`, `a`-`z`, `0`-`9`, `.`, `_`
   and `-`, unique in the file. A `key_file` is an absolute path to a
   regular file of 32 to 64 bytes: its raw bytes are the key, all of them,
-  a trailing newline included. `cutover_at` is a whole number of seconds
-  since the Unix epoch.
+  a trailing newline included. Create one with, for example,
+  `(umask 077; head -c 32 /dev/urandom > r2.key)`. No two entries may hold
+  the same key (bytes that differ only in trailing zeros are one key).
+  `cutover_at` is a whole number of seconds since the Unix epoch, at most
+  30 days ahead.
 - A retiring key drains until `cutover_at + max_proof_ttl_seconds + 120`
   seconds (120 s is the clock-skew ceiling, used until a skew setting
   exists). While it drains, a consumption also writes a row under it; from
@@ -777,8 +780,9 @@ What the service cannot detect, and the deployment must keep:
 - Reusing a version ID with other key bytes, and dropping a retiring key
   from the file before its drain ends, are forbidden: the service cannot
   detect either, and either loses replay protection.
-- Every replica's files must agree (the same versions, key bytes and
-  `cutover_at`): keeping them so is the deployment's obligation.
+- Every replica's files must agree (the same versions, key bytes,
+  `cutover_at` and `max_proof_ttl_seconds`): keeping them so is the
+  deployment's obligation.
 - These keys are separate from the session and token hash keys
   (OQ-ADR003-1); do not reuse one key for both.
 

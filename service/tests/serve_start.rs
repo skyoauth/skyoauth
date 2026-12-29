@@ -271,6 +271,10 @@ fn an_invalid_replay_key_file_refuses_the_start_naming_only_the_variable() {
     let key_file = directory.join("markerkey.key");
     std::fs::write(&key_file, KEY).unwrap();
     let key_file = key_file.to_str().unwrap();
+    // The retiring key is another one: one key twice is refused.
+    let old_key_file = directory.join("markerold.key");
+    std::fs::write(&old_key_file, b"markeroldmarkeroldmarkeroldmarkerold").unwrap();
+    let old_key_file = old_key_file.to_str().unwrap();
     let write = |name: &str, json: serde_json::Value| {
         let path = directory.join(name);
         std::fs::write(&path, json.to_string()).unwrap();
@@ -287,7 +291,7 @@ fn an_invalid_replay_key_file_refuses_the_start_naming_only_the_variable() {
         "valid.json",
         serde_json::json!({
             "current": {"version": "markerversion", "key_file": key_file},
-            "retiring": [{"version": "markerold", "key_file": key_file, "cutover_at": 0}],
+            "retiring": [{"version": "markerold", "key_file": old_key_file, "cutover_at": 0}],
         }),
     );
     let command = |keys: &std::path::Path| {
