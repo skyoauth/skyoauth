@@ -661,8 +661,8 @@ fn check_assignment_versions(versions: &[serde_json::Value]) -> Result<(), Admin
 /// UPDATE`, then, unless `required` is empty, every name of `required`
 /// defined by version 1 of its schema, read in the lock's statement
 /// ([`constraint_schema::defines_all`]: a stored schema not in its form
-/// defines none, and an empty name is left to the column's domain, which
-/// refuses it); a name it does not define is
+/// defines none, and a list holding an empty name is left to the column's
+/// domain, which refuses it); a name it does not define is
 /// [`AdminWriteError::UnknownResourceDimension`]. A server that does not
 /// exist locks nothing and passes, `false`: it is left to the action's
 /// foreign key, and a create whose insert then succeeds checks again. The

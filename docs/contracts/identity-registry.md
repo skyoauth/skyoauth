@@ -1098,14 +1098,16 @@ A profile is usable for a request only if every layer below allows it.
   `ResourceServer.constraint_versions` is a nonempty list of schemas, each
   exactly `{"version":<positive integer>,"dimensions":{<name>:{"required":<bool>}}}`,
   the versions strictly increasing and including 1; `dimensions` may be
-  empty, and a dimension name is 1 to 255 bytes and neither `version` nor
-  `authorization`. `AudienceTenantAssignment.constraint_versions` lists the
+  empty, and a dimension name is 1 to 255 bytes (the bound inferred) and
+  neither `version` nor `authorization`. `AudienceTenantAssignment.constraint_versions` lists the
   schema versions the assignment admits: positive integers, strictly
   increasing and including 1. The admin writers refuse any other value
   (400 `invalid_request`); whether a server's schema defines an
   assignment's versions is not checked. Every enabled action's
   `required_resource_dimensions` names only dimensions that version 1 of
-  its server's schema defines: an action create or update that is not
+  its server's schema defines (inferred: how the schema version relates to
+  a request's `version` member is OQ-TP-7; until then a newly required
+  dimension goes into version 1): an action create or update that is not
   disable-only refuses another name, enabling an action checks again, and a
   server update refuses a schema that leaves out a dimension an enabled
   action requires (409 `conflict`). Both lock the resource server row for

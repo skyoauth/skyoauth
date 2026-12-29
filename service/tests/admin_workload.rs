@@ -4128,6 +4128,98 @@ async fn a_status_only_disable_keeps_the_stored_versions() {
     db.drop([pool]).await;
 }
 
+/// An action write that requires no dimension still takes the resource
+/// server row's lock: a create, and an update that is not disable-only,
+/// each wait for a transaction holding the row `FOR NO KEY UPDATE`, which
+/// the action's foreign key alone would not.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn an_action_write_without_dimensions_locks_its_server() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(82);
+    let sec = request(KEY_SEC, &ids);
+    let create = action_create("rs_1", "projects.purge", &[], Status::Enabled);
+    let act_1 = action_row(&pool, "act_1").await;
+    let update = action_changes(&act_1, &[], Status::Enabled);
+    for is_create in [true, false] {
+        let mut holder_conn = pool.acquire().await.unwrap();
+        let holder_pid = backend_pid(&mut holder_conn).await;
+        let mut holder = Connection::begin(&mut *holder_conn).await.unwrap();
+        sqlx::query("SELECT FROM resource_server WHERE id = 'rs_1' FOR NO KEY UPDATE")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let mut writer_conn = pool.acquire().await.unwrap();
+        let writer_pid = backend_pid(&mut writer_conn).await;
+        let mut writer = Connection::begin(&mut *writer_conn).await.unwrap();
+        let (result, ()) = tokio::join!(
+            async {
+                if is_create {
+                    admin::create_resource_action(&mut writer, &sec, &create)
+                        .await
+                        .map(|_| ())
+                } else {
+                    admin::update_resource_action(
+                        &mut writer,
+                        &sec,
+                        "act_1",
+                        act_1.revision,
+                        &update,
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            },
+            async {
+                wait_until_blocked(&pool, writer_pid, holder_pid).await;
+                holder.commit().await.unwrap();
+            }
+        );
+        result.unwrap();
+        writer.commit().await.unwrap();
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The role is checked before an assignment's form and an action's
+/// dimensions, and a disabled tenant before an assignment create's form.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn the_constraint_checks_come_after_the_role_and_the_tenant() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(83);
+    let sec = request(KEY_SEC, &ids);
+    let other = request(KEY_TRUST_A, &ids);
+    let new = AssignmentCreate {
+        resource_server_id: "rs_2".into(),
+        tenant_id: "ten_a".into(),
+        allowed_profiles: vec![Profile::Wif],
+        allowed_scopes: vec!["projects:read".into()],
+        constraint_versions: vec![json!(2)],
+        status: Status::Enabled,
+    };
+    let result = committed(&pool, async |tx| {
+        admin::create_audience_tenant_assignment(tx, &other, &new).await
+    })
+    .await;
+    refused(result, "Unauthorized");
+    let action = action_create("rs_1", "projects.create", &["team"], Status::Enabled);
+    let result = committed(&pool, async |tx| {
+        admin::create_resource_action(tx, &other, &action).await
+    })
+    .await;
+    refused(result, "Unauthorized");
+    disable_tenant_row(&pool, "ten_a").await;
+    let result = committed(&pool, async |tx| {
+        admin::create_audience_tenant_assignment(tx, &sec, &new).await
+    })
+    .await;
+    refused(result, "TenantDisabled");
+    assert_no_id_taken(&ids, 83);
+    db.drop([pool]).await;
+}
+
 /// The IDs of `inner`, each given only after `resume` yields, having sent on
 /// `reached` first: it holds a write at its ID draw.
 struct PausedIds {

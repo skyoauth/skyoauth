@@ -790,8 +790,8 @@
 //! and then reads its schema, unless the action requires no dimension, and
 //! refuses a name it does not define with
 //! [`AdminWriteError::UnknownResourceDimension`]; a server that does not
-//! exist is left to the action's foreign key, and an empty name, which no
-//! schema defines, to the column's domain. A resource server update
+//! exist is left to the action's foreign key, and a list holding an empty
+//! name, which no schema defines, to the column's domain. A resource server update
 //! takes the same lock after the form check and then refuses a schema whose
 //! version 1 leaves out a name an enabled action of the server requires
 //! with [`AdminWriteError::RequiredDimensionInUse`]; disabled actions do not

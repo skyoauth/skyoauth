@@ -66,15 +66,15 @@ pub(super) fn version_one_names(versions: &[Value]) -> Option<BTreeSet<&str>> {
 }
 
 /// Whether version 1 of the stored resource server schema whose `jsonb`
-/// text is `stored` defines every nonempty name of `required`. A stored
-/// value that does not parse as a list (nested to `serde_json`'s recursion
-/// limit, say) or is not in the form of the module docs defines no names,
-/// so only a `required` without a nonempty name passes then. An empty name,
-/// which no schema defines, is passed over: the column's domain refuses it
-/// when the action is written, as a value the database refuses.
+/// text is `stored` defines every name of `required`. A stored value that
+/// does not parse as a list (nested to `serde_json`'s recursion limit, say)
+/// or is not in the form of the module docs defines no names, so only an
+/// empty `required` passes then. A `required` holding an empty name, which
+/// no schema defines, passes whole: the column's domain refuses it when the
+/// action is written, as a value the database refuses, whatever its other
+/// names.
 pub(super) fn defines_all(stored: &str, required: &[String]) -> bool {
-    let mut named = required.iter().filter(|name| !name.is_empty()).peekable();
-    if named.peek().is_none() {
+    if required.is_empty() || required.iter().any(String::is_empty) {
         return true;
     }
     let Ok(versions) = serde_json::from_str::<Vec<Value>>(stored) else {
@@ -83,7 +83,7 @@ pub(super) fn defines_all(stored: &str, required: &[String]) -> bool {
     let Some(names) = version_one_names(&versions) else {
         return false;
     };
-    named.all(|name| names.contains(name.as_str()))
+    required.iter().all(|name| names.contains(name.as_str()))
 }
 
 /// Whether `numbers` is nonempty, strictly increasing and starts at `1`:
@@ -295,7 +295,7 @@ mod tests {
             // An empty name is the column domain's refusal, not this one's.
             (stored, &[""], true),
             (stored, &["", "project"], true),
-            (stored, &["", "team"], false),
+            (stored, &["", "team"], true),
             ("[1]", &[""], true),
             (stored, &["project"], true),
             (stored, &["env", "project"], true),

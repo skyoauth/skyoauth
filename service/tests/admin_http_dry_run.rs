@@ -1631,6 +1631,38 @@ async fn a_dry_run_refuses_the_constraint_checks_as_its_write() {
             server_body(json!([{"version": 1, "dimensions": {}}]), 2),
             &conflict,
         ),
+        (
+            Method::POST,
+            fill(admin_http::TENANT_ASSIGNMENTS, &["rs_1"]),
+            json!({"tenant_id": "ten_a", "allowed_profiles": ["wif"],
+                   "allowed_scopes": ["read"], "constraint_versions": [2],
+                   "status": "enabled"}),
+            &invalid,
+        ),
+        (
+            Method::PATCH,
+            fill(admin_http::RESOURCE_ACTION, &["rs_2", "act_2"]),
+            json!({"required_scopes": ["read"], "accepted_profiles": ["wif"],
+                   "required_resource_dimensions": ["team"],
+                   "live_check_required": false, "stream_capable": false,
+                   "max_stream_duration_seconds": null,
+                   "max_session_lease_seconds": 15, "status": "enabled",
+                   "expected_revision": 1}),
+            &conflict,
+        ),
+        // A list holding an empty name is the database's refusal, an
+        // undefined name beside it or not.
+        (
+            Method::POST,
+            fill(admin_http::RESOURCE_ACTIONS, &["rs_1"]),
+            json!({"action_name": "mixed", "required_scopes": ["read"],
+                   "accepted_profiles": ["wif"],
+                   "required_resource_dimensions": ["", "team"],
+                   "live_check_required": false, "stream_capable": false,
+                   "max_stream_duration_seconds": null,
+                   "max_session_lease_seconds": 15, "status": "enabled"}),
+            &invalid,
+        ),
     ];
     let before = snapshot(&pool).await;
     for (method, path, body, expected) in cases {

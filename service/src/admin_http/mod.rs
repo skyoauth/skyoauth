@@ -1223,9 +1223,10 @@
 //! is not), and a value a database check refuses (a name with a space or over
 //! 2048 bytes, a scope outside the scope syntax, an empty dimension, a
 //! duration outside 1 to 3600 or set on an action that is not
-//! `stream_capable`, a lease outside 1 to 15) 400. Each nonempty name of
-//! `required_resource_dimensions` must be a dimension version 1 of the
-//! resource server's schema defines, whatever the action's status: the
+//! `stream_capable`, a lease outside 1 to 15) 400. Unless the list holds an
+//! empty name (that 400), each name of `required_resource_dimensions` must
+//! be a dimension version 1 of the resource server's schema defines,
+//! whatever the action's status: the
 //! writer locks the resource server row and reads its schema (a stored
 //! schema not in its form defines none), and a name it does not define is
 //! 409 `conflict`, before the ID is generated ([`crate::admin`],
