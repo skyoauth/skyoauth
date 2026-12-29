@@ -5,7 +5,9 @@
 //! SkyOAuth's Check's part: these show what it is given to refuse it by.
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::http::{request, request_as};
 use crate::minkgw_check::{MARKER, PATH, asked, list, reached_backend};
@@ -192,20 +194,33 @@ fn minkgw_requests_the_service_replaces_or_removes_the_clients_assertion() {
     assert_eq!(assertions_at_backend("strip"), [""; 0]);
 }
 
-/// The CA of the gateway's HTTPS certificate, in a file for curl.
-fn ca_file() -> std::path::PathBuf {
-    let (status, pem) = request("SKYOAUTH_IT_CHECK", "GET", "/ca", &[], "");
-    assert_eq!(status, 200);
-    let name = format!("skyoauth-minkgw-ca-{}.crt", std::process::id());
-    let path = std::env::temp_dir().join(name);
-    std::fs::write(&path, pem).expect("write the CA");
-    path
+/// The CA of the gateway's HTTPS certificate, in a file of this value's own
+/// for curl, removed when dropped.
+struct CaFile(PathBuf);
+
+impl CaFile {
+    fn fetch() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let (status, pem) = request("SKYOAUTH_IT_CHECK", "GET", "/ca", &[], "");
+        assert_eq!(status, 200);
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("skyoauth-minkgw-ca-{}-{next}.crt", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, pem).expect("write the CA");
+        Self(path)
+    }
+}
+
+impl Drop for CaFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// A POST over HTTPS and HTTP/2 to `host`, made by curl (the tests' own
 /// client speaks neither): the headers and trailers of the response. The
 /// request target is sent as it is given.
-fn https(host: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> String {
+fn https(ca: &CaFile, host: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> String {
     let address = std::env::var("SKYOAUTH_IT_GATEWAY_TLS").expect("run up.sh");
     let mut curl = Command::new("curl");
     curl.args(["--silent", "--show-error", "--http2", "--max-time", "10"])
@@ -219,7 +234,7 @@ fn https(host: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> Str
         ])
         .args(["--write-out", "version=%{http_version}"])
         .arg("--cacert")
-        .arg(ca_file())
+        .arg(&ca.0)
         .args(["--connect-to", &format!("{host}:443:{address}")])
         .args(["--request", "POST", "--request-target", target])
         .args(["--data-binary", "@-"]);
@@ -250,6 +265,7 @@ fn https(host: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> Str
 #[test]
 #[ignore = "needs the minkgw environment"]
 fn minkgw_requests_https_and_http2_calls_go_through_the_filter() {
+    let ca = CaFile::fetch();
     for (answer, status) in [("allow", "200"), ("deny", "403")] {
         let marker = marker(&format!("h2-{answer}"));
         let headers = [
@@ -257,7 +273,7 @@ fn minkgw_requests_https_and_http2_calls_go_through_the_filter() {
             ("x-check-standin", answer),
             (MARKER, marker.as_str()),
         ];
-        let response = https("https.check.test", PATH, &headers, b"{}");
+        let response = https(&ca, "https.check.test", PATH, &headers, b"{}");
         assert!(
             response.starts_with(&format!("HTTP/2 {status}")),
             "{response}"
@@ -272,6 +288,7 @@ fn minkgw_requests_https_and_http2_calls_go_through_the_filter() {
 #[test]
 #[ignore = "needs the minkgw environment"]
 fn minkgw_requests_a_target_over_http2_is_not_rewritten_either() {
+    let ca = CaFile::fetch();
     let mut wrong = Vec::new();
     let targets = [
         "/../Echo",
@@ -283,7 +300,8 @@ fn minkgw_requests_a_target_over_http2_is_not_rewritten_either() {
     for (index, target) in targets.into_iter().enumerate() {
         let marker = marker(&format!("h2-path{index}"));
         let path = format!("{SERVICE}{target}");
-        https("https.check.test", &path, &[(MARKER, &marker)], b"{}");
+        let headers = [(MARKER, marker.as_str())];
+        https(&ca, "https.check.test", &path, &headers, b"{}");
         let check = asked(&marker).map(|check| check["path"].clone());
         let backend = head_at_backend(&marker).map(|head| target_of(&head));
         if check != Some(path.clone().into()) || backend != Some(path) {
@@ -296,6 +314,7 @@ fn minkgw_requests_a_target_over_http2_is_not_rewritten_either() {
 #[test]
 #[ignore = "needs the minkgw environment"]
 fn minkgw_requests_a_grpc_call_goes_through_the_filter() {
+    let ca = CaFile::fetch();
     for answer in ["allow", "deny"] {
         let marker = marker(&format!("grpc-{answer}"));
         // EchoRequest{message: marker}, in one uncompressed gRPC frame: the
@@ -309,14 +328,14 @@ fn minkgw_requests_a_grpc_call_goes_through_the_filter() {
             ("x-check-standin", answer),
             (MARKER, marker.as_str()),
         ];
-        let response = https("grpc.check.test", PATH, &headers, &frame);
+        let response = https(&ca, "grpc.check.test", PATH, &headers, &frame);
         assert!(asked(&marker).is_some(), "{answer}: not asked");
         if answer == "allow" {
             assert!(response.starts_with("HTTP/2 200"), "{response}");
             assert!(response.contains("grpc-status: 0\r\n"), "{response}");
             assert!(reached_backend(&marker), "not forwarded");
         } else {
-            assert!(!response.contains("grpc-status: 0\r\n"), "{response}");
+            assert!(response.starts_with("HTTP/2 403"), "{response}");
             assert!(!reached_backend(&marker), "forwarded");
         }
     }
