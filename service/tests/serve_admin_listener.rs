@@ -1112,6 +1112,44 @@ async fn partial_request_at_sigterm_is_answered(first: &[u8], rest: &[u8]) {
     runtime.drop().await;
 }
 
+/// An HTTP client that pipelines requests and reads no answer holds the
+/// exit on SIGTERM for the drain's 10 s grace, and no longer: the server
+/// cannot finish writing to it, so only the abort ends the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_stalled_http_client_does_not_hold_the_exit() {
+    let runtime = RuntimeDb::create().await;
+    let mut server = Running::spawn(server_command(Some(&runtime.url)));
+    let addr = server.addr_of("listening", EXIT_DEADLINE);
+    let mut client = std::net::TcpStream::connect(addr).unwrap();
+    client
+        .set_write_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    // Until a write times out: the answers have filled the socket buffers
+    // and the server has stopped reading.
+    let requests = b"GET /healthz HTTP/1.1\r\nhost: localhost\r\n\r\n".repeat(1024);
+    let filling = Instant::now();
+    while std::io::Write::write_all(&mut client, &requests).is_ok() {
+        assert!(filling.elapsed() < EXIT_DEADLINE, "the server still reads");
+    }
+    let asked = Instant::now();
+    server.sigterm();
+    assert_eq!(
+        server.exit_within(EXIT_DEADLINE),
+        Some(0),
+        "{}",
+        server.logs()
+    );
+    let waited = asked.elapsed();
+    assert!(
+        waited >= Duration::from_secs(9) && waited < Duration::from_secs(13),
+        "{waited:?}\n{}",
+        server.logs()
+    );
+    drop(client);
+    runtime.drop().await;
+}
+
 /// A request head partly sent at SIGTERM and completed 1 s later is
 /// answered as while serving, and the exit is 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

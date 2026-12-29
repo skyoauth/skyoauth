@@ -32,6 +32,14 @@ online commands (`bootstrap`, `status`, `issue-challenge`, `preview` and
 workstation, so a development run names one of its own, such as
 `$XDG_RUNTIME_DIR`, mode 0700); it refuses to start when it cannot bind it.
 
+The HTTP listener at `SKYOAUTH_ADDR` closes a connection whose request head
+is not read within 60 seconds, an idle keep-alive connection included, so
+a gateway in front of it keeps its upstream idle timeout below 60 seconds.
+At a SIGTERM or Ctrl-C it stops accepting, gives the requests in flight 10
+seconds to be answered and then aborts what is still open. It does not yet
+bound a request body, a response write, a handler's time or the number of
+connections.
+
 `cargo coverage` is an alias (in `.cargo/config.toml`) for `cargo llvm-cov`
 that fails if line coverage is below 85%. It needs `cargo install
 cargo-llvm-cov` and `rustup component add llvm-tools-preview`. Plain
