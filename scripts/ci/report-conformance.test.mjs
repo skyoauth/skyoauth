@@ -1922,7 +1922,12 @@ describe('the resolution check in operator and the recovery-offline chain', () =
   // setup-node, npm ci and the check run whatever the tests did, and neither
   // they nor the job may hide a failure.
   const assertCheckGates = (body, check) => {
-    const steps = stepsOf(body).filter((x) => ['node', 'npm', 'check'].includes(afterUpload(check)(x)));
+    // From the test run on: a job may install the lockfile earlier too, for
+    // the PostgreSQL pin check.
+    const all = stepsOf(body);
+    const tests = all.findIndex((x) => /cargo nextest run /.test(x));
+    assert.ok(tests >= 0, 'no test run');
+    const steps = all.slice(tests).filter((x) => ['node', 'npm', 'check'].includes(afterUpload(check)(x)));
     assert.deepEqual(steps.map(afterUpload(check)), ['node', 'npm', 'check']);
     for (const x of steps) {
       assert.match(x, /^ {8}if: success\(\) \|\| failure\(\)$/m, x);
