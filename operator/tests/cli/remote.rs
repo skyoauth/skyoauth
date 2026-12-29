@@ -223,33 +223,157 @@ fn remote_status_takes_each_conn_flag_once() {
     );
 }
 
-// Mutants: a key source other than the file taken, or replaced by it; the
-// refusal after a required flag or a file is read; the default changed.
-#[test]
-fn a_key_source_other_than_the_file_is_refused_before_any_file_is_read() {
-    let unsupported = usage("pkcs11 is not supported in M1a on Linux");
-    let source =
-        |family, command, value| remote(&unread(family, command, &["--key-source", value]), &[]);
-    for (family, command) in [("tenants", "list"), ("tenants", "create")] {
-        assert_eq!(source(family, command, "pkcs11"), unsupported);
+/// The PKCS#11 flags, each with a value that parses.
+const PKCS11: [(&str, &str); 4] = [
+    ("--pkcs11-module", "/no/such/module.so"),
+    ("--pkcs11-token", "token"),
+    ("--pkcs11-object", "object"),
+    ("--pkcs11-pin-file", NONE),
+];
+
+/// `remote status` at [`ENDPOINT`] with `--key-source pkcs11`, files that
+/// do not exist ([`NONE`]), no `--key`, the [`PKCS11`] flags but `skip`,
+/// then `more`.
+fn pkcs11_status(skip: &str, more: &[&str]) -> Vec<String> {
+    let mut arguments: Vec<String> = [
+        "remote",
+        "status",
+        "--endpoint",
+        ENDPOINT,
+        "--ca",
+        NONE,
+        "--cert",
+        NONE,
+        "--instance-id",
+        INSTANCE,
+        "--key-source",
+        "pkcs11",
+    ]
+    .map(String::from)
+    .to_vec();
+    for (flag, value) in PKCS11 {
+        if flag != skip {
+            arguments.extend([flag.to_owned(), value.to_owned()]);
+        }
     }
-    assert_eq!(source("tenants", "list", "file"), parsed("tenants", "list"));
-    for value in ["PKCS11", "macos-keychain", "windows-cng", "softhsm"] {
+    arguments.extend(more.iter().map(|value| (*value).to_owned()));
+    arguments
+}
+
+// Mutants: a key source other than file or pkcs11 taken; `--key` taken
+// beside pkcs11 (a fallback to the file), or a `--pkcs11-*` flag beside the
+// file; either refusal made after a required flag or a file is read; the
+// default changed.
+#[test]
+fn a_key_source_takes_its_own_flags_before_any_file_is_read() {
+    let source = |family, command, more: &[&str]| remote(&unread(family, command, more), &[]);
+    let no_key = usage("--key is not taken with --key-source pkcs11: the key stays on the token");
+    // `unread` gives `--key`: with pkcs11 it is refused first.
+    for (family, command) in [("tenants", "list"), ("tenants", "create")] {
+        assert_eq!(source(family, command, &["--key-source", "pkcs11"]), no_key);
+    }
+    assert_eq!(
+        source("tenants", "list", &["--key-source", "file"]),
+        parsed("tenants", "list")
+    );
+    for value in [
+        "PKCS11",
+        "macos-keychain",
+        "windows-cng",
+        "softhsm",
+        "files",
+    ] {
         assert_eq!(
-            source("tenants", "list", value),
+            source("tenants", "list", &["--key-source", value]),
             usage("--key-source is not file or pkcs11"),
             "{value}"
         );
     }
-    // With no other flag at all, so before any of them is asked for.
+    for (flag, value) in PKCS11 {
+        let only = usage(&format!("{flag} is taken only with --key-source pkcs11"));
+        assert_eq!(source("tenants", "list", &[flag, value]), only, "{flag}");
+        assert_eq!(
+            source("tenants", "list", &["--key-source", "file", flag, value]),
+            only,
+            "{flag}"
+        );
+        // With no other flag at all, so before any of them is asked for.
+        assert_eq!(remote(&["remote", "status", flag, value], &[]), only);
+    }
+    assert_eq!(
+        remote(
+            &["remote", "status", "--key", NONE, "--key-source=pkcs11"],
+            &[]
+        ),
+        no_key
+    );
+}
+
+// Mutants: a pkcs11 flag made optional, or required in another order; a
+// relative module path taken (a search of the library path); a token
+// label over 32 bytes taken; the pkcs11 flags read before `--endpoint`;
+// a file read before the flags are all checked.
+#[test]
+fn the_pkcs11_flags_are_each_required_and_checked_before_any_file_is_read() {
+    for (flag, _) in PKCS11 {
+        assert_eq!(
+            remote(&pkcs11_status(flag, &[]), &[]),
+            usage(&format!("{flag} is required")),
+            "{flag}"
+        );
+        let mut twice = pkcs11_status("", &[]);
+        let value = PKCS11.iter().find(|(given, _)| *given == flag).unwrap().1;
+        twice.extend([flag.to_owned(), value.to_owned()]);
+        assert_eq!(
+            remote(&twice, &[]),
+            usage(&format!("{flag} is given more than once")),
+            "{flag}"
+        );
+    }
+    // The first flag missing is named in CONN's order.
     assert_eq!(
         remote(&["remote", "status", "--key-source", "pkcs11"], &[]),
-        unsupported
+        usage("--endpoint is required")
+    );
+    for module in ["libsofthsm2.so", "./module.so", "lib/module.so"] {
+        assert_eq!(
+            remote(
+                &pkcs11_status("--pkcs11-module", &["--pkcs11-module", module]),
+                &[]
+            ),
+            usage("--pkcs11-module is not an absolute path: the module is never searched for"),
+            "{module}"
+        );
+    }
+    let label = "t".repeat(32);
+    let long = "t".repeat(33);
+    let over = remote(
+        &pkcs11_status("--pkcs11-token", &["--pkcs11-token", &long]),
+        &[],
     );
     assert_eq!(
-        remote(&["remote", "status", "--key-source=pkcs11"], &[]),
-        unsupported
+        over,
+        usage("--pkcs11-token is longer than 32 bytes, a token label's most")
     );
+    // Every flag as required: the files are then read, the first missing.
+    for arguments in [
+        pkcs11_status("", &[]),
+        pkcs11_status("--pkcs11-token", &["--pkcs11-token", &label]),
+    ] {
+        let run = remote(&arguments, &[]);
+        #[cfg(unix)]
+        assert_eq!(
+            run,
+            Run {
+                code: 3,
+                stdout: String::new(),
+                stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
+                    .to_owned(),
+            }
+        );
+        #[cfg(not(unix))]
+        assert_eq!(run.code, 2);
+    }
 }
 
 // Mutants: `Endpoint::parse`, `InstanceId::parse`, `ServerName::parse` or

@@ -551,8 +551,11 @@ Usage:
   split at the first =. That is the one way to give a value that begins
   with --, such as a request digest that does: --request-digest=--...
   CONN also takes [--key-source file|pkcs11], what holds the client's key:
-  file (the default, --key) is the only one this release has, and pkcs11 is
-  refused (exit 2) before any file is read, never replaced by the file.
+  file (the default, --key), or pkcs11, a PKCS#11 token, with
+      --pkcs11-module PATH --pkcs11-token LABEL --pkcs11-object LABEL
+      --pkcs11-pin-file FILE
+  in place of --key (see remote status below). A token is never replaced
+  by a file.
 
 ",
     "keygen makes a new recovery key, the hybrid pair mldsa87+p384: its secret
@@ -691,6 +694,30 @@ the copies the provider makes (whether it clears them is not verified);
 copies the system makes (swap, a core dump); and what a killed process
 leaves. The client checks no CRL and no OCSP for the server's
 certificate. No message names a path, the endpoint or the server name.
+With --key-source pkcs11 the key stays on a PKCS#11 token and signs each
+handshake there, never exported; --key is then refused, and a --pkcs11-*
+flag without it is a usage error. --pkcs11-module is the vendor's module,
+an absolute path, never searched for: a regular file, not a symbolic link
+(name the file itself), owned by root or the effective user, that its
+group and others cannot write. The module is loaded into this process and
+runs with its privileges: name only a module you trust. --pkcs11-token is
+the label of the one present token to use, --pkcs11-object the label of
+its one private key object and its one public key object, an Ed25519 or
+ECDSA P-256 pair whose public key must be the first --cert certificate's.
+--pkcs11-pin-file is the user PIN's file, read as --key is (a regular
+file, owned by the effective user, of mode 0600 exactly): one line of at
+most 256 bytes, its one final newline not part of the PIN. The PIN is
+never taken from the command line, the environment or a prompt, and never
+printed; this client's copies of it are wiped once the key is opened (the
+module's own are not covered), or left to the process's exit when the
+open is given up on. A module that has not opened the key when
+--total-wait runs out is exit 6, before any connection. The token signs
+once at each open, to check the key pair, and once at each handshake: a
+token that asks for a touch asks for each. A PIN the token refuses is not tried again,
+so as not to lock the token. Each refusal names its flag: a module or PIN
+file not as required is exit 3, a module, token, PIN or key object refused
+exit 1, both before any connection; a token that does not sign during the
+handshake exit 6.
 --total-wait (default 300) and --idle-wait
 (default 60) are whole seconds from 51 (over the server's 50 s deadline for
 a read) to 1000000000. remote status exits 2 on a usage error (a wait out
@@ -2137,8 +2164,9 @@ pub struct Conn {
     pub ca: PathBuf,
     /// `--cert`, required: the client's PEM certificate chain.
     pub cert: PathBuf,
-    /// `--key`, required: the client's PKCS#8 PEM private key file.
-    pub key: PathBuf,
+    /// What holds the client's key (`--key-source`): `--key`'s file, or a
+    /// PKCS#11 token.
+    pub key: KeySource,
     /// `--total-wait`, whole seconds from the command class's minimum (51
     /// for a read) to `MAX_WAIT`, default 300: the whole command's
     /// deadline.
@@ -2155,6 +2183,32 @@ pub struct Conn {
     /// remote write but a decision): send the write's dry run instead,
     /// which changes nothing (public-api API-164).
     pub dry_run: bool,
+}
+
+/// What holds the client's key (`--key-source`, S9c;
+/// docs/proposals/operator-cli-pkcs11.md). No file is read by the parse.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeySource {
+    /// `--key-source file`, the default: `--key`, required, the client's
+    /// PKCS#8 PEM private key file.
+    File(PathBuf),
+    /// `--key-source pkcs11`: the key of a PKCS#11 token, `--key` refused.
+    Pkcs11(Pkcs11Flags),
+}
+
+/// The flags of `--key-source pkcs11`, each required.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Pkcs11Flags {
+    /// `--pkcs11-module`: the module, an absolute path, never searched for.
+    pub module: PathBuf,
+    /// `--pkcs11-token`: the token's label, 1 to 32 bytes.
+    pub token: String,
+    /// `--pkcs11-object`: the label of the key objects.
+    pub object: String,
+    /// `--pkcs11-pin-file`: the user PIN's file.
+    pub pin_file: PathBuf,
 }
 
 /// The flags of `remote status`.
@@ -3303,6 +3357,14 @@ const NOW: &str = "--now";
 const RESPONSE: &str = "--response";
 const KEY: &str = "--key";
 const KEY_SOURCE: &str = "--key-source";
+const PKCS11_MODULE: &str = "--pkcs11-module";
+const PKCS11_TOKEN: &str = "--pkcs11-token";
+const PKCS11_OBJECT: &str = "--pkcs11-object";
+const PKCS11_PIN_FILE: &str = "--pkcs11-pin-file";
+/// The flags of `--key-source pkcs11`, taken with it alone.
+const PKCS11_FLAGS: [&str; 4] = [PKCS11_MODULE, PKCS11_TOKEN, PKCS11_OBJECT, PKCS11_PIN_FILE];
+/// The longest token label: `CK_TOKEN_INFO`'s 32 bytes.
+const MAX_TOKEN_LABEL_BYTES: usize = 32;
 const SEED_FILE: &str = "--seed-file";
 const OUT: &str = "--out";
 const SOCKET: &str = "--socket";
@@ -3466,7 +3528,7 @@ const STATUS_FLAGS: &[&str] = &[
     RECOVERY_KEY_FILE,
 ];
 /// The connection flags of every remote command that take a value (CONN).
-const CONN_FLAGS: [&str; 9] = [
+const CONN_FLAGS: [&str; 13] = [
     ENDPOINT,
     CA,
     CERT,
@@ -3476,6 +3538,10 @@ const CONN_FLAGS: [&str; 9] = [
     TOTAL_WAIT,
     IDLE_WAIT,
     KEY_SOURCE,
+    PKCS11_MODULE,
+    PKCS11_TOKEN,
+    PKCS11_OBJECT,
+    PKCS11_PIN_FILE,
 ];
 /// The connection switches of every remote command, which take no value.
 const CONN_SWITCHES: [&str; 2] = [JSON, VERBOSE];
@@ -5523,19 +5589,34 @@ impl Given {
     /// missing or refused in that order is the one named. Nothing here
     /// reads a file.
     fn conn(&mut self, idle_default: Duration, min_wait: Duration) -> Result<Conn, Failure> {
-        // Where `--key` comes from (S9c, the signer seam): the file is the
-        // only source M1a has. Another is refused first, and never replaced
-        // by the file.
-        match self.text(KEY_SOURCE)?.as_deref() {
-            None | Some("file") => {}
-            Some("pkcs11") => return Err(usage("pkcs11 is not supported in M1a on Linux")),
+        // What holds the key (S9c, the signer seam): `--key`'s file, or a
+        // PKCS#11 token (docs/proposals/operator-cli-pkcs11.md). Decided
+        // first, before any other flag is asked for; the flags of the
+        // other source are refused, and a token is never replaced by a
+        // file.
+        let pkcs11 = match self.text(KEY_SOURCE)?.as_deref() {
+            None | Some("file") => false,
+            Some("pkcs11") => true,
             Some(_) => return Err(usage(format!("{KEY_SOURCE} is not file or pkcs11"))),
+        };
+        if pkcs11 {
+            self.refuse(&[KEY], |flag| {
+                format!("{flag} is not taken with {KEY_SOURCE} pkcs11: the key stays on the token")
+            })?;
+        } else {
+            self.refuse(&PKCS11_FLAGS, |flag| {
+                format!("{flag} is taken only with {KEY_SOURCE} pkcs11")
+            })?;
         }
         let endpoint = Endpoint::parse(&self.required_text(ENDPOINT)?)
             .map_err(|err| usage(format!("{ENDPOINT} is refused: {err}")))?;
         let ca = self.required_text(CA)?.into();
         let cert = self.required_text(CERT)?.into();
-        let key = self.required_text(KEY)?.into();
+        let key = if pkcs11 {
+            KeySource::Pkcs11(self.pkcs11_flags()?)
+        } else {
+            KeySource::File(self.required_text(KEY)?.into())
+        };
         let instance_id = InstanceId::parse(&self.required_text(INSTANCE_ID)?)
             .map_err(|err| usage(format!("{INSTANCE_ID} is refused: {err}")))?;
         let server_name = match self.text(SERVER_NAME)? {
@@ -5555,6 +5636,32 @@ impl Given {
             ca,
             cert,
             key,
+        })
+    }
+
+    /// The flags of `--key-source pkcs11`, each required, in the order
+    /// `--pkcs11-module` (an absolute path), `--pkcs11-token` (at most
+    /// [`MAX_TOKEN_LABEL_BYTES`]), `--pkcs11-object`, `--pkcs11-pin-file`.
+    /// No file is read here.
+    fn pkcs11_flags(&mut self) -> Result<Pkcs11Flags, Failure> {
+        let module = PathBuf::from(self.required_text(PKCS11_MODULE)?);
+        if !module.is_absolute() {
+            return Err(usage(format!(
+                "{PKCS11_MODULE} is not an absolute path: the module is never searched for"
+            )));
+        }
+        let token = self.required_text(PKCS11_TOKEN)?;
+        if token.len() > MAX_TOKEN_LABEL_BYTES {
+            return Err(usage(format!(
+                "{PKCS11_TOKEN} is longer than {MAX_TOKEN_LABEL_BYTES} bytes, a token label's \
+                 most"
+            )));
+        }
+        Ok(Pkcs11Flags {
+            module,
+            token,
+            object: self.required_text(PKCS11_OBJECT)?,
+            pin_file: self.required_text(PKCS11_PIN_FILE)?.into(),
         })
     }
 

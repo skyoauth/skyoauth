@@ -1195,7 +1195,8 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
 /// or not (such as the action and object ID of the 0002 instance event
 /// index), and each column on either side of a foreign key, has a named
 /// <table>_<column>_octet_length_check (255 or 2048 bytes, or 32 to 64 bytes
-/// for a digest; the name may abbreviate the column), or a value-set or
+/// for a digest, or exactly 32 bytes for the 0017 snapshot digest; the name
+/// may abbreviate the column), or a value-set or
 /// constant check named <table>_<column>_check. The one exception is pinned:
 /// the 0002 bound of egress_allowlist_entry.exact_destination keeps
 /// its generated name. 0005 adds the bounds of the 0002 key columns that had
@@ -1262,7 +1263,10 @@ async fn every_key_column_of_the_schema_has_a_named_bound() {
                                ~ ('^CHECK \(\(octet_length\(' || k.col || '\) <= (255|2048)\)\)$')
                            OR pg_get_constraintdef(c.oid)
                                ~ ('^CHECK \(\(\(octet_length\(' || k.col || '\) >= 32\) AND \(octet_length\('
-                                  || k.col || '\) <= 64\)\)\)$')))
+                                  || k.col || '\) <= 64\)\)\)$')
+                           OR (k.tbl = 'policy_revision' AND k.col = 'snapshot_digest'
+                               AND pg_get_constraintdef(c.oid)
+                                   ~ ('^CHECK \(\(octet_length\(' || k.col || '\) = 32\)\)$'))))
                   OR (c.conname = k.tbl || '_' || k.col || '_check'
                       AND (pg_get_constraintdef(c.oid)
                                ~ ('^CHECK \(\(' || k.col || ' = ANY \(ARRAY\[''[a-z_]+''::text(, ''[a-z_]+''::text)*\]\)\)\)$')

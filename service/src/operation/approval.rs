@@ -45,9 +45,9 @@ use crate::admin::workload::{
     BindingLock, GrantLock, GrantNames, apply_grant_audience_add, apply_grant_binding_add,
     apply_grant_create, apply_grant_delete, apply_grant_update, apply_principal_binding_create,
     apply_principal_binding_delete, apply_principal_binding_update, check_binding_deletable,
-    check_binding_references, check_deletable, check_grant_references, check_tenant,
-    check_unreferenced, grant_changes, lock_added_assignment, lock_added_binding, lock_binding,
-    lock_grant,
+    check_binding_references, check_deletable, check_grant_references, check_no_policy_snapshot,
+    check_tenant, check_unreferenced, grant_changes, lock_added_assignment, lock_added_binding,
+    lock_binding, lock_grant,
 };
 use crate::algorithm_enforcement::{
     APPROVAL_REQUESTER_SURFACE, CredentialKey, KEYSET_VERSION_FLAGGED, TRUST_SOURCE_FLAGGED,
@@ -1593,6 +1593,9 @@ async fn approve_grant_delete(
         return Err(ApprovalError::PlanIntegrity);
     }
     check_deletable(&before).map_err(ApprovalError::Grant)?;
+    check_no_policy_snapshot(transaction, tenant_id, &plan.grant_id)
+        .await
+        .map_err(ApprovalError::Grant)?;
     let event = apply_grant_delete(transaction, requester, &before, locked.expected_revision)
         .await
         .map_err(ApprovalError::Grant)?;

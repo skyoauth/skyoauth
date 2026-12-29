@@ -373,7 +373,8 @@ ServiceGrant(id, tenant_id, name, actor_principal_id, allowed_binding_ids,
              status, activation_state, revision)
 PolicyRevision(id, tenant_id, profile, resource_server_id, dependency_revisions,
                selected_binding_id?, grant_id?, human_access_policy_id?,
-               effective_scopes, effective_constraints, created_at, invalidated_at?)
+               effective_scopes, effective_constraints, snapshot_digest,
+               created_at, invalidated_at?)
 ConsumedAssertion(tenant_id, trust_source_id, replay_key_digest,
                    digest_key_version, consumed_at, retain_until)
 AdminIdentity(id, status, created_at)

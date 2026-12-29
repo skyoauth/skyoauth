@@ -111,7 +111,7 @@ const fn case(
 /// The `timestamptz` columns added after `0007`, which carry the same
 /// named range check from the migration that adds them. They are not in
 /// [`RANGE_CASES`], whose rows the `0006` upgrade precondition counts.
-const LATER_RANGE_COLUMNS: [(&str, &str); 36] = [
+const LATER_RANGE_COLUMNS: [(&str, &str); 38] = [
     ("audit_sink_cursor", "lease_expires_at"),
     ("audit_sink_cursor", "updated_at"),
     ("issuer_key_version", "published_at"),
@@ -151,6 +151,9 @@ const LATER_RANGE_COLUMNS: [(&str, &str); 36] = [
     ("cli_refresh_credential", "expires_at"),
     ("cli_refresh_credential", "consumed_at"),
     ("cli_refresh_credential", "retry_until"),
+    // The policy snapshots of 0017.
+    ("policy_revision", "created_at"),
+    ("policy_revision", "invalidated_at"),
 ];
 
 /// Every `timestamptz` column of `0001` to `0005`.

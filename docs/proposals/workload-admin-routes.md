@@ -314,7 +314,7 @@ a member of a write body.
 | DELETE | `.../bindings/{binding}` | `expected_revision` | 200 (the removed binding) or 202 | gated (`principal_binding_delete`) | 409 `conflict` an enabled binding (`0006`) or a referenced one (see [The binding delete](#the-binding-delete)); at the approve, 409 `not_approvable` for either |
 | GET, POST | `/admin/v1/tenants/{tenant}/grants` | the `GrantCreate` members (`workload.rs`:241-257), `valid_until` as microseconds or `null` | 200 page; 201 or 202 | gated (`service_grant_create`), but a dormant impersonation create: direct | 409 an empty binding set (`Guard`) |
 | GET, PATCH | `.../grants/{grant}` | `name`, `scopes`, `default_scopes`, `resource_constraints`, `max_ttl`, `valid_until`, `status`, `activation_state`, `expected_revision` | 200 or 202 | disable-only: direct; any other: gated (`service_grant_update`) | 409 `conflict` an impersonation grant (`0009`) |
-| DELETE | `.../grants/{grant}` | `expected_revision` | 200 or 202 | gated (`service_grant_delete`) | 409 `conflict` an enabled or impersonation grant |
+| DELETE | `.../grants/{grant}` | `expected_revision` | 200 or 202 | gated (`service_grant_delete`) | 409 `conflict` an enabled or impersonation grant, or one a policy snapshot (`0017`) names; at the approve, 409 `not_approvable` |
 | POST | `.../grants/{grant}/bindings` | `binding_id`, `expected_revision` | 200 grant or 202 | gated (`service_grant_binding_add`) | 409 `conflict` another actor's binding (foreign key), one listed, a full set, or an impersonation grant (`0009`: `Guard` on the stored row, before the gate) |
 | DELETE | `.../grants/{grant}/bindings/{binding}` | `expected_revision` | 200 grant | direct (a list removal) | 409 `conflict` at commit for the last binding (`SK001`), or an impersonation grant (`Guard`, as above) |
 | POST | `.../grants/{grant}/audiences` | `resource_server_id`, `expected_revision` | 200 grant or 202 | gated (`service_grant_audience_add`, R1) | 409 `conflict` an audience not assigned or by a disabled assignment (`0010`), a full set, or an impersonation grant (`Guard`, as above) |
@@ -798,7 +798,10 @@ README:962-967, :1717-1719). The references, checked at the request
 (step 6 above, after the tenant row) and again at the approve (**pick**):
 
 - a grant's binding row (`service_grant_binding.binding_id`, the only
-  column of `0002` to `0012` that names a binding);
+  column of `0002` to `0016` that names a binding);
+- a policy snapshot (`policy_revision.selected_binding_id`, added by
+  `0017`, whose foreign key also refuses the `DELETE`): a binding that
+  has issued is disable-only (ADR-008, Context);
 - an operation of the tenant that is neither consumed nor revoked, of
   kind `service_grant_create` whose plan's `allowed_binding_ids` holds
   the binding, or `service_grant_binding_add` whose plan's `binding_id`

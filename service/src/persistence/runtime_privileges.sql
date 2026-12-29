@@ -86,7 +86,8 @@ DECLARE
   "oauth_authorization_request":      {"select": true,  "insert": true,  "delete": false, "update": ["browser_flow_hash", "principal_id", "human_authentication_id", "confirmation_status", "approved_at", "consumed_at"]},
   "oauth_authorization_code":         {"select": true,  "insert": true,  "delete": false, "update": ["consumed_at"]},
   "cli_refresh_family":               {"select": true,  "insert": true,  "delete": false, "update": ["absolute_expires_at", "idle_timeout_seconds", "idle_expires_at", "current_generation", "last_issued_at", "revoked_at"]},
-  "cli_refresh_credential":           {"select": true,  "insert": true,  "delete": false, "update": ["consumed_at", "retry_request_id_hash", "retry_payload_hash", "retry_until", "retry_successor_generation", "retry_policy_revision", "encrypted_retry_response", "retry_encryption_key_ref"]}
+  "cli_refresh_credential":           {"select": true,  "insert": true,  "delete": false, "update": ["consumed_at", "retry_request_id_hash", "retry_payload_hash", "retry_until", "retry_successor_generation", "retry_policy_revision", "encrypted_retry_response", "retry_encryption_key_ref"]},
+  "policy_revision":                  {"select": true,  "insert": true,  "delete": false, "update": []}
 }
 $expected$;
     entry_table text;

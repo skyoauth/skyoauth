@@ -308,6 +308,11 @@ jobs:
       - name: Clippy (recovery_offline target)
         run: cargo clippy --locked -p skyoauth-operator --test recovery_offline --all-features -- -D warnings
 
+      # The same for the `pkcs11` target of skyoauth-operator (`test =
+      # false`), which only the `operator` job runs, with SoftHSM2.
+      - name: Clippy (pkcs11 target)
+        run: cargo clippy --locked -p skyoauth-operator --test pkcs11 --all-features -- -D warnings
+
       # `ring` stays out of the build graph: every TLS surface uses
       # aws-lc-rs (docs/proposals/aws-lc-rs-migration-plan.md, PR 1 and
       # PR 4). Cargo.lock still lists `ring` (rustls-webpki's weak
@@ -780,6 +785,11 @@ jobs:
       - name: Check the recovery_offline target
         run: cargo check --locked -p skyoauth-operator --test recovery_offline --all-features
 
+      # And the `pkcs11` target (`test = false`), which the `operator` job
+      # runs.
+      - name: Check the pkcs11 target
+        run: cargo check --locked -p skyoauth-operator --test pkcs11 --all-features
+
   # The Verus proof gate of skyoauth-core (docs/aip-0001-verus.md,
   # "Migration and acceptance", item 4): scripts/ci/verus-gate.sh builds the
   # pinned Rust, Z3 and Verus (scripts/ci/verus-pins.env) with no cache,
@@ -819,8 +829,11 @@ jobs:
   # uploads the leg's JUnit report as a matrix job does, names it in an
   # output of its own, and checks its own list of that target in the
   # per-job mode (`--job operator`, §6 "Still open", item 8). The package's
-  # other target, `recovery_offline` (`test = false`), is not run here: it
-  # is the `recovery-offline` job's.
+  # target `recovery_offline` (`test = false`) is not run here: it is the
+  # `recovery-offline` job's. Its target `pkcs11` (`test = false`), the
+  # PKCS#11 key source against SoftHSM2 (docs/proposals/operator-cli-pkcs11.md),
+  # is run here by name, after the JUnit run and outside its report: its
+  # tests are not conformance evidence.
   operator:
     name: Operator (${{ matrix.os }})
     needs: changes
@@ -892,6 +905,17 @@ jobs:
 
       - name: Test
         run: cargo nextest run --locked -p skyoauth-operator --all-features --profile ci
+
+      # The `pkcs11` target needs `softhsm2-util` and the SoftHSM2 module
+      # (Ubuntu 24.04: 2.6.1); each test makes its own token store in a
+      # temporary directory. Without them it fails, never skips.
+      - name: Install SoftHSM2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends softhsm2
+
+      - name: Test the PKCS#11 key source (pkcs11 target)
+        run: cargo test --locked -p skyoauth-operator --test pkcs11 --all-features
 
       - name: Record the leg
         if: always()
@@ -1771,9 +1795,9 @@ jobs:
   # Environment `envoy-k3s`, leg string `scenarios-envoy-k3s/x86_64`
   # (docs/testing/conformance-layout.md §1.1): one k3s server in a container
   # with Envoy Gateway, every image and the chart pinned by digest
-  # (the pins.env files of tests/integration/env/). So far the environment has no
-  # PostgreSQL and no backend, and the target only smoke tests, so there is
-  # no scenario count step yet.
+  # (the pins.env files of tests/integration/env/), with the test-only
+  # reference backend behind it. So far the environment has no PostgreSQL, and
+  # the target only smoke tests, so there is no scenario count step yet.
   scenarios-envoy-k3s:
     name: Scenarios (Envoy on k3s, x86_64)
     needs: changes
@@ -1801,7 +1825,19 @@ jobs:
         with:
           tool: cargo-nextest@0.9.151
 
-      # Appends SKYOAUTH_IT_GATEWAY to $GITHUB_ENV. The runner is discarded
+      # For up.sh's npm ci, the backend's tests and the registry check.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            scripts/ci/package-lock.json
+            tests/integration/backend/package-lock.json
+
+      - name: Test the capture's bookkeeping
+        run: npm test --prefix tests/integration/backend
+
+      # Appends SKYOAUTH_IT_GATEWAY and SKYOAUTH_IT_CAPTURE to $GITHUB_ENV. The runner is discarded
       # with the job, so nothing stops the cluster.
       - name: Start the environment
         run: tests/integration/env/up.sh
@@ -1832,13 +1868,6 @@ jobs:
             target/nextest/ci/junit.xml
             target/nextest/ci/leg
           if-no-files-found: warn
-
-      - uses: actions/setup-node@v7
-        if: success() || failure()
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: scripts/ci/package-lock.json
 
       - name: Install check dependencies
         if: success() || failure()
