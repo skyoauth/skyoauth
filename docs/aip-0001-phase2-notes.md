@@ -28,6 +28,8 @@ Work plan from the lead's readiness consultation at main b60fb1c (M1a declared).
 
 - 12-29 15:31 merged: #619 (80086ca, WP1 D), #620 (401140f, T3 mocks). All PRs of this round merged (#614-#621). Open work: CODING WP1 B; TEST rest of T3 then minkgw leg.
 
+- 12-29 19:12 merged: #623 (WP1 B), #624, #625, #626, #627 (T3 follow-ups), #628 (minkgw smoke on k3s, in CI passed). Open: #629 (#623 P3s), #630 (#582 listener timeouts, fixes pending). CODING: then #604 (ruling: credential check before body read; default write deadline 50 -> 90 s), then next WPs. #631: request bounds and connection cap on the public listener, needed before /oauth/token. TEST: minkgw external-auth leg, plan first. minkgw smoke's first run hit the 30-min timeout once, cause unknown.
+
 ## 1. Coding lane (one PR each, in order; C7 and C14 can move earlier to fill gaps)
 | ID | Work (tasks) | Needs | Closes, with test WP |
 |---|---|---|---|
