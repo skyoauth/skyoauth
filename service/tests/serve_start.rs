@@ -255,6 +255,78 @@ fn a_runtime_url_error_names_the_variable_and_prints_none_of_the_url() {
     }
 }
 
+/// An invalid replay digest key file (`SKYOAUTH_REPLAY_KEYS_FILE`, M2 WP1)
+/// refuses the start before the server connects, naming the variable and
+/// printing no value, no path and no key byte; a valid one does not, and
+/// the start goes on to connect (here to a closed port).
+#[test]
+fn an_invalid_replay_key_file_refuses_the_start_naming_only_the_variable() {
+    let directory = std::env::temp_dir().join(format!(
+        "skyoauth-serve-replay-keys-markerdir-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    const KEY: &[u8] = b"markerkeymarkerkeymarkerkeymarkerkey";
+    let key_file = directory.join("markerkey.key");
+    std::fs::write(&key_file, KEY).unwrap();
+    let key_file = key_file.to_str().unwrap();
+    let write = |name: &str, json: serde_json::Value| {
+        let path = directory.join(name);
+        std::fs::write(&path, json.to_string()).unwrap();
+        path
+    };
+    let invalid = write(
+        "invalid.json",
+        serde_json::json!({
+            "current": {"version": "markerversion", "key_file": key_file},
+            "markerunknown": "markervalue",
+        }),
+    );
+    let valid = write(
+        "valid.json",
+        serde_json::json!({
+            "current": {"version": "markerversion", "key_file": key_file},
+            "retiring": [{"version": "markerold", "key_file": key_file, "cutover_at": 0}],
+        }),
+    );
+    let command = |keys: &std::path::Path| {
+        let mut command = server_command(Some("postgres://runtime@127.0.0.1:1/skyoauth"));
+        command
+            .env("SKYOAUTH_REPLAY_KEYS_FILE", keys)
+            .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "1");
+        command
+    };
+
+    let text = assert_refused(
+        command(&invalid),
+        "the server refuses to start: the file named by SKYOAUTH_REPLAY_KEYS_FILE must be \
+         one JSON object",
+    );
+    assert!(!text.contains("connecting"), "{text}");
+    assert!(!text.contains("marker"), "{text}");
+    assert!(
+        !text.contains(String::from_utf8_lossy(KEY).as_ref()),
+        "{text}"
+    );
+
+    // The valid file passes; its retiring key's drain ended long ago (a
+    // WARN by its position), and the start fails only at the connection.
+    let text = assert_refused(
+        command(&valid),
+        "the server refuses to start: cannot connect to the database of \
+         SKYOAUTH_DATABASE_URL: ",
+    );
+    assert!(text.contains("connecting"), "{text}");
+    assert!(
+        text.lines().any(|line| line.contains("WARN")
+            && line.contains("retiring key 1 of SKYOAUTH_REPLAY_KEYS_FILE has drained")),
+        "{text}"
+    );
+    assert!(!text.contains("marker"), "{text}");
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
 /// The server does not refuse `PGHOSTADDR`, with both URLs in its
 /// environment or not (R4a is `migrate`'s): it reads only the runtime URL,
 /// so `PGHOSTADDR` can redirect only that connection. It goes on to
