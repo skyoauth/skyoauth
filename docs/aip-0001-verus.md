@@ -647,6 +647,9 @@ policy), then make `verus-proof` a required check. Work stops and goes back
 to the owner if the total time approaches three times the estimate without
 verification; the pilot measured about 2.3 times.
 
+The [M2 decision record](proposals/m2-decision-record.md) holds the proof map
+and the core API for that expansion.
+
 ## Questions for external review
 
 1. Is checking unique IDs and grant membership enough for the pilot, or should
