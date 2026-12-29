@@ -400,6 +400,8 @@ check (document an outside directory or check early). Temporary branch
 
 - 12-28 ~21:15: #581 merged (4bfd05e, 0016). B1 (M1b schema, 0014-0016) is DONE. M2 waits on owner U1-U10.
 
+- 12-29 06:07: #354 merged (45b20da, one PG pin script, yaml 2.9.1 approved by owner). TEST on its P3 follow-up (scripts/ci; needs my sign-off before PR).
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
