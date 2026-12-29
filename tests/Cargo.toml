@@ -28,6 +28,14 @@ tokio = { version = "1.54.1", features = ["rt", "sync", "time"] }
 # `TestDb::runtime_login_url` rewrites the database URL: the same version
 # as the service's.
 url = "2.5.8"
+# The in-process provider mocks (src/mock_http.rs, src/jws.rs,
+# src/github_oidc.rs, src/token_review.rs): their JSON documents, the
+# fixture reader, the optional TLS of their loopback server and the RS256
+# signatures of the GitHub OIDC mock (rustls's aws-lc-rs signing key). Both
+# were dev-dependencies of this package already, with these versions and
+# features (below), so the lock file does not change.
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+serde_json = "1.0.154"
 
 [dev-dependencies]
 # The service with `test-support`, for the scenario tests only: they set up
