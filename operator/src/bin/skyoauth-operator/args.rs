@@ -939,8 +939,8 @@ the keyset of the operation's plan, of the tenant, with the plan's name
 (a create's with the plan's status, an enable's enabled), at the same
 revisions; else exit 5),
 printed as a read's, then
-result: applied. The waits are whole seconds from 51 (cancel, reject;
---idle-wait default 60) or from 131 (approve; --idle-wait default 140) to
+result: applied. The waits are whole seconds from 91 (cancel, reject;
+--idle-wait default 100) or from 131 (approve; --idle-wait default 140) to
 1000000000, and the time left must cover --idle-wait just before the
 decision is sent (else exit 6). Exit 1: another instance ID, a review that
 does not match, an error of the catalogue (not_approvable: refused on the
@@ -4056,7 +4056,7 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
 /// `decision`), from its flags: CONN, `--tenant` and `--operation`, and
 /// for an approve `--request-digest` and `--expected-revision`, each
 /// checked here; its waits are its class's (an approve's 131 s at least,
-/// 140 s idle by default; a cancel's and a reject's 51 s and 60 s).
+/// 140 s idle by default; a cancel's and a reject's 91 s and 100 s).
 /// Nothing here reads a file.
 fn remote_decide(decision: &str, arguments: &[OsString]) -> Result<Command, Failure> {
     let approve = decision == APPROVE;
@@ -4110,7 +4110,7 @@ fn remote_decide(decision: &str, arguments: &[OsString]) -> Result<Command, Fail
 /// `--body` for a create and an update; `--expected-revision` for an
 /// update and a disable, from 1 ([`Given::stored_revision`]); the switch
 /// `--acknowledge-widening` for a create and an update. Its waits are the
-/// write class's (51 s at least, 60 s idle by default). Nothing here reads
+/// write class's (91 s at least, 100 s idle by default). Nothing here reads
 /// a file: the `--body` file is read by the command, after the credential
 /// files.
 fn remote_source_write(write: &str, arguments: &[OsString]) -> Result<Command, Failure> {
@@ -4174,7 +4174,7 @@ fn remote_source_write(write: &str, arguments: &[OsString]) -> Result<Command, F
 /// create; `--body` for a create and an update; `--expected-revision` for
 /// all but a create, from 1 ([`Given::stored_revision`]); the switch
 /// `--acknowledge-widening` for all but a disable (never gated). Its waits
-/// are the write class's (51 s at least, 60 s idle by default). Nothing
+/// are the write class's (91 s at least, 100 s idle by default). Nothing
 /// here reads a file: the `--body` file is read by the command, after the
 /// credential files.
 fn remote_binding_write(write: &str, arguments: &[OsString]) -> Result<Command, Failure> {
@@ -4380,8 +4380,8 @@ fn remote_grant_write(
 /// from its flags: CONN; `--resource-server` for an update and a disable;
 /// `--body` for a create and an update; `--expected-revision` for an
 /// update and a disable, from 1 ([`Given::stored_revision`]); no switch of
-/// its own (none is gated). Its waits are the write class's (51 s at least,
-/// 60 s idle by default). Nothing here reads a file: the `--body` file is
+/// its own (none is gated). Its waits are the write class's (91 s at least,
+/// 100 s idle by default). Nothing here reads a file: the `--body` file is
 /// read by the command, after the credential files.
 fn remote_server_write(write: &str, arguments: &[OsString]) -> Result<Command, Failure> {
     let (name, ids): (&str, &[&'static str]) = match write {
@@ -4918,8 +4918,8 @@ fn remote_keyset_parent_write(write: &str, arguments: &[OsString]) -> Result<Com
 /// The instance security policy's toggle, from its flags: CONN,
 /// `--widening-second-approver` (`true` or `false` exactly, else exit 2),
 /// `--expected-revision` (from 1: [`Given::stored_revision`]) and the
-/// switch `--acknowledge-widening`. Its waits are the write class's (51 s
-/// at least, 60 s idle by default). Nothing here reads a file.
+/// switch `--acknowledge-widening`. Its waits are the write class's (91 s
+/// at least, 100 s idle by default). Nothing here reads a file.
 fn remote_policy_write(arguments: &[OsString]) -> Result<Command, Failure> {
     let allowed: Vec<&'static str> = CONN_FLAGS
         .iter()
@@ -4965,7 +4965,7 @@ fn remote_policy_write(arguments: &[OsString]) -> Result<Command, Failure> {
 /// `--status` (`enabled` or `disabled`); for an enable and a disable
 /// `--entry` and `--expected-revision` (from 1: [`Given::stored_revision`]);
 /// the switch `--acknowledge-widening` for a create and an enable, never a
-/// disable. Its waits are the write class's (51 s at least, 60 s idle by
+/// disable. Its waits are the write class's (91 s at least, 100 s idle by
 /// default). Nothing here reads a file.
 fn remote_egress_write(write: &str, arguments: &[OsString]) -> Result<Command, Failure> {
     let (name, ids): (&str, &[&'static str]) = match write {

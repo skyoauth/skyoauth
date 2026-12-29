@@ -188,9 +188,39 @@ pub(super) async fn begin_bounded(
     Ok(transaction)
 }
 
+/// What [`AdminWrite`] asks of the router's state before it reads a body:
+/// whether the peer's credential may be used. The extractor's own unit
+/// tests, which have no store, implement it for `()`.
+pub(super) trait CredentialCheck {
+    fn check_credential(
+        &self,
+        peer: &AdminPeer,
+    ) -> impl Future<Output = Result<(), AdminHttpError>> + Send;
+}
+
+impl CredentialCheck for AdminState {
+    async fn check_credential(&self, peer: &AdminPeer) -> Result<(), AdminHttpError> {
+        // Inert outside unit tests. `cfg!`, not an attribute: the source
+        // guard reads this file up to its first test attribute.
+        if cfg!(test) && self.reads_bodies_unchecked {
+            return Ok(());
+        }
+        authenticate(self, peer).await
+    }
+}
+
 /// A write request's verified peer and its body, `T`, or the request's
-/// refusal: 401 `unauthenticated` without a peer, before a byte of the body
-/// is read, then 400 `invalid_request` for a request that
+/// refusal, in this order: 401 `unauthenticated` without a peer; 400
+/// `invalid_request` for the request head's faults (the first two below);
+/// then the credential check of [`authenticate`], in a read transaction of
+/// its own (401 for a peer outside its credential's trust anchor references
+/// or without a usable credential, 503 `auth_unavailable` when the store
+/// fails), so that no byte of the body is read for a credential that
+/// authenticates no one, and it cannot hold a request's permit by sending
+/// slowly; then the body is read, 400 for its faults. The write's
+/// transaction checks the credential again.
+///
+/// 400 `invalid_request` answers a request that
 ///
 /// - has a query component (`?`, an empty one included): a write takes no
 ///   query parameter;
@@ -249,7 +279,7 @@ pub(super) struct AdminWrite<T, const LIMIT: usize = WRITE_BODY_LIMIT, R = Commi
 
 impl<S, T, const LIMIT: usize, R> FromRequest<S> for AdminWrite<T, LIMIT, R>
 where
-    S: Send + Sync,
+    S: CredentialCheck + Send + Sync,
     T: DeserializeOwned + AcknowledgeWidening + Send,
     R: Runner,
 {
@@ -261,6 +291,7 @@ where
         if parts.uri.query().is_some() || !is_json_content_type(&parts) {
             return Err(AdminHttpError::INVALID_REQUEST);
         }
+        state.check_credential(&peer).await?;
         // Stops reading once the bound is passed: an oversize body is never
         // buffered whole, and never parsed.
         let Ok(bytes) = to_bytes(body, LIMIT).await else {
@@ -617,10 +648,9 @@ pub(super) type CallFuture<'t, R> = Pin<Box<dyn Future<Output = R> + Send + 't>>
 ///    `From<&E> for AdminHttpError` of `error`); a 5xx is logged with the
 ///    error's `Debug`, which holds no value of the request.
 ///
-/// What a handler reads before this runs in bounded read transactions of
-/// its own, each ended before the handler goes on (the S7 note, 2(c)): the
-/// approve's and a keyset version create's [`authenticate`], and the
-/// approve's approval reads (`approvals`), ended before the plan is
+/// What a request reads before this runs in bounded read transactions of
+/// its own, each ended before the request goes on (the S7 note, 2(c)):
+/// [`AdminWrite`]'s [`authenticate`], and the approve's approval reads (`approvals`), ended before the plan is
 /// parsed. They take no row lock, so a held row never blocks them; a table
 /// lock that conflicts with a read (an `ACCESS EXCLUSIVE` one, such as a
 /// migration's) holds them no longer than these bounds, the same 503 with
@@ -738,13 +768,12 @@ pub(super) async fn open_write<'a, const N: usize>(
 /// failure maps as
 /// [`RegistryError`], a wait past either bound (`55P03`, `57014`, behind a
 /// table lock: the check takes no row lock) being 503 `auth_unavailable`
-/// with `Retry-After: 1`, as nothing was written (the S7 note, 2(c)). For a
-/// handler that must work before its transaction and must not answer that
-/// work's own refusal (a 403, a 400) to a credential that authenticates no
-/// one, nor spend a Stage A worker on it: the approve, whose approval reads
-/// and parse come before its transaction (`approvals`), and a keyset
-/// version create, whose upload is validated before it (`keysets`).
-/// [`run_write`] checks again in its transaction.
+/// with `Retry-After: 1`, as nothing was written (the S7 note, 2(c)).
+/// [`AdminWrite`] runs it before it reads a body, so a credential that
+/// authenticates no one has no body read, no refusal of its bytes, and
+/// none of the work a handler does before its transaction (the approve's
+/// reads and parse, a keyset version upload's validation). [`run_write`]
+/// checks again in its transaction.
 pub(super) async fn authenticate(
     state: &AdminState,
     peer: &AdminPeer,
@@ -1246,6 +1275,22 @@ mod tests {
 
     /// A pool that never connects: these tests never reach the store, or
     /// reach it as an outage (503).
+    impl CredentialCheck for () {
+        async fn check_credential(&self, _: &AdminPeer) -> Result<(), AdminHttpError> {
+            Ok(())
+        }
+    }
+
+    /// [`state`] whose extractor reads a body without the credential check,
+    /// for the tests of the refusals of a request's bytes, which need no
+    /// store.
+    fn unchecked_state() -> AdminState {
+        AdminState {
+            reads_bodies_unchecked: true,
+            ..state()
+        }
+    }
+
     fn state() -> AdminState {
         let options = PgConnectOptions::new().host("127.0.0.1").port(1);
         let pool = PgPoolOptions::new()
@@ -2028,7 +2073,7 @@ mod tests {
             }
             for uri in &refused {
                 let (status, text) = status_and_body(
-                    admin_router(state()),
+                    admin_router(unchecked_state()),
                     request(&method, uri, Some("application/json"), body, Some(peer())),
                 )
                 .await;
@@ -2047,12 +2092,12 @@ mod tests {
 
     #[tokio::test]
     async fn every_write_route_refuses_before_the_store() {
-        check_write_routes(|| admin_router(state()), &ADMIN_WRITE_ROUTES).await;
+        check_write_routes(|| admin_router(unchecked_state()), &ADMIN_WRITE_ROUTES).await;
         let test_writes: Vec<(Method, &str)> = ADMIN_WRITE_ROUTES
             .into_iter()
             .chain(TEST_WRITE_ROUTES)
             .collect();
-        check_write_routes(|| test_router(state()), &test_writes).await;
+        check_write_routes(|| test_router(unchecked_state()), &test_writes).await;
         let probe = r#"{"name":"a","expected_revision":1}"#;
         // A well-formed body with a malformed segment or a query is 401
         // without a peer, and 400 with one, before the store (which this
@@ -2076,7 +2121,7 @@ mod tests {
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
             assert_eq!(text, r#"{"error":"unauthenticated"}"#);
             let (status, text) = status_and_body(
-                test_router(state()),
+                test_router(unchecked_state()),
                 request(&method, path, Some("application/json"), probe, Some(peer())),
             )
             .await;
@@ -2105,7 +2150,7 @@ mod tests {
             ),
         ] {
             let (status, text) = status_and_body(
-                test_router(state()),
+                test_router(unchecked_state()),
                 request(&method, path, Some("application/json"), body, Some(peer())),
             )
             .await;
@@ -2289,8 +2334,11 @@ mod tests {
     /// tests (see `service/tests/common/mod.rs`).
     mod database {
         use std::str::FromStr;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
 
+        use axum::body::Bytes;
+        use hyper::body::{Body as HttpBody, Frame};
         use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 
         use super::*;
@@ -3732,9 +3780,9 @@ mod tests {
         /// operator holds a second credential under the other (`adm_two`,
         /// whose `key_two_a` is under [`ANCHOR`] and `key_two_b` under
         /// `deployment/other-ca`). A peer with no credential row is 401
-        /// whatever its references, the same bytes. A malformed body is
-        /// 400 first, mismatched or not: the request's bytes are checked
-        /// before the store.
+        /// whatever its references, the same bytes. A malformed body is 400
+        /// from a matching peer and that 401 from a mismatched one, whose
+        /// body is not read.
         #[tokio::test]
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
         async fn a_mismatched_anchor_is_401_before_the_write() {
@@ -3785,8 +3833,13 @@ mod tests {
             refused("key_unknown", &[ANCHOR]).await;
             refused("key_unknown", &[]).await;
             assert_eq!(rows(db.pool(), "anchored").await, 0);
-            // The body first: a malformed one is 400 from any peer.
-            for refs in [MISMATCHED[0], MISMATCHED[1], MATCHING[0]] {
+            // The credential first: a malformed body is 400 only from a
+            // matching peer.
+            for (refs, expected, code) in [
+                (MISMATCHED[0], StatusCode::UNAUTHORIZED, "unauthenticated"),
+                (MISMATCHED[1], StatusCode::UNAUTHORIZED, "unauthenticated"),
+                (MATCHING[0], StatusCode::BAD_REQUEST, "invalid_request"),
+            ] {
                 let (status, _, answer) = send_as(
                     &state,
                     KEY,
@@ -3796,8 +3849,8 @@ mod tests {
                     r#"{"name":"anchored","expected_revision":0,"unknown":1}"#,
                 )
                 .await;
-                assert_eq!(status, StatusCode::BAD_REQUEST, "{refs:?}");
-                assert_eq!(answer, error("invalid_request"), "{refs:?}");
+                assert_eq!(status, expected, "{refs:?}");
+                assert_eq!(answer, error(code), "{refs:?}");
             }
 
             let written = |identity: &'static str, refs: Option<&'static [&'static str]>| {
@@ -4570,6 +4623,150 @@ mod tests {
             );
             let mut anchored = Client::connect(served.addr, "anchored").await;
             assert_eq!(anchored.request("GET", policy, "").await.status, 200);
+            served.shutdown().await.unwrap();
+            db.drop().await;
+        }
+
+        /// A body that records whether it was asked for a byte.
+        struct Watched {
+            data: Option<&'static str>,
+            polled: Arc<AtomicBool>,
+        }
+
+        impl HttpBody for Watched {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+                self.polled.store(true, Ordering::Relaxed);
+                Poll::Ready(
+                    self.data
+                        .take()
+                        .map(|data| Ok(Frame::data(Bytes::from_static(data.as_bytes())))),
+                )
+            }
+        }
+
+        /// A write of a revoked credential, and one of a peer outside its
+        /// credential's trust anchor references, is 401 without a byte of
+        /// its body read; a usable credential's body is read. A store
+        /// that fails the check is 503 with `Retry-After: 1`, again with
+        /// no byte read.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn no_body_byte_is_read_for_a_credential_that_authenticates_no_one() {
+            let db = Db::create().await;
+            seed_approval(db.pool()).await;
+            sqlx::raw_sql(
+                "UPDATE admin_credential SET status = 'disabled' WHERE id = 'crd_adm_trust'",
+            )
+            .execute(db.pool())
+            .await
+            .unwrap();
+            let state = state_of(&db);
+            let sent = |peer: AdminPeer, state: AdminState| async move {
+                let polled = Arc::new(AtomicBool::new(false));
+                let body = Watched {
+                    data: Some(r#"{"name":"watched","expected_revision":0}"#),
+                    polled: Arc::clone(&polled),
+                };
+                let mut request = Request::builder()
+                    .method(Method::POST)
+                    .uri(PROBES)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::new(body))
+                    .unwrap();
+                request.extensions_mut().insert(peer);
+                let response = test_router(state).oneshot(request).await.unwrap();
+                (response.status(), polled.load(Ordering::Relaxed))
+            };
+            for peer in [
+                peer_of(KEY_TRUST, None),
+                peer_of(KEY, Some(&["deployment/other-ca"])),
+                peer_of("key_unknown", None),
+            ] {
+                assert_eq!(
+                    sent(peer, state.clone()).await,
+                    (StatusCode::UNAUTHORIZED, false)
+                );
+            }
+            let failing = state_of(&db);
+            let mut holder = db.pool().begin().await.unwrap();
+            sqlx::raw_sql("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            let bound = Duration::from_millis(200);
+            assert_eq!(
+                sent(
+                    peer_of(KEY, None),
+                    failing.with_write_timeouts(bound, bound)
+                )
+                .await,
+                (StatusCode::SERVICE_UNAVAILABLE, false)
+            );
+            holder.rollback().await.unwrap();
+            assert_eq!(
+                sent(peer_of(KEY, None), state.clone()).await,
+                (StatusCode::CREATED, true)
+            );
+            db.drop().await;
+        }
+
+        /// With one request in flight allowed, a revoked credential that
+        /// announces a body and sends a part of it is answered at once, on
+        /// connection after connection, and another operator's write is
+        /// served meanwhile.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_revoked_credential_trickling_bodies_holds_no_slot() {
+            use crate::admin_http::serve::{
+                Deadlines, ServeLimits,
+                stub::{Client, Served},
+            };
+
+            let db = Db::create().await;
+            seed_approval(db.pool()).await;
+            sqlx::raw_sql(
+                "UPDATE admin_credential SET status = 'disabled' WHERE id = 'crd_adm_trust'",
+            )
+            .execute(db.pool())
+            .await
+            .unwrap();
+            let state = state_of(&db);
+            let served = Served::spawn(
+                test_router(state.clone()),
+                Deadlines::of_state(&state),
+                ServeLimits::default().with_requests_in_flight(1).unwrap(),
+                [
+                    ("revoked".to_owned(), peer_of(KEY_TRUST, None)),
+                    ("probe".to_owned(), peer_of(KEY, None)),
+                ]
+                .into(),
+            )
+            .await;
+            let head = format!(
+                "POST {PROBES} HTTP/1.1\r\nhost: localhost\r\n\
+                 content-type: application/json\r\ncontent-length: 100\r\n\r\n{{"
+            );
+            let mut held = Vec::new();
+            for name in 0..3 {
+                let mut revoked = Client::connect(served.addr, "revoked").await;
+                revoked.raw(head.as_bytes()).await;
+                // The body read timeout (10 s) would answer a read one 400.
+                let answer = tokio::time::timeout(Duration::from_secs(5), revoked.answer())
+                    .await
+                    .expect("answered without the rest of its body");
+                assert_eq!(answer.status, 401, "{}", answer.body);
+                held.push(revoked);
+                let mut probe = Client::connect(served.addr, "probe").await;
+                let body = format!(r#"{{"name":"other-{name}","expected_revision":0}}"#);
+                let answer = probe.request("POST", PROBES, &body).await;
+                assert_eq!(answer.status, 201, "{}", answer.body);
+            }
             served.shutdown().await.unwrap();
             db.drop().await;
         }

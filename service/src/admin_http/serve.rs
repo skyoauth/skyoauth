@@ -130,7 +130,7 @@
 //! | Class | Routes | Phases (from the handlers) | D by default | D at the bounds' maximum |
 //! | --- | --- | --- | --- | --- |
 //! | read | every `GET` | 1: the read's bounded transaction | 50 s | 610 s |
-//! | write | every other write | 1: `run_write`'s transaction | 50 s | 610 s |
+//! | write | every other write | 2: `authenticate` (before the body is read), then `run_write` | 90 s | 1210 s |
 //! | keyset create | `POST .../keysets/{keyset}/versions` | 2: `authenticate`, then `run_write` (Stage A between them) | 90 s | 1210 s |
 //! | approve | `POST .../operations/{operation}/approve` | 3: `authenticate`, `read_approval`, then `run_write` (Stage A before the last, for a keyset create's plan) | 130 s | 1810 s |
 //!
@@ -781,8 +781,9 @@ impl Admission {
 pub(crate) enum RouteClass {
     /// Every `GET`: one bounded read transaction.
     Read,
-    /// Every write but the keyset version create and the approve: one
-    /// transaction, `run_write`'s.
+    /// Every write but the keyset version create and the approve: the
+    /// bounded credential check (`authenticate`, before the body is read),
+    /// then `run_write`.
     Write,
     /// The keyset version create: the bounded credential check
     /// (`authenticate`), the Stage A validation, then `run_write`.
@@ -803,8 +804,8 @@ impl RouteClass {
     /// 2(b)).
     pub(crate) const fn phases(self) -> u32 {
         match self {
-            Self::Read | Self::Write => 1,
-            Self::KeysetCreate => 2,
+            Self::Read => 1,
+            Self::Write | Self::KeysetCreate => 2,
             Self::Approve => 3,
         }
     }
@@ -2107,8 +2108,8 @@ mod tests {
 
     /// Every `GET` route of the router is registered as a read, every other
     /// route as a write, but the keyset version create, its dry run and the
-    /// two approves, the only routes with phases before their write's
-    /// transaction (the source check
+    /// two approves, which have classes of their own. Every write has the
+    /// credential check before its write's transaction (the source check
     /// `the_pre_transaction_phases_are_the_tabled_ones` of
     /// `admin_http_private.rs` pins where those phases are called).
     #[test]
@@ -2250,15 +2251,15 @@ mod tests {
 
     /// Each class's D is its phases times the acquire timeout and the
     /// statement bound, plus the margin once: at least the sum of its
-    /// phases' bounds under non-default bounds, 50, 50, 90 and 130 s by
-    /// default, and bounded at the bounds' maximum (610, 610, 1210 and
-    /// 1810 s). The phases are the handlers' (read, write: 1; keyset
+    /// phases' bounds under non-default bounds, 50, 90, 90 and 130 s by
+    /// default, and bounded at the bounds' maximum (610, 1210, 1210 and
+    /// 1810 s). The phases are the routes' (read: 1; write, keyset
     /// create: 2; approve: 3), and the margin holds the in-transaction
     /// permit wait.
     #[test]
     fn each_class_budgets_its_phases() {
         let phases: Vec<u32> = RouteClass::ALL.map(RouteClass::phases).to_vec();
-        assert_eq!(phases, [1, 1, 2, 3]);
+        assert_eq!(phases, [1, 2, 2, 3]);
         assert!(IN_TRANSACTION_WAIT < DEADLINE_MARGIN);
         for (acquire, statement) in [(7_000, 13_000), (1, 1), (300_000, 1), (1_000, 300_000)] {
             let (acquire, statement) = (
@@ -2281,7 +2282,7 @@ mod tests {
         );
         for (class, default, maximum) in [
             (RouteClass::Read, 50, 610),
-            (RouteClass::Write, 50, 610),
+            (RouteClass::Write, 90, 1_210),
             (RouteClass::KeysetCreate, 90, 1_210),
             (RouteClass::Approve, 130, 1_810),
         ] {

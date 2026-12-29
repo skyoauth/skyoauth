@@ -298,23 +298,23 @@ fn a_grant_write_takes_its_own_flags() {
     }
 }
 
-// Mutant: a write's waits of another class than the write class's (51 s at
+// Mutant: a write's waits of another class than the write class's (91 s at
 // least).
 #[test]
 fn a_grant_write_has_the_write_class_waits() {
     for (command, flags) in WRITES {
         for flag in ["--total-wait", "--idle-wait"] {
             let mut more = flags.to_vec();
-            more.extend([flag, "50"]);
+            more.extend([flag, "90"]);
             assert_eq!(
                 remote(&unread_write(command, &more), &[]),
                 usage(&format!(
-                    "{flag} is out of range: 51 to 1000000000 seconds for this command"
+                    "{flag} is out of range: 91 to 1000000000 seconds for this command"
                 )),
                 "{command} {flag}"
             );
             let mut more = flags.to_vec();
-            more.extend([flag, "51"]);
+            more.extend([flag, "91"]);
             assert_eq!(
                 remote(&unread_write(command, &more), &[]),
                 parsed(FAMILY, command),

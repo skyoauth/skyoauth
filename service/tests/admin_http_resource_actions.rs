@@ -894,8 +894,8 @@ async fn a_create_is_applied_and_the_path_server_is_checked_first() {
         let answer = post(&router, KEY_SEC1, &none, &body).await;
         assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
     }
-    // A body the request layer refuses is 400 first, before the store: the
-    // empty scope above is the database's refusal, so the server's 404
+    // A body the request layer refuses is 400 first, before any object is
+    // read: the empty scope above is the database's refusal, so the server's 404
     // wins over it, but `{}` lacks every member.
     let answer = post(&router, KEY_SEC1, &none, &json!({})).await;
     assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");

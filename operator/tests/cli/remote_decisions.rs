@@ -125,8 +125,8 @@ fn a_decision_takes_its_own_flags_each_canonical() {
 #[test]
 fn each_decision_takes_the_waits_of_its_class() {
     for (command, flags) in DECISIONS {
-        let shortest = if command == "approve" { "131" } else { "51" };
-        let under = if command == "approve" { "130" } else { "50" };
+        let shortest = if command == "approve" { "131" } else { "91" };
+        let under = if command == "approve" { "130" } else { "90" };
         for flag in ["--total-wait", "--idle-wait"] {
             let mut more = flags.to_vec();
             more.extend([flag, under]);

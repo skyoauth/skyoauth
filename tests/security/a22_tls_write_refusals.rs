@@ -50,10 +50,11 @@
 //! request on the same connection is served. Over TLS every request that
 //! reaches a handler has a verified peer (a client with no certificate is
 //! refused at the handshake), and the credential, its state and its role
-//! are read from the store after the request's bytes are checked
-//! (public-api API-157's last paragraph): so a refusal of the credential is
-//! the 401 or 403 of a well-formed request, and a malformed one is the 400
-//! of its bytes whoever sends it. Nothing here pins how `hyper`
+//! are read from the store before a write's body is read (public-api
+//! API-157's last paragraph): so a write whose peer names no usable
+//! credential is 401 whatever its bytes, a usable credential's malformed
+//! one is the 400 of its bytes whatever its role, and a role's refusal is
+//! the 403 of a well-formed request. Nothing here pins how `hyper`
 //! frames, answers or closes a request it cannot frame: for those (the last
 //! test) only the ledger is asserted, taken after the listener has stopped
 //! and joined every connection.
@@ -1163,22 +1164,21 @@ fn not_json(length: usize) -> Vec<u8> {
 
 /// Over TLS every request has a verified peer (a client with no
 /// certificate is refused at the handshake, the first test), and the
-/// server checks a write's bytes after the peer identity and before it
-/// reads the store (public-api, API-157's last paragraph; `AdminWrite` in
-/// `admin_http::write`): so a write whose body is no JSON value is the
-/// catalogue's `invalid_request` on every write route, not a 401 or a 403,
-/// whoever sends it: [`UNENROLLED`] (no credential), [`REVOKED`] (a
-/// revoked credential), [`ROLELESS`], [`AUDITOR`] and the instance
-/// `security_admin` [`SEC`] alike, one answer modulo `date`, each the
-/// oneshot answer with that identity as the verified peer; on each
-/// connection every 400 is followed by the next request, served (the
-/// identity read, as the oneshot answers it). Only a request with no peer
-/// at all, which the listener never serves, is refused 401 before its body
-/// is read: the oneshot answer of each of these requests with no peer is
-/// the catalogue's `unauthenticated`. Every table and the audit chain's
-/// head are as before.
+/// server checks a write's credential after the peer identity and before it
+/// reads the body (public-api, API-157's last paragraph; `AdminWrite` in
+/// `admin_http::write`): so a write whose body is no JSON value is, on
+/// every write route, the catalogue's `unauthenticated` for [`UNENROLLED`]
+/// (no credential) and [`REVOKED`] (a revoked credential), and its
+/// `invalid_request`, not a 403, for [`ROLELESS`], [`AUDITOR`] and the
+/// instance `security_admin` [`SEC`] alike: one answer of each, modulo
+/// `date`, each the oneshot answer with that identity as the verified peer;
+/// on each connection every refusal is followed by the next request, served
+/// (the identity read, as the oneshot answers it). A request with no peer
+/// at all, which the listener never serves, is 401 too: the oneshot answer
+/// of each of these requests with no peer is the catalogue's
+/// `unauthenticated`. Every table and the audit chain's head are as before.
 #[tokio::test]
-async fn a22_neg_a_malformed_write_is_the_400_of_its_bytes_before_any_credential_check_over_tls() {
+async fn a22_neg_a_malformed_write_is_checked_for_its_credential_before_its_bytes_over_tls() {
     let stage = stage(None).await;
     let invalid = wire_error("invalid_request");
     let unauthenticated = wire_error("unauthenticated");
@@ -1190,21 +1190,27 @@ async fn a22_neg_a_malformed_write_is_the_400_of_its_bytes_before_any_credential
         })
         .collect();
     let before = ledger(&stage.pool).await;
-    let mut first: Option<Answer> = None;
+    let mut first_401: Option<Answer> = None;
+    let mut first_400: Option<Answer> = None;
     for leaf in [UNENROLLED, REVOKED, ROLELESS, AUDITOR, SEC] {
+        let (expected, first) = if leaf == UNENROLLED || leaf == REVOKED {
+            (&unauthenticated, &mut first_401)
+        } else {
+            (&invalid, &mut first_400)
+        };
         let identity = stage.identity(leaf);
         let mut requests: Vec<Request> = malformed.iter().map(|case| case.request(&[])).collect();
         requests.push(Request::get(INSTANCE_IDENTITY));
         let answers = stage.over_tls(leaf, requests).await;
         for (case, answer) in malformed.iter().zip(&answers) {
             let what = format!("{} with no JSON as {leaf}", case.what());
-            assert_wire_error(answer, &invalid, &what);
+            assert_wire_error(answer, expected, &what);
             let oneshot = stage.oneshot(Some(&identity), case, &[]).await;
             same_answer_modulo_date(answer, &oneshot)
                 .unwrap_or_else(|diff| panic!("{what}: TLS != oneshot:\n{diff}"));
             let first = first.get_or_insert_with(|| answer.clone());
             same_answer_modulo_date(answer, first)
-                .unwrap_or_else(|diff| panic!("{what}: not the one 400:\n{diff}"));
+                .unwrap_or_else(|diff| panic!("{what}: not the one answer:\n{diff}"));
         }
         let read = answers.last().unwrap();
         let oneshot = get_with(&stage.router, Some(&identity), INSTANCE_IDENTITY, &[]).await;

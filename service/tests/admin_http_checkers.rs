@@ -1087,7 +1087,8 @@ async fn a_create_is_applied_and_the_path_server_is_checked_first() {
         let answer = post(&router, KEY_SEC1, &none, &body).await;
         assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
     }
-    // A body the request layer refuses is 400 first, before the store.
+    // A body the request layer refuses is 400 first, before any object is
+    // read.
     let answer = post(&router, KEY_SEC1, &none, &json!({})).await;
     assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
     assert_eq!(snapshot(&pool).await, before);

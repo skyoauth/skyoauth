@@ -991,11 +991,13 @@ that raises the listener's bounds raises both.
 60 s above): the remote client must never use an idle wait below the
 request deadline of the command's class. The server documents the
 deadline per class ([the S7 listener note](s7-admin-listener.md), 2(b)):
-a read 50 s, a write that authenticates inside its own transaction 50 s,
-a keyset version create 90 s, an approve 130 s, at the default bounds. So
+a read 50 s, every other write 90 s (two pool phases since the listener
+checks the credential in its own transaction before it reads the body,
+1210 s at the maximum bounds), a keyset version create 90 s, an approve
+130 s, at the default bounds. So
 `--idle-wait` is derived per command class from that table plus a 10 s
-margin: reads and the other writes (cancel, reject, updates, the other
-creates) 60 s, keyset version create 100 s, approve 140 s (the longest
+margin: reads 60 s, the other writes (cancel, reject, updates, the other
+creates) 100 s, keyset version create 100 s, approve 140 s (the longest
 class a command's phases reach decides it). A deployment that raises the
 listener's bounds raises them in step. **Range** (S9a PR B, from the
 two rulings above): a command's `--total-wait` and `--idle-wait` are each
@@ -1059,14 +1061,14 @@ the instance read and then the approve on the second:
 | margin for the two connections' resolution, connects and handshakes (the listener's handshake timeout is 10 s each) and slow preliminary reads | 100 s | |
 | total | 300 s | |
 
-So every other command, whose write's class is shorter (a write 60 s, a
+So every other command, whose write's class is shorter (a write 100 s, a
 keyset version create 100 s), fits the same default. A deployment that
 raises the listener's bounds raises the total wait with the class waits.
 
 **No write the client cannot wait out** (lead ruling, 2026-12-12): before
 it hands the first byte of any write to the socket, the client checks
 that the time left of `--total-wait` is at least the idle wait of the
-write's class (a write 60 s, a keyset version create 100 s, an approve
+write's class (a write 100 s, a keyset version create 100 s, an approve
 140 s, at the default bounds); if it is not, the command ends with exit 6
 and the message that the write was **not sent**: it never sends a write
 whose answer it might not wait for, since that answer could be the
@@ -1219,7 +1221,7 @@ it itself; one write per invocation, never repeated:
   operation between two reads without advancing the object's revision,
   and an empty list with an unchanged revision would then queue a second
   proposal. The reads start only after the request has settled: at least
-  the write class's request deadline (50 s at the listener's default
+  the write class's request deadline (90 s at the listener's default
   bounds, longer where they are raised: [Timeouts](#timeouts)) plus
   `--idle-wait` after the command ended. That wait is a minimum, not
   proof: past the deadline the listener drops the request, but a `COMMIT`
@@ -1797,8 +1799,8 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   included), so for it the `object` need only be a JSON object, shown as
   received. A malformed answer is exit 5.
 - **The waits**: cancel and reject are of the write class, approve of the
-  approve class ([Timeouts](#timeouts)): `--idle-wait` defaults 60 and
-  140, both waits from 51 and from 131 to 1,000,000,000. "No write the
+  approve class ([Timeouts](#timeouts)): `--idle-wait` defaults 100 and
+  140, both waits from 91 and from 131 to 1,000,000,000. "No write the
   client cannot wait out" is checked once, just before the write's first
   byte is handed to the TLS writer, after the check for bytes below and
   the request's serialization (so the time they took is counted): the
@@ -2035,7 +2037,7 @@ write. Where the note was silent, PR 1b-b decided **(pick)**:
   get`) and of `conflict` (create: find the source by its natural key, its
   name, in `remote trust-sources list --tenant`). Exit 5 adds `Reconcile
   first:`, which starts with waiting until the request has settled (at
-  least the write's request deadline, 50 s at the listener's default
+  least the write's request deadline, 90 s at the listener's default
   bounds, plus `--idle-wait` after the command ended: each read is its own
   snapshot, and a request still in flight can commit between them), then
   the reads for the verb. Without `--acknowledge-widening` nothing can be
@@ -2276,7 +2278,7 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
   create class's (at least 91 s; `--idle-wait` 100 s by default: its
   request deadline is 90 s at the listener's default bounds,
   [Timeouts](#timeouts)), an enable's and a disable's the write class's
-  (51 s, 60 s). The time left must cover `--idle-wait` before the write
+  (91 s, 100 s). The time left must cover `--idle-wait` before the write
   is sent, as for every write.
 - **The body caps, per route** (open question 11, closed): the create's
   `--body` file is at most 131,072 bytes (the route's
@@ -2505,7 +2507,7 @@ PR 2b decided **(pick)**, or followed the lead's rulings of 2026-12-18:
     settle wait. A 2xx status to such a write, whole or failed after its
     status line, is the contradictory answer above.
   - Every other write settles first (at least the request deadline, 90 s
-    for a create, 50 s for an enable and a disable, plus `--idle-wait`),
+    for a create, 90 s for an enable and a disable, plus `--idle-wait`),
     the wait a minimum, not proof, the reads repeated and the write run
     again only if both rounds agree.
   - With the flag, the open operations first, listed with `--json` (the
@@ -2630,7 +2632,7 @@ Where the note was silent, PR 3 decided **(pick)**:
   object (`remote/reads.rs`, `Object::policy`).
 - **The write**: as a keyset version enable's, one connection, the
   instance read then the write with `Connection: close`, the write
-  class's waits (51 s at least, `--idle-wait` 60 s by default). The body
+  class's waits (91 s at least, `--idle-wait` 100 s by default). The body
   is the client's own, exactly
   `{"widening_second_approver":<bool>,"expected_revision":N}`, with
   `,"acknowledge_widening":true` for the flag (`route.rs`,
@@ -2752,7 +2754,7 @@ Where the note was silent, PR 3 decided **(pick)**:
     get independent confirmation outside this command (from the
     instance's other operators and approvers) of what was applied or
     queued before any retry."
-  - Every other toggle: settle (50 s plus `--idle-wait`, a minimum, not
+  - Every other toggle: settle (90 s plus `--idle-wait`, a minimum, not
     proof, both rounds to agree), read the policy and compare its
     `revision` and `widening_second_approver`, and list the instance's
     open operations with `remote operations list --json` (without
