@@ -6,6 +6,8 @@ Work plan from the lead's readiness consultation at main b60fb1c (M1a declared).
 
 - 12-29: the owner agreed with the defaults for U1-U10 (answering the lead's request for those ten; U11 is still open). Both gates on M2 code are met (T13.11 PR 2 merged as #563). Next free migration: 0017. Started: C0 (CODING), T1 (TEST).
 
+- 12-29 ~08:55 owner: "add ES384 token signing to M2. Put crypto agility in M2 as well in case we need ML-DSA and friends." Amends U2: ES256 default or ES384 by configuration. Crypto agility work packages are to be added by C0; whether M2 ships ML-DSA itself is not decided (C0 reports cost).
+
 ## 1. Coding lane (one PR each, in order; C7 and C14 can move earlier to fill gaps)
 | ID | Work (tasks) | Needs | Closes, with test WP |
 |---|---|---|---|
