@@ -1785,6 +1785,22 @@ async fn a_grant_a_policy_snapshot_names_is_not_deleted() {
     .await
     .unwrap();
     tx.commit().await.unwrap();
+    // The acknowledgement and the tenant are checked before the snapshot.
+    for (tenant, acknowledged, refusal) in [
+        (Status::Enabled, false, "WideningNotAcknowledged"),
+        (Status::Disabled, ACK, "TenantDisabled"),
+    ] {
+        set_tenant(&pool, "ten_a", tenant).await;
+        let before = snapshot(&pool).await;
+        let mut tx = pool.begin().await.unwrap();
+        refused(
+            admin::delete_service_grant(&mut tx, &r, ("ten_a", "grt_off", 1), acknowledged).await,
+            refusal,
+        );
+        tx.commit().await.unwrap();
+        assert_eq!(snapshot(&pool).await, before, "{refusal}");
+    }
+    set_tenant(&pool, "ten_a", Status::Enabled).await;
     // Applied directly or gated, refused at the request: nothing is written
     // or queued, so the transaction commits.
     for gated in [false, true] {

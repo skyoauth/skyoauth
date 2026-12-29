@@ -1646,6 +1646,24 @@ async fn the_binding_delete_refuses_a_referenced_binding() {
     // Committed, so that a write of the refused delete would show.
     tx.commit().await.unwrap();
     assert_eq!(snapshot(&pool).await, before);
+    // The acknowledgement and the tenant are checked first.
+    let r = request(KEY_TRUST_A, &ids);
+    for (tenant, acknowledged, refusal) in [
+        (Status::Enabled, false, "WideningNotAcknowledged"),
+        (Status::Disabled, ACK, "TenantDisabled"),
+    ] {
+        set_tenant(&pool, "ten_a", tenant).await;
+        let before = snapshot(&pool).await;
+        let mut tx = pool.begin().await.unwrap();
+        refused(
+            admin::delete_principal_binding(&mut tx, &r, ("ten_a", "bnd_op", 1), acknowledged)
+                .await,
+            refusal,
+        );
+        tx.commit().await.unwrap();
+        assert_eq!(snapshot(&pool).await, before, "{refusal}");
+    }
+    set_tenant(&pool, "ten_a", Status::Enabled).await;
     // Gated, the request is refused too: nothing is queued.
     set_policy(&pool, true, false).await;
     let before = snapshot(&pool).await;
