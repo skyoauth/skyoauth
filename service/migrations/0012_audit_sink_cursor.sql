@@ -26,6 +26,10 @@ CREATE TABLE audit_sink_cursor (
     -- The SHA-256 digest of the sink configuration the cursor was last
     -- advanced under; NULL before the first advance.
     config_digest     bytea CHECK (octet_length(config_digest) = 32),
+    -- The SHA-256 digest of that configuration's sink identity (endpoint
+    -- and server name, no TLS material): a cursor under another
+    -- config_digest and the same identity keeps its position (IR-053).
+    sink_identity     bytea CHECK (octet_length(sink_identity) = 32),
     -- A random value per forwarder process (getrandom). Non-empty
     -- (inferred, as the IDs of 0002).
     lease_owner       text COLLATE "C" CHECK (lease_owner <> ''),

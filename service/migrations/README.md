@@ -3149,7 +3149,10 @@ proposal's picks are listed there under "D6b as implemented".
   the forwarder's first lease acquire writes it, so it is `NULL` until a
   forwarder first takes the lease, and the migration's own comments,
   which say "until the first advance", are left as they are: a migration
-  is not edited once applied),
+  is not edited once applied), `sink_identity` (the digest of that
+  configuration's endpoint and server name, 32 bytes, `NULL` with
+  `config_digest`; added here in place before the first tagged release,
+  #583, so a development database is recreated),
   `lease_owner` (`text COLLATE "C"`, non-empty, inferred),
   `lease_expires_at` and `updated_at` (`timestamptz`, `updated_at` not
   null). Two checks the proposal does not list: a lease has an owner and an

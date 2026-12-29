@@ -22,7 +22,13 @@
 //! reason; never an endpoint, a name or event content). The handover
 //! itself is logged at `info` with the drain's result, at `warn` when the
 //! previous sink's digest is not the cursor's (nothing is drained then).
-//! It writes no audit event: the anchor is the record of the change.
+//! It writes no audit event: the anchor is the record of the change. A
+//! handover that leaves events the new sink does not get, and no drain
+//! that confirmed them, is logged at `warn` with their count (`skipped`).
+//!
+//! None of this happens for a cursor of the forwarder's own sink identity
+//! (the same endpoint and server name, other TLS material): it is re-keyed
+//! at its position first ([`cursor::rekey`]; IR-053, #583).
 
 use std::sync::Arc;
 
@@ -74,6 +80,20 @@ impl Forwarder {
     /// The cycle of a forwarder whose acquire found the cursor under
     /// another digest (see the module docs).
     pub(super) async fn hand_over(&mut self, deadline: Instant) -> Cycle {
+        // The same sink with other TLS material is no change of sink: the
+        // position stays, and there is nothing to drain.
+        match cursor::rekey(&self.pool, &self.holder).await {
+            Ok(true) => {
+                tracing::info!(
+                    "audit sink: the sink's TLS configuration changed at the same endpoint and \
+                     server name; forwarding continues from the cursor"
+                );
+                self.standing = None;
+                return Cycle::Rekeyed;
+            }
+            Ok(false) => {}
+            Err(error) => return self.store(&error, "rekey"),
+        }
         let handover = match cursor::acquire_handover(&self.pool, &self.holder).await {
             Ok(HandoverLease::Held(handover)) => handover,
             Ok(HandoverLease::Busy) => {
@@ -93,19 +113,24 @@ impl Forwarder {
         let anchor = handover.anchor.sequence;
         match cursor::reset(&self.pool, &self.holder, &handover).await {
             Ok(true) => {
-                if drain == Drain::OtherDigest {
+                // The events after the cursor and before the anchor, which
+                // the new sink does not get.
+                let skipped = anchor - 1 - handover.from.sequence;
+                if drain == Drain::OtherDigest || (skipped > 0 && drain != Drain::Done) {
                     tracing::warn!(
                         anchor,
                         from = handover.from.sequence,
+                        skipped,
                         drain = drain.as_str(),
-                        "audit sink: the sink changed and the cursor was handed over; the \
-                         previous sink configured is not the one the cursor was under, so \
-                         nothing was drained to it"
+                        "audit sink: the sink changed and the cursor was handed over; the new \
+                         sink's stream starts with the sink-changed event, and the skipped \
+                         events after `from` are not sent to it"
                     );
                 } else {
                     tracing::info!(
                         anchor,
                         from = handover.from.sequence,
+                        skipped,
                         drain = drain.as_str(),
                         "audit sink: the sink changed and the cursor was handed over; the new \
                          sink's stream starts with the sink-changed event"
@@ -219,7 +244,10 @@ mod tests {
 
     use super::super::{
         Settings,
-        tests::{Db, Row, append, cursor_row, forwarder, frames_of, quick, run, sequences, sink},
+        tests::{
+            Db, Row, append, cursor_row, forwarder, forwarder_to, frames_of, quick, run, sequences,
+            sink, sink_trusting,
+        },
     };
     use super::*;
     use crate::{
@@ -331,6 +359,92 @@ mod tests {
 
     fn change(outcome: &str) -> (String, String) {
         (CHANGE_SINK.to_owned(), outcome.to_owned())
+    }
+
+    /// Renewed TLS material at the same endpoint and server name: the cursor
+    /// keeps its position and the whole backlog is delivered, with no
+    /// previous sink configured; the old configuration cannot take the
+    /// cursor back.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_renewal_with_a_backlog_delivers_every_event() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        let behaviours = vec![Behaviour::Clean; 2];
+        let d = Acceptors::start(&fixture, "server_localhost", behaviours).await;
+        let mut old = forwarded_under_d(pool, &fixture, d.address).await;
+        // The backlog: 4 and 5 before the restart, then the change at 6.
+        append(pool, "success").await;
+        append(pool, "success").await;
+        let renewed = sink_trusting(&fixture, d.address, &["server_ca", "unrelated_ca"]);
+        let mut new = forwarder_to(pool, &fixture, renewed, quick());
+        assert_ne!(new.holder.digest, old.holder.digest);
+        assert_eq!(new.holder.identity, old.holder.identity);
+        mirror(pool, Some(new.holder.digest)).await;
+        let capture = Capture::start();
+        assert_eq!(new.run_once().await, Cycle::Rekeyed);
+        let logs = capture.logs();
+        assert!(
+            logs.contains("forwarding continues from the cursor"),
+            "{logs}"
+        );
+        assert_eq!(
+            cursor_row(pool).await,
+            Row {
+                acked_sequence: 3,
+                acked_hash: Some(hash_at(pool, 3).await),
+                config_digest: Some(new.holder.digest.to_vec()),
+                lease_owner: Some(new.holder.owner.clone()),
+            }
+        );
+        // The old configuration is refused by the policy row's digest.
+        assert_eq!(old.run_once().await, Cycle::DigestMismatch);
+        assert!(!cursor::rekey(pool, &old.holder).await.unwrap());
+        let six = Cycle::Forwarded {
+            through: 6,
+            events: 3,
+            caught_up: true,
+        };
+        assert_eq!(new.run_once().await, six);
+        let reports = d.reports().await;
+        assert_eq!(sequences(&reports[0].data), [1, 2, 3]);
+        assert_eq!(sequences(&reports[1].data), [4, 5, 6]);
+        db.drop().await;
+    }
+
+    /// Another endpoint is another sink: the events between the cursor and
+    /// the change are skipped, and the warning counts them. A cursor with no
+    /// stored identity is handed over in the same way, even to the same
+    /// endpoint.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_changed_or_unknown_identity_skips_and_warns_with_the_count() {
+        for unknown in [false, true] {
+            let db = Db::create().await;
+            let pool = db.pool();
+            let fixture = Fixture::load();
+            let d = Acceptor::start(&fixture, "server_localhost", None, Behaviour::Clean).await;
+            let e = Acceptor::start(&fixture, "server_localhost", None, Behaviour::Clean).await;
+            forwarded_under_d(pool, &fixture, d.address).await;
+            append(pool, "success").await;
+            append(pool, "success").await;
+            let next = if unknown {
+                run(pool, "UPDATE audit_sink_cursor SET sink_identity = NULL").await;
+                sink_trusting(&fixture, d.address, &["server_ca", "unrelated_ca"])
+            } else {
+                sink(&fixture, e.address)
+            };
+            let mut new = forwarder_to(pool, &fixture, next, quick());
+            mirror(pool, Some(new.holder.digest)).await;
+            let capture = Capture::start();
+            assert_eq!(new.run_once().await, Cycle::HandedOver { anchor: 6 });
+            let logs = capture.logs();
+            assert!(logs.contains(" WARN "), "{logs}");
+            assert!(logs.contains("from=3 skipped=2 drain=\"absent\""), "{logs}");
+            assert_eq!(cursor_row(pool).await.acked_sequence, 5);
+            db.drop().await;
+        }
     }
 
     /// The new sink's stream starts with the mirror's digest change, never

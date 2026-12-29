@@ -94,7 +94,8 @@ lower-cased and an IPv6 literal in canonical text, `server_name` the
 effective name, `ca_sha256` the sorted, de-duplicated SHA-256 hex of each CA
 certificate's DER, and `client_cert_sha256` the hex list of the client chain
 in file order, or `null`. Files' paths and the key are not in it, a rotated
-CA or client certificate changes it. For a configuration that does not
+CA or client certificate changes it (and not the sink identity, "Changing
+the sink"). For a configuration that does not
 parse the digest is `NULL` (not configured), which S8's mirror writes as
 `NULL` digest and `NULL` `audit_sink_validated_at`.
 
@@ -219,6 +220,7 @@ Migration `0012`, with the `0002` conventions (pinned `search_path`,
 - `audit_sink_cursor (acked_sequence bigint NOT NULL CHECK (acked_sequence >= 0),
   acked_hash bytea CHECK (octet_length(acked_hash) = 32),
   config_digest bytea CHECK (octet_length(config_digest) = 32),
+  sink_identity bytea CHECK (octet_length(sink_identity) = 32),
   lease_owner text COLLATE "C", lease_expires_at timestamptz, updated_at timestamptz NOT NULL,
   one boolean PRIMARY KEY DEFAULT true CHECK (one),
   CHECK ((acked_sequence = 0) = (acked_hash IS NULL)))`.
@@ -368,6 +370,34 @@ ruling, so D6d's choice: the heartbeat interval and frame form, how far
 the best-effort drain goes and what records its failure, and the cursor
 step that moves the cursor to the new digest ("D6d as implemented" settles
 each).
+
+**The same sink with other TLS material (lead decision, 2026-12-29,
+#583).** A sink's identity is its endpoint (host and port) and effective
+server name, as parsed; its digest (`SinkConfig::identity`, domain
+`skyoauth.audit-sink.identity.v1`) is stored beside the cursor's
+`config_digest` as `sink_identity`. A forwarder that finds the cursor under
+another digest but its own identity, while the policy row holds its digest,
+moves only the cursor's digest (no other holder's live lease), keeps the
+position and drains nothing: the backlog goes out under the new material,
+and the change event arrives in sequence. A replica with the old
+configuration cannot move it back, since the policy row no longer holds its
+digest. The digest, the validation and the mirror's event are as for any
+change. A cursor with no stored identity is handed over as before, as is
+one of another identity, whose skipped events a `warn` line counts
+(`skipped`, after the cursor's `from`).
+
+A new or emptied receiver at the same endpoint and server name gets only
+what was not yet acknowledged; to give it the change event and all after
+it as a new sink, deploy it under another endpoint or server name.
+
+To renew the sink's CA or client certificate:
+
+1. Replace the files the `SKYOAUTH_AUDIT_SINK_*` variables name, keeping
+   the endpoint and server name. A CA file may hold the old and the new CA
+   while the receiver moves over.
+2. Restart the server. The start mirrors the new digest, validates the
+   configuration and forwards from the cursor.
+3. `SKYOAUTH_AUDIT_SINK_PREVIOUS_*` is not needed.
 
 ## Failures, alerts and redaction
 
@@ -1013,7 +1043,8 @@ open (each a **pick** unless marked as the lead's):
   that fails after its drain (the reset) drains again in the next: at
   least once. No previous set: nothing is drained. A previous set whose
   digest is not the cursor's: nothing is drained, and the handover line is
-  a WARN with `drain="other_digest"`.
+  a WARN with `drain="other_digest"`. It is a WARN too whenever events are
+  skipped and no drain confirmed them (`skipped`, their count; #583).
 - **Heartbeats (pick).** The lease holder sends one heartbeat frame every
   60 seconds, the first a full interval after `Forwarder::run` starts: the
   RFC 5424 message `<110>1 TIMESTAMP - skyoauth - heartbeat -` and MSG the
