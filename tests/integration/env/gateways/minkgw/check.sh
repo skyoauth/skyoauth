@@ -67,10 +67,16 @@ as() {
 # answers 200: the allowing host is checked with a denial, the others by not
 # being allowed.
 denies() {
-  [ "$(curl -sS --max-time 10 --noproxy '*' -o /dev/null -w '%{http_code}' -H 'Host: allow.check.test' \
-    -H 'x-check-standin: deny' "http://$gateway/smoke")" = 403 ]
+  local status
+  status="$(curl -sS --max-time 10 --noproxy '*' -o /dev/null -w '%{http_code}' -H 'Host: allow.check.test' \
+    -H 'x-check-standin: deny' "http://$gateway/smoke")" || return 1
+  [ "$status" = 403 ]
 }
-allows() { [ "$(as allow.check.test)" = 200 ]; }
+allows() {
+  local status
+  status="$(as allow.check.test)" || return 1
+  [ "$status" = 200 ]
+}
 not_allowed() {
   local status
   status="$(as "$1")" || return 1
@@ -85,9 +91,11 @@ check="$(docker port "$name" 30082/tcp | head -1)"
 gateway_tls="$(docker port "$name" 30083/tcp | head -1)"
 # tls HOST: a denied call over HTTP/2 is answered by HOST's filter.
 tls() {
-  [ "$(curl -sS --max-time 10 --noproxy '*' -o /dev/null -w '%{http_code}' --cacert "$certs/server-ca.crt" \
+  local status
+  status="$(curl -sS --max-time 10 --noproxy '*' -o /dev/null -w '%{http_code}' --cacert "$certs/server-ca.crt" \
     --connect-to "$1:443:$gateway_tls" -H 'x-check-standin: deny' -H 'Content-Type: application/grpc' \
-    -H 'te: trailers' -X POST "https://$1/skyoauth.test.v1.EchoService/Echo")" = 403 ]
+    -H 'te: trailers' -X POST "https://$1/skyoauth.test.v1.EchoService/Echo")" || return 1
+  [ "$status" = 403 ]
 }
 retry 60 tls https.check.test
 retry 60 tls grpc.check.test
