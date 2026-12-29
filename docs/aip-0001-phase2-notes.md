@@ -30,6 +30,8 @@ Work plan from the lead's readiness consultation at main b60fb1c (M1a declared).
 
 - 12-29 19:12 merged: #623 (WP1 B), #624, #625, #626, #627 (T3 follow-ups), #628 (minkgw smoke on k3s, in CI passed). Open: #629 (#623 P3s), #630 (#582 listener timeouts, fixes pending). CODING: then #604 (ruling: credential check before body read; default write deadline 50 -> 90 s), then next WPs. #631: request bounds and connection cap on the public listener, needed before /oauth/token. TEST: minkgw external-auth leg, plan first. minkgw smoke's first run hit the 30-min timeout once, cause unknown.
 
+- 12-29 ~22:50 merged: #629, #630 (#582), #632 (minkgw external auth with stand-in Check), #634, #633 (#604; 784e8e2). Open: #635 (#583; same endpoint+name re-keys, other identity skips with WARN), then #636 (minkgw request-shape tests). CODING next: #633 low follow-ups (approve read Retry-After, stale doc claims, pkcs11 TOTAL_WAIT), then next WPs. TEST next: in-repo parts of #584/#607/#608. For #611/WP11: minkgw 0.8.2 drops fragments and re-encodes literal backslash and bad `%` before Check; other hostile targets arrive as sent, so Check must refuse them.
+
 ## 1. Coding lane (one PR each, in order; C7 and C14 can move earlier to fill gaps)
 | ID | Work (tasks) | Needs | Closes, with test WP |
 |---|---|---|---|
