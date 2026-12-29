@@ -1198,6 +1198,34 @@ mod tests {
     /// head fails the server, which exits after the drain's 10 s grace.
     #[tokio::test]
     async fn a_stalled_http_client_does_not_hold_a_sibling_failure() {
+        let (result, local_joined, admin_joined) =
+            end_with_a_stalled_http_client(Cause::LocalTask).await;
+        assert_eq!(
+            result,
+            Err("the server stopped: the deployment-local socket stopped serving".to_owned())
+        );
+        assert!(local_joined && !admin_joined);
+    }
+
+    /// The stop signal, with the same client, returns after the same grace
+    /// and leaves the sibling tasks to be joined.
+    #[tokio::test]
+    async fn a_stalled_http_client_does_not_hold_the_stop_signal() {
+        let (result, local_joined, admin_joined) =
+            end_with_a_stalled_http_client(Cause::Signal).await;
+        assert_eq!(result, Ok(()));
+        assert!(!local_joined && !admin_joined);
+    }
+
+    /// What ends the server in [`end_with_a_stalled_http_client`].
+    enum Cause {
+        LocalTask,
+        Signal,
+    }
+
+    /// Runs [`until_stopped`] while an HTTP client holds a partly sent head,
+    /// ends it by `cause` and checks that it returns after the 10 s grace.
+    async fn end_with_a_stalled_http_client(cause: Cause) -> (Result<(), String>, bool, bool) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, _) = watch::channel(());
@@ -1206,8 +1234,11 @@ mod tests {
         let mut local_task = tokio::spawn(async {
             let _ = ended.await;
         });
+        let (signal, signalled) = oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            let shutdown = std::future::pending();
+            let shutdown = async {
+                let _ = signalled.await;
+            };
             until_stopped(http, shutdown, &mut local_task, &mut None, stop).await
         });
         let mut stalled = TcpStream::connect(addr).await.unwrap();
@@ -1221,28 +1252,34 @@ mod tests {
             .write_all(b"GET /healthz HTTP/1.1\r\nhost: localhost\r\n\r\n")
             .await
             .unwrap();
-        let mut answer = [0; 64];
-        let read = timeout(Duration::from_secs(20), other.read(&mut answer))
+        let mut status = [0; 12];
+        timeout(Duration::from_secs(20), other.read_exact(&mut status))
             .await
             .expect("an answer")
             .unwrap();
-        assert!(answer[..read].starts_with(b"HTTP/1.1 200"));
+        assert_eq!(&status, b"HTTP/1.1 200");
 
         let asked = Instant::now();
-        end.send(()).unwrap();
-        let (result, local_joined, admin_joined) = timeout(Duration::from_secs(30), server)
+        // The sender of the other cause stays open until the server returned.
+        let _open = match cause {
+            Cause::LocalTask => {
+                end.send(()).unwrap();
+                signal
+            }
+            Cause::Signal => {
+                signal.send(()).unwrap();
+                end
+            }
+        };
+        let returned = timeout(Duration::from_secs(30), server)
             .await
             .expect("the server exits")
             .unwrap();
         let waited = asked.elapsed();
-        assert_eq!(
-            result,
-            Err("the server stopped: the deployment-local socket stopped serving".to_owned())
-        );
-        assert!(local_joined && !admin_joined);
         assert!(
             waited >= Duration::from_secs(9) && waited < Duration::from_secs(13),
             "{waited:?}"
         );
+        returned
     }
 }
