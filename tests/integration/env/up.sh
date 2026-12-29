@@ -117,17 +117,21 @@ docker build --quiet --build-arg "BASE=${NODE_IMAGE%@*}" --tag skyoauth-referenc
 docker save --platform linux/amd64 skyoauth-reference-backend:local | docker exec -i "$name" ctr images import - >/dev/null
 kube apply -f - <"$here/backend.yaml" >/dev/null
 retry 180 kube wait --for=condition=Available deployment/reference-backend --timeout=1s
+# serves URL [CURL ARGUMENTS]: the answer is 200, not merely no error.
+serves() {
+  [ "$(curl -sS --max-time 5 --noproxy '*' -o /dev/null -w '%{http_code}' "$@")" = 200 ]
+}
 # A programmed Gateway can still be ahead of its node port or its routes, and a
 # route has no condition `kubectl wait` reads: call through both until they serve.
-port="$(docker port "$name" 30080/tcp | head -1)"
-retry 60 curl -fsS --max-time 5 --noproxy '*' "http://$port/smoke"
-retry 60 curl -fsS --max-time 5 --noproxy '*' -H 'Content-Type: application/json' -d '{}' \
-  "http://$port/skyoauth.test.v1.EchoService/Echo"
+gateway="$(docker port "$name" 30080/tcp | head -1)"
 # The capture has its own node port.
-retry 60 curl -fsS --max-time 5 --noproxy '*' "http://$(docker port "$name" 30081/tcp | head -1)/streams"
+capture="$(docker port "$name" 30081/tcp | head -1)"
+retry 60 serves "http://$gateway/smoke"
+retry 60 serves "http://$gateway/skyoauth.test.v1.EchoService/Echo" \
+  -H 'Content-Type: application/json' -d '{}'
+retry 60 serves "http://$capture/streams"
 
-for target in GATEWAY:30080 CAPTURE:30081; do
-  address="SKYOAUTH_IT_${target%:*}=$(docker port "$name" "${target#*:}/tcp" | head -1)"
+for address in "SKYOAUTH_IT_GATEWAY=$gateway" "SKYOAUTH_IT_CAPTURE=$capture"; do
   if [ -n "${GITHUB_ENV:-}" ]; then
     echo "$address" >>"$GITHUB_ENV"
   fi
