@@ -2,9 +2,9 @@ name: Supply chain
 
 # cargo-deny (deny.toml). Pull requests and pushes to main check licences,
 # bans and sources; a weekly schedule (and manual dispatch) checks advisories,
-# which can turn red without any change in this repository. Advisories are not
-# part of the pull-request job so that a new upstream advisory does not block
-# unrelated merges. No ignore entries (deny.toml).
+# Rust and npm, which can turn red without any change in this repository.
+# Advisories are not part of the pull-request job so that a new upstream
+# advisory does not block unrelated merges. No ignore entries (deny.toml).
 
 on:
   push:
@@ -57,3 +57,27 @@ jobs:
 
       - name: Check advisories
         run: cargo deny --locked check advisories
+
+  # Every npm lock file in the repository, read as committed: nothing is
+  # installed.
+  npm-advisories:
+    name: npm audit
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Check advisories
+        run: |
+          failed=0
+          for dir in clients/typescript scripts/ci scripts/demo tests/integration/backend; do
+            echo "== $dir"
+            (cd "$dir" && npm audit --package-lock-only) || failed=1
+          done
+          exit "$failed"
