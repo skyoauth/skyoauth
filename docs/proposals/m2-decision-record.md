@@ -85,7 +85,7 @@ holds the question is updated by the work package that implements the answer.
 | --- | --- | --- |
 | OQ-API-5, policy check wire | JSON. 200 carries allow or deny, 503 unavailable; all `no-store` (ERR-051 to ERR-053). A checker that does not authenticate gets 401 (ERR-010). Field names are fixed by WP13. | WP13 |
 | OQ-API-8, metadata | RFC 8414. Lists only implemented grants: token exchange and the private delegation URI; nothing implies two-token delegation. See "For the lead" below. | WP5 |
-| OQ-ERR-7, store or verifier unavailable at `/oauth/token` | A store, a JWKS endpoint or TokenReview that cannot answer gives 503 with a bounded `Retry-After` and `no-store`, never `invalid_grant`, and a body that names no source or grant (ERR-020). The body's `error`, `temporarily_unavailable`, is an extension: RFC 6749 does not define it for the token endpoint. Because it is reached only for a source that exists and is enabled, it reveals that much during an outage (accepted). A suppressed key refetch (rate limit or negative cache) is `invalid_grant`, not 503 (ERR-020, ERR-024). | WP6, WP7, WP9, WP10 |
+| OQ-ERR-7, store or verifier unavailable at `/oauth/token` | A store, a JWKS endpoint or TokenReview that cannot answer gives 503 with a bounded `Retry-After` and `no-store`, never `invalid_grant`, and a body that names no source or grant (ERR-020). The body's `error`, `temporarily_unavailable`, is an extension: RFC 6749 does not define it for the token endpoint. "Cannot answer" is a transport error, a time-out, a 5xx or a 429; a JWKS endpoint counts only when verification needs an answer the cache does not hold. The 503 is reached only once the selected source and grant are found, enabled and belong together, so an outage reveals that much (accepted). A suppressed key refetch (rate limit or negative cache) is `invalid_grant`, not 503 (ERR-020, ERR-024). | WP6, WP7, WP9, WP10 |
 | OQ-ERR-9, bearer stream end | The backend ends the stream at `exp`, a gRPC stream with `UNAUTHENTICATED` (proposed), and the client gets a new token and reconnects (T26.6); Envoy `max_stream_duration` is the backstop. | WP11 |
 | OQ-LT-11, cache values | Unknown-`kid` refetch at most once a minute per source; negative cache 60 s; discovery refresh at most 1 h; hard staleness at most 24 h. | WP7 |
 | OQ-IR-11, repeated scope tokens | Deduplicated, as the core's sorted unique output already does. | WP4 |
@@ -112,7 +112,8 @@ Lead decisions on the audit issues
   only the token path calls the signer (proposed). A published key activates
   no sooner than the JWKS cache time of 300 s plus the skew. A `retired` key
   cannot become `active` again. A valid signature from a standby key is denied
-  and alerted at a live check (TP-082). OQ-TP-3 is settled by U2.
+  and alerted at a live check (TP-082). U2 settles OQ-TP-3 for access tokens;
+  the algorithms of the internal keys stay open.
 - **Issuance log (#585; WP19).** The audit sink does not fit: one chain head
   would serialize every issuance and its envelope has no member for `kid`,
   `jti`, audience or subject. A short proposal settles the stream, tamper
@@ -121,22 +122,28 @@ Lead decisions on the audit issues
   identity. Reviewer credentials, CA bundles, signing and digest keys are
   mounted files (U3 to U5).
 - **Outbound calls (#589).** A cap on concurrent TokenReview, discovery and
-  JWKS calls per trust source (WP7, WP10). Request rate limits are the
+  JWKS calls per trust source (WP7, WP10). Request rate limits by address and
+  path, which design §4 asks of the token and JWKS endpoints, are the
   gateway's and are documented as a deployment requirement; minkgw has none
-  today.
+  today. A gateway cannot limit by proof, so the service limits reusable
+  re-exchange per proof digest (WP6; ADR-016 item 5, design §5.3) (lead
+  decision, 2026-12-29).
 - **Bindings (#588; WP21).** A binding's template must fit its source before
   any exchange (ADR-016 item 4). A binding MAY pin `runner_environment`.
   Proposed: a source is a **GitHub source** when its `exact_issuer` is
-  `https://token.actions.githubusercontent.com`, that URL followed by `/` and
-  an enterprise slug, or ends in `/_services/token` (GitHub Enterprise Server,
-  whose host the deployment chooses); these are the issuers GitHub's
+  `https://token.actions.githubusercontent.com`, with or without a path (an
+  enterprise slug), is `https://token.actions.<subdomain>.ghe.com`, with or
+  without a slug (GHE.com), or ends in `/_services/token` (GitHub Enterprise
+  Server, whose host the deployment chooses); these cover the issuers GitHub's
   [OIDC reference](https://docs.github.com/en/actions/reference/security/oidc)
   gives. `generic_production` is refused on such a source. On it a binding
   matches only a token that carries `job_workflow_ref`, and, when that differs
   from `workflow_ref`, only a binding that pins `job_workflow_ref` (V2, WP4).
   A missing claim is no match. That reference describes `job_workflow_ref` as
   the claim of jobs that use a reusable workflow, so if an ordinary job's
-  token omits it, this rule refuses the job: WP21 checks a real token.
+  token omits it, this rule refuses the job. So before WP4, real tokens of a
+  `push` and a `pull_request` run of an ordinary job are checked for the
+  claim and for its byte equality with `workflow_ref`.
 - **Operations (#591; WP22).** Readiness and the metrics that IR-152 and the
   signer alarms of T20.2 need; A19 extended to the JWKS cache and removal
   rules and the signer's limits; a map from requirement IDs to tests.
@@ -153,10 +160,12 @@ it. Its [auth design](https://github.com/minkgw/minkgw/blob/03fcfac/docs/auth-de
 
 - minkgw fails closed: no ready endpoint, a transport error, a malformed
   answer or a time-out (5000 ms by default) refuses the request with 500, 502
-  or 504. `Check` answers well inside that time. Design §3 maps a failing
-  auth-service transport to 503, which minkgw does not do; WP23 records the
-  difference, and a client (WP12) treats a gateway's 500, 502, 503 or 504 as
-  unavailable and retries with backoff (proposed).
+  or 504. `Check` answers well inside that time. Design §4 and §4.2 answer a
+  failing auth-service transport with 503, and errors-retry §2 with the reason
+  `auth_unavailable`; minkgw sends neither, which a minkgw change could fix.
+  WP23 records this. A client (WP12) retries a gateway's 500, 502 or 504
+  automatically only for an idempotent call, and otherwise surfaces it as
+  unavailable (ERR-046, T33.3) (proposed).
 - It honours `headers_to_remove` and `append_action` for identity headers,
   ignores changes to `Host` and `:authority`, and takes no
   `dynamic_metadata`.
@@ -301,7 +310,7 @@ claims name is V2's and V3's.
 | Tenant, source, grant, actor, selected binding and, for delegation, service are enabled; the binding belongs to the source; the grant's mode matches the request's profile, its activation state is `not_required` and, where it has a `valid_until`, it is before it; an impersonation grant never issues | T12.6, T12.7, IR-045, A25, A38 |
 | The claims' `sub` is the grant's actor (direct) or its service (delegation), `act.sub` is the actor, and `jti` is `output_jti` | TP-043, T20.3, T21.4 |
 | The selected binding is the least by ID of the grant's allowed bindings of its actor that match the evidence; none matching refuses | ADR-015 items 3 and 4, A50 |
-| On a GitHub source a binding matches only evidence that carries `job_workflow_ref`, and, when that differs from `workflow_ref`, only if the binding pins it; whether the source is GitHub's is an input of the matcher, taken from its exact issuer | ADR-016 item 4, T22.2 |
+| On a GitHub source a binding matches only evidence that carries `job_workflow_ref`, and, when that differs from `workflow_ref`, only if the binding pins it; whether the source is GitHub's is an input of the matcher, taken from its exact issuer | ADR-016 items 3 and 4, T22.2 |
 | The audience resolves to one enabled resource server with an active assignment to the tenant, in the grant's set and, for delegation, in the service's | IR-083, A43 |
 | Scopes are exactly `resolve_scopes` of the request, the defaults and all ceilings | IR-062, IR-063, A26 |
 | Issued constraints lie within the grant's and, for delegation, the service's; an unknown dimension, a missing required one or an empty intersection refuses | IR-120 to IR-123, IR-140, IR-141 |
@@ -332,7 +341,7 @@ survive restore.
 | --- | --- |
 | A permit requires the candidate's identities and revision vector to equal the current authority's | A21, T12.6 |
 | Every eligibility and audience rule of V2 holds again at `final_now`, and no proof, grant or proposed token is expired then | A21 |
-| The source is at the revision the evidence was verified under; an uploaded key's parent and exact version are enabled and in their validity interval at `final_now`; a TokenReview result is at most 10 s old then | T12.6, T24.2 (the keyset parent rule under IR-052), A04, A21 |
+| The source is at the revision the evidence was verified under; an uploaded key's parent and exact version are enabled and in their validity interval at `final_now`; a TokenReview result is at most 10 s old then (proposed, as in V2) | T12.6, T24.2, A04, A21 |
 | The permit's `sub`, `act.sub` and `jti` are the candidate's, on both paths | TP-043, T21.4 |
 | The snapshot matches the decision's tenant, profile, resource server, dependencies, binding, grant, scopes and constraints and is not invalidated; its ID is the signed `skyoauth_policy_revision` | TP-035, tasks §3 "Policy revisions" |
 | `finish_consumption` also requires a matching receipt (V1) | T21.6 |
@@ -470,6 +479,8 @@ Found while writing this; each needs a decision before the work package named.
    WP1 also keeps every action's `required_resource_dimensions` a subset of its
    server's schema dimensions: the action writer refuses a name the schema
    lacks, and a server revision refuses to drop one an enabled action requires.
+   Both writers lock the resource-server row for that check, so neither can
+   pass it against the other's old state.
 
    Tests that hold a value the new form refuses (`[]`, or `[1]` or `[{"v":1}]`
    on a resource server), found by search; WP1 confirms which of them reach a
