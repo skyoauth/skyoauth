@@ -151,7 +151,7 @@ fn header_sets(tls: &TlsFixture) -> Vec<(String, Headers)> {
 }
 
 /// Every `GET` route of the admin router: the service's read tables.
-const READ_ROUTES: [&[&str]; 17] = [
+pub(super) const READ_ROUTES: [&[&str]; 17] = [
     &ADMIN_ROUTES,
     &KEYSET_READ_ROUTES,
     &SOURCE_READ_ROUTES,

@@ -8,8 +8,8 @@
 //! targets build the same path themselves (for example `harness::admin_tls`
 //! of the `pg` target, which also has a fuller reader of
 //! `_tls/tls.test-key.json`). This library cannot use a module of a test
-//! target, so it keeps this small reader, which reads a certificate entry by
-//! name and nothing else.
+//! target, so it keeps this small reader, which reads a certificate entry or
+//! an OIDC key by name and nothing else.
 
 use std::path::PathBuf;
 
