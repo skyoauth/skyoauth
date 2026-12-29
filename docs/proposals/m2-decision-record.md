@@ -1,0 +1,265 @@
+# M2 decision record (C0)
+
+M2 is the workload exchange, the issuer and the bearer gateway (tasks §4).
+This record fixes what its work packages build on: the owner's decisions, the
+lead's settlement of the open questions that block a work package, the
+requirements each proof covers and the core API. It changes no code. Where it
+and the [design](../skyoauth-design.md), [task list](../skyoauth-tasks.md) or
+[contracts](../contracts/README.md) disagree, they win and this record is
+corrected.
+
+## Work packages
+
+| ID | Content |
+| --- | --- |
+| C1 | `policy_revision` table and grants; replay digest-key configuration |
+| C2 | Pure JWS/JWK verification |
+| C3 | Selected-source verifier for `uploaded_jwks` |
+| C4 | Core: V4 `check_signable`, V2 `decide_exchange` |
+| C5 | Signer, issuer JWKS, metadata, `/admin/v1/issuer-keys` |
+| C6 | `/oauth/token`, reusable path |
+| C7 | Egress fetcher and `oidc_discovery` |
+| C8 | Core: V1 consumption and receipt, V3 finalizers |
+| C9 | Single-use path and finalize transaction |
+| C10 | Tenant secret resolver and TokenReview source |
+| C11 | ext_authz |
+| C12 | Rust client library |
+| C13 | Core: V5 live check; `/internal/v1/policy/check` |
+| C14 | Export and import v1 |
+| C15 | Retire the service `policy::` resolvers, documentation, task ticks |
+
+The next free migration is `0017`.
+
+## Owner decisions
+
+The owner accepted the proposed defaults for U1 to U10 on 2026-12-29 (relayed
+by the lead). U11 stays open and blocks nothing here.
+
+| ID | Decision |
+| --- | --- |
+| U1 | Verus covers V1 to V5 (C4, C8, C13). V6, inbound key and claim acceptance, only if the cumulative time ratio is at most 2 at C9. The pilot's grant approval stays test-only. `verus-proof` becomes a required check at C6. |
+| U2 | Issuer keys are ES256 only. Inbound algorithms are frozen to `RS256`, `PS256`, `ES256`, `ES384`, `ES512` and `EdDSA` under the deployment's algorithm policy. Post-quantum JWS waits for crypto agility. |
+| U3 | The signer runs in process and reads the active private key from a deployment-mounted file named by `signing_key_reference`. A serving replica does not mount the standby private key; promotion is a redeploy. KMS and PKCS#11 come later (T50.3). |
+| U4 | Replay digests are HMAC-SHA-256 under keys with versioned IDs from deployment configuration. Keys rotate at restart under the drain rule of the [migrations README](../../service/migrations/README.md). They are never stored in the database or exported. |
+| U5 | Tenant secret references resolve to files at `<root>/<secret_namespace>/<ref>` (IR-034). The service holds no Kubernetes Secret read rights. |
+| U6 | New dependencies: hyper client features and the `hyper-util` client for egress; `tonic` and `prost` for ext_authz, with generated code checked in so the build needs no `protoc`. No `reqwest` and no JWT crate. Each is added by the work package that needs it. |
+| U7 | The reference backend is TypeScript (`connect-node` and `jose`) under `tests/`. |
+| U8 | Live legs run a k3s stack inside the runner, with no persistent environment or secrets. `live-wif-negative` runs daily and on dispatch. |
+| U9 | `skyoauth-client` stays `publish = false` through M2, with a consumer test from a `cargo package` tarball. The crates.io name is chosen at release. |
+| U10 | One coding and one test session on M2, M1b as filler; revisited after C9. |
+
+Consequence of U3: from a standby promotion until the redeploy mounts the
+promoted key, no replica can sign, and `/oauth/token` answers as unavailable
+(OQ-ERR-7 below). Promotion itself is never refused (T20.2).
+
+Stop rule (the owner, AIP-0001 step 5): each pull request records wall and
+active time, proof edits, review findings and CI p95. The lead reports at C6
+and C13, warns at 2 times the estimate without verification and stops to ask
+the owner as the ratio nears 3.
+
+## Lead decisions on open questions
+
+Each is a lead decision that ordinary review can change. The contract that
+holds the question is updated by the work package that implements the answer.
+
+| Question | Decision | By |
+| --- | --- | --- |
+| OQ-API-5, policy check wire | JSON. 200 carries allow or deny, 503 unavailable; all `no-store` (ERR-051 to ERR-053). A checker that does not authenticate gets 401 (ERR-010). Field names are fixed by C13. | C13 |
+| OQ-API-8, metadata | RFC 8414. Lists only implemented grants: token exchange and the private delegation URI; nothing implies two-token delegation. See "For the lead" below. | C5 |
+| OQ-ERR-7, store unavailable at `/oauth/token` | 503 with a bounded `Retry-After` and `no-store`, never `invalid_grant`. The body's `error` is `temporarily_unavailable` (inferred). | C9 |
+| OQ-ERR-9, bearer stream end | The backend closes the stream at `exp`; Envoy `max_stream_duration` is the backstop. | C11 |
+| OQ-LT-11, cache values | Unknown-`kid` refetch at most once a minute per source; negative cache 60 s; discovery refresh at most 1 h; hard staleness at most 24 h. | C7 |
+| OQ-IR-11, repeated scope tokens | Deduplicated, as the core's sorted unique output already does. | C4 |
+| OQ-TP-7, versions | `skyoauth_profile_version` and the constraints `version` are independent; both are 1. | C5 |
+| OQ-IR-6, export names | Export v1 uses the storage names of tasks §3. | C14 |
+| Standby key at a live check | A token verifying under a `standby` key is denied and alerted (TP-082). | C13 |
+| Test pins | Envoy Gateway v1.10.x, as design §13 cites, with its Envoy; a pinned k3s. | T1 |
+
+## Proof map
+
+Each theorem is an `ensures` clause, or a proof function over one, on the
+named core function. Every function is total and specifies both directions:
+it accepts exactly what the specification permits and names the refusal
+otherwise, with its precedence (AIP-0001, "Four rules for the interfaces").
+"Outside" is what the proof takes as given and tests must still show.
+
+### V4: `check_signable` (C4)
+
+| Theorem: a `Signable` exists only if | Requirements |
+| --- | --- |
+| the protected `typ` is `skyoauth-access+jwt` and `alg` is `ES256` | TP-001, TP-012, U2 |
+| the profile is `wif` with version 1, and no refresh credential is part of it | TP-004, TP-040, TP-044 |
+| `iss` equals the configured issuer and `aud` is one registered audience | TP-031, TP-032 |
+| `act` is present exactly for delegation, with `act.iss` equal to `iss` and `act.sub` the workload | TP-043, TP-046, T20.3 |
+| `sub` is the workload (direct) or the grant's service (delegation) | T21.4 |
+| the constraints are a version 1 `allowlist` with no empty dimension | TP-042, IR-121, IR-140 |
+| `iat <= nbf < exp` and `exp - iat <= 300` | T20.2; the ordering is inferred |
+| the scope list is nonempty, sorted and unique | TP-034, IR-061 |
+
+Outside: the claim set is exact because `WifClaims` has no other member; that
+the signer serializes those members and nothing else is shown by byte
+fixtures (TP-045, A30). Key custody, `kid` choice, the sink record and the
+signature itself are the signer's.
+
+### V2: `decide_exchange` (C4)
+
+| Theorem | Requirements |
+| --- | --- |
+| An accepted decision names the tenant of the source and grant, both of it, and takes no tenant, subject or mode from the request | IR-033, ADR-015 items 4 and 6 |
+| Tenant, source, grant, actor, selected binding and, for delegation, service are enabled; the grant's mode matches the request's profile, it is approved and before `valid_until`; an impersonation grant never issues | T12.6, T12.7, IR-045, A25, A38 |
+| The selected binding is the least by ID of the grant's allowed bindings of its actor that match the evidence; none matching refuses | ADR-015 items 3 and 4, A50 |
+| The audience resolves to one enabled resource server with an active assignment to the tenant, in the grant's set and, for delegation, in the service's | IR-083, A43 |
+| Scopes are exactly `resolve_scopes` of the request, the defaults and all ceilings | IR-062, IR-063, A26 |
+| Issued constraints lie within the grant's and, for delegation, the service's | IR-120 to IR-123 |
+| `exp` is at most `now + 300`, `now + max_ttl` and the grant's `valid_until`, and the proof is unexpired at `now` | T20.2, T21.5 |
+| `Reusable` only for a `reusable` source; `single_use` only for an eligible source with a nonempty verified `jti`, never falling back | ADR-016 items 5, 6 and 8, A23, A54 |
+| Precedence: every source, grant, binding, proof and replay-eligibility refusal comes before an audience refusal, and that before a scope refusal | ERR-020, ERR-024 |
+
+Outside: the precedence of request-shape errors and of proof verification over
+all of these (the adapter's order, under test); that the authority was read
+completely and by one tenant; signature, issuer and audience checks of the
+proof (C2, C3).
+
+### V1: consumption rows and receipt (C8)
+
+| Theorem | Requirements |
+| --- | --- |
+| The current key version's row has `retain_until = proof_exp + skew` | ADR-016 item 7, lifetimes §9 |
+| A retiring version has a row exactly when `consumed_at < drain_until`, with the lesser of that and `drain_until` | migrations README drain rule, A35 |
+| Every `retain_until` is after `consumed_at`; arithmetic that would overflow, or a proof already past, refuses | T21.8 |
+| A receipt matches exactly when the attempt and the set of rows equal those pending, whatever their order; a missing, extra, repeated or altered row refuses | T21.6, A24 |
+
+Outside: the digests, atomicity across replicas, the commit, and that rows
+survive restore.
+
+### V3: finalizers (C8)
+
+| Theorem | Requirements |
+| --- | --- |
+| A permit requires the candidate's identities and revision vector to equal the current authority's | A21, T12.6 |
+| Every eligibility and audience rule of V2 holds again at `final_now`, and no proof, grant or proposed token is expired then | A21 |
+| The snapshot matches the decision's tenant, profile, resource server, dependencies, binding, grant, scopes and constraints and is not invalidated; its ID is the signed `skyoauth_policy_revision` | TP-035, tasks §3 "Policy revisions" |
+| `finish_consumption` also requires a matching receipt (V1) | T21.6 |
+| The token's expiry is the candidate's, never later | T20.2 |
+
+Outside: the locks, their order and writer progress (two-connection tests), the
+time sample, and that the permit is used once inside the transaction.
+
+### V5: live check (C13)
+
+| Theorem | Requirements |
+| --- | --- |
+| Allow only for a checker of the token's audience whose tenant set holds the token's tenant | API-070, T26.1, A31 |
+| Unknown action or resource, a profile the action or registration does not accept, or a missing required scope or dimension denies | API-072, IR-104, IR-110, A45 |
+| A superseded or invalidated revision, or a disabled or expired dependency, denies | TP-080, A21 |
+| A standby signing key denies and asks for an alert | TP-082 |
+| Any unavailable read gives unavailable, never allow and never a deny that reads as revocation | API-074, ERR-030 |
+
+Outside: checker mTLS, token signature verification, and that reads are current.
+
+## Core API
+
+The types are the core's: byte strings of one kind per identity (`opaque`),
+`Claim`, `Binding`, `ScopeToken`, `ScopeRequest` and `ScopeCeilings` as they
+are today, and `Microseconds`. Constructors of results are private, so an
+adapter cannot make a `Signable`, `Pending` or `IssuancePermit` of its own.
+The signatures are the shape; C4, C8 and C13 may add members that a theorem
+needs, and say so in their pull request.
+
+```rust
+// C4, V4. The signer takes a `Signable` and nothing else.
+pub fn check_signable(claims: WifClaims, rules: &SigningRules)
+    -> Result<Signable, Unsignable>;
+
+pub struct WifClaims {
+    pub typ: Vec<u8>, pub alg: Vec<u8>,
+    pub iss: Issuer, pub sub: PrincipalId, pub aud: Audience,
+    pub act: Option<Actor>, // { iss, sub }
+    pub iat: Seconds, pub nbf: Seconds, pub exp: Seconds, pub jti: Jti,
+    pub scope: Vec<ScopeToken>,
+    pub tenant: TenantId, pub grant: GrantId, pub mode: ExchangeMode,
+    pub policy_revision: PolicyRevisionId,
+    pub constraints: Allowlist, // version 1
+}
+pub struct SigningRules { pub issuer: Issuer, pub audiences: Vec<Audience> }
+
+// C4, V2.
+pub fn decide_exchange(
+    request: &ExchangeRequest,     // mode, source, grant, audience, scope
+    evidence: &VerifiedEvidence,   // source, its revision, claims, proof exp,
+                                   // jti, uploaded key version if any
+    authority: &Authority,         // rows as read, absent ones `None`
+    now: Microseconds,
+    output_jti: Jti,
+    replay: &ReplayFacts,          // skew, key versions, digests, drains
+) -> Decision;
+
+pub enum Decision {
+    Refused(Refusal),
+    Reusable(Candidate),
+    NeedsConsumption(Pending),
+}
+pub enum Refusal {
+    Grant(GrantRefusal), // one `invalid_grant` on the wire
+    Target,              // `invalid_target`
+    Scope,               // `invalid_scope`
+    Malformed,           // input the decision is not defined on
+}
+
+// C8, V1 and V3.
+pub fn finish_reusable(
+    candidate: Candidate,
+    current: &Authority,
+    snapshot: &PolicySnapshot,
+    final_now: Microseconds,
+) -> Result<IssuancePermit, FinishRefusal>;
+
+pub fn finish_consumption(
+    pending: Pending,
+    receipt: &Receipt, // attempt and the rows submitted, after commit
+    current: &Authority,
+    snapshot: &PolicySnapshot,
+    final_now: Microseconds,
+) -> Result<IssuancePermit, FinishRefusal>;
+
+impl Pending {
+    pub fn rows(&self) -> &[ConsumptionRow];
+}
+impl IssuancePermit {
+    pub fn claims(self) -> WifClaims; // then `check_signable`
+}
+
+// C13, V5.
+pub fn decide_live_check(
+    request: &CheckRequest, // action, resource dimensions
+    token: &VerifiedToken,  // verified claims and the signing key's state
+    facts: &Read<LiveFacts>, // Read::Unavailable when any read failed
+    now: Microseconds,
+) -> CheckDecision; // Allow { revision } | Deny(reason) | Unavailable
+```
+
+`decide_exchange` returns the dependencies to snapshot with the candidate; the
+adapter writes or resolves the `PolicyRevision` inside the finalize
+transaction and passes it back as `PolicySnapshot`. Consumption commits before
+that transaction begins, so a refusal at the end can burn a proof.
+
+## For the lead
+
+Found while writing this; each needs a decision before the work package named.
+
+1. **Constraint schemas are not defined (C4).** IR-141 has dimensions defined
+   per resource server by the versioned schemas listed in
+   `constraint_versions`, but that column holds any JSON and nothing gives a
+   member a meaning. Proposed for M2: the core treats constraints as version 1
+   maps from dimension name to a nonempty set of strings, checks no dimension
+   name against a schema, and issues the grant's map, each dimension the
+   service's `max_resource_constraints` also names intersected with it, a
+   dimension only the service names added, and an empty intersection refused.
+   This does not meet IR-140's "unknown field denies" at issuance; a backend
+   still denies a dimension it does not know.
+2. **RFC 8414 with no authorization endpoint (C5).** RFC 8414 makes
+   `response_types_supported` required and omits empty arrays, and M2
+   implements no response type; its default for
+   `token_endpoint_auth_methods_supported` is `client_secret_basic`, so M2
+   must publish `["none"]`. Both readings are from memory: the RFC was not
+   reachable from the session that wrote this. C5 checks them.
