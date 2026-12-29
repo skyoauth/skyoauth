@@ -4244,12 +4244,86 @@ impl IdGenerator for PausedIds {
     }
 }
 
-/// An action create whose dimension check found no server, because the
-/// transaction creating it had not committed, checks again once its insert
-/// finds the committed server.
+/// An action create whose dimension check found no server takes the lock
+/// of the one committed meanwhile before its insert: behind a create of
+/// the same action it waits and finds the name taken, with no deadlock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
-async fn an_action_create_that_missed_its_server_checks_it_after_the_insert() {
+async fn an_action_create_that_missed_its_server_locks_it_before_the_insert() {
+    let (db, pool) = seeded().await;
+    let server_ids = SequentialIds::with_seed(84);
+    let sec = request(KEY_SEC, &server_ids);
+    let new = ResourceServerCreate {
+        audience: "https://later.example".into(),
+        name: "Later".into(),
+        allowed_profiles: vec![Profile::Wif],
+        scopes: vec!["projects:read".into()],
+        constraint_versions: vec![project_schema()],
+        status: Status::Enabled,
+    };
+    let mut creating = pool.begin().await.unwrap();
+    let server = admin::create_resource_server(&mut creating, &sec, &new)
+        .await
+        .unwrap()
+        .row;
+
+    let (reached, at_draw) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let paused = PausedIds {
+        inner: SequentialIds::with_seed(85),
+        reached,
+        resume: std::sync::Mutex::new(resume),
+    };
+    let action = action_create(&server.id, "projects.create", &["project"], Status::Enabled);
+    let mut late_conn = pool.acquire().await.unwrap();
+    let late_pid = backend_pid(&mut late_conn).await;
+    let late_action = action.clone();
+    let late = tokio::spawn(async move {
+        let sec = request(KEY_SEC, &paused);
+        let mut tx = Connection::begin(&mut *late_conn).await.unwrap();
+        admin::create_resource_action(&mut tx, &sec, &late_action)
+            .await
+            .map(|done| done.row.id)
+    });
+    tokio::task::spawn_blocking(move || at_draw.recv_timeout(Duration::from_secs(30)))
+        .await
+        .unwrap()
+        .unwrap();
+    creating.commit().await.unwrap();
+
+    let ids = SequentialIds::with_seed(86);
+    let sec = request(KEY_SEC, &ids);
+    let mut first_conn = pool.acquire().await.unwrap();
+    let first_pid = backend_pid(&mut first_conn).await;
+    let mut first = Connection::begin(&mut *first_conn).await.unwrap();
+    sqlx::query("SELECT FROM resource_server WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(&server.id)
+        .execute(&mut *first)
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    wait_until_blocked(&pool, late_pid, first_pid).await;
+    admin::create_resource_action(&mut first, &sec, &action)
+        .await
+        .unwrap();
+    first.commit().await.unwrap();
+    // Back to the pool, which the drop below waits for.
+    drop(first_conn);
+
+    refused(
+        late.await.unwrap(),
+        "Registry(AlreadyExists { constraint: \"resource_action_resource_server_id_action_name_key\" })",
+    );
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// An action create whose dimension check found no server, because the
+/// transaction creating it had not committed, checks again once the server
+/// is committed, and records nothing on a refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn an_action_create_that_missed_its_server_checks_it_after_the_draw() {
     let (db, pool) = seeded().await;
     let server_ids = SequentialIds::with_seed(80);
     let sec = request(KEY_SEC, &server_ids);

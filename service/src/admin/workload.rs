@@ -664,8 +664,8 @@ fn check_assignment_versions(versions: &[serde_json::Value]) -> Result<(), Admin
 /// defines none, and a list holding an empty name is left to the column's
 /// domain, which refuses it); a name it does not define is
 /// [`AdminWriteError::UnknownResourceDimension`]. A server that does not
-/// exist locks nothing and passes, `false`: it is left to the action's
-/// foreign key, and a create whose insert then succeeds checks again. The
+/// exist locks nothing and passes, `false`: an update is left to the
+/// action's own refusals, and a create checks again before its insert. The
 /// lock is held until the transaction ends, so a resource server update
 /// waits for the action write, and the action write for it.
 async fn check_action_dimensions(
@@ -1464,8 +1464,10 @@ async fn write_assignment(
 /// `audience_tenant_assignment.update`, or `.enable` or `.disable` for a
 /// status-only change. Whether the other columns change is decided in
 /// PostgreSQL with `jsonb` equality, the stored columns' own (`1` and `1.0`
-/// are one number), for the tenant check and the event's action alike. Enabling revalidates nothing and disabling
-/// strands the rows that reference it (the registry writer's rules).
+/// are one number), for the tenant check and the event's action alike. An
+/// enable checks the assignment's version form (below) and revalidates no
+/// row that references it; disabling strands those rows (the registry
+/// writer's rules).
 ///
 /// Unless the update is disable-only, after the tenant check: a
 /// `constraint_versions` not in the form of an assignment's is
@@ -2261,8 +2263,8 @@ pub(crate) struct GrantReferences {
     pub(crate) service_principal: Option<Principal>,
 }
 
-/// A foreign-key refusal of the grant create's insert, as the registry
-/// reports it.
+/// A foreign-key refusal of a create's insert, as the registry reports
+/// it.
 fn foreign_key(constraint: &'static str) -> AdminWriteError {
     RegistryError::Invariant {
         kind: InvariantKind::ForeignKey,
@@ -4197,8 +4199,22 @@ pub async fn create_resource_action(
             &new.required_resource_dimensions,
         )
         .await?;
+        let id = request.ids.new_id(IdKind::ResourceAction)?;
+        // A server the check did not find may have committed since: check
+        // again, before the insert, so the server row is still the first
+        // row locked, and refuse one still missing as the insert would.
+        if !server_locked
+            && !check_action_dimensions(
+                transaction,
+                &new.resource_server_id,
+                &new.required_resource_dimensions,
+            )
+            .await?
+        {
+            return Err(foreign_key("resource_action_resource_server_id_fkey"));
+        }
         let new = NewResourceAction {
-            id: request.ids.new_id(IdKind::ResourceAction)?,
+            id,
             resource_server_id: new.resource_server_id.clone(),
             action_name: new.action_name.clone(),
             required_scopes: new.required_scopes.clone(),
@@ -4211,16 +4227,6 @@ pub async fn create_resource_action(
             status: new.status,
         };
         let row = registry::create_resource_action(&mut **transaction, &new).await?;
-        // The insert succeeded, so a server the check did not find has
-        // committed since: check against it before anything is recorded.
-        if !server_locked {
-            check_action_dimensions(
-                transaction,
-                &new.resource_server_id,
-                &new.required_resource_dimensions,
-            )
-            .await?;
-        }
         let change = created(&ACTION, None, &row.id, row.revision);
         let event = append_event(transaction, request, &requester, change).await?;
         Ok(Audited { row, event })
