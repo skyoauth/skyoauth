@@ -156,6 +156,15 @@ impl AdminHttpError {
         Self { code, retry: true }
     }
 
+    /// An `auth_unavailable` as its retryable form, any other error as it
+    /// is: for a step after which nothing was written.
+    pub(super) fn retryable_if_unavailable(self) -> Self {
+        match self.code {
+            ErrorCode::AuthUnavailable => Self::retry(self.code),
+            _ => self,
+        }
+    }
+
     pub const fn code(self) -> ErrorCode {
         self.code
     }

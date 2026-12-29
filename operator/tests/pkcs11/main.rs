@@ -120,9 +120,10 @@ const CLOCK: u64 = 1_780_272_000;
 /// How long a server waits for its connection, and each read or write.
 const TEST_WAIT: Duration = Duration::from_secs(20);
 
-/// The least `--total-wait` of `remote status` and of a cancel: what a run
-/// left waiting on a token takes before it gives up.
-const TOTAL_WAIT: Duration = Duration::from_secs(51);
+/// The least `--total-wait` of a cancel (`remote status` takes it too, over
+/// its own least, 51 s): what a run left waiting on a token takes before it
+/// gives up.
+const TOTAL_WAIT: Duration = Duration::from_secs(91);
 
 /// How long after its `--total-wait` a run that gives up must have ended:
 /// its exit is not held by the call left in the module.

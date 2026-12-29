@@ -3,8 +3,9 @@
 //! [`crate::admin_http`], "Approve, cancel and reject").
 //!
 //! The approve is exactly: the peer and the request's bytes
-//! ([`AdminWrite`], [`parameter`]), the credential ([`authenticate`], in a
-//! bounded read transaction of its own, the anchored check first), the
+//! ([`AdminWrite`], [`parameter`]), the credential ([`AdminWrite`] checks
+//! it before it reads the body, in a bounded read transaction of its own,
+//! the anchored check first), the
 //! approval's reads ([`read_approval`]: `prepare_approval`'s reads, in
 //! another bounded read transaction, the anchored check at their entry,
 //! ended before the plan is parsed), the parse
@@ -34,9 +35,7 @@ use serde::{
 
 use super::objects::AppliedObject;
 use super::operations::{bounded_read, end_read};
-use super::write::{
-    AdminWrite, authenticate, failed, no_acknowledgement, no_nul, parameter, run_write,
-};
+use super::write::{AdminWrite, failed, no_acknowledgement, no_nul, parameter, run_write};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::IdKind;
 use crate::jwk::base64url;
@@ -45,6 +44,7 @@ use crate::operation::{
     OUTCOME_REJECTED, RequestDigest, RevokeIds, approve_operation_with_flagged_event,
     cancel_operation, read_approval_in, reject_operation,
 };
+use crate::persistence::registry::{RegistryError, authenticate_operator};
 
 /// The body of an approve: the pending operation's `request_digest`
 /// (canonical unpadded base64url of its 32 bytes, 43 characters, as the
@@ -157,6 +157,13 @@ pub(super) async fn read_approval(
     // `prepare_approval`'s entry: the anchor (in `bounded_read`) before the
     // approver's lookup.
     let mut transaction = bounded_read(state, peer).await?;
+    // A credential revoked since the extractor's check authenticates no
+    // one: 401, before the reads would refuse it as the approver (403).
+    match authenticate_operator(&mut *transaction, peer.public_identity()).await {
+        Ok(true) => {}
+        Ok(false) => return Err(AdminHttpError::UNAUTHENTICATED),
+        Err(err) => return Err(failed::<RegistryError>(&err)),
+    }
     let read = read_approval_in(
         &mut transaction,
         peer.public_identity(),
@@ -184,7 +191,6 @@ async fn approve(
     (tenant_id, operation_id): (Option<String>, String),
     body: ApproveBody,
 ) -> Result<Json<ApprovedBody>, AdminHttpError> {
-    authenticate(state, peer).await?;
     let read = read_approval(state, peer, scope_of(tenant_id.as_deref()), &operation_id).await?;
     // The read transaction has ended: the parse (a keyset create's on the
     // Stage A pool) holds no connection, snapshot or lock.

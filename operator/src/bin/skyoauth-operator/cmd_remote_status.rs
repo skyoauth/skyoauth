@@ -685,16 +685,16 @@ fn pending(operation: &Object, json: bool) -> String {
 /// The first step of a reconcile that reads: a lost answer can leave the
 /// request in flight, and each read is its own snapshot, so the reads wait
 /// until it has settled. The write class's request deadline is the S7
-/// listener's (50 s at its default bounds; the remote client proposal,
+/// listener's (90 s at its default bounds; the remote client proposal,
 /// "Timeouts"), and `--idle-wait` the client's own wait for an answer.
 /// The wait is a minimum, not proof: past the deadline the listener drops
 /// the request, but a `COMMIT` the database already received is not
 /// bounded by it (`service/src/admin_http/serve.rs`, the deadlines), so the
 /// reads are repeated before a retry. A keyset version create's class has
-/// its own deadline, 90 s (`settled!("90 s")`).
+/// its own deadline, 90 s at the default bounds too (`settled!("90 s")`).
 macro_rules! settled {
     () => {
-        settled!("50 s")
+        settled!("90 s")
     };
     ($deadline:literal) => {
         concat!(

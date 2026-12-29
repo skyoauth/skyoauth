@@ -32,11 +32,11 @@
 //! the contract's answer for a path no admin route serves is 404
 //! `not_found` with a verified peer (API-157; over TLS every request has
 //! one), and a served route's answer to a peer with no usable credential
-//! is 401 `unauthenticated`, but, since the request's bytes are checked
-//! after the peer identity and before the store is read, 400
-//! `invalid_request` for a body that route does not take (API-157): the
-//! forged bodies name members no route takes, so each write route's case
-//! is that 400, and a well-formed toggle is the 401. On the socket, an unknown op, an
+//! is 401 `unauthenticated`, and, since a write's credential is checked
+//! before its body is read (API-157), a body that route does not take
+//! makes no difference: the forged bodies name members no route takes, and
+//! each write route's case is that 401, as a well-formed toggle's is. On
+//! the socket, an unknown op, an
 //! unknown, missing or mistyped member and a value the transport's checks
 //! refuse are `invalid_request`, and a signed response that does not
 //! authorize a restoration `not_restorable`
@@ -238,8 +238,8 @@ const WELL_FORMED_TOGGLE: &[u8] = br#"{"widening_second_approver":true,"expected
 
 /// The forged requests for a peer with no usable credential: with each of
 /// [`idp_header_sets`], every write route of the admin router
-/// ([`ADMIN_WRITE_ROUTES`], with `body`, which no route takes: the 400 of
-/// its bytes, before any credential check), one well-formed write (the 401), the reads an
+/// ([`ADMIN_WRITE_ROUTES`], with `body`, which no route takes: the 401 of
+/// the credential check, before the body is read), one well-formed write (the 401), the reads an
 /// operator starts with (the 401), and
 /// every path of [`UNSERVED`] with `body` (the 404 of a path no route
 /// serves).
@@ -251,7 +251,7 @@ fn forged_without_credential(body: &[u8]) -> Vec<Forged> {
             forged.push(Forged {
                 request: with_headers(method.as_str(), &target, body, headers),
                 what: format!("set {set}: {method} {target}"),
-                expected: "invalid_request",
+                expected: "unauthenticated",
             });
         }
         // A body the route takes, so that only the credential can refuse it.

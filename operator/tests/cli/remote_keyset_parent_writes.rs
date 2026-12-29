@@ -260,23 +260,23 @@ fn a_keyset_write_takes_its_own_flags() {
     );
 }
 
-// Mutant: a write's waits of another class than the write class's (51 s at
+// Mutant: a write's waits of another class than the write class's (91 s at
 // least).
 #[test]
 fn a_keyset_write_has_the_write_class_waits() {
     for (command, flags) in WRITES {
         for flag in ["--total-wait", "--idle-wait"] {
             let mut more = flags.to_vec();
-            more.extend([flag, "50"]);
+            more.extend([flag, "90"]);
             assert_eq!(
                 remote(&unread(FAMILY, command, &more), &[]),
                 usage(&format!(
-                    "{flag} is out of range: 51 to 1000000000 seconds for this command"
+                    "{flag} is out of range: 91 to 1000000000 seconds for this command"
                 )),
                 "{command} {flag}"
             );
             let mut more = flags.to_vec();
-            more.extend([flag, "51"]);
+            more.extend([flag, "91"]);
             assert_eq!(
                 remote(&unread(FAMILY, command, &more), &[]),
                 parsed(FAMILY, command),
@@ -908,7 +908,7 @@ mod unix {
 
     /// The start of every reconcile after a lost answer.
     const SETTLE: &str = "\nReconcile first: wait until the request has settled, at least the \
-                          write's request deadline (50 s at the listener's default bounds, \
+                          write's request deadline (90 s at the listener's default bounds, \
                           longer where they are raised) plus --idle-wait after this command \
                           ended. That wait is a minimum, not proof: a COMMIT the database \
                           already received can still complete after the deadline, so repeat \

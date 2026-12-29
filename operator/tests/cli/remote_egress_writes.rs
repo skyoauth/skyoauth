@@ -182,15 +182,15 @@ fn each_egress_write_takes_its_own_flags() {
     }
     for flag in ["--total-wait", "--idle-wait"] {
         let mut more = STATUS.to_vec();
-        more.extend([flag, "50"]);
+        more.extend([flag, "90"]);
         assert_eq!(
             remote(&unread(FAMILY, "enable", &more), &[]),
             usage(&format!(
-                "{flag} is out of range: 51 to 1000000000 seconds for this command"
+                "{flag} is out of range: 91 to 1000000000 seconds for this command"
             )),
             "{flag}"
         );
-        more[5] = "51";
+        more[5] = "91";
         assert_eq!(
             remote(&unread(FAMILY, "enable", &more), &[]),
             parsed(FAMILY, "enable")
@@ -809,7 +809,7 @@ mod unix {
         }
         let common = [
             "\nReconcile first: wait until the request has settled, at least the write's \
-             request deadline (50 s at",
+             request deadline (90 s at",
             "list the instance's open operations with remote operations list --json (without \
              --tenant), every page (follow next)",
             "is an equivalent proposal",
