@@ -3,16 +3,22 @@
 //! keep neither a connection waiting for a head nor the process from
 //! exiting.
 //!
-//! - A request head must be read within 10 s. `hyper`'s timer starts each
+//! - A request head must be read within 60 s. `hyper`'s timer starts each
 //!   time the connection waits for a head, so an idle keep-alive connection
-//!   is closed after 10 s too.
+//!   is closed after 60 s too. A gateway that pools connections to this
+//!   listener keeps its upstream idle timeout below that, or it may send a
+//!   request on a connection this side is closing.
 //! - Once the shutdown future resolves, the listener closes, idle
 //!   connections close at once, and a request in flight has 10 s to be
 //!   answered; a connection still open then is aborted.
 //!
-//! A failed accept is retried after 50 ms, a wait the shutdown cuts short.
+//! A failed accept is retried after 50 ms, a wait the shutdown cuts short,
+//! and is logged at ERROR, at most once in 10 s.
+//!
+//! Not bounded here: reading a body, writing a response while serving, a
+//! handler's time, and the number of connections.
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, io, time::Duration};
 
 use axum::Router;
 use hyper::server::conn::http1;
@@ -24,6 +30,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
     task::{JoinError, JoinSet},
+    time::Instant,
 };
 
 /// The bounds of the loop.
@@ -35,12 +42,44 @@ struct Bounds {
 
 /// The bounds [`serve`] applies.
 const BOUNDS: Bounds = Bounds {
-    header_read_timeout: Duration::from_secs(10),
+    header_read_timeout: Duration::from_secs(60),
     drain_grace: Duration::from_secs(10),
 };
 
 /// The wait after a failed accept, so a persistent error does not spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
+/// The least time between two log lines of failed accepts.
+const ACCEPT_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The failed accepts, for their log lines.
+#[derive(Default)]
+struct AcceptErrors {
+    logged: Option<Instant>,
+    unlogged: u64,
+}
+
+impl AcceptErrors {
+    /// Counts a failure at `now`. When it is to be logged, the number of
+    /// failures since the last line that got none.
+    fn note(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .logged
+            .is_some_and(|logged| now.duration_since(logged) < ACCEPT_LOG_INTERVAL)
+        {
+            self.unlogged = self.unlogged.saturating_add(1);
+            return None;
+        }
+        self.logged = Some(now);
+        Some(std::mem::take(&mut self.unlogged))
+    }
+
+    fn log(&mut self, err: &io::Error) {
+        if let Some(unlogged) = self.note(Instant::now()) {
+            tracing::error!(%err, unlogged, "the listener failed to accept");
+        }
+    }
+}
 
 /// Serves `router` on `listener` until `shutdown` resolves, then drains:
 /// see the module documentation.
@@ -57,6 +96,7 @@ async fn serve_bounded(
 ) {
     let (stop, stopped) = watch::channel(false);
     let mut connections = JoinSet::new();
+    let mut accept_errors = AcceptErrors::default();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
@@ -67,8 +107,8 @@ async fn serve_bounded(
                 Ok((stream, _)) => {
                     connections.spawn(connection(stream, router.clone(), bounds, stopped.clone()));
                 }
-                Err(_) => {
-                    tracing::debug!("the listener failed to accept");
+                Err(err) => {
+                    accept_errors.log(&err);
                     tokio::select! {
                         biased;
                         () = &mut shutdown => break,
@@ -209,8 +249,23 @@ mod tests {
         let asked = Instant::now();
         stop.send(()).unwrap();
         timeout(DEADLINE, server).await.expect("it exits").unwrap();
-        assert!(asked.elapsed() >= grace);
+        let waited = asked.elapsed();
+        assert!(waited >= grace, "{waited:?}");
+        // A ceiling near the grace, with slack for a busy machine.
+        assert!(waited < grace + Duration::from_secs(5), "{waited:?}");
         closed(&mut client).await;
+    }
+
+    /// One log line per interval, and it counts the failures without one.
+    #[test]
+    fn failed_accepts_are_logged_once_per_interval() {
+        let mut errors = AcceptErrors::default();
+        let start = Instant::now();
+        assert_eq!(errors.note(start), Some(0));
+        assert_eq!(errors.note(start), None);
+        let almost = start + ACCEPT_LOG_INTERVAL - Duration::from_millis(1);
+        assert_eq!(errors.note(almost), None);
+        assert_eq!(errors.note(start + ACCEPT_LOG_INTERVAL), Some(2));
     }
 
     /// An idle keep-alive connection closes at once on shutdown, and the

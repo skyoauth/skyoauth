@@ -45,6 +45,14 @@ grouping (inferred). Design §4 names "separate authenticated private
 gateway/policy/operator listeners"; it does not say whether the trust and
 control endpoints have listeners of their own.
 
+The server's HTTP listener (`SKYOAUTH_ADDR`) closes a connection whose
+request head is not read within 60 s, an idle keep-alive connection
+included, so a gateway that pools connections to it keeps its upstream
+idle timeout below 60 s. On shutdown it gives the requests in flight 10 s
+and then aborts what is still open (lead ruling on #630). Request bodies,
+response writes, handler time and the number of connections are not yet
+bounded (#631), which they are to be before it serves a token endpoint.
+
 - **API-001** Private gateway, policy, trust, control and operator listeners
   MUST NOT be exposed as public gateway routes. External clients MUST NOT be
   able to reach them. (design §3, §4; tasks §2 note under the endpoint matrix)
