@@ -123,7 +123,7 @@ fn assignment(
 fn create_body(tenant: &str) -> Value {
     json!({
         "tenant_id": tenant, "allowed_profiles": ["wif", "human_cli"],
-        "allowed_scopes": ["read", "write"], "constraint_versions": [{"v": 2}, 1.5, "x"],
+        "allowed_scopes": ["read", "write"], "constraint_versions": [1, 2, 5],
         "status": "enabled",
     })
 }
@@ -132,7 +132,7 @@ fn create_body(tenant: &str) -> Value {
 fn update_body(expected_revision: i64) -> Value {
     json!({
         "allowed_profiles": ["human_session"], "allowed_scopes": ["admin:all"],
-        "constraint_versions": [], "status": "enabled", "expected_revision": expected_revision,
+        "constraint_versions": [1], "status": "enabled", "expected_revision": expected_revision,
     })
 }
 
@@ -306,7 +306,7 @@ async fn seeded() -> (TestDb, PgPool) {
         ),
         (
             ("ata_b1", "rsrv_b", "ten_a"),
-            (r#"["wif"]"#, r#"["read"]"#, "[]"),
+            (r#"["wif"]"#, r#"["read"]"#, "[1]"),
             "enabled",
         ),
         (
@@ -364,7 +364,7 @@ fn seeded_objects() -> [Value; 4] {
 fn seeded_b1() -> Value {
     assignment(
         ("ata_b1", "rsrv_b", "ten_a"),
-        (json!(["wif"]), json!(["read"]), json!([])),
+        (json!(["wif"]), json!(["read"]), json!([1])),
         ("enabled", 1),
     )
 }
@@ -848,7 +848,7 @@ async fn a_create_is_applied_and_the_path_server_is_checked_first() {
             (
                 json!(["wif", "human_cli"]),
                 json!(["read", "write"]),
-                json!([{"v": 2}, 1.5, "x"])
+                json!([1, 2, 5])
             ),
             ("enabled", 1),
         )
@@ -935,7 +935,7 @@ async fn an_update_replaces_and_the_short_disable_writes_the_status_alone() {
     );
     let replaced = assignment(
         ("ata_a1", "rsrv_a", "ten_a"),
-        (json!(["human_session"]), json!(["admin:all"]), json!([])),
+        (json!(["human_session"]), json!(["admin:all"]), json!([1])),
         ("enabled", 2),
     );
     assert_eq!(object, replaced);
@@ -1481,7 +1481,7 @@ async fn an_assignment_enable_applies_while_a_grant_audience_add_is_pending() {
         (&json!("disabled"), &json!(2))
     );
     let enable = json!({
-        "allowed_profiles": ["wif"], "allowed_scopes": ["read"], "constraint_versions": [],
+        "allowed_profiles": ["wif"], "allowed_scopes": ["read"], "constraint_versions": [1],
         "status": "enabled", "expected_revision": 2,
     });
     let object = applied(
@@ -1544,6 +1544,99 @@ async fn an_assignment_enable_applies_while_a_grant_audience_add_is_pending() {
             .await
             .unwrap(),
         grant
+    );
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A create or a full replace whose `constraint_versions` are not strictly
+/// increasing positive integers from 1 is 400 `invalid_request`, a replace
+/// to `disabled` that changes them too, and writes nothing; whether the
+/// server's schema defines the versions is not checked. A status-only
+/// replace to `disabled` applies to an assignment whose stored value is not
+/// in the form (`ata_a1` stores `[]`), and a status-only enable of it is
+/// 400.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_constraint_versions_are_checked_on_a_create_and_a_replace() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let b = list_uri("rsrv_b");
+    let a1 = item_uri("rsrv_a", "ata_a1");
+    let before = snapshot(&pool).await;
+    for versions in [
+        json!([]),
+        json!([2]),
+        json!([0, 1]),
+        json!([1, 1]),
+        json!([1, 3, 2]),
+        json!([1.5]),
+        json!(["1"]),
+        json!([{"v": 1}]),
+        json!([{"version": 1, "dimensions": {}}]),
+    ] {
+        let body = with(
+            create_body("ten_c"),
+            "constraint_versions",
+            versions.clone(),
+        );
+        let answer = post(&router, KEY_SEC1, &b, &body).await;
+        assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+        for status in ["enabled", "disabled"] {
+            let body = with(update_body(1), "constraint_versions", versions.clone());
+            let body = with(body, "status", json!(status));
+            let answer = patch(&router, KEY_SEC1, &a1, &body).await;
+            assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+        }
+    }
+    assert_eq!(snapshot(&pool).await, before);
+
+    // `rsrv_b` stores `[]`, which defines no version: an assignment of
+    // versions it does not define still applies.
+    let object = applied(
+        &post(&router, KEY_SEC1, &b, &create_body("ten_c")).await,
+        StatusCode::CREATED,
+    );
+    assert_eq!(object["constraint_versions"], json!([1, 2, 5]));
+    let id = object["id"].as_str().unwrap().to_owned();
+
+    let stored = json!({
+        "allowed_profiles": ["wif"], "allowed_scopes": ["read"], "constraint_versions": [],
+        "status": "disabled", "expected_revision": 1,
+    });
+    let object = applied(
+        &patch(&router, KEY_SEC1, &a1, &stored).await,
+        StatusCode::OK,
+    );
+    assert_eq!(
+        (&object["status"], &object["revision"]),
+        (&json!("disabled"), &json!(2))
+    );
+    let before = snapshot(&pool).await;
+    let enable = with(
+        with(stored, "status", json!("enabled")),
+        "expected_revision",
+        json!(2),
+    );
+    let answer = patch(&router, KEY_SEC1, &a1, &enable).await;
+    assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+    assert_eq!(snapshot(&pool).await, before);
+    let enable = with(enable, "constraint_versions", json!([1]));
+    let object = applied(
+        &patch(&router, KEY_SEC1, &a1, &enable).await,
+        StatusCode::OK,
+    );
+    assert_eq!(
+        (&object["status"], &object["revision"]),
+        (&json!("enabled"), &json!(3))
+    );
+    assert_eq!(
+        events(&pool).await,
+        [
+            event("audience_tenant_assignment.create", &id, None, 1),
+            event("audience_tenant_assignment.disable", "ata_a1", Some(1), 2),
+            event("audience_tenant_assignment.update", "ata_a1", Some(2), 3),
+        ]
     );
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;

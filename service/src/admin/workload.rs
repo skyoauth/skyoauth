@@ -21,11 +21,18 @@
 //! derived from the DER key a create or a rotation gives, never taken from
 //! the caller. A `disable_*` write sets only `status` to `disabled` at the
 //! expected revision and keeps every other column.
+//!
+//! The resource server and assignment writes check the form of
+//! `constraint_versions`, and the action and resource server writes that an
+//! enabled action's dimensions stay within its server's schema, under the
+//! resource server row's lock; a disable checks neither (see the
+//! [module docs](super), "Constraint schemas").
 
 use std::{collections::BTreeMap, fmt, time::SystemTime};
 
 use sqlx::{Postgres, Transaction, types::Json};
 
+use super::constraint_schema;
 use super::operator::request_pending;
 use super::{
     AdminRequest, AdminWriteError, Audited, append_applied_event, check_identity_algorithm,
@@ -608,6 +615,115 @@ pub(crate) async fn check_tenant(
     }
 }
 
+/// The resource server row `$1`, locked `FOR NO KEY UPDATE` (see the
+/// module docs, "Constraint schemas"), its schema not read.
+const LOCK_SERVER: &str = "SELECT true FROM resource_server WHERE id = $1 FOR NO KEY UPDATE";
+
+/// The resource server row `$1`, locked as [`LOCK_SERVER`] locks it, and its
+/// `constraint_versions` as `jsonb` text, so that a stored value nested too
+/// deep for `serde_json` is read, and then defines no names. Under
+/// `READ COMMITTED`, a row a concurrent write changed is locked and read
+/// as that write committed it.
+const LOCK_SERVER_SCHEMA: &str =
+    "SELECT constraint_versions::text FROM resource_server WHERE id = $1 FOR NO KEY UPDATE";
+
+/// Whether an enabled action of the resource server `$1` requires a
+/// dimension that is not in the `jsonb` array of names `$3`; `$2` is
+/// `enabled`.
+const DIMENSION_IN_USE: &str = "SELECT EXISTS (SELECT FROM resource_action \
+     WHERE resource_server_id = $1 AND status = $2 \
+     AND NOT required_resource_dimensions <@ $3)";
+
+/// The form check of a resource server's `constraint_versions`
+/// ([`constraint_schema::is_server_schema`]): any other value is
+/// [`AdminWriteError::InvalidConstraintSchema`].
+fn check_server_schema(versions: &[serde_json::Value]) -> Result<(), AdminWriteError> {
+    if constraint_schema::is_server_schema(versions) {
+        Ok(())
+    } else {
+        Err(AdminWriteError::InvalidConstraintSchema)
+    }
+}
+
+/// The form check of an assignment's `constraint_versions`
+/// ([`constraint_schema::is_assignment_versions`]): any other value is
+/// [`AdminWriteError::InvalidConstraintSchema`].
+fn check_assignment_versions(versions: &[serde_json::Value]) -> Result<(), AdminWriteError> {
+    if constraint_schema::is_assignment_versions(versions) {
+        Ok(())
+    } else {
+        Err(AdminWriteError::InvalidConstraintSchema)
+    }
+}
+
+/// The dimension check of an action create or update that is not
+/// disable-only: the resource server `server_id` locked `FOR NO KEY
+/// UPDATE`, then, unless `required` is empty, every name of `required`
+/// defined by version 1 of its schema, read in the lock's statement
+/// ([`constraint_schema::defines_all`]: a stored schema not in its form
+/// defines none, and a list holding an empty name is left to the column's
+/// domain, which refuses it); a name it does not define is
+/// [`AdminWriteError::UnknownResourceDimension`]. A server that does not
+/// exist locks nothing and passes, `false`: an update is left to the
+/// action's own refusals, and a create checks again before its insert. The
+/// lock is held until the transaction ends, so a resource server update
+/// waits for the action write, and the action write for it.
+async fn check_action_dimensions(
+    transaction: &mut Transaction<'_, Postgres>,
+    server_id: &str,
+    required: &[String],
+) -> Result<bool, AdminWriteError> {
+    if required.is_empty() {
+        let locked = sqlx::query(LOCK_SERVER)
+            .bind(server_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+        return Ok(locked.is_some());
+    }
+    let stored: Option<String> = sqlx::query_scalar(LOCK_SERVER_SCHEMA)
+        .bind(server_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    match stored {
+        Some(stored) if !constraint_schema::defines_all(&stored, required) => {
+            Err(AdminWriteError::UnknownResourceDimension)
+        }
+        stored => Ok(stored.is_some()),
+    }
+}
+
+/// The dimension check of a resource server update that is not
+/// disable-only, after its form check: the resource server `id` locked
+/// `FOR NO KEY UPDATE`, then, in a statement of its own (so it sees every
+/// action write that committed while the lock waited), no enabled action of
+/// the server requiring a dimension that version 1 of `versions` leaves
+/// out, or [`AdminWriteError::RequiredDimensionInUse`]. A disabled action
+/// does not count.
+async fn check_dimensions_kept(
+    transaction: &mut Transaction<'_, Postgres>,
+    id: &str,
+    versions: &[serde_json::Value],
+) -> Result<(), AdminWriteError> {
+    sqlx::query(LOCK_SERVER)
+        .bind(id)
+        .execute(&mut **transaction)
+        .await?;
+    // The form check came first, so `None` is not reached; a schema of
+    // another form would define no names.
+    let names = constraint_schema::version_one_names(versions).unwrap_or_default();
+    let in_use: bool = sqlx::query_scalar(DIMENSION_IN_USE)
+        .bind(id)
+        .bind(Status::Enabled.as_str())
+        .bind(Json(&names))
+        .fetch_one(&mut **transaction)
+        .await?;
+    if in_use {
+        Err(AdminWriteError::RequiredDimensionInUse)
+    } else {
+        Ok(())
+    }
+}
+
 /// The tables [`disable_status`] writes: a closed set, so that it runs one
 /// of four fixed statements and never one its caller passes.
 #[derive(Clone, Copy)]
@@ -1131,7 +1247,10 @@ pub async fn disable_principal(
 // Resource servers: instance `security_admin`.
 
 /// Creates a resource server with a generated ID ([`IdKind::ResourceServer`])
-/// and appends `resource_server.create`. An audience already registered is
+/// and appends `resource_server.create`. A `constraint_versions` not in the
+/// schema form is [`AdminWriteError::InvalidConstraintSchema`], after the
+/// authorization and before the ID is generated (see the module docs,
+/// "Constraint schemas"). An audience already registered is
 /// [`RegistryError::AlreadyExists`].
 pub async fn create_resource_server(
     transaction: &mut Transaction<'_, Postgres>,
@@ -1140,6 +1259,7 @@ pub async fn create_resource_server(
 ) -> Result<Audited<ResourceServer>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        check_server_schema(&new.constraint_versions)?;
         let new = NewResourceServer {
             id: request.ids.new_id(IdKind::ResourceServer)?,
             audience: new.audience.clone(),
@@ -1158,7 +1278,11 @@ pub async fn create_resource_server(
 }
 
 /// The update of the resource server `id` from `before` to `changes`;
-/// `status_only` is [`same_resource_server`]'s answer for them.
+/// `status_only` is [`same_resource_server`]'s answer for them. A
+/// disable-only update writes only `status` and `revision`
+/// ([`disable_status`]): a submitted value that is `jsonb`-equal to the
+/// stored one, `1.0` for `1`, say, is not written over it, so it cannot
+/// leave the schema in another form, unchecked.
 async fn write_resource_server(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1167,8 +1291,18 @@ async fn write_resource_server(
     changes: &ResourceServerChanges,
     status_only: bool,
 ) -> Result<Audited<ResourceServer>, AdminWriteError> {
-    let row = registry::update_resource_server(&mut **transaction, id, expected_revision, changes)
+    let row = if status_only && changes.status == Status::Disabled {
+        disable_status(
+            transaction,
+            DisableTable::ResourceServer,
+            id,
+            expected_revision,
+        )
         .await?;
+        registry::get_resource_server(&mut **transaction, id).await?
+    } else {
+        registry::update_resource_server(&mut **transaction, id, expected_revision, changes).await?
+    };
     let action = RESOURCE_SERVER.of_update(status_only, before.status, row.status);
     let change = changed(action, None, &row.id, expected_revision, row.revision);
     let event = append_event(transaction, request, requester, change).await?;
@@ -1180,6 +1314,15 @@ async fn write_resource_server(
 /// or `.enable` or `.disable` for a status-only change. Whether the other
 /// columns change is decided in PostgreSQL with `jsonb` equality, as for an
 /// assignment ([`update_audience_tenant_assignment`]).
+///
+/// Unless the update is disable-only (status-only, to `disabled`), after
+/// the stored row and its revision: a `constraint_versions` not in the
+/// schema form is [`AdminWriteError::InvalidConstraintSchema`]; then the
+/// resource server row is locked `FOR NO KEY UPDATE`, and a schema whose
+/// version 1 leaves out a dimension an enabled action of the server
+/// requires is [`AdminWriteError::RequiredDimensionInUse`] (see the module
+/// docs, "Constraint schemas"). A disable-only update checks neither, so it
+/// applies whatever form the stored value has.
 pub async fn update_resource_server(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1192,6 +1335,10 @@ pub async fn update_resource_server(
         let before = registry::get_resource_server(&mut **transaction, id).await?;
         check_revision(before.revision, expected_revision)?;
         let status_only = same_resource_server(transaction, id, expected_revision, changes).await?;
+        if !(status_only && changes.status == Status::Disabled) {
+            check_server_schema(&changes.constraint_versions)?;
+            check_dimensions_kept(transaction, id, &changes.constraint_versions).await?;
+        }
         let target = (id, expected_revision, &before);
         write_resource_server(
             transaction,
@@ -1210,7 +1357,9 @@ pub async fn update_resource_server(
 /// its `status` and `revision`, and appends `resource_server.disable`. The
 /// stored row and the answer are read with `constraint_versions` rendered
 /// from its text ([`Rendered`]), so a stored value that cannot be rendered
-/// does not stop the disable (the answer's `rendered` is false).
+/// does not stop the disable (the answer's `rendered` is false). It checks
+/// neither the schema's form nor the actions' dimensions (see the module
+/// docs, "Constraint schemas").
 pub async fn disable_resource_server(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1250,7 +1399,10 @@ pub async fn disable_resource_server(
 /// `audience_tenant_assignment.create`. The tenant must exist
 /// ([`RegistryError::NotFound`] otherwise) and be enabled
 /// ([`AdminWriteError::TenantDisabled`] otherwise), checked under its lock
-/// before any ID is generated.
+/// before any ID is generated; then a `constraint_versions` not in the
+/// form of an assignment's is [`AdminWriteError::InvalidConstraintSchema`],
+/// before the ID is generated (see the module docs, "Constraint schemas";
+/// whether the server defines the versions is not checked).
 pub async fn create_audience_tenant_assignment(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1259,6 +1411,7 @@ pub async fn create_audience_tenant_assignment(
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
         check_tenant(transaction, &new.tenant_id, false).await?;
+        check_assignment_versions(&new.constraint_versions)?;
         let new = NewAudienceTenantAssignment {
             id: request.ids.new_id(IdKind::AudienceAssignment)?,
             resource_server_id: new.resource_server_id.clone(),
@@ -1277,7 +1430,9 @@ pub async fn create_audience_tenant_assignment(
 }
 
 /// The update of the assignment `id` from `before` to `changes`;
-/// `status_only` is [`same_assignment_ceiling`]'s answer for them.
+/// `status_only` is [`same_assignment_ceiling`]'s answer for them. A
+/// disable-only update writes only `status` and `revision`, as for a
+/// resource server ([`write_resource_server`]).
 async fn write_assignment(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1286,13 +1441,18 @@ async fn write_assignment(
     changes: &AudienceTenantAssignmentChanges,
     status_only: bool,
 ) -> Result<Audited<AudienceTenantAssignment>, AdminWriteError> {
-    let row = registry::update_audience_tenant_assignment(
-        &mut **transaction,
-        id,
-        expected_revision,
-        changes,
-    )
-    .await?;
+    let row = if status_only && changes.status == Status::Disabled {
+        disable_status(transaction, DisableTable::Assignment, id, expected_revision).await?;
+        registry::get_audience_tenant_assignment(&mut **transaction, id).await?
+    } else {
+        registry::update_audience_tenant_assignment(
+            &mut **transaction,
+            id,
+            expected_revision,
+            changes,
+        )
+        .await?
+    };
     let action = ASSIGNMENT.of_update(status_only, before.status, row.status);
     let change = changed(action, None, &row.id, expected_revision, row.revision);
     let event = append_event(transaction, request, requester, change).await?;
@@ -1304,8 +1464,16 @@ async fn write_assignment(
 /// `audience_tenant_assignment.update`, or `.enable` or `.disable` for a
 /// status-only change. Whether the other columns change is decided in
 /// PostgreSQL with `jsonb` equality, the stored columns' own (`1` and `1.0`
-/// are one number), for the tenant check and the event's action alike. Enabling revalidates nothing and disabling
-/// strands the rows that reference it (the registry writer's rules).
+/// are one number), for the tenant check and the event's action alike. An
+/// enable checks the assignment's version form (below) and revalidates no
+/// row that references it; disabling strands those rows (the registry
+/// writer's rules).
+///
+/// Unless the update is disable-only, after the tenant check: a
+/// `constraint_versions` not in the form of an assignment's is
+/// [`AdminWriteError::InvalidConstraintSchema`] (see the module docs,
+/// "Constraint schemas"). A disable-only update is not checked, so it
+/// applies whatever form the stored value has.
 pub async fn update_audience_tenant_assignment(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1321,6 +1489,9 @@ pub async fn update_audience_tenant_assignment(
             same_assignment_ceiling(transaction, id, expected_revision, changes).await?;
         let disable_only = status_only && changes.status == Status::Disabled;
         check_tenant(transaction, &before.tenant_id, disable_only).await?;
+        if !disable_only {
+            check_assignment_versions(&changes.constraint_versions)?;
+        }
         let target = (id, expected_revision, &before);
         write_assignment(
             transaction,
@@ -1338,7 +1509,8 @@ pub async fn update_audience_tenant_assignment(
 /// Disables the assignment `id` at `expected_revision`, writing only its
 /// `status` and `revision`, and appends `audience_tenant_assignment.disable`.
 /// The stored row and the answer are read with `constraint_versions`
-/// rendered ([`Rendered`]), as for [`disable_resource_server`].
+/// rendered ([`Rendered`]), as for [`disable_resource_server`], and their
+/// form is not checked.
 pub async fn disable_audience_tenant_assignment(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -2091,8 +2263,8 @@ pub(crate) struct GrantReferences {
     pub(crate) service_principal: Option<Principal>,
 }
 
-/// A foreign-key refusal of the grant create's insert, as the registry
-/// reports it.
+/// A foreign-key refusal of a create's insert, as the registry reports
+/// it.
 fn foreign_key(constraint: &'static str) -> AdminWriteError {
     RegistryError::Invariant {
         kind: InvariantKind::ForeignKey,
@@ -4007,7 +4179,13 @@ pub(crate) async fn check_unreferenced(
 // Resource actions: instance `security_admin`.
 
 /// Creates an action rule with a generated ID ([`IdKind::ResourceAction`])
-/// and appends `resource_action.create`.
+/// and appends `resource_action.create`. After the authorization and before
+/// the ID is generated, the resource server row is locked `FOR NO KEY
+/// UPDATE`, and a required dimension that version 1 of its schema does not
+/// define is [`AdminWriteError::UnknownResourceDimension`], whatever the
+/// action's status (see the module docs, "Constraint schemas"); a resource
+/// server that does not exist is the insert's foreign-key refusal, as
+/// before.
 pub async fn create_resource_action(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -4015,8 +4193,28 @@ pub async fn create_resource_action(
 ) -> Result<Audited<ResourceAction>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        let server_locked = check_action_dimensions(
+            transaction,
+            &new.resource_server_id,
+            &new.required_resource_dimensions,
+        )
+        .await?;
+        let id = request.ids.new_id(IdKind::ResourceAction)?;
+        // A server the check did not find may have committed since: check
+        // again, before the insert, so the server row is still the first
+        // row locked, and refuse one still missing as the insert would.
+        if !server_locked
+            && !check_action_dimensions(
+                transaction,
+                &new.resource_server_id,
+                &new.required_resource_dimensions,
+            )
+            .await?
+        {
+            return Err(foreign_key("resource_action_resource_server_id_fkey"));
+        }
         let new = NewResourceAction {
-            id: request.ids.new_id(IdKind::ResourceAction)?,
+            id,
             resource_server_id: new.resource_server_id.clone(),
             action_name: new.action_name.clone(),
             required_scopes: new.required_scopes.clone(),
@@ -4066,10 +4264,33 @@ async fn write_action(
     Ok(Audited { row, event })
 }
 
+/// The changes that keep every mutable column of the action rule `before`
+/// but its status, set to `status`.
+fn kept_action(before: &ResourceAction, status: Status) -> ResourceActionChanges {
+    ResourceActionChanges {
+        required_scopes: before.required_scopes.clone(),
+        accepted_profiles: before.accepted_profiles.clone(),
+        required_resource_dimensions: before.required_resource_dimensions.clone(),
+        live_check_required: before.live_check_required,
+        stream_capable: before.stream_capable,
+        max_stream_duration_seconds: before.max_stream_duration_seconds,
+        max_session_lease_seconds: before.max_session_lease_seconds,
+        status,
+    }
+}
+
 /// Replaces the mutable columns of the action rule `id` at
 /// `expected_revision` with `changes`, and appends
 /// `resource_action.update`, or `.enable` or `.disable` for a status-only
 /// change.
+///
+/// Unless the update is disable-only (every other column as stored,
+/// compared as values, and the status `disabled`), after the stored row
+/// and its revision: the action's resource server row is locked `FOR NO KEY
+/// UPDATE`, and a required dimension that version 1 of its schema does not
+/// define is [`AdminWriteError::UnknownResourceDimension`], whatever the
+/// new status; so an enable checks the stored dimensions again (see the
+/// module docs, "Constraint schemas").
 pub async fn update_resource_action(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -4081,6 +4302,14 @@ pub async fn update_resource_action(
         let requester = security_admin(transaction, request).await?;
         let before = registry::get_resource_action(&mut **transaction, id).await?;
         check_revision(before.revision, expected_revision)?;
+        if *changes != kept_action(&before, Status::Disabled) {
+            check_action_dimensions(
+                transaction,
+                &before.resource_server_id,
+                &changes.required_resource_dimensions,
+            )
+            .await?;
+        }
         let target = (id, expected_revision, &before);
         write_action(transaction, request, &requester, target, changes, false).await
     })
@@ -4088,7 +4317,9 @@ pub async fn update_resource_action(
 }
 
 /// Disables the action rule `id` at `expected_revision`, keeping its other
-/// columns, and appends `resource_action.disable`.
+/// columns, and appends `resource_action.disable`. It checks no dimension
+/// and takes no lock of the resource server (see the module docs,
+/// "Constraint schemas").
 pub async fn disable_resource_action(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -4099,16 +4330,7 @@ pub async fn disable_resource_action(
         let requester = security_admin(transaction, request).await?;
         let before = registry::get_resource_action(&mut **transaction, id).await?;
         check_revision(before.revision, expected_revision)?;
-        let changes = ResourceActionChanges {
-            required_scopes: before.required_scopes.clone(),
-            accepted_profiles: before.accepted_profiles.clone(),
-            required_resource_dimensions: before.required_resource_dimensions.clone(),
-            live_check_required: before.live_check_required,
-            stream_capable: before.stream_capable,
-            max_stream_duration_seconds: before.max_stream_duration_seconds,
-            max_session_lease_seconds: before.max_session_lease_seconds,
-            status: Status::Disabled,
-        };
+        let changes = kept_action(&before, Status::Disabled);
         let target = (id, expected_revision, &before);
         write_action(transaction, request, &requester, target, &changes, true).await
     })

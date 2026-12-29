@@ -265,9 +265,14 @@ async fn insert_action(
         .unwrap();
 }
 
+/// The schema every seeded resource server stores: its version 1 defines
+/// `region` and `team`, the dimensions the actions here require.
+const SCHEMA: &str = r#"[{"version": 1, "dimensions": {"region": {"required": true}, "team": {"required": false}}}]"#;
+
 /// The seeded database (plain SQL): the policy row (the gate on), the
 /// tenant `ten_a`; the resource servers `rsrv_a`, `rsrv_b` (enabled) and
-/// `rsrv_off` (disabled, with no action); the actions of `rsrv_a`: `act_Z`
+/// `rsrv_off` (disabled, with no action), each storing [`SCHEMA`]; the
+/// actions of `rsrv_a`: `act_Z`
 /// (`deploy`, empty lists; byte-wise before the lowercase IDs), `act_a1`
 /// (`read`), `act_a2` (`write`, a live check) and `act_c` (`purge`,
 /// disabled), and of `rsrv_b`: `act_b1` (`read` too; byte-wise between
@@ -301,10 +306,11 @@ async fn seeded() -> (TestDb, PgPool) {
             "INSERT INTO resource_server \
                (id, audience, name, allowed_profiles, scopes, constraint_versions, status) \
              VALUES ($1, 'https://' || $1 || '.example', $1, '[\"wif\"]', '[\"read\"]', \
-               '[]', $2)",
+               $3::jsonb, $2)",
         )
         .bind(id)
         .bind(status)
+        .bind(SCHEMA)
         .execute(&pool)
         .await
         .unwrap();
@@ -1517,6 +1523,115 @@ async fn every_refusal_writes_nothing() {
         }
     }
     assert_eq!(snapshot(&pool).await, before);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// An action create or full replace that requires a dimension version 1 of
+/// its server's schema does not define is 409 `conflict`, whatever the
+/// action's status, and writes nothing; a server whose stored schema is not
+/// in its form defines none, so only an action requiring no dimension is
+/// written under it. An enabled action whose dimension the schema no longer
+/// defines (written outside the service) is disabled by a status-only
+/// replace; re-enabling it, or a disabled action in the same case, checks
+/// the dimensions again: 409.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_action_requires_only_dimensions_its_server_defines() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let a = list_uri("rsrv_a");
+    let a1 = item_uri("rsrv_a", "act_a1");
+    let before = snapshot(&pool).await;
+    for dimensions in [
+        json!(["zone"]),
+        json!(["region", "zone"]),
+        json!(["Region"]),
+    ] {
+        for status in ["enabled", "disabled"] {
+            let body = with(
+                create_body("new"),
+                "required_resource_dimensions",
+                dimensions.clone(),
+            );
+            let body = with(body, "status", json!(status));
+            let answer = post(&router, KEY_SEC1, &a, &body).await;
+            assert_error(&answer, StatusCode::CONFLICT, "conflict");
+            let body = with(
+                update_body(1),
+                "required_resource_dimensions",
+                dimensions.clone(),
+            );
+            let body = with(body, "status", json!(status));
+            let answer = patch(&router, KEY_SEC1, &a1, &body).await;
+            assert_error(&answer, StatusCode::CONFLICT, "conflict");
+        }
+    }
+    assert_eq!(snapshot(&pool).await, before);
+
+    // `rsrv_a`'s schema now defines `team` alone, written outside the
+    // service; `rsrv_b` stores `[]`.
+    sqlx::raw_sql(
+        "UPDATE resource_server SET constraint_versions = \
+           '[{\"version\": 1, \"dimensions\": {\"team\": {\"required\": true}}}]', \
+           revision = revision + 1 WHERE id = 'rsrv_a'; \
+         UPDATE resource_server SET constraint_versions = '[]', revision = revision + 1 \
+           WHERE id = 'rsrv_b'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // `act_a2` (enabled) and `act_c` (disabled) require `region`.
+    let a2 = item_uri("rsrv_a", "act_a2");
+    let stored_a2 = |status: &str, revision: i64| {
+        json!({
+            "required_scopes": ["write", "admin:all"],
+            "accepted_profiles": ["human_cli", "human_session"],
+            "required_resource_dimensions": ["region"], "live_check_required": true,
+            "stream_capable": false, "max_stream_duration_seconds": null,
+            "max_session_lease_seconds": 15, "status": status, "expected_revision": revision,
+        })
+    };
+    let c = item_uri("rsrv_a", "act_c");
+    let enable_c = json!({
+        "required_scopes": ["admin:all"], "accepted_profiles": ["wif"],
+        "required_resource_dimensions": ["region", "team"], "live_check_required": false,
+        "stream_capable": false, "max_stream_duration_seconds": null,
+        "max_session_lease_seconds": 15, "status": "enabled", "expected_revision": 1,
+    });
+    let b = list_uri("rsrv_b");
+    let before = snapshot(&pool).await;
+    let answer = patch(&router, KEY_SEC1, &c, &enable_c).await;
+    assert_error(&answer, StatusCode::CONFLICT, "conflict");
+    let answer = post(&router, KEY_SEC1, &b, &create_body("new")).await;
+    assert_error(&answer, StatusCode::CONFLICT, "conflict");
+    assert_eq!(snapshot(&pool).await, before);
+    let object = applied(
+        &patch(&router, KEY_SEC1, &a2, &stored_a2("disabled", 1)).await,
+        StatusCode::OK,
+    );
+    assert_eq!(object["revision"], 2);
+    let before = snapshot(&pool).await;
+    let answer = patch(&router, KEY_SEC1, &a2, &stored_a2("enabled", 2)).await;
+    assert_error(&answer, StatusCode::CONFLICT, "conflict");
+    assert_eq!(snapshot(&pool).await, before);
+    let body = with(
+        create_body("new"),
+        "required_resource_dimensions",
+        json!([]),
+    );
+    let object = applied(
+        &post(&router, KEY_SEC1, &b, &body).await,
+        StatusCode::CREATED,
+    );
+    let id = object["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        events(&pool).await,
+        [
+            event("resource_action.disable", "act_a2", Some(1), 2),
+            event("resource_action.create", &id, None, 1),
+        ]
+    );
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

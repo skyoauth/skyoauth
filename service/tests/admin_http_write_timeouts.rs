@@ -1385,8 +1385,8 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             admin_http::RESOURCE_SERVERS.to_owned(),
             json!({
                 "audience": "https://api-new.example.com", "name": "api",
-                "allowed_profiles": ["wif"], "scopes": ["read"], "constraint_versions": [],
-                "status": "enabled",
+                "allowed_profiles": ["wif"], "scopes": ["read"],
+                "constraint_versions": [{"version": 1, "dimensions": {}}], "status": "enabled",
             }),
         ),
         (
@@ -1403,7 +1403,7 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             "/admin/v1/resource-servers/rsrv_t/tenant-assignments".to_owned(),
             json!({
                 "tenant_id": "ten_a", "allowed_profiles": ["wif"], "allowed_scopes": ["read"],
-                "constraint_versions": [], "status": "enabled",
+                "constraint_versions": [1], "status": "enabled",
             }),
         ),
         (
