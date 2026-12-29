@@ -25,23 +25,24 @@ use std::str::FromStr;
 
 use axum::{
     Json,
-    extract::{
-        Path, Query, State,
-        rejection::{PathRejection, QueryRejection},
-    },
+    extract::{Path, State, rejection::PathRejection},
 };
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, Unexpected},
 };
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 
+use super::dry_run::{Preview, Target};
 use super::keysets::{WireStatus, status};
 use super::objects::{
     CredentialObject, CredentialSummaryObject, EnrolledObject, OperatorObject, RoleBindingObject,
 };
-use super::operations::{ListQuery, OperationBody, end_read, list_query, next, read_as, store};
-use super::write::{AdminWrite, WriteCall, Written, no_nul, parameter, required, run_write};
+use super::operations::{ListParams, OperationBody, end_read, list_query, next, read_as, store};
+use super::write::{
+    AdminWrite, Runner, WRITE_BODY_LIMIT, WriteCall, Written, acknowledgement, no_acknowledgement,
+    no_nul, parameter, required,
+};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::admin::{
     AdminRequest, AdminWriteError, Audited, Enrolled, OperatorKey, RoleBindingCreate,
@@ -85,8 +86,8 @@ impl KeyBody {
 
 /// A key's bytes: canonical unpadded base64url, anything else a malformed
 /// body (400). Whether they are a key the server accepts is the write's
-/// check (also 400).
-fn der<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+/// check (also 400). Also a checker create's key (`checkers`).
+pub(super) fn der<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
     let text = String::deserialize(deserializer)?;
     base64url::decode(&text)
         .map_err(|_| de::Error::invalid_value(Unexpected::Str("..."), &"unpadded base64url"))
@@ -157,6 +158,9 @@ pub(super) struct BindingStatusBody {
     acknowledge_widening: bool,
 }
 
+acknowledgement!(KeyBody, BindingBody, BindingStatusBody);
+no_acknowledgement!(DisableBody);
+
 /// One page of operators.
 #[derive(Debug, Serialize)]
 pub(super) struct OperatorsPage {
@@ -179,8 +183,9 @@ pub(super) struct RolesPage {
 }
 
 /// The request of a [`crate::admin`] write: the authenticated identity,
-/// the state's generator and the request's time.
-fn admin_request<'a, const N: usize>(call: &WriteCall<'a, N>) -> AdminRequest<'a> {
+/// the state's generator and the request's time (the egress routes'
+/// too).
+pub(super) fn admin_request<'a, const N: usize>(call: &WriteCall<'a, N>) -> AdminRequest<'a> {
     AdminRequest {
         public_identity: call.public_identity,
         ids: call.generator,
@@ -192,16 +197,29 @@ fn admin_request<'a, const N: usize>(call: &WriteCall<'a, N>) -> AdminRequest<'a
 const NO_IDS: [IdKind; 0] = [];
 
 /// A gated write's answer: the applied row, as `applied` wraps it, or the
-/// pending instance operation (202), read back in the write's transaction.
-async fn gated<T, O>(
+/// pending instance operation (202), read back in the write's transaction
+/// (the egress routes' too).
+pub(super) async fn gated<T, O>(
     transaction: &mut Transaction<'static, Postgres>,
+    gated: Gated<T>,
+    applied: impl FnOnce(T) -> Result<Written<O, OperationBody>, RegistryError>,
+) -> Result<Written<O, OperationBody>, AdminWriteError> {
+    gated_in(transaction, None, gated, applied).await
+}
+
+/// [`gated`] for a write whose pending operation is of the tenant
+/// `tenant_id` (`Some`; the binding routes') or of the instance (`None`):
+/// the operation is read back on its own path.
+pub(super) async fn gated_in<T, O>(
+    transaction: &mut Transaction<'static, Postgres>,
+    tenant_id: Option<&str>,
     gated: Gated<T>,
     applied: impl FnOnce(T) -> Result<Written<O, OperationBody>, RegistryError>,
 ) -> Result<Written<O, OperationBody>, AdminWriteError> {
     match gated {
         Gated::Applied(row) => Ok(applied(row)?),
         Gated::Pending(operation) => Ok(Written::Pending(
-            OperationBody::pending(transaction, None, &operation).await?,
+            OperationBody::pending(transaction, tenant_id, &operation).await?,
         )),
     }
 }
@@ -209,13 +227,28 @@ async fn gated<T, O>(
 /// `POST /admin/v1/operators`: an enrollment, 201 with the operator and its
 /// first credential when it applied, 202 with the pending
 /// `operator_enroll` operation otherwise.
-pub(super) async fn enroll(
+pub(super) async fn enroll<R: Runner>(
     State(state): State<AdminState>,
-    write: AdminWrite<KeyBody>,
-) -> Result<Written<EnrolledObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<KeyBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<EnrolledObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let (key, acknowledge_widening) = body.into_key();
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    // The key itself is in no read (the credential shows its fingerprint,
+    // and its algorithm, which the row keeps, nowhere).
+    let preview = Preview::create(|enrolled: &EnrolledObject| {
+        let (admin, credential) = enrolled.ids();
+        vec![
+            Target::Operator {
+                admin: admin.to_owned(),
+            },
+            Target::Credential {
+                admin: admin.to_owned(),
+                credential: credential.to_owned(),
+            },
+        ]
+    })
+    .not_shown(&["public_key_der"]);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let request = admin_request(&call);
             let written =
@@ -232,15 +265,18 @@ pub(super) async fn enroll(
 
 /// `PATCH /admin/v1/operators/{admin}`: the identity's disable, never
 /// gated, 200 with the operator.
-pub(super) async fn disable(
+pub(super) async fn disable<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    write: AdminWrite<DisableBody>,
-) -> Result<Written<OperatorObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body: _ } = write;
+    write: AdminWrite<DisableBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<OperatorObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, .. } = write;
     let Path(admin_id) = parameter(path)?;
     no_nul([admin_id.as_str()])?;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let preview = Preview::disable(Target::Operator {
+        admin: admin_id.clone(),
+    });
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let request = admin_request(&call);
             let Audited { row, .. } = disable_operator(transaction, &request, &admin_id).await?;
@@ -254,16 +290,24 @@ pub(super) async fn disable(
 /// `POST /admin/v1/operators/{admin}/credentials`: a credential add (a
 /// rotation), 201 with the credential when it applied, 202 with the
 /// pending `operator_credential_add` operation otherwise.
-pub(super) async fn add_credential(
+pub(super) async fn add_credential<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    write: AdminWrite<KeyBody>,
-) -> Result<Written<CredentialObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<KeyBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<CredentialObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path(admin_id) = parameter(path)?;
     no_nul([admin_id.as_str()])?;
     let (key, acknowledge_widening) = body.into_key();
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let admin = admin_id.clone();
+    let preview = Preview::create(move |credential: &CredentialObject| {
+        vec![Target::Credential {
+            admin,
+            credential: credential.id().to_owned(),
+        }]
+    })
+    .not_shown(&["public_key_der"]);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let request = admin_request(&call);
             let written = add_operator_credential(
@@ -324,15 +368,19 @@ async fn of_the_operator(
 
 /// `PATCH /admin/v1/operators/{admin}/credentials/{credential}`: the
 /// credential's revocation, never gated, 200 with the credential.
-pub(super) async fn revoke(
+pub(super) async fn revoke<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<DisableBody>,
-) -> Result<Written<CredentialObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body: _ } = write;
+    write: AdminWrite<DisableBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<CredentialObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, .. } = write;
     let Path((admin_id, credential_id)) = parameter(path)?;
     no_nul([admin_id.as_str(), credential_id.as_str()])?;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let preview = Preview::revoke(Target::Credential {
+        admin: admin_id.clone(),
+        credential: credential_id.clone(),
+    });
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let request = admin_request(&call);
             let result = revoke_operator_credential(transaction, &request, &credential_id).await;
@@ -348,11 +396,11 @@ pub(super) async fn revoke(
 /// `POST /admin/v1/operator-roles`: a role binding create, 201 with the
 /// binding when it applied, 202 with the pending
 /// `operator_role_binding_create` operation otherwise.
-pub(super) async fn create_binding(
+pub(super) async fn create_binding<R: Runner>(
     State(state): State<AdminState>,
-    write: AdminWrite<BindingBody>,
-) -> Result<Written<RoleBindingObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<BindingBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<RoleBindingObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let BindingBody {
         admin_id,
         role,
@@ -364,7 +412,12 @@ pub(super) async fn create_binding(
         role,
         tenant_id,
     };
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let preview = Preview::create(|binding: &RoleBindingObject| {
+        vec![Target::RoleBinding {
+            binding: binding.id().to_owned(),
+        }]
+    });
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let request = admin_request(&call);
             let written =
@@ -381,12 +434,12 @@ pub(super) async fn create_binding(
 /// `PATCH /admin/v1/operator-roles/{binding}`: `"enabled"` is the gated
 /// enable (200 applied, 202 pending `operator_role_binding_enable`),
 /// `"disabled"` the disable, never gated (200).
-pub(super) async fn update_binding(
+pub(super) async fn update_binding<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    write: AdminWrite<BindingStatusBody>,
-) -> Result<Written<RoleBindingObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<BindingStatusBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<RoleBindingObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path(binding_id) = parameter(path)?;
     no_nul([binding_id.as_str()])?;
     let BindingStatusBody {
@@ -394,7 +447,11 @@ pub(super) async fn update_binding(
         expected_revision,
         acknowledge_widening,
     } = body;
-    run_write(&state, &peer, NO_IDS, |transaction, call| {
+    let target = Target::RoleBinding {
+        binding: binding_id.clone(),
+    };
+    let preview = Preview::update(target, expected_revision);
+    R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let request = admin_request(&call);
             match status {
@@ -432,20 +489,20 @@ pub(super) async fn security_admin_read(
     state: &AdminState,
     peer: &AdminPeer,
 ) -> Result<Transaction<'static, Postgres>, AdminHttpError> {
-    read_as(
-        state,
-        peer,
-        OperatorScope::Instance,
-        AdminRole::SecurityAdmin,
-    )
-    .await
+    let [(scope, role)] = security_admin();
+    read_as(state, peer, scope, role).await
+}
+
+/// The read class of [`security_admin_read`]: an instance `security_admin`.
+pub(super) fn security_admin() -> [(OperatorScope<'static>, AdminRole); 1] {
+    [(OperatorScope::Instance, AdminRole::SecurityAdmin)]
 }
 
 /// `GET /admin/v1/operators`: one page of operators by ID.
 pub(super) async fn list_operators(
     peer: AdminPeer,
     State(state): State<AdminState>,
-    query: Result<Query<ListQuery>, QueryRejection>,
+    query: ListParams,
 ) -> Result<Json<OperatorsPage>, AdminHttpError> {
     let query = list_query(query)?;
     let page = query.page();
@@ -475,11 +532,21 @@ pub(super) async fn read_operator(
     let Path(admin_id) = parameter(path)?;
     no_nul([admin_id.as_str()])?;
     let mut transaction = security_admin_read(&state, &peer).await?;
-    let row = get_admin_identity(&mut *transaction, &admin_id)
+    let operator = operator(&mut transaction, &admin_id).await?;
+    end_read(transaction).await?;
+    Ok(Json(operator))
+}
+
+/// The operator as [`read_operator`] answers it, read on `connection` (by
+/// `read_operator`, and by a dry run).
+pub(super) async fn operator(
+    connection: &mut PgConnection,
+    admin_id: &str,
+) -> Result<OperatorObject, AdminHttpError> {
+    let row = get_admin_identity(&mut *connection, admin_id)
         .await
         .map_err(store)?;
-    end_read(transaction).await?;
-    Ok(Json(OperatorObject::try_from(row).map_err(store)?))
+    OperatorObject::try_from(row).map_err(store)
 }
 
 /// `GET /admin/v1/operators/{admin}/credentials/{credential}`: the
@@ -496,14 +563,26 @@ pub(super) async fn read_credential(
     let Path((admin_id, credential_id)) = parameter(path)?;
     no_nul([admin_id.as_str(), credential_id.as_str()])?;
     let mut transaction = security_admin_read(&state, &peer).await?;
-    let row = get_admin_credential(&mut *transaction, &credential_id)
+    let credential = credential(&mut transaction, &admin_id, &credential_id).await?;
+    end_read(transaction).await?;
+    Ok(Json(credential))
+}
+
+/// The credential as [`read_credential`] answers it, read on `connection`
+/// (by `read_credential`, and by a dry run): one of another operator is
+/// 404.
+pub(super) async fn credential(
+    connection: &mut PgConnection,
+    admin_id: &str,
+    credential_id: &str,
+) -> Result<CredentialObject, AdminHttpError> {
+    let row = get_admin_credential(&mut *connection, credential_id)
         .await
         .map_err(store)?;
-    end_read(transaction).await?;
     if row.admin_id != admin_id {
         return Err(store(RegistryError::NotFound));
     }
-    Ok(Json(CredentialObject::try_from(row).map_err(store)?))
+    CredentialObject::try_from(row).map_err(store)
 }
 
 /// `GET /admin/v1/operator-roles/{binding}`: the role binding, as the list
@@ -517,11 +596,21 @@ pub(super) async fn read_binding(
     let Path(binding_id) = parameter(path)?;
     no_nul([binding_id.as_str()])?;
     let mut transaction = security_admin_read(&state, &peer).await?;
-    let row = get_admin_role_binding(&mut *transaction, &binding_id)
+    let binding = role_binding(&mut transaction, &binding_id).await?;
+    end_read(transaction).await?;
+    Ok(Json(binding))
+}
+
+/// The role binding as [`read_binding`] answers it, read on `connection`
+/// (by `read_binding`, and by a dry run).
+pub(super) async fn role_binding(
+    connection: &mut PgConnection,
+    binding_id: &str,
+) -> Result<RoleBindingObject, AdminHttpError> {
+    let row = get_admin_role_binding(&mut *connection, binding_id)
         .await
         .map_err(store)?;
-    end_read(transaction).await?;
-    Ok(Json(RoleBindingObject::from(row)))
+    Ok(RoleBindingObject::from(row))
 }
 
 /// `GET /admin/v1/operators/{admin}/credentials`: one page of the
@@ -531,7 +620,7 @@ pub(super) async fn list_credentials(
     peer: AdminPeer,
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    query: Result<Query<ListQuery>, QueryRejection>,
+    query: ListParams,
 ) -> Result<Json<CredentialsPage>, AdminHttpError> {
     let Path(admin_id) = parameter(path)?;
     no_nul([admin_id.as_str()])?;
@@ -560,7 +649,7 @@ pub(super) async fn list_credentials(
 pub(super) async fn list_roles(
     peer: AdminPeer,
     State(state): State<AdminState>,
-    query: Result<Query<ListQuery>, QueryRejection>,
+    query: ListParams,
 ) -> Result<Json<RolesPage>, AdminHttpError> {
     let query = list_query(query)?;
     let page = query.page();
@@ -579,13 +668,43 @@ pub(super) async fn list_roles(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use axum::{
         http::{StatusCode, header},
         response::IntoResponse,
     };
 
     use super::*;
+
+    /// The page of `operators` and `next`, as [`super::list_operators`]
+    /// builds one (the shared bodies' test in `operations.rs`).
+    pub(in crate::admin_http) fn operators_page(
+        operators: Vec<OperatorObject>,
+        next: Option<String>,
+    ) -> OperatorsPage {
+        OperatorsPage { operators, next }
+    }
+
+    /// The page of `credentials` and `next`, as
+    /// [`super::list_credentials`] builds one.
+    pub(in crate::admin_http) fn credentials_page(
+        credentials: Vec<CredentialSummaryObject>,
+        next: Option<String>,
+    ) -> CredentialsPage {
+        CredentialsPage { credentials, next }
+    }
+
+    /// The page of `operator_roles` and `next`, as [`super::list_roles`]
+    /// builds one.
+    pub(in crate::admin_http) fn roles_page(
+        operator_roles: Vec<RoleBindingObject>,
+        next: Option<String>,
+    ) -> RolesPage {
+        RolesPage {
+            operator_roles,
+            next,
+        }
+    }
 
     /// A list's store failure maps as on every other route: a
     /// [`RegistryError::Retry`] (`40001`, `40P01`) is 503 with

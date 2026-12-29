@@ -16,7 +16,7 @@ use skyoauth_operator::{
         AncestorTrust, CallError, CheckedSocketPath, LocalClient, MAX_REPLY_BYTES, NotSent, Op,
         PathProblem, ResponseRequest, Retry, SocketExpectations, Timeouts,
     },
-    recovery::VerifyError,
+    recovery::{PAIR_SIGNATURE_LENGTH, SIGNATURE_LENGTH},
 };
 
 use crate::{
@@ -136,16 +136,30 @@ pub fn operation_id(artifact: &OperationArtifact) -> Result<String, Failure> {
 /// The request of `preview` and `restore`, from the response artifact
 /// `--response` names: read and checked as D1 reads it (at most
 /// [`MAX_RESPONSE_BYTES`], the one-line form; exit 3 for the file, exit 1
-/// for its bytes), and a signature that is not 64 bytes refused here,
-/// before any connection (exit 1, `refused (Length)`), never padded or cut.
+/// for its bytes), and a signature of neither length this build signs
+/// (4729 bytes for the pair, and 64 for Ed25519 where the `ed25519-recovery`
+/// feature is on) refused here, before any connection (exit 1,
+/// `refused (Length)`), never padded or cut.
 pub fn response_request(path: &std::path::Path) -> Result<ResponseRequest, Failure> {
     let bytes = input::read_file("--response", path, MAX_RESPONSE_BYTES)?;
     let response = artifact::response(&bytes)?;
-    let signature = <[u8; 64]>::try_from(response.signature.as_slice())
-        .map_err(|_| Failure::Refused(format!("refused (Length): {}", VerifyError::Length)))?;
+    // The response names no algorithm: every length this build signs is
+    // sent, and the service checks it against its stored key's algorithm.
+    let ed25519 =
+        cfg!(feature = "ed25519-recovery") && response.signature.len() == SIGNATURE_LENGTH;
+    if !ed25519 && response.signature.len() != PAIR_SIGNATURE_LENGTH {
+        return Err(Failure::Refused(if cfg!(feature = "ed25519-recovery") {
+            format!(
+                "refused (Length): the signature is not {SIGNATURE_LENGTH} bytes (Ed25519) or \
+                 {PAIR_SIGNATURE_LENGTH} bytes (the pair)"
+            )
+        } else {
+            format!("refused (Length): the signature is not {PAIR_SIGNATURE_LENGTH} bytes")
+        }));
+    }
     Ok(ResponseRequest {
         operation_id: response.operation_id,
-        signature,
+        signature: response.signature,
     })
 }
 

@@ -3,10 +3,10 @@
 //! (tasks §8; T11.3, T11.6, T11.9, T24.2; ADR-005 items 1 and 5; design
 //! §5.4; tasks §3 "Verifier union").
 //!
-//! **A04 partial: the registry-level keyset lifecycle only; A04 M1a stays
-//! planned (scope "keyset lifecycle").** These tests are registered on
-//! A04's planned M1a stage, so they are no evidence for it: the reporter
-//! lists their results as not counted, and they are no claim. They run
+//! **Evidence for A04's M1a stage (scope "keyset lifecycle (keys outside
+//! their window are M2's)"), which is `implemented`: here the
+//! registry-level keyset lifecycle.** The served routes are driven by
+//! `security::a04_binary` and `security::a04_binary_refusals`. They run
 //! through the typed registry API (`skyoauth_service::persistence::registry`:
 //! the trust keyset and keyset version writes and reads, and the reads of
 //! the source, binding and grant that hang off a keyset) against a real
@@ -15,7 +15,7 @@
 //! keyset write path and the second-approver flow's public library
 //! (`skyoauth_service::trust`: `validate_upload`, `submit_create_version`,
 //! `submit_enable_version` and `disable_version`; and
-//! `skyoauth_service::operation`), which have no endpoint yet: the gated
+//! `skyoauth_service::operation`), whose endpoints (`admin_http::keysets`) these tests do not drive: the gated
 //! positive and the live kid and upload tests below. The fixture is local ([`fixture`]):
 //! tenants `ten_a` and `ten_b`, each with a workload, a keyset `ks_<t>`
 //! with one enabled version `kv_old_<t>` (window `T0` to `T2`), a second
@@ -91,9 +91,17 @@
 //!   listed first, and the parent, source, binding, grant and the other
 //!   tenant keep every column and revision
 //!   (`a04_pos_a_gated_version_create_waits_for_a_second_approver`). The
-//!   gated enable and re-enable, and every refusal of the flow, have
-//!   service tests only (`service/tests/keyset_approval.rs`), which are no
-//!   conformance evidence.
+//!   gated create and enable through the served routes, the request-time
+//!   refusal of a conflicting one before it goes pending, and the approve
+//!   of a create that now conflicts (`not_approvable`), are
+//!   `security::a04_binary`'s and `security::a04_binary_refusals`'s; the
+//!   approve of a compatible create refused because eight versions are
+//!   then enabled (the cap checked at approval time) is A22's
+//!   (`security::a22_binary_writes_conflicts`,
+//!   `a22_neg_the_binary_approve_of_an_incompatible_keyset_version_create_is_not_approvable`);
+//!   the gated re-enable and the flow's other refusals have service tests
+//!   only (`service/tests/keyset_approval.rs`), which are no conformance
+//!   evidence.
 //!
 //! The live kid and upload tests below run as `adm_trust_a` in `ten_a`
 //! (bootstrapped by `adm_first`, with `adm_sec`, [`operators`]), through
@@ -242,14 +250,13 @@
 //! create, an enable, a re-enable) and a trust source write count as
 //! widening and need an IR-054 second-approver approval while
 //! `widening_second_approver` is on. The registry does not enforce it; the
-//! second-approver flow exists as a library with no endpoint
+//! second-approver flow exists as a library behind endpoints these tests do not drive
 //! (`skyoauth_service::operation`, `skyoauth_service::trust`; no task ID
 //! names it; nearest owners T13.3, which names OQ-API-14, T13.2, T13.8,
 //! T11.6, T10.4 and T10.2; docs/proposals/second-approver-gated-writes.md).
 //! The registry tests create, enable and re-enable versions with no
 //! approval because the registry has none to ask for; the gated positive
-//! drives the flow's create once, partial and no claim, like every test
-//! here.
+//! drives the flow's create once.
 //!
 //! # Not expressible in the registry, so not tested
 //!
@@ -290,20 +297,21 @@
 //!   check, which is A05's upload rejection and the service tests', not
 //!   A04's lifecycle.
 //!
-//! **Missing, so not a claim.** A04 M1a needs its keyset lifecycle through
-//! the in-process service (UC); these tests reach the registry and, for the
+//! **What these tests leave to others.** A04 M1a needs its keyset lifecycle
+//! through the in-process service (UC); these tests reach the registry and, for the
 //! gated create and the live kid and upload checks, the service's library,
-//! never an endpoint. Still needed, and not claimed here, with the owner of
-//! each part:
+//! never an endpoint (the served routes are driven by
+//! `security::a04_binary` and `security::a04_binary_refusals`). Not part
+//! of the M1a stage, or covered by those, with the owner of each part:
 //!
 //! - **Not claimed:** the verifier's window decision at token time: each
 //!   key valid in its window, the old and the new key both valid in the
 //!   overlap, each key refused outside its window and a disabled version's
 //!   key refused, against an injected clock (T11.3 "explicit overlap",
-//!   T24.2 "explicit validity windows"). Its place in M1a is inferred and
-//!   provisional: T24.2 is an M2 task. `skyoauth_service::jwk::live_keys`
+//!   T24.2 "explicit validity windows"). It is A04's M2 stage's (lead
+//!   ruling on the owner's move of the verifier to M2, 2026-12-27). `skyoauth_service::jwk::live_keys`
 //!   and `KeysetVersion::is_live` are the unwired building blocks.
-//! - **Covered, partial, not claimed:** the live kid conflict, a unique,
+//! - **Covered:** the live kid conflict, a unique,
 //!   nonconflicting kid across overlapping versions where a version becomes
 //!   enabled, and the algorithm, strength and size checks of an upload
 //!   (T11.3; the conflicting kid is also in A05's M2 negative, T24.3), by
@@ -312,15 +320,24 @@
 //!   verification time (`live_keys`, the runtime backstop, unwired), and
 //!   the import and restore paths that must run the check too (T10.5; none
 //!   exists).
-//! - **Not claimed:** the audited trust_admin keyset endpoints for rotation
-//!   and disable (T13.8 provisioning, T13.2 roles), writing the version and
-//!   its audit event atomically, with the expected revision (T11.6;
-//!   IR-052), and the server's widening detection with its explicit flag
-//!   for a new or re-enabled version, which the ruling above counts as
-//!   widening (ADR-008 item 12; OQ-ADR008-3; IR-054). The registry writes
-//!   no event and does not tell widening from narrowing; the flow's library
-//!   does both (the gated positive), but with no endpoint it is not the
-//!   audited endpoint this asks for.
+//! - **Covered elsewhere:** the audited trust_admin
+//!   keyset endpoints for rotation and disable (T13.8 provisioning, T13.2
+//!   roles), writing the version and its audit event atomically, with the
+//!   expected revision (T11.6; IR-052). The registry writes no event; the
+//!   served routes (`admin_http::keysets`) do, and `security::a04_binary`
+//!   and `security::a04_binary_refusals` drive them with the built operator
+//!   binary; these tests do not. That a write and its event commit together
+//!   is shown by the service test `a_failed_audit_append_undoes_the_write`
+//!   (`service/tests/trust_keyset_version.rs`), not by the served tests,
+//!   which show both persisted on success. The server's widening detection (ADR-008
+//!   item 12; OQ-ADR008-3; IR-054) shows there only as the outcome of an
+//!   acknowledged create or enable and of a disable. No A04 test sends an
+//!   otherwise valid create or enable without the acknowledgement: the
+//!   only creates sent without it are `security::a04_binary_refusals`'s
+//!   invalid windows, sent with and without the flag and refused for the
+//!   window alike; a valid create refused for the missing acknowledgement
+//!   (`widening_not_acknowledged`) is A22's
+//!   (`security::a22_binary_writes_tenant_keysets`).
 //!
 //! Open owner question, not claimed either: that the rotation is
 //! independent of human-provider changes (T11.6's last clause). Human
@@ -329,7 +346,7 @@
 //!
 //! Not A04 M1a's, with their owners: the exchange through the overlap, an
 //! issued token from a key of the old and of the new version with the same
-//! grant and binding, is A04's M2 stage, "exchange through the overlap"
+//! grant and binding, is A04's M2 stage, "exchange through the overlap, and keys outside their window"
 //! (T24.2 with the exchange of T21.x); the survival of keyset IDs across a
 //! migration is A15's (M5; T51.2, T51.6), and contract C05 is covered by
 //! A15 and A04 (layout Q11); upload rejection (private members, `jku`,

@@ -53,6 +53,14 @@
 //! bitwise copy the compiler makes when it moves a value, and the
 //! library signer's own limits, such as the intermediate values of
 //! `ed25519-dalek` (its documentation, "The seed").
+//!
+//! The key file of the pair (`sign --key-file`) is read with the same
+//! checks and the same wiping ([`read_key_file`], into a
+//! [`KeyFileBuffer`]), and parsed by the library. The seed file itself is
+//! read only where the `ed25519-recovery` switch is on.
+
+// The seed's own reader and decoder are unused without the Ed25519 switch.
+#![cfg_attr(not(feature = "ed25519-recovery"), allow(dead_code))]
 
 use std::{
     fs::{self, File, Metadata},
@@ -85,10 +93,15 @@ type Buffer = Zeroizing<[u8; MAX_SEED_FILE_BYTES + 1]>;
 /// Compiles only for a type that is wiped on drop.
 const fn assert_wiped_on_drop<T: ZeroizeOnDrop>() {}
 
-// The seed and the buffer are wiped on drop, or the binary does not build.
+/// The largest key file read (`MAX_KEY_FILE_BYTES` of the library).
+const MAX_KEY_FILE_BYTES: usize = skyoauth_operator::recovery::MAX_KEY_FILE_BYTES;
+
+// The seed and the buffers are wiped on drop, or the binary does not
+// build.
 const _: () = {
     assert_wiped_on_drop::<Seed>();
     assert_wiped_on_drop::<Buffer>();
+    assert_wiped_on_drop::<KeyFileBuffer>();
 };
 
 /// The required mode of the file on Unix: read and write for its owner,
@@ -96,19 +109,17 @@ const _: () = {
 #[cfg(unix)]
 const SEED_FILE_MODE: u32 = 0o600;
 
-/// A file failure of the seed file, exit 3.
-fn io_failure(what: &str) -> Failure {
-    Failure::Io(format!("{FLAG}: {what}"))
+/// A file failure of the file of `flag`, exit 3.
+fn io_failure(flag: &str, what: &str) -> Failure {
+    Failure::Io(format!("{flag}: {what}"))
 }
 
-fn unreadable(err: &io::Error) -> Failure {
-    Failure::Io(format!("{FLAG}: the file cannot be read ({})", err.kind()))
+fn unreadable(flag: &str, err: &io::Error) -> Failure {
+    Failure::Io(format!("{flag}: the file cannot be read ({})", err.kind()))
 }
 
-fn too_large() -> Failure {
-    io_failure(&format!(
-        "the file is larger than {MAX_SEED_FILE_BYTES} bytes"
-    ))
+fn too_large(flag: &str, max: usize) -> Failure {
+    io_failure(flag, &format!("the file is larger than {max} bytes"))
 }
 
 /// Reads the seed of the seed file at `path` into `seed`, in place, so
@@ -122,34 +133,10 @@ fn too_large() -> Failure {
 /// is larger than 128 bytes; [`Failure::Refused`] when its bytes are not
 /// a seed. `seed` may then hold part of a seed, wiped when it is
 /// dropped.
+#[cfg(feature = "ed25519-recovery")]
 pub fn read(path: &Path, seed: &mut Seed) -> Result<(), Failure> {
-    let owner = effective_owner()?;
-    let checked = fs::symlink_metadata(path).map_err(|err| unreadable(&err))?;
-    if checked.file_type().is_symlink() {
-        return Err(io_failure("a symbolic link, not the file itself"));
-    }
-    check(&checked, &owner)?;
-    let mut file = File::open(path).map_err(|err| unreadable(&err))?;
-    let opened = file.metadata().map_err(|err| unreadable(&err))?;
-    check(&opened, &owner)?;
-    if !same_file(&checked, &opened) {
-        return Err(io_failure(
-            "the file changed between its check and its opening",
-        ));
-    }
     let mut buffer = Buffer::new([0_u8; MAX_SEED_FILE_BYTES + 1]);
-    let mut length = 0;
-    while length < buffer.len() {
-        match file.read(&mut buffer[length..]) {
-            Ok(0) => break,
-            Ok(read) => length += read,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(unreadable(&err)),
-        }
-    }
-    if length > MAX_SEED_FILE_BYTES {
-        return Err(too_large());
-    }
+    let length = read_protected(FLAG, path, &mut buffer[..])?;
     decode(&buffer[..length], seed).ok_or_else(|| {
         Failure::Refused(format!(
             "{FLAG}: the file is not a seed: 64 lowercase hexadecimal digits, optionally \
@@ -158,15 +145,69 @@ pub fn read(path: &Path, seed: &mut Seed) -> Result<(), Failure> {
     })
 }
 
-/// The checks of the file's metadata, on its path and again once opened: a
-/// regular file, protected, of at most [`MAX_SEED_FILE_BYTES`].
-fn check(metadata: &Metadata, owner: &Owner) -> Result<(), Failure> {
-    if !metadata.is_file() {
-        return Err(io_failure("not a regular file"));
+/// The bytes read from a key file of `sign --key-file`, at most one more
+/// than `MAX_KEY_FILE_BYTES` (256): wiped on drop.
+pub type KeyFileBuffer = Zeroizing<[u8; MAX_KEY_FILE_BYTES + 1]>;
+
+/// Reads the key file of the pair at `path` (`--key-file`) into `buffer`,
+/// with the seed file's checks (a regular file, not a symbolic link, on
+/// Unix owned by the effective user and of mode 0600 exactly, the same
+/// file once opened) and its cap of `MAX_KEY_FILE_BYTES` (256 bytes;
+/// docs/proposals/recovery-hybrid-key.md, section 7: "as the seed
+/// file's"). The bytes are left in `buffer`, wiped on drop, for the
+/// library's key file parser; the length read is returned.
+///
+/// # Errors
+///
+/// [`Failure::Io`] as for [`read`], named by `--key-file`.
+pub fn read_key_file(path: &Path, buffer: &mut KeyFileBuffer) -> Result<usize, Failure> {
+    read_protected("--key-file", path, &mut buffer[..])
+}
+
+/// Reads the protected file of `flag` at `path` into `buffer`, at most
+/// `buffer.len()` bytes, one more than the file's cap: the checks of the
+/// module documentation. The length read is returned.
+fn read_protected(flag: &str, path: &Path, buffer: &mut [u8]) -> Result<usize, Failure> {
+    let max = buffer.len() - 1;
+    let owner = effective_owner()?;
+    let checked = fs::symlink_metadata(path).map_err(|err| unreadable(flag, &err))?;
+    if checked.file_type().is_symlink() {
+        return Err(io_failure(flag, "a symbolic link, not the file itself"));
     }
-    protected(metadata, owner)?;
-    if usize::try_from(metadata.len()).map_or(true, |len| len > MAX_SEED_FILE_BYTES) {
-        return Err(too_large());
+    check(flag, max, &checked, &owner)?;
+    let mut file = File::open(path).map_err(|err| unreadable(flag, &err))?;
+    let opened = file.metadata().map_err(|err| unreadable(flag, &err))?;
+    check(flag, max, &opened, &owner)?;
+    if !same_file(&checked, &opened) {
+        return Err(io_failure(
+            flag,
+            "the file changed between its check and its opening",
+        ));
+    }
+    let mut length = 0;
+    while length < buffer.len() {
+        match file.read(&mut buffer[length..]) {
+            Ok(0) => break,
+            Ok(read) => length += read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(unreadable(flag, &err)),
+        }
+    }
+    if length > max {
+        return Err(too_large(flag, max));
+    }
+    Ok(length)
+}
+
+/// The checks of the file's metadata, on its path and again once opened: a
+/// regular file, protected, of at most `max` bytes.
+fn check(flag: &str, max: usize, metadata: &Metadata, owner: &Owner) -> Result<(), Failure> {
+    if !metadata.is_file() {
+        return Err(io_failure(flag, "not a regular file"));
+    }
+    protected(flag, metadata, owner)?;
+    if usize::try_from(metadata.len()).map_or(true, |len| len > max) {
+        return Err(too_large(flag, max));
     }
     Ok(())
 }
@@ -229,20 +270,23 @@ const fn effective_owner() -> Result<Owner, Failure> {
 
 /// Unix: owned by `owner`, of mode 0600 exactly.
 #[cfg(unix)]
-fn protected(metadata: &Metadata, owner: &Owner) -> Result<(), Failure> {
+fn protected(flag: &str, metadata: &Metadata, owner: &Owner) -> Result<(), Failure> {
     use std::os::unix::fs::MetadataExt as _;
     if metadata.uid() != *owner {
-        return Err(io_failure("the file is not owned by the effective user"));
+        return Err(io_failure(
+            flag,
+            "the file is not owned by the effective user",
+        ));
     }
     if metadata.mode() & 0o7777 != SEED_FILE_MODE {
-        return Err(io_failure("the file's mode is not exactly 0600"));
+        return Err(io_failure(flag, "the file's mode is not exactly 0600"));
     }
     Ok(())
 }
 
 /// Not checked on other platforms (Windows): a documented residual.
 #[cfg(not(unix))]
-const fn protected(_metadata: &Metadata, _owner: &Owner) -> Result<(), Failure> {
+const fn protected(_flag: &str, _metadata: &Metadata, _owner: &Owner) -> Result<(), Failure> {
     Ok(())
 }
 

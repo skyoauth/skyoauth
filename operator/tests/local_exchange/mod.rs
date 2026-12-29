@@ -178,7 +178,7 @@ fn key() -> RecoveryPublicKey {
 fn request(op: Op) -> Request {
     let response = ResponseRequest {
         operation_id: "SENTINEL-OPERATION".into(),
-        signature: [0x5a; 64],
+        signature: vec![0x5a; 64],
     };
     match op {
         Op::Bootstrap => Request::Bootstrap(BootstrapRequest {
@@ -903,7 +903,7 @@ fn a_connection_that_cannot_be_made_is_not_sent() {
     assert!(matches!(
         client.preview(&ResponseRequest {
             operation_id: "o".into(),
-            signature: [1; 64],
+            signature: vec![1; 64],
         }),
         Err(CallError::NotSent(NotSent::Connect(_)))
     ));
@@ -1667,7 +1667,7 @@ fn a_request_not_sent_is_never_connected() {
     let path = dir.join("s");
     let too_large = Request::Restore(ResponseRequest {
         operation_id: "x".repeat(64 * 1024),
-        signature: [1; 64],
+        signature: vec![1; 64],
     });
     let (client, connects) = counted(&path, PATIENT);
     assert_eq!(
@@ -1800,7 +1800,7 @@ fn debug_and_display_show_no_value() {
             "{:?}",
             ResponseRequest {
                 operation_id: "SENTINEL-OPERATION".into(),
-                signature: [0x5a; 64],
+                signature: vec![0x5a; 64],
             }
         ),
         format!("{:?}", Retry::ReconcileFirst),
@@ -1891,13 +1891,15 @@ fn status_line(state: &str, page: Option<(i64, &[String])>) -> Vec<u8> {
     );
     format!(
         "{{\"server_time\":1,\"instance_id\":\"i\",\"recovery_key_epoch\":2,\
-         \"recovery_state_revision\":2,\"recovery_public_key\":\"{}\",\
+         \"recovery_state_revision\":2,\"recovery_key_algorithm\":\"ed25519\",\
+         \"recovery_public_key\":\"{}\",\"recovery_key_identity\":\"{}\",\
          \"operation_state\":\"{state}\",\"expires_at\":1,\"settles_at\":null,\
          \"restored_at\":1,\"admin_id\":\"a\",\"credential_id\":\"c\",\"binding_id\":\"b\",\
          \"revoked_credential_count\":{count},\"revoked_credential_ids\":{ids},\
          \"enrolled_state\":null,\"enrolled_admin_id\":null,\"enrolled_credential_id\":null,\
          \"enrolled_trust_anchor_sha256\":null}}\n",
-        key().to_hex()
+        key().to_hex(),
+        key().identity()
     )
     .into_bytes()
 }

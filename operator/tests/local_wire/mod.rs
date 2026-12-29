@@ -1,6 +1,6 @@
 //! The deployment-local transport's wire codec (`skyoauth_operator::local`)
 //! against the shared fixture
-//! `tests/conformance/fixtures/_wire/local_transport.v1.json`, which the
+//! `tests/conformance/fixtures/_wire/local_transport.v2.json`, which the
 //! `pg` target of `skyoauth-scenarios` checks against the service
 //! (`tests/harness/local_transport_wire.rs`): the golden request lines, the
 //! golden replies and refusals, the golden exchange's consistency, every
@@ -23,13 +23,18 @@ use skyoauth_operator::{
         StatusRequest, UnknownOutcome, parse_reply,
     },
     recovery::{
-        DEFAULT_CHALLENGE_TTL, Expectations, RecoveryPublicKey, check_challenge, parse_challenge,
+        DEFAULT_CHALLENGE_TTL, ExpectationsV2, PairPublicKey, RecoveryKey, RecoveryKeyAlgorithm,
+        RecoveryPublicKey, check_challenge_v2, parse_challenge_v2, recovery_key_identity,
     },
 };
 
 use crate::support::{fixtures_dir, list, text, unhex};
 
-pub const WIRE_FIXTURE: &str = "local_transport.v1.json";
+pub const WIRE_FIXTURE: &str = "local_transport.v2.json";
+
+/// The version 1 file, kept beside [`WIRE_FIXTURE`]; the `pg` target alone
+/// reads it.
+const WIRE_FIXTURE_V1: &str = "local_transport.v1.json";
 
 /// Every unknown outcome the codec gives, with its class in the fixture.
 const UNKNOWN_CLASSES: [(UnknownOutcome, &str); 6] = [
@@ -81,12 +86,21 @@ fn owned(value: &Value, name: &str) -> String {
     text(value, name).to_owned()
 }
 
-fn key(value: &Value, name: &str) -> RecoveryPublicKey {
-    RecoveryPublicKey::from_hex(text(value, name)).unwrap()
+/// The key member `name` of `value`, of the algorithm its member
+/// `algorithm` names: an Ed25519 key or a pair.
+fn key(value: &Value, algorithm: &str, name: &str) -> RecoveryPublicKey {
+    let digits = text(value, name);
+    match RecoveryKeyAlgorithm::from_name(text(value, algorithm)) {
+        Some(RecoveryKeyAlgorithm::Ed25519) => RecoveryPublicKey::from_hex(digits).unwrap(),
+        Some(RecoveryKeyAlgorithm::MlDsa87P384) => {
+            RecoveryPublicKey::from_pair(&PairPublicKey::from_hex(digits).unwrap())
+        }
+        None => panic!("{algorithm} is no algorithm in {value}"),
+    }
 }
 
-fn signature(value: &Value) -> [u8; 64] {
-    unhex(text(value, "signature")).try_into().unwrap()
+fn signature(value: &Value) -> Vec<u8> {
+    unhex(text(value, "signature"))
 }
 
 /// The member `name` of `value`, which must be present: `None` for `null`,
@@ -140,12 +154,16 @@ pub fn request_of(case: &Value) -> Request {
             instance_id: owned(values, "instance_id"),
             credential_spki: unhex(text(values, "credential_spki")),
             trust_anchor_ref: owned(values, "trust_anchor_ref"),
-            recovery_public_key: key(values, "recovery_public_key"),
+            recovery_public_key: key(values, "recovery_key_algorithm", "recovery_public_key"),
         }),
         Op::IssueChallenge => Request::IssueChallenge(IssueChallengeRequest {
             credential_spki: unhex(text(values, "credential_spki")),
             trust_anchor_ref: owned(values, "trust_anchor_ref"),
-            new_recovery_public_key: key(values, "new_recovery_public_key"),
+            new_recovery_public_key: key(
+                values,
+                "new_recovery_key_algorithm",
+                "new_recovery_public_key",
+            ),
         }),
         Op::Preview => Request::Preview(response()),
         Op::Restore => Request::Restore(response()),
@@ -197,7 +215,9 @@ fn reply_of(shape: &str, values: &Value) -> Reply {
             instance_id: nullable(values, "instance_id", as_text),
             recovery_key_epoch: nullable(values, "recovery_key_epoch", as_integer),
             recovery_state_revision: nullable(values, "recovery_state_revision", as_integer),
+            recovery_key_algorithm: nullable(values, "recovery_key_algorithm", as_text),
             recovery_public_key: nullable(values, "recovery_public_key", as_hex),
+            recovery_key_identity: nullable(values, "recovery_key_identity", as_text),
             operation_state: nullable(values, "operation_state", operation_state),
             expires_at: nullable(values, "expires_at", as_integer),
             settles_at: nullable(values, "settles_at", as_integer),
@@ -316,7 +336,7 @@ fn case<'a>(cases: &'a [Value], name: &str) -> &'a Value {
 #[test]
 fn local_wire_fixture_envelope_matches_the_crate() {
     let fixture = wire_fixture();
-    assert_eq!(fixture["fixture_version"], 1);
+    assert_eq!(fixture["fixture_version"], 2);
     assert_eq!(fixture["kind"], "local_transport_wire");
     assert_eq!(fixture["status"], "proposed");
     assert!(text(&fixture, "description").contains("Inferred"));
@@ -616,7 +636,12 @@ fn the_golden_exchange_holds_together() {
                 instance_id: Some(bootstrap.instance_id.clone()),
                 recovery_key_epoch: Some(bootstrapped.recovery_key_epoch),
                 recovery_state_revision: Some(issued.expected_revision),
+                recovery_key_algorithm: Some("ed25519".to_owned()),
                 recovery_public_key: Some(bootstrap.recovery_public_key.as_bytes().to_vec()),
+                recovery_key_identity: Some(recovery_key_identity(
+                    RecoveryKeyAlgorithm::Ed25519,
+                    bootstrap.recovery_public_key.as_bytes()
+                )),
                 enrolled_state: Some(EnrolledState::Enabled),
                 enrolled_admin_id: Some(bootstrapped.admin_id.clone()),
                 enrolled_credential_id: Some(bootstrapped.credential_id.clone()),
@@ -627,21 +652,22 @@ fn the_golden_exchange_holds_together() {
             }
     );
     assert_eq!(bootstrapped.instance_id, bootstrap.instance_id);
-    let challenge = parse_challenge(&issued.challenge).unwrap();
+    let challenge = parse_challenge_v2(&issued.challenge).unwrap();
     assert_eq!(challenge.operation_id(), issued.operation_id);
     assert_eq!(challenge.expires_at_micros(), issued.expires_at);
     assert_eq!(challenge.expected_revision(), issued.expected_revision);
     assert_eq!(issued.expires_at, now + ttl);
     let identity = public_identity_of_spki(&issue.credential_spki).unwrap();
-    let verified = check_challenge(
+    let new_key = RecoveryKey::Ed25519(issue.new_recovery_public_key);
+    let verified = check_challenge_v2(
         &challenge,
-        &Expectations {
+        &ExpectationsV2 {
             instance_id: &bootstrap.instance_id,
             now_micros: now,
             recovery_key_epoch: Some(bootstrapped.recovery_key_epoch),
             replacement_public_identity: Some(&identity),
             trust_anchor_ref: Some(&issue.trust_anchor_ref),
-            new_recovery_public_key: Some(&issue.new_recovery_public_key),
+            new_recovery_public_key: Some(&new_key),
         },
     )
     .unwrap();
@@ -649,10 +675,12 @@ fn the_golden_exchange_holds_together() {
     assert_eq!(plan.trust_anchor_ref, issue.trust_anchor_ref);
     for response in [preview, restore, replay] {
         assert_eq!(response.operation_id, issued.operation_id);
-        let key = VerifyingKey::from_bytes(bootstrap.recovery_public_key.as_bytes()).unwrap();
+        let key =
+            VerifyingKey::from_bytes(bootstrap.recovery_public_key.as_bytes().try_into().unwrap())
+                .unwrap();
         key.verify_strict(
             verified.message(),
-            &Signature::from_bytes(&response.signature),
+            &Signature::from_slice(&response.signature).unwrap(),
         )
         .unwrap();
     }
@@ -703,7 +731,12 @@ fn the_golden_exchange_holds_together() {
         instance_id: Some(bootstrap.instance_id.clone()),
         recovery_key_epoch: Some(restored.recovery_key_epoch),
         recovery_state_revision: Some(restored.recovery_state_revision),
+        recovery_key_algorithm: Some("ed25519".to_owned()),
         recovery_public_key: Some(issue.new_recovery_public_key.as_bytes().to_vec()),
+        recovery_key_identity: Some(recovery_key_identity(
+            RecoveryKeyAlgorithm::Ed25519,
+            issue.new_recovery_public_key.as_bytes(),
+        )),
         operation_state: Some(OperationState::Restored),
         expires_at: Some(issued.expires_at),
         restored_at: Some(now),
@@ -741,7 +774,9 @@ fn empty_status() -> Status {
         instance_id: None,
         recovery_key_epoch: None,
         recovery_state_revision: None,
+        recovery_key_algorithm: None,
         recovery_public_key: None,
+        recovery_key_identity: None,
         operation_state: None,
         expires_at: None,
         settles_at: None,
@@ -794,13 +829,13 @@ fn the_request_limit_is_64_kib_with_the_newline() {
         &|text| {
             Request::Preview(ResponseRequest {
                 operation_id: text,
-                signature: [7; 64],
+                signature: vec![7; 64],
             })
         },
         &|text| {
             Request::Restore(ResponseRequest {
                 operation_id: text,
-                signature: [7; 64],
+                signature: vec![7; 64],
             })
         },
         &|text| {
@@ -914,13 +949,13 @@ fn oversized_values_are_refused_before_the_line_is_built() {
     let preview = |operation_id: usize| {
         Request::Preview(ResponseRequest {
             operation_id: "o".repeat(operation_id),
-            signature: [7; 64],
+            signature: vec![7; 64],
         })
     };
     let restore = |operation_id: usize| {
         Request::Restore(ResponseRequest {
             operation_id: "o".repeat(operation_id),
-            signature: [7; 64],
+            signature: vec![7; 64],
         })
     };
     let status = |operation_id: usize, spki: usize, after: usize| {
@@ -990,7 +1025,7 @@ fn request_strings_are_escaped_as_serde_json_escapes_them() {
         }),
         Request::Restore(ResponseRequest {
             operation_id: every.clone(),
-            signature: [0xff; 64],
+            signature: vec![0xff; 64],
         }),
         Request::Status(StatusRequest {
             operation_id: Some(every.clone()),
@@ -1006,6 +1041,7 @@ fn request_strings_are_escaped_as_serde_json_escapes_them() {
             ("instance_id", every.clone().into()),
             ("credential_spki", "0001feff".into()),
             ("trust_anchor_ref", every.clone().into()),
+            ("recovery_key_algorithm", "ed25519".into()),
             ("recovery_public_key", key.to_hex().into()),
         ]),
         line_of(&[
@@ -1083,13 +1119,18 @@ fn replies_with_escapes_lists_and_extremes_parse() {
         );
     }
     // A status reply: every nullable member with a value at its extreme, or
-    // with escapes, then every one null.
+    // with escapes, then every one null. The recovery key members are
+    // checked against each other, so they hold a key and its identity.
+    let recovery_key = [0xff; 32];
+    let identity = recovery_key_identity(RecoveryKeyAlgorithm::Ed25519, &recovery_key);
     let status = Status {
         server_time: i64::MIN,
         instance_id: Some(every.clone()),
         recovery_key_epoch: Some(i64::MAX),
         recovery_state_revision: Some(-1),
-        recovery_public_key: Some(vec![0, 0xff]),
+        recovery_key_algorithm: Some("ed25519".into()),
+        recovery_public_key: Some(recovery_key.to_vec()),
+        recovery_key_identity: Some(identity.clone()),
         operation_state: Some(OperationState::Expiring),
         expires_at: Some(0),
         settles_at: Some(i64::MAX),
@@ -1109,7 +1150,9 @@ fn replies_with_escapes_lists_and_extremes_parse() {
         ("instance_id", every.clone().into()),
         ("recovery_key_epoch", i64::MAX.into()),
         ("recovery_state_revision", (-1).into()),
-        ("recovery_public_key", "00ff".into()),
+        ("recovery_key_algorithm", "ed25519".into()),
+        ("recovery_public_key", "ff".repeat(32).into()),
+        ("recovery_key_identity", identity.into()),
         ("operation_state", "expiring".into()),
         ("expires_at", 0.into()),
         ("settles_at", i64::MAX.into()),
@@ -1133,7 +1176,9 @@ fn replies_with_escapes_lists_and_extremes_parse() {
         ("instance_id", Value::Null),
         ("recovery_key_epoch", Value::Null),
         ("recovery_state_revision", Value::Null),
+        ("recovery_key_algorithm", Value::Null),
         ("recovery_public_key", Value::Null),
+        ("recovery_key_identity", Value::Null),
         ("operation_state", Value::Null),
         ("expires_at", Value::Null),
         ("settles_at", Value::Null),
@@ -1194,6 +1239,179 @@ fn replies_with_escapes_lists_and_extremes_parse() {
             challenge: Vec::new(),
         }))
     );
+}
+
+/// The `status` line of a recovery state whose key members are
+/// `algorithm`, `key` (in lowercase hexadecimal) and `identity`, each
+/// `null` when `None`; every other member `null` but `server_time`.
+fn status_with_key(algorithm: Option<&str>, key: Option<&[u8]>, identity: Option<&str>) -> String {
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() };
+    let mut members = vec![
+        ("server_time", Value::from(1)),
+        ("instance_id", "i".into()),
+        ("recovery_key_epoch", 1.into()),
+        ("recovery_state_revision", 1.into()),
+        ("recovery_key_algorithm", algorithm.into()),
+        ("recovery_public_key", key.map(hex).into()),
+        ("recovery_key_identity", identity.into()),
+    ];
+    members.extend(
+        [
+            "operation_state",
+            "expires_at",
+            "settles_at",
+            "restored_at",
+            "admin_id",
+            "credential_id",
+            "binding_id",
+            "revoked_credential_count",
+            "revoked_credential_ids",
+            "enrolled_state",
+            "enrolled_admin_id",
+            "enrolled_credential_id",
+            "enrolled_trust_anchor_sha256",
+        ]
+        .map(|name| (name, Value::Null)),
+    );
+    line_of(&members)
+}
+
+/// A `status` reply's current recovery key is checked against itself
+/// (docs/proposals/recovery-hybrid-key.md, section 3): a key of either
+/// algorithm with its own identity is read; an unknown algorithm, a key
+/// of another length than its algorithm's, an identity that is not the
+/// one the algorithm and the key give, or some of the three members
+/// `null` and others not, is [`UnknownOutcome::Malformed`]. The key's
+/// bytes are not checked as a key.
+#[test]
+fn a_status_replys_recovery_key_is_checked_against_its_identity() {
+    let ed25519 = RecoveryKeyAlgorithm::Ed25519;
+    let pair = RecoveryKeyAlgorithm::MlDsa87P384;
+    let short = [0x5a; 32];
+    let long = vec![0xa5; 2695];
+    let id = |algorithm: RecoveryKeyAlgorithm, key: &[u8]| recovery_key_identity(algorithm, key);
+    for (algorithm, key) in [(ed25519, &short[..]), (pair, &long[..])] {
+        let identity = id(algorithm, key);
+        let line = status_with_key(Some(algorithm.name()), Some(key), Some(&identity));
+        let Ok(Reply::Status(read)) = parse_reply(Op::Status, line.as_bytes()) else {
+            panic!("{algorithm:?}: {line}");
+        };
+        assert_eq!(
+            (
+                read.recovery_key_algorithm.as_deref(),
+                read.recovery_public_key.as_deref(),
+                read.recovery_key_identity.as_deref(),
+            ),
+            (Some(algorithm.name()), Some(key), Some(identity.as_str()))
+        );
+    }
+    let line = status_with_key(None, None, None);
+    assert!(
+        matches!(
+            parse_reply(Op::Status, line.as_bytes()),
+            Ok(Reply::Status(read)) if read.recovery_key_identity.is_none()
+        ),
+        "{line}"
+    );
+
+    let malformed = Err(CallError::Unknown(UnknownOutcome::Malformed));
+    let upper = id(ed25519, &short).to_uppercase();
+    let truncated = &id(ed25519, &short)[..111];
+    // What a case is, then its algorithm, key and identity members.
+    type Case<'a> = (&'a str, Option<&'a str>, Option<&'a [u8]>, String);
+    let cases: Vec<Case<'_>> = vec![
+        // An unknown algorithm, with the identity its name would give.
+        ("ed448", Some("ed448"), Some(&short), id(ed25519, &short)),
+        (
+            "Ed25519",
+            Some("Ed25519"),
+            Some(&short),
+            id(ed25519, &short),
+        ),
+        (
+            "empty algorithm",
+            Some(""),
+            Some(&short),
+            id(ed25519, &short),
+        ),
+        // A key of the other algorithm's length, or of neither.
+        (
+            "pair key, ed25519",
+            Some("ed25519"),
+            Some(&long),
+            id(ed25519, &long),
+        ),
+        (
+            "ed25519 key, pair",
+            Some("mldsa87+p384"),
+            Some(&short),
+            id(pair, &short),
+        ),
+        (
+            "31 bytes",
+            Some("ed25519"),
+            Some(&short[..31]),
+            id(ed25519, &short[..31]),
+        ),
+        (
+            "2694 bytes",
+            Some("mldsa87+p384"),
+            Some(&long[..2694]),
+            id(pair, &long[..2694]),
+        ),
+        ("no byte", Some("ed25519"), Some(&[]), id(ed25519, &[])),
+        // An identity that is not the key's.
+        (
+            "another key's",
+            Some("ed25519"),
+            Some(&short),
+            id(ed25519, &[0x5b; 32]),
+        ),
+        (
+            "the other algorithm's",
+            Some("ed25519"),
+            Some(&short),
+            id(pair, &short),
+        ),
+        ("upper case", Some("ed25519"), Some(&short), upper),
+        (
+            "cut short",
+            Some("ed25519"),
+            Some(&short),
+            truncated.to_owned(),
+        ),
+        (
+            "empty identity",
+            Some("ed25519"),
+            Some(&short),
+            String::new(),
+        ),
+    ];
+    for (what, algorithm, key, identity) in &cases {
+        let line = status_with_key(*algorithm, *key, Some(identity));
+        assert_eq!(
+            parse_reply(Op::Status, line.as_bytes()),
+            malformed,
+            "{what}"
+        );
+    }
+    // Some of the three members `null`, the others not.
+    let identity = id(ed25519, &short);
+    for (algorithm, key, identity) in [
+        (None, Some(&short[..]), Some(identity.as_str())),
+        (Some("ed25519"), None, Some(identity.as_str())),
+        (Some("ed25519"), Some(&short[..]), None),
+        (Some("ed25519"), None, None),
+        (None, Some(&short[..]), None),
+        (None, None, Some(identity.as_str())),
+    ] {
+        let line = status_with_key(algorithm, key, identity);
+        assert_eq!(
+            parse_reply(Op::Status, line.as_bytes()),
+            malformed,
+            "{line}"
+        );
+    }
 }
 
 /// A reply line of exactly [`MAX_REPLY_BYTES`] with its newline is read;
@@ -1312,7 +1530,9 @@ fn a_reply_lists_at_most_a_page_of_revoked_ids() {
                 "instance_id",
                 "recovery_key_epoch",
                 "recovery_state_revision",
+                "recovery_key_algorithm",
                 "recovery_public_key",
+                "recovery_key_identity",
                 "operation_state",
                 "expires_at",
                 "settles_at",
@@ -1357,7 +1577,7 @@ fn debug_and_display_show_no_value() {
     .unwrap();
     let response = ResponseRequest {
         operation_id: "SENTINEL-OPERATION".into(),
-        signature: [0x5a; 64],
+        signature: vec![0x5a; 64],
     };
     let bootstrap = BootstrapRequest {
         instance_id: "SENTINEL-INSTANCE".into(),
@@ -1421,7 +1641,9 @@ fn debug_and_display_show_no_value() {
         instance_id: Some(id()),
         recovery_key_epoch: Some(1),
         recovery_state_revision: Some(1),
+        recovery_key_algorithm: Some(id()),
         recovery_public_key: Some(vec![0x5a; 32]),
+        recovery_key_identity: Some(id()),
         operation_state: Some(OperationState::Restored),
         expires_at: Some(1),
         settles_at: Some(1),
@@ -1581,6 +1803,7 @@ fn every_wire_fixture_file_and_case_is_covered() {
         files,
         [
             "errors.v1.json",
+            WIRE_FIXTURE_V1,
             WIRE_FIXTURE,
             crate::support::SOCKET_PATH_FIXTURE
         ]
@@ -1603,6 +1826,7 @@ fn every_wire_fixture_file_and_case_is_covered() {
             "golden_requests",
             "golden_replies",
             "exchange",
+            "pair_exchange",
             "unknown_replies",
         ])
     );
@@ -1694,24 +1918,28 @@ fn every_wire_fixture_file_and_case_is_covered() {
         }
     }
 
-    let exchange = &fixture["exchange"];
-    assert_eq!(
-        members(exchange),
-        BTreeSet::from(["id_seed", "now_micros", "challenge_ttl_seconds", "steps"])
-    );
+    // The exchange with an Ed25519 recovery key and the same with a pair.
     let request_names = case_names(requests);
     let reply_names = case_names(replies);
-    let steps = list(exchange, "steps");
-    for step in steps {
-        assert_eq!(members(step), BTreeSet::from(["request", "reply"]));
-        assert!(request_names.contains(text(step, "request")), "{step}");
-        assert!(reply_names.contains(text(step, "reply")), "{step}");
+    let mut exchanged: BTreeSet<&str> = BTreeSet::new();
+    for name in ["exchange", "pair_exchange"] {
+        let exchange = &fixture[name];
+        assert_eq!(
+            members(exchange),
+            BTreeSet::from(["id_seed", "now_micros", "challenge_ttl_seconds", "steps"]),
+            "{name}"
+        );
+        for step in list(exchange, "steps") {
+            assert_eq!(members(step), BTreeSet::from(["request", "reply"]));
+            assert!(request_names.contains(text(step, "request")), "{step}");
+            assert!(reply_names.contains(text(step, "reply")), "{step}");
+            exchanged.insert(text(step, "reply"));
+        }
     }
-    // Every success shape is in the exchange, so each golden success line
-    // is one the service sent; the replies of a state the exchange on a
-    // fresh database never reaches are each checked against the service by
+    // Every success shape is in an exchange, so each golden success line
+    // is one the service sent; the replies of a state the exchanges on a
+    // fresh database never reach are each checked against the service by
     // a test of their own.
-    let exchanged: BTreeSet<&str> = steps.iter().map(|step| text(step, "reply")).collect();
     for case in replies.iter().filter(|case| text(case, "reply") != "error") {
         assert!(
             exchanged.contains(text(case, "case"))

@@ -242,8 +242,9 @@ text_enum! {
     }
 }
 
-/// Reads a text enumeration column.
-pub(super) fn text<T: FromStr<Err = UnknownValue>>(
+/// Reads a text enumeration column. Also read by
+/// [`crate::persistence::human`], as the helpers below marked so are.
+pub(in crate::persistence) fn text<T: FromStr<Err = UnknownValue>>(
     row: &PgRow,
     column: &str,
 ) -> Result<T, sqlx::Error> {
@@ -255,9 +256,62 @@ pub(super) fn text<T: FromStr<Err = UnknownValue>>(
         })
 }
 
-/// Reads a `jsonb` column.
-pub(super) fn json<T: DeserializeOwned>(row: &PgRow, column: &str) -> Result<T, sqlx::Error> {
+/// Reads a `jsonb` column (also [`crate::persistence::human`]).
+pub(in crate::persistence) fn json<T: DeserializeOwned>(
+    row: &PgRow,
+    column: &str,
+) -> Result<T, sqlx::Error> {
     Ok(row.try_get::<Json<T>, _>(column)?.0)
+}
+
+/// A workload object read with its free-form `jsonb` member rendered from
+/// the member's text, as the trust sources' `proof_bounds` is rendered
+/// (`docs/proposals/workload-admin-routes.md`, "Objects are built member by
+/// member": a row that cannot be rendered follows the trust sources' rule,
+/// that member `null`, never a 500). The free-form member is the one the
+/// schema lets hold any JSON: `constraint_versions` of a [`ResourceServer`]
+/// and of an [`AudienceTenantAssignment`], `max_resource_constraints` of a
+/// [`ServiceIdentity`] and `resource_constraints` of a [`ServiceGrant`].
+/// Every other `jsonb` member of these rows, and every member of a
+/// [`PrincipalBinding`], is checked by the schema to strings (a string
+/// list domain, or `claim_match_policy`'s object of strings), so it always
+/// decodes and is read as the strict readers read it.
+///
+/// A row written outside the service (SQL, a restore) can hold a member
+/// that the strict readers (`get_service_grant` and the others, the
+/// runtime selection included) fail to decode: nesting that reaches
+/// `serde_json`'s recursion limit of 128 levels, or a number beyond `f64`
+/// range. They still fail on it, so nothing outside these readers ever
+/// takes a placeholder for the stored value (the runtime selection's
+/// [`select_grant`](super::select_grant) included: a store error, pinned by
+/// `service/tests/admin_jsonb_fallback.rs`). The `*_rendered` readers read
+/// the member as text and render it by the trust sources' rule
+/// (`crate::trust`'s `rendered_json`): a number beyond `f64` range clamped
+/// to the largest finite `f64` of its sign, and a value that still does not
+/// parse not rendered (`rendered` false). The stored value is never
+/// written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rendered<T> {
+    /// The row as the strict reader reads it, but its free-form member: the
+    /// rendered value, or, when [`Self::rendered`] is false, empty (`[]` or
+    /// `{}`), a placeholder that stands for nothing stored and that no
+    /// answer may show as the member (it answers `null`). Check
+    /// [`Self::rendered`] before using the member, and never build what is
+    /// written from this row (a plan's prior or stored object, a full
+    /// replace's base): those read the strict readers.
+    pub row: T,
+    /// False when the stored free-form member cannot be rendered.
+    pub rendered: bool,
+}
+
+/// The rendered value of the free-form member whose text the column
+/// `column` holds, `None` when it cannot be rendered ([`Rendered`]). The
+/// text column itself must decode, as every other column must.
+fn rendered_member<T: DeserializeOwned>(
+    row: &PgRow,
+    column: &str,
+) -> Result<Option<T>, sqlx::Error> {
+    Ok(crate::trust::rendered_json(row.try_get::<&str, _>(column)?))
 }
 
 /// Reads a nullable `jsonb` column.
@@ -309,7 +363,8 @@ pub(crate) fn floor_to_microsecond(time: SystemTime) -> SystemTime {
 /// [`LATEST_MICROSECONDS`] is an encode error, mapped to
 /// [`RegistryError::Other`](super::RegistryError::Other), before any
 /// statement runs, so every time the registry writes reads back exactly.
-pub(super) fn since_epoch(time: SystemTime) -> Result<PgInterval, sqlx::Error> {
+/// Also [`crate::persistence::human`]'s.
+pub(in crate::persistence) fn since_epoch(time: SystemTime) -> Result<PgInterval, sqlx::Error> {
     let microseconds = match floor_to_microsecond(time).duration_since(UNIX_EPOCH) {
         Ok(after) => i64::try_from(after.as_micros()).ok(),
         Err(before) => i64::try_from(before.duration().as_micros())
@@ -334,19 +389,29 @@ pub(super) fn optional_since_epoch(
 }
 
 /// Where a row came from, for [`UnreadableTimestamp`]: its table and the
-/// column holding its ID.
+/// column holding its ID. Also [`crate::persistence::human`]'s.
 #[derive(Clone, Copy)]
-pub(super) struct Origin {
+pub(in crate::persistence) struct Origin {
     table: &'static str,
     id_column: &'static str,
 }
 
 impl Origin {
-    pub(super) const fn new(table: &'static str) -> Self {
+    pub(in crate::persistence) const fn new(table: &'static str) -> Self {
         Self {
             table,
             id_column: "id",
         }
+    }
+
+    /// A row whose text ID the query selects as `id_column` rather than
+    /// `id` (the `0015` tables and the `0016` codes of
+    /// [`crate::persistence::human`]).
+    pub(in crate::persistence) const fn with_id_column(
+        table: &'static str,
+        id_column: &'static str,
+    ) -> Self {
+        Self { table, id_column }
     }
 }
 
@@ -354,7 +419,8 @@ impl Origin {
 /// [`micros!`](super::micros) as `<column>_us`, microseconds since the Unix
 /// epoch, so the crate needs no date-time dependency (inferred). A time
 /// outside the readable range is an [`UnreadableTimestamp`] naming the row.
-pub(super) fn timestamp(
+/// Also [`crate::persistence::human`]'s.
+pub(in crate::persistence) fn timestamp(
     row: &PgRow,
     origin: Origin,
     column: &'static str,
@@ -385,8 +451,9 @@ pub(super) fn timestamp(
     })
 }
 
-/// Reads a `NOT NULL` timestamp selected as [`timestamp`] expects.
-pub(super) fn required_timestamp(
+/// Reads a `NOT NULL` timestamp selected as [`timestamp`] expects (also
+/// [`crate::persistence::human`]).
+pub(in crate::persistence) fn required_timestamp(
     row: &PgRow,
     origin: Origin,
     column: &'static str,
@@ -550,6 +617,22 @@ impl FromRow<'_, PgRow> for ResourceServer {
     }
 }
 
+/// A resource server whose `constraint_versions` is rendered from the text
+/// column `constraint_versions_text` (its `constraint_versions` column a
+/// placeholder, `[]`).
+impl FromRow<'_, PgRow> for Rendered<ResourceServer> {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        let mut server = ResourceServer::from_row(row)?;
+        let member = rendered_member(row, "constraint_versions_text")?;
+        let rendered = member.is_some();
+        server.constraint_versions = member.unwrap_or_default();
+        Ok(Self {
+            row: server,
+            rendered,
+        })
+    }
+}
+
 /// The input of the crate-private `create_resource_server` (called by
 /// `crate::admin`; tests reach it through the `test-support` feature's
 /// `registry::test_support`).
@@ -601,6 +684,22 @@ impl FromRow<'_, PgRow> for AudienceTenantAssignment {
             constraint_versions: json(row, "constraint_versions")?,
             status: text(row, "status")?,
             revision: row.try_get("revision")?,
+        })
+    }
+}
+
+/// An assignment whose `constraint_versions` is rendered from the text
+/// column `constraint_versions_text` (its `constraint_versions` column a
+/// placeholder, `[]`).
+impl FromRow<'_, PgRow> for Rendered<AudienceTenantAssignment> {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        let mut assignment = AudienceTenantAssignment::from_row(row)?;
+        let member = rendered_member(row, "constraint_versions_text")?;
+        let rendered = member.is_some();
+        assignment.constraint_versions = member.unwrap_or_default();
+        Ok(Self {
+            row: assignment,
+            rendered,
         })
     }
 }
@@ -690,7 +789,7 @@ pub struct ResourceServerCheckerChanges {
     pub status: Status,
 }
 
-/// An action rule of a resource server, M1a fields (IR-100, IR-104).
+/// An action rule of a resource server (IR-100 to IR-104).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceAction {
     pub id: String,
@@ -700,6 +799,9 @@ pub struct ResourceAction {
     pub accepted_profiles: Vec<Profile>,
     pub required_resource_dimensions: Vec<String>,
     pub live_check_required: bool,
+    pub stream_capable: bool,
+    pub max_stream_duration_seconds: Option<i32>,
+    pub max_session_lease_seconds: i32,
     pub status: Status,
     pub revision: i64,
 }
@@ -714,6 +816,9 @@ impl FromRow<'_, PgRow> for ResourceAction {
             accepted_profiles: json(row, "accepted_profiles")?,
             required_resource_dimensions: json(row, "required_resource_dimensions")?,
             live_check_required: row.try_get("live_check_required")?,
+            stream_capable: row.try_get("stream_capable")?,
+            max_stream_duration_seconds: row.try_get("max_stream_duration_seconds")?,
+            max_session_lease_seconds: row.try_get("max_session_lease_seconds")?,
             status: text(row, "status")?,
             revision: row.try_get("revision")?,
         })
@@ -732,6 +837,9 @@ pub struct NewResourceAction {
     pub accepted_profiles: Vec<Profile>,
     pub required_resource_dimensions: Vec<String>,
     pub live_check_required: bool,
+    pub stream_capable: bool,
+    pub max_stream_duration_seconds: Option<i32>,
+    pub max_session_lease_seconds: i32,
     pub status: Status,
 }
 
@@ -744,6 +852,9 @@ pub struct ResourceActionChanges {
     pub accepted_profiles: Vec<Profile>,
     pub required_resource_dimensions: Vec<String>,
     pub live_check_required: bool,
+    pub stream_capable: bool,
+    pub max_stream_duration_seconds: Option<i32>,
+    pub max_session_lease_seconds: i32,
     pub status: Status,
 }
 
@@ -835,8 +946,9 @@ impl FromRow<'_, PgRow> for TrustKeyset {
     }
 }
 
-/// The input of the registry-private `create_trust_keyset` (tests reach it
-/// through the `test-support` feature).
+/// The input of the crate-private `create_trust_keyset`, and of the gated
+/// keyset create [`crate::trust::submit_create_keyset`] (tests reach the
+/// writer through the `test-support` feature).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewTrustKeyset {
     pub id: String,
@@ -845,8 +957,10 @@ pub struct NewTrustKeyset {
     pub status: Status,
 }
 
-/// The mutable columns of a keyset, all replaced by the registry-private
-/// `update_trust_keyset` (tests only, through the `test-support` feature).
+/// The mutable columns of a keyset, all replaced by the crate-private
+/// `update_trust_keyset` and the keyset update
+/// [`crate::trust::submit_update_keyset`] (tests reach the writer through
+/// the `test-support` feature).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustKeysetChanges {
     pub name: String,
@@ -1062,8 +1176,9 @@ impl FromRow<'_, PgRow> for PrincipalBinding {
     }
 }
 
-/// The input of the registry-private `create_principal_binding` (tests
-/// reach it through the `test-support` feature).
+/// The input of the crate-private `create_principal_binding`, which the
+/// audited write of [`crate::admin::workload`] calls (tests reach it
+/// through the `test-support` feature).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewPrincipalBinding {
     pub id: String,
@@ -1076,9 +1191,10 @@ pub struct NewPrincipalBinding {
     pub status: Status,
 }
 
-/// The mutable columns of a binding, all replaced by the registry-private
-/// `update_principal_binding` (tests only, through the `test-support`
-/// feature).
+/// The mutable columns of a binding, all replaced by the crate-private
+/// `update_principal_binding`, which the audited writes of
+/// [`crate::admin::workload`] call (tests reach it through the
+/// `test-support` feature).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrincipalBindingChanges {
     pub name: String,
@@ -1116,6 +1232,22 @@ impl FromRow<'_, PgRow> for ServiceIdentity {
             resource_server_ids: row.try_get("resource_server_ids")?,
             status: text(row, "status")?,
             revision: row.try_get("revision")?,
+        })
+    }
+}
+
+/// A service identity whose `max_resource_constraints` is rendered from the
+/// text column `max_resource_constraints_text` (its
+/// `max_resource_constraints` column a placeholder, `{}`).
+impl FromRow<'_, PgRow> for Rendered<ServiceIdentity> {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        let mut identity = ServiceIdentity::from_row(row)?;
+        let member = rendered_member(row, "max_resource_constraints_text")?;
+        let rendered = member.is_some();
+        identity.max_resource_constraints = member.unwrap_or_default();
+        Ok(Self {
+            row: identity,
+            rendered,
         })
     }
 }
@@ -1199,6 +1331,22 @@ impl FromRow<'_, PgRow> for ServiceGrant {
             allowed_binding_ids: row.try_get("allowed_binding_ids")?,
             resource_server_ids: row.try_get("resource_server_ids")?,
             revision: row.try_get("revision")?,
+        })
+    }
+}
+
+/// A grant whose `resource_constraints` is rendered from the text column
+/// `resource_constraints_text` (its `resource_constraints` column a
+/// placeholder, `{}`).
+impl FromRow<'_, PgRow> for Rendered<ServiceGrant> {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        let mut grant = ServiceGrant::from_row(row)?;
+        let member = rendered_member(row, "resource_constraints_text")?;
+        let rendered = member.is_some();
+        grant.resource_constraints = member.unwrap_or_default();
+        Ok(Self {
+            row: grant,
+            rendered,
         })
     }
 }

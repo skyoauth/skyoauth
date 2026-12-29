@@ -35,7 +35,8 @@ use serde_json::json;
 use skyoauth_service::{
     admin::{
         self, ActionCreate, AdminRequest, AdminWriteError, AssignmentCreate, Audited,
-        CheckerChanges, CheckerCreate, PrincipalCreate, ResourceServerCreate, TenantCreate,
+        CheckerChanges, CheckerCreate, GeneratedNamespace, PrincipalCreate, ResourceServerCreate,
+        TenantCreate,
     },
     admin_http::{AdminHttpError, from_admin_write},
     algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey},
@@ -48,7 +49,7 @@ use skyoauth_service::{
             AuditEvent, BootstrapRequest, ChainVerdict, KeyAlgorithm, NewAdminCredential,
             NewAdminIdentity, NewAdminRoleBinding, NewAudienceTenantAssignment, NewPrincipal,
             NewResourceAction, NewResourceServer, NewResourceServerChecker, NewTenant, Principal,
-            PrincipalKind, PrincipalPatch, Profile, RegistryError, ResourceAction,
+            PrincipalKind, PrincipalPatch, Profile, RegistryError, Rendered, ResourceAction,
             ResourceActionChanges, ResourceServer, ResourceServerChanges, ResourceServerChecker,
             Status, Tenant, TenantPatch, bootstrap_instance, verify_audit_chain,
         },
@@ -223,6 +224,9 @@ fn action(id: &str, action_name: &str) -> NewResourceAction {
         accepted_profiles: vec![Profile::Wif],
         required_resource_dimensions: vec!["project".into()],
         live_check_required: true,
+        stream_capable: false,
+        max_stream_duration_seconds: None,
+        max_session_lease_seconds: 15,
         status: Status::Enabled,
     }
 }
@@ -581,6 +585,16 @@ row!(
     ResourceAction
 );
 
+/// A disable's answer, its free-form member rendered.
+impl<T: Row> Row for Rendered<T> {
+    fn id(&self) -> &str {
+        self.row.id()
+    }
+    fn revision(&self) -> i64 {
+        self.row.revision()
+    }
+}
+
 /// What a successful write returned.
 #[derive(Debug)]
 struct Done {
@@ -694,7 +708,7 @@ async fn call(
             admin::create_tenant(
                 tx,
                 request,
-                "ns_created",
+                GeneratedNamespace,
                 &TenantCreate {
                     name: "Tenant created".into(),
                     status: Status::Enabled,
@@ -858,6 +872,9 @@ async fn call(
                     accepted_profiles: vec![Profile::Wif],
                     required_resource_dimensions: vec!["project".into()],
                     live_check_required: true,
+                    stream_capable: true,
+                    max_stream_duration_seconds: Some(60),
+                    max_session_lease_seconds: 5,
                     status: Status::Enabled,
                 },
             )
@@ -874,6 +891,9 @@ async fn call(
                     accepted_profiles: vec![Profile::Wif],
                     required_resource_dimensions: vec!["project".into()],
                     live_check_required: false,
+                    stream_capable: false,
+                    max_stream_duration_seconds: None,
+                    max_session_lease_seconds: 15,
                     status: Status::Enabled,
                 },
             )
@@ -1116,7 +1136,12 @@ async fn every_write_applies_for_its_role_with_its_event() {
     let tenant = registry::get_tenant(&pool, "ten_c").await.unwrap();
     assert_eq!(tenant.status, Status::Disabled);
     let tenant = registry::get_tenant(&pool, &created[0]).await.unwrap();
-    assert_eq!(tenant.secret_namespace, "ns_created");
+    // The namespace is the generator's, as the ID is (IR-034).
+    let namespace = SequentialIds::with_seed(3)
+        .new_id(IdKind::TenantSecretNamespace)
+        .unwrap();
+    assert_eq!(tenant.secret_namespace, namespace);
+    assert_eq!(namespace, "tns-0000000000001g000000000001");
     assert_eq!(tenant.name, "Tenant created");
     let principal = registry::get_principal(&pool, "ten_a", &created[1])
         .await
@@ -1522,23 +1547,46 @@ async fn an_update_names_its_action_from_what_it_changes() {
         assert_eq!(done.row.status, status, "{revision}");
         actions.push(done.event.action);
     }
-    // An action: status only, then another column with an enable.
+    // An action: status only, then another column with an enable; then,
+    // after each disable, one stream setting alone with an enable (an
+    // update, not an enable).
     let act = registry::get_resource_action(&mut **tx, "act_2")
         .await
         .unwrap();
-    for (revision, live_check_required, status) in
-        [(1, true, Status::Disabled), (2, false, Status::Enabled)]
-    {
+    for (revision, live_check_required, stream, status) in [
+        (1, true, (false, None, 15), Status::Disabled),
+        (2, false, (false, None, 15), Status::Enabled),
+        (3, false, (false, None, 15), Status::Disabled),
+        (4, false, (true, None, 15), Status::Enabled),
+        (5, false, (true, None, 15), Status::Disabled),
+        (6, false, (true, Some(3600), 15), Status::Enabled),
+        (7, false, (true, Some(3600), 15), Status::Disabled),
+        (8, false, (true, Some(3600), 1), Status::Enabled),
+    ] {
+        let (stream_capable, max_stream_duration_seconds, max_session_lease_seconds) = stream;
         let changes = ResourceActionChanges {
             required_scopes: act.required_scopes.clone(),
             accepted_profiles: act.accepted_profiles.clone(),
             required_resource_dimensions: act.required_resource_dimensions.clone(),
             live_check_required,
+            stream_capable,
+            max_stream_duration_seconds,
+            max_session_lease_seconds,
             status,
         };
         let done = admin::update_resource_action(tx, &sec, "act_2", revision, &changes)
             .await
             .unwrap();
+        let row = &done.row;
+        assert_eq!(
+            (
+                row.stream_capable,
+                row.max_stream_duration_seconds,
+                row.max_session_lease_seconds
+            ),
+            stream,
+            "{revision}"
+        );
         actions.push(done.event.action);
     }
     transaction.commit().await.unwrap();
@@ -1570,6 +1618,12 @@ async fn an_update_names_its_action_from_what_it_changes() {
             "resource_server_checker.enable",
             "resource_server_checker.update",
             "resource_server_checker.enable",
+            "resource_action.disable",
+            "resource_action.update",
+            "resource_action.disable",
+            "resource_action.update",
+            "resource_action.disable",
+            "resource_action.update",
             "resource_action.disable",
             "resource_action.update",
         ]
@@ -1627,7 +1681,13 @@ async fn every_disable_is_disable_also_when_repeated() {
             revision: revision + 1,
             ..rs.clone()
         };
-        assert_eq!(done.row, expected);
+        assert_eq!(
+            done.row,
+            Rendered {
+                row: expected,
+                rendered: true
+            }
+        );
         actions.push(done.event.action);
         let done = committed(&pool, async |tx| {
             admin::disable_audience_tenant_assignment(tx, &sec, "asgn_b", revision).await
@@ -1639,7 +1699,13 @@ async fn every_disable_is_disable_also_when_repeated() {
             revision: revision + 1,
             ..asgn.clone()
         };
-        assert_eq!(done.row, expected);
+        assert_eq!(
+            done.row,
+            Rendered {
+                row: expected,
+                rendered: true
+            }
+        );
         actions.push(done.event.action);
         let done = committed(&pool, async |tx| {
             admin::disable_resource_server_checker(tx, &sec, "chk_2", revision).await
@@ -1705,13 +1771,13 @@ async fn a_status_only_enable_is_enable() {
         .await
         .unwrap();
         let changes = AudienceTenantAssignmentChanges {
-            allowed_profiles: disabled.row.allowed_profiles.clone(),
-            allowed_scopes: disabled.row.allowed_scopes.clone(),
+            allowed_profiles: disabled.row.row.allowed_profiles.clone(),
+            allowed_scopes: disabled.row.row.allowed_scopes.clone(),
             constraint_versions: vec![versions],
             status: Status::Enabled,
         };
         let done = committed(&pool, async |tx| {
-            let revision = disabled.row.revision;
+            let revision = disabled.row.row.revision;
             admin::update_audience_tenant_assignment(tx, &sec, id, revision, &changes).await
         })
         .await
@@ -1730,6 +1796,9 @@ async fn a_status_only_enable_is_enable() {
         accepted_profiles: row.accepted_profiles.clone(),
         required_resource_dimensions: row.required_resource_dimensions.clone(),
         live_check_required: row.live_check_required,
+        stream_capable: row.stream_capable,
+        max_stream_duration_seconds: row.max_stream_duration_seconds,
+        max_session_lease_seconds: row.max_session_lease_seconds,
         status: Status::Enabled,
     };
     let done = committed(&pool, async |tx| {
@@ -1823,10 +1892,10 @@ async fn disables_compare_and_keep_jsonb_as_stored() {
         let done = committed(&pool, async |tx| match table {
             "resource_server" => admin::disable_resource_server(tx, &sec, id, 2)
                 .await
-                .map(|done| (done.row.status, done.row.revision, done.event.action)),
+                .map(|ok| (ok.row.row.status, ok.row.row.revision, ok.event.action)),
             _ => admin::disable_audience_tenant_assignment(tx, &sec, id, 2)
                 .await
-                .map(|done| (done.row.status, done.row.revision, done.event.action)),
+                .map(|ok| (ok.row.row.status, ok.row.row.revision, ok.event.action)),
         })
         .await
         .unwrap();
@@ -2832,10 +2901,11 @@ async fn the_tenant_check_is_locked_until_the_transaction_ends() {
 }
 
 /// A generator that gives no ID, at any of the calls a write makes (a
-/// create's object ID, before the registry write, and every write's event
-/// ID, after it), fails the write with `Id` and leaves nothing written,
-/// although the outer transaction then commits: the savepoint takes back
-/// the row written before the event's ID failed. The write asks for no ID
+/// create's object ID and a tenant create's secret namespace, before the
+/// registry write, and every write's event ID, after it), fails the write
+/// with `Id` and leaves nothing written, although the outer transaction
+/// then commits: the savepoint takes back the row written before the
+/// event's ID failed. The write asks for no ID
 /// after the failed one, and, with a generator that does not fail, for
 /// exactly those IDs.
 #[tokio::test]
@@ -2844,7 +2914,11 @@ async fn a_failing_generator_leaves_nothing() {
     let (db, pool) = seeded().await;
     let shared = SequentialIds::with_seed(7);
     for write in WRITES {
-        let calls = if write.created_kind().is_some() { 2 } else { 1 };
+        let calls = match write.created_kind() {
+            Some(IdKind::Tenant) => 3,
+            Some(_) => 2,
+            None => 1,
+        };
         let before = snapshot(&pool).await;
         for fail_at in 1..=calls {
             for error in [IdError::SourceFailed, IdError::Exhausted] {
@@ -2875,6 +2949,7 @@ async fn an_exhausted_generator_writes_nothing() {
     let before = snapshot(&pool).await;
     for (write, kind) in [
         (Write::CreateTenant, IdKind::Tenant),
+        (Write::CreateTenant, IdKind::TenantSecretNamespace),
         (Write::CreateTenant, IdKind::AuditEvent),
         (Write::CreatePrincipal, IdKind::WorkloadPrincipal),
         (Write::CreatePrincipal, IdKind::AuditEvent),
@@ -3070,11 +3145,26 @@ async fn set_algorithms(pool: &PgPool, key: PolicyKey, state: AlgorithmState) {
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn the_signature_algorithm_policy_gates_a_checker_key() {
+    gates_a_checker_key(AlgorithmState::Refused).await;
+}
+
+/// Slice 4: `blocked` refuses a checker key's new use exactly as `refused`
+/// does (the same errors, WARN lines and writes), and a checker enrolled
+/// before keeps its existing use (its authentication is not built).
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_blocked_algorithm_gates_a_checker_key_as_a_refused_one() {
+    gates_a_checker_key(AlgorithmState::Blocked).await;
+}
+
+/// [`the_signature_algorithm_policy_gates_a_checker_key`], with `p256` in
+/// `refusing_state` (`refused` or `blocked`) for its refusals.
+async fn gates_a_checker_key(refusing_state: AlgorithmState) {
     let (db, pool) = seeded().await;
     let ids = SequentialIds::with_seed(171);
     let sec = request(KEY_SEC, &ids);
     // `chk_2`, recorded `p256` and enabled, from before the refusal.
-    set_algorithms(&pool, PolicyKey::P256, AlgorithmState::Refused).await;
+    set_algorithms(&pool, PolicyKey::P256, refusing_state).await;
     let (logs, guard) = Captured::start();
     let secrets = [P256_IDENTITY, "d0c88e"];
     let used = SequentialIds::with_seed(172);

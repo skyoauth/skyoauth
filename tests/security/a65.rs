@@ -8,15 +8,18 @@
 //! apart from larger RSA keys by the modulus; refused algorithms are
 //! refused for new use at every enrollment and upload surface (tasks §8).
 //!
-//! **A65 partial: slices 1a, 1b and the refusal half of slice 2; A65 M1a
-//! stays `planned`, with no stamp.** These tests are registered on A65's
-//! planned M1a stage, so they are no evidence for it: the reporter lists
-//! their results as not counted, and they are no claim. They cover what
+//! **A65's M1a stage is `implemented`**: these tests, those of
+//! `security::a65_hermetic` and of the three modules named below are its
+//! evidence. It covers slices 1a, 1b and the refusal half of slice 2: what
 //! slices 1a and 1b build (the policy, its mirror, the columns) and the
 //! refusals and flagged-use events of slice 2 (every surface that enrolls,
-//! uploads, re-enables, approves or restores a key), and nothing else: the
-//! handshake and `blocked` (slice 4) and the remote client's key forms
-//! (A64) are not covered.
+//! uploads, re-enables, approves or restores a key), and of slice 4 the
+//! `blocked` state: the setting and the stored text naming it, the widening
+//! out of it, its refusal of new use, and (`security::a65_served`) its
+//! refusal of an enrolled operator credential's requests. Not covered here:
+//! the approve's check of a blocked requester and the start's WARN lines
+//! (the service's own tests), and the policy's enforcement on a client's
+//! key at the TLS handshake (no handshake reads the policy).
 //!
 //! The configuration is read as the server's start reads it
 //! ([`start`]): `SKYOAUTH_SIGNATURE_ALGORITHMS` with
@@ -105,11 +108,29 @@
 //!   algorithm: no test-support setter writes one), and read the columns
 //!   with read-only SQL (`AdminCredential` does not carry its algorithm).
 //!
+//! Three more modules hold tests of the stage, on Linux on x86_64,
+//! aarch64 and riscv64 only (their own module docs say what each covers):
+//! `security::a65_issue`, a recovery challenge's issue for a replacement
+//! key whose algorithm a start refused, at library level
+//! (`ChallengeError::AlgorithmRefused`) and over the deployment-local
+//! socket (`invalid_request`), on this module's stage and its socket
+//! server ([`wire`]); `security::a65_server_start`, the built server
+//! binary's start (`SKYOAUTH_SERVICE_BIN`): a malformed and a
+//! nothing-usable setting refused without listening or writing, a
+//! narrowing mirrored at restart, a widening refused without its
+//! acknowledgement and applied with exactly it; and `security::a65_served`,
+//! on that module's stage with `ed25519` refused, the built operator
+//! (`SKYOAUTH_OPERATOR_BIN`) refused over the served routes at an operator
+//! enrollment and credential add, a checker create and a keyset version
+//! upload of an Ed25519 key, and over the built server's socket at a
+//! challenge issue, each with a P-256 control.
+//!
 //! The same behaviour is tested at service level, which claims no
 //! scenario (layout §6 "Still open", item 3): the unit tests of
 //! `algorithm_policy` and `persistence::config`, `service/tests/jwk.rs`,
 //! `policy_mirror.rs`, `serve_policy_mirror.rs` (the server binary's exit
-//! and log lines, which these tests do not repeat), `registry_trust.rs`,
+//! and log lines; `security::a65_server_start` repeats the exits and the
+//! writes, not the lines), `registry_trust.rs`,
 //! `schema_foundation.rs` and `runtime_privileges.rs`; slice 1b's in
 //! `registry_recovery.rs`, `registry_operator.rs`, `registry_bootstrap.rs`,
 //! `schema_operator.rs`, `schema_resource_servers.rs`, `admin_operator.rs`
@@ -156,7 +177,10 @@ use skyoauth_service::{
     },
 };
 
-use super::ledger::{assert_unchanged, ledger};
+use super::{
+    ledger::{assert_unchanged, ledger},
+    rsa_fixture::{b64, rsa},
+};
 
 /// The tenant of the keysets and sources.
 const TENANT: &str = "ten_a";
@@ -167,9 +191,9 @@ const FIRST_KEY: &str = "spki-sha256:a65-first";
 const TRUST_KEY: &str = "spki-sha256:a65-trust";
 
 /// The canonical texts the tests name.
-const ALL_ALLOWED: &str =
+pub(super) const ALL_ALLOWED: &str =
     "ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
-const NO_P256: &str =
+pub(super) const NO_P256: &str =
     "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
 const P256_FLAGGED: &str =
     "ed25519=allowed,p256=flagged,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
@@ -181,7 +205,7 @@ const T0: u64 = 1_790_000_000_000_000;
 /// acquire timeout). Only the race waits, and only for the test's holder.
 const BOUND: Duration = Duration::from_secs(30);
 
-fn at(micros: u64) -> SystemTime {
+pub(super) fn at(micros: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_micros(T0 + micros)
 }
 
@@ -390,7 +414,7 @@ async fn narrowed() -> (TestDb, PgPool, String) {
 // ---------------------------------------------------------------------------
 // The variable
 
-/// Each of the six keys alone in each of the three states is read as
+/// Each of the six keys alone in each of the four states is read as
 /// that state, every other key `allowed`; unset and empty are every key
 /// `allowed`; a setting naming every key in any order is mirrored as the
 /// canonical text, byte-wise key order.
@@ -405,7 +429,7 @@ async fn a65_pos_each_key_takes_each_state_and_a_key_not_named_stays_allowed() {
         assert_eq!(policy.canonical(), ALL_ALLOWED, "{unset:?}");
     }
     for key in POLICY_KEYS {
-        for state in ["allowed", "flagged", "refused"] {
+        for state in ["allowed", "flagged", "refused", "blocked"] {
             let setting = format!("{key}={state}");
             let policy = read_config(Some(&setting), None)
                 .unwrap_or_else(|err| panic!("{setting}: {err}"))
@@ -457,7 +481,7 @@ async fn a65_neg_a_malformed_setting_refuses_the_start_naming_only_the_variable(
         ("es256=refused", UnknownKey),
         ("rsa4096=refused", UnknownKey),
         ("ed448=flagged", UnknownKey),
-        ("p256=blocked", UnknownState),
+        ("p256=block", UnknownState),
         ("p256=warn", UnknownState),
         ("p256=flagged,p256=flagged", RepeatedKey),
         ("rsa=refused,p256=flagged,rsa=allowed", RepeatedKey),
@@ -718,31 +742,9 @@ async fn a65_neg_an_unchanged_policy_writes_nothing() {
 // ---------------------------------------------------------------------------
 // The RSA size
 
-/// The base64url text (no padding) of `bytes`.
-fn b64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0_u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
-        for i in 0..=chunk.len() {
-            let index = usize::try_from((n >> (18 - 6 * i)) & 63).unwrap();
-            out.push(char::from(ALPHABET[index]));
-        }
-    }
-    out
-}
-
-/// An `RS256` JWK `kid` whose odd modulus has exactly `bits` bits (its
-/// first octet holds the top bit), `e` 65537. Not a product of primes:
-/// the parser checks the size, the leading octet and the parity only.
+/// An `RS256` [`rsa`] JWK `kid` whose odd modulus has exactly `bits` bits.
 fn rsa_jwk(kid: &str, bits: usize) -> Value {
-    let mut n = vec![0xa5_u8; bits.div_ceil(8)];
-    n[0] = 1 << ((bits - 1) % 8);
-    *n.last_mut().unwrap() |= 1;
-    json!({"kty": "RSA", "kid": kid, "alg": "RS256", "n": b64(&n), "e": "AQAB"})
+    rsa(kid, "RS256", bits)
 }
 
 fn strings(values: &[&str]) -> Vec<String> {
@@ -1533,11 +1535,15 @@ const NOT_CANONICAL: [&str; 7] = [
     "",
     "p256=refused",
     "p256=refused,ed25519=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
-    "ed25519=allowed,p256=blocked,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
+    "ed25519=allowed,p256=warn,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
     "ed25519=allowed,P256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
     "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed,",
     "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed\n",
 ];
+
+/// The canonical text with `p256` `blocked` (slice 4).
+const STORED_BLOCKED: &str =
+    "ed25519=allowed,p256=blocked,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
 
 /// Whether `result` is the column `CHECK`'s refusal: SQLSTATE `23514`
 /// naming [`POLICY_CHECK`].
@@ -1636,6 +1642,66 @@ async fn a65_neg_an_unreadable_stored_policy_refuses_the_start_and_writes_nothin
         }
         assert_eq!(stored(&pool).await, text);
     }
+    db.drop([pool]).await;
+}
+
+/// A stored `blocked` row, with the column's `CHECK` in place, is read as
+/// the policy it says: a start that configures the same writes nothing,
+/// and every start that moves `p256` out of `blocked`, to `allowed`,
+/// `flagged` or `refused`, is refused as an unacknowledged widening of
+/// exactly `p256` and writes nothing, an acknowledgement of another
+/// transition included. The acknowledgement the refusal prints applies it,
+/// audited as `system`.
+#[tokio::test]
+async fn a65_neg_leaving_a_stored_blocked_policy_needs_the_acknowledgement() {
+    let (mut db, pool, instance_id) = started(None).await;
+    // The CHECK admits the text: this update must succeed.
+    sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+        .bind(STORED_BLOCKED)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = ledger(&pool).await;
+    let same = start(&mut db, Some("p256=blocked"), None, 2, at(10))
+        .await
+        .served();
+    assert_eq!(
+        (same.algorithms_changed_from, same.acknowledgement),
+        (None, Acknowledgement::NotSet)
+    );
+    let wrong = ack(INITIAL_EVENT, NO_P256, ALL_ALLOWED);
+    for (seed, (algorithms, acknowledge)) in (3..).zip([
+        (None, None),
+        (Some("p256=flagged"), None),
+        (Some("p256=refused"), None),
+        (None, Some(wrong.as_str())),
+    ]) {
+        let (keys, _) = start(&mut db, algorithms, acknowledge, seed, at(seed))
+            .await
+            .not_acknowledged();
+        assert_eq!(keys, [PolicyKey::P256], "{algorithms:?}");
+    }
+    assert_unchanged("a stored blocked policy", &before, &ledger(&pool).await);
+    assert_eq!(stored(&pool).await, STORED_BLOCKED);
+
+    let (_, printed) = start(&mut db, None, None, 7, at(20))
+        .await
+        .not_acknowledged();
+    assert_eq!(printed, ack(INITIAL_EVENT, STORED_BLOCKED, ALL_ALLOWED));
+    let outcome = start(&mut db, None, Some(&printed), 8, at(30))
+        .await
+        .served();
+    assert_eq!(outcome.acknowledgement, Acknowledgement::Applied);
+    assert_eq!(stored(&pool).await, ALL_ALLOWED);
+    assert_eq!(
+        policy_events(&pool).await.last().unwrap(),
+        &system_event(
+            "instance_security_policy.change_algorithms",
+            &instance_id,
+            Some(1),
+            30
+        )
+    );
     db.drop([pool]).await;
 }
 
@@ -1764,8 +1830,8 @@ async fn a65_pos_the_default_policy_changes_nothing() {
 
 /// The recovery key of the instances of slice 1b's tests (epoch 1), and the
 /// new recovery key a restore rotates to.
-const RECOVERY_SEED: [u8; 32] = [0x65; 32];
-const NEW_RECOVERY_SEED: [u8; 32] = [0x66; 32];
+pub(super) const RECOVERY_SEED: [u8; 32] = [0x65; 32];
+pub(super) const NEW_RECOVERY_SEED: [u8; 32] = [0x66; 32];
 
 /// The DER `SubjectPublicKeyInfo` prefix of an Ed25519 key (RFC 8410); the
 /// key's 32 bytes follow.
@@ -1775,14 +1841,14 @@ const ED25519_SPKI_PREFIX: [u8; 12] = [
 
 /// The DER `SubjectPublicKeyInfo` of the Ed25519 key of `seed`, a valid
 /// point.
-fn ed25519_spki(seed: u8) -> Vec<u8> {
+pub(super) fn ed25519_spki(seed: u8) -> Vec<u8> {
     let key = SigningKey::from_bytes(&[seed; 32]).verifying_key();
     [&ED25519_SPKI_PREFIX[..], &key.to_bytes()[..]].concat()
 }
 
 /// The DER `SubjectPublicKeyInfo` of the P-256 key of RFC 6979 A.2.5, in
 /// its one accepted (uncompressed) form.
-fn p256_spki() -> Vec<u8> {
+pub(super) fn p256_spki() -> Vec<u8> {
     const PREFIX: [u8; 27] = [
         0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
         0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
@@ -1801,7 +1867,7 @@ fn p256_spki() -> Vec<u8> {
 /// `adm_first` ([`FIRST_KEY`], an identity string: its credential records
 /// `ed25519`) with the recovery key of [`RECOVERY_SEED`], returned with the
 /// instance ID.
-async fn recoverable() -> (TestDb, PgPool, String) {
+pub(super) async fn recoverable() -> (TestDb, PgPool, String) {
     let (db, pool, instance_id) = started(None).await;
     let recovery_public_key = SigningKey::from_bytes(&RECOVERY_SEED)
         .verifying_key()
@@ -1904,7 +1970,7 @@ async fn credential_algorithm(pool: &PgPool, id: &str) -> String {
 
 /// The stored `credential_key_algorithm` of the operation `id`. Read-only
 /// SQL: the registry returns no operation row with it.
-async fn challenge_algorithm(pool: &PgPool, id: &str) -> Option<String> {
+pub(super) async fn challenge_algorithm(pool: &PgPool, id: &str) -> Option<String> {
     sqlx::query_scalar(
         "SELECT credential_key_algorithm FROM administrative_operation WHERE id = $1",
     )
@@ -2181,7 +2247,7 @@ async fn a65_pos_a_checker_records_its_key_algorithm_and_a_rotation_rewrites_it(
 /// The plan of a restoration of `instance_id` at epoch 1, without its
 /// `public_identity` (the issue derives it from the DER key): the
 /// replacement `adm_new`, `crd_new`, `rb_new` and the new recovery key.
-fn restoration_plan(instance_id: &str) -> JsonObject {
+pub(super) fn restoration_plan(instance_id: &str) -> JsonObject {
     let new_key = SigningKey::from_bytes(&NEW_RECOVERY_SEED)
         .verifying_key()
         .to_bytes();
@@ -2194,6 +2260,7 @@ fn restoration_plan(instance_id: &str) -> JsonObject {
         "binding_id": "rb_new",
         "trust_anchor_ref": "deployment/operator-ca",
         "new_recovery_public_key": hex,
+        "new_recovery_key_algorithm": "ed25519",
     }))
 }
 
@@ -2559,7 +2626,7 @@ async fn a65_pos_the_runtime_role_may_update_a_checkers_key_algorithm_with_its_i
 /// (a copy of `harness::local_transport_wire`'s server, which is private
 /// to that module).
 #[cfg(unix)]
-mod wire {
+pub(super) mod wire {
     use std::{
         io::{Read as _, Write as _},
         os::unix::{fs::PermissionsExt as _, net::UnixStream},
@@ -2586,7 +2653,7 @@ mod wire {
         }
     }
 
-    pub(super) struct Server {
+    pub(in crate::security) struct Server {
         dir: PathBuf,
         path: PathBuf,
         shutdown: oneshot::Sender<()>,
@@ -2595,7 +2662,7 @@ mod wire {
 
     impl Server {
         /// Serves a transport on `pool` with a clock fixed at `now`.
-        pub(super) async fn start(pool: &PgPool, now: SystemTime) -> Self {
+        pub(in crate::security) async fn start(pool: &PgPool, now: SystemTime) -> Self {
             static COUNTER: AtomicU32 = AtomicU32::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "skyoauth-a65-wire-{}-{}",
@@ -2625,7 +2692,7 @@ mod wire {
         }
 
         /// Writes `bytes`, ends the stream, and returns the reply.
-        pub(super) async fn exchange(&self, bytes: Vec<u8>) -> Vec<u8> {
+        pub(in crate::security) async fn exchange(&self, bytes: Vec<u8>) -> Vec<u8> {
             let path = self.path.clone();
             tokio::task::spawn_blocking(move || {
                 let mut stream = UnixStream::connect(path).unwrap();
@@ -2642,7 +2709,7 @@ mod wire {
             .unwrap()
         }
 
-        pub(super) async fn stop(self) {
+        pub(in crate::security) async fn stop(self) {
             let _ = self.shutdown.send(());
             tokio::time::timeout(Duration::from_secs(30), self.task)
                 .await
@@ -2673,9 +2740,9 @@ mod wire {
 // refused, flagged to refused), which needs no acknowledgement. Every
 // refusal is checked against the checks the code orders before it (they
 // keep their own errors), against the wire form where one exists
-// (`admin_http::from_admin_write` and `from_approval`: no HTTP route
-// exposes a checker or an operator write yet; the local socket's bytes for
-// the restore, its preview and bootstrap), against `security::ledger` (no
+// (`admin_http::from_admin_write` and `from_approval`; the served routes are
+// `security::a65_served`'s; the local socket's bytes for the restore, its
+// preview and bootstrap), against `security::ledger` (no
 // row and no audit event anywhere) and, for a write that draws IDs, against
 // its generator (no ID taken). The flagged-use events are read with
 // read-only SQL ([`logged_since`]).
@@ -2699,7 +2766,7 @@ use skyoauth_service::{
     },
     persistence::registry::{
         AdminCredential, AuditActor, BootstrapError, BootstrapOutcome, InstanceBootstrap,
-        ResourceServerChecker, restore_operator_with_flagged_event,
+        RecoveryKeyAlgorithm, ResourceServerChecker, restore_operator_with_flagged_event,
     },
 };
 
@@ -2713,7 +2780,7 @@ const SEC_KEY: &str = "spki-sha256:a65-sec";
 const ANCHOR: &str = "deployment/operator-ca";
 
 /// The canonical text with only `ed25519` refused.
-const NO_ED25519: &str =
+pub(super) const NO_ED25519: &str =
     "ed25519=refused,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
 
 /// The audit actions of a new use of a flagged key (section 4).
@@ -2758,14 +2825,14 @@ fn malformed_spki() -> Vec<u8> {
 }
 
 /// `bytes` in lowercase hexadecimal, the local socket's form.
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A start of the server with `algorithms` at `at(micros)` with the event
 /// IDs of `seed`: a narrowing, applied with no acknowledgement; the row
 /// then holds `expected`.
-async fn restart(
+pub(super) async fn restart(
     db: &mut TestDb,
     pool: &PgPool,
     algorithms: &str,
@@ -3126,7 +3193,7 @@ async fn approve(
 }
 
 /// The operation `id`'s outcome and whether it is consumed. Read-only SQL.
-async fn operation_state(pool: &PgPool, id: &str) -> (String, bool) {
+pub(super) async fn operation_state(pool: &PgPool, id: &str) -> (String, bool) {
     sqlx::query_as(
         "SELECT outcome, consumed_at IS NOT NULL FROM administrative_operation WHERE id = $1",
     )
@@ -4009,6 +4076,7 @@ fn instance_bootstrap<'a>(
         credential_public_key_der: der,
         trust_anchor_ref: ANCHOR,
         binding_id: "rb_first",
+        recovery_key_algorithm: RecoveryKeyAlgorithm::Ed25519,
         recovery_public_key: recovery,
         audit_event_id: "aud_bootstrap",
         now: at(1),
@@ -4083,7 +4151,8 @@ async fn a65_neg_a_bootstrap_with_a_refused_key_is_an_invalid_request() {
         let server = wire::Server::start(&runtime, at(20)).await;
         let line = format!(
             "{{\"op\":\"bootstrap\",\"instance_id\":\"{instance_id}\",\"credential_spki\":\"{}\",\
-             \"trust_anchor_ref\":\"{ANCHOR}\",\"recovery_public_key\":\"{}\"}}\n",
+             \"trust_anchor_ref\":\"{ANCHOR}\",\"recovery_key_algorithm\":\"ed25519\",\
+             \"recovery_public_key\":\"{}\"}}\n",
             hex(&p256),
             hex(&recovery)
         );
@@ -4526,8 +4595,8 @@ async fn a65_neg_no_flagged_use_event_on_a_pending_a_refused_or_a_bootstrap_writ
 // `auth_unavailable` with `Retry-After`). Every refusal is checked against
 // the ledger: nothing written. The policy is set only by a start's mirror
 // (`start`, `mirror::sync_with_algorithms` as the runtime role), and the
-// HTTP answer is the admin API's own mapping (`admin_http::from_*`), as
-// `demo::m1a_6` reads it; no route is served. A version on another
+// HTTP answer is the admin API's own mapping (`admin_http::from_*`); no
+// route is served. A version on another
 // keyset's path (404) is the route's, covered by
 // `service/tests/admin_http_keysets.rs`, and not repeated here.
 
@@ -5413,6 +5482,63 @@ async fn a65_neg_a_gated_trust_source_approval_after_a_narrowing_is_not_approvab
         Ok(Applied::Source(source)) => assert_eq!(source.algorithms, Some(strings(&["EdDSA"]))),
         other => panic!("expected the plain create applied, got {other:?}"),
     }
+    db.drop([pool]).await;
+}
+
+/// A stored `blocked` row refuses new use by the writes as `refused` does:
+/// a P-256 keyset version create is 400 `invalid_request` and a trust
+/// source naming `ES256` too, and the approval of a P-256 create requested
+/// before is 409 `not_approvable`, the operation left pending; nothing is
+/// written. The control: a source naming only `EdDSA` is still requested.
+#[tokio::test]
+async fn a65_neg_a_stored_blocked_policy_refuses_new_use_by_writes_and_approvals() {
+    use skyoauth_service::admin_http::{from_approval, from_keyset_write, from_source_write};
+    use skyoauth_service::operation::{ApprovalError, ApprovalScope};
+    let scope = ApprovalScope::Tenant(TENANT);
+    let (db, pool) = ks_gated(None).await;
+    let key_a = upload(vec![ks_p256("a", false, false)]).await.unwrap();
+    let pending = ks_pending_op(
+        ks_create(
+            &pool,
+            "op_create",
+            "kv_new",
+            &key_a,
+            Status::Enabled,
+            at(20),
+        )
+        .await,
+    );
+    // The CHECK admits the text: this update must succeed.
+    sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+        .bind(STORED_BLOCKED)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = ledger(&pool).await;
+    let err = ks_create(&pool, "op_k1", "kv_k1", &key_a, Status::Enabled, at(40))
+        .await
+        .unwrap_err();
+    assert_eq!(ks_key_refusal(&err), (0, JwkError::NoAllowedAlgorithm));
+    assert_eq!(ks_http(from_keyset_write(&err)), ks_invalid_request());
+    let err = ts_create(&pool, "op_s1", &ts_source("src_s1", &["ES256"]), at(40))
+        .await
+        .unwrap_err();
+    assert!(ts_refused(&err), "{err:?}");
+    assert_eq!(ks_http(from_source_write(&err)), ks_invalid_request());
+    let err = ks_approve(&pool, scope, &pending.id, &ks_echo(&pending), at(40))
+        .await
+        .unwrap_err();
+    match &err {
+        ApprovalError::Keyset(inner) => {
+            assert_eq!(ks_key_refusal(inner), (0, JwkError::NoAllowedAlgorithm));
+        }
+        other => panic!("expected a keyset refusal, got {other:?}"),
+    }
+    assert_eq!(ks_http(from_approval(&err)), ks_not_approvable());
+    assert!(ks_still_pending(&pool, &pending.id).await);
+    assert_unchanged("a stored blocked policy", &before, &ledger(&pool).await);
+    assert_eq!(stored(&pool).await, STORED_BLOCKED);
+    ks_pending_op(ts_create(&pool, "op_s2", &ts_source("src_s2", &["EdDSA"]), at(50)).await);
     db.drop([pool]).await;
 }
 

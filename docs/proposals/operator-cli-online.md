@@ -104,11 +104,16 @@ SOCKET is: [--socket PATH] --service-uid UID
     [--total-wait SECONDS] [--idle-wait SECONDS]
 ```
 
-D1's rules hold unchanged: flags only, each `--flag VALUE` once, no
+D1's rules hold unchanged: flags only, each `--flag VALUE` (or
+`--flag=VALUE`) once, no
 configuration file, no environment, help recognised only where a command
 or a flag is expected. A key (`--recovery-key`, `--new-recovery-key`) is
 read as D1 reads one (`RecoveryPublicKey::from_hex`, a usage error when
-refused). `--credential-spki FILE` is a file of the DER
+refused). Since T13.11 each of them can instead be a public key file of the
+hybrid pair (`--recovery-key-file`, `--new-recovery-key-file`; exactly one of
+the two forms; [the artifacts
+proposal](operator-cli-artifacts.md#the-hybrid-recovery-key-t1311)), which
+`keygen` writes. `--credential-spki FILE` is a file of the DER
 `SubjectPublicKeyInfo` itself, 1 to 4096 bytes (`MAX_SPKI_DER_BYTES`),
 read as D1 reads an artifact (a regular file, size checked first); no PEM
 (proposed). The wire's members fix the inputs: `preview` and `restore`
@@ -405,7 +410,8 @@ As D1 (proposed where D1 did not decide it):
   the admin listener (D5), any admin API call.
 - Generating or provisioning keys: no mTLS key, CSR or certificate, no
   recovery key pair; deriving the recovery public key from a seed file is
-  not a command in D1 or D2.
+  not a command in D1 or D2. (Since done for the recovery pair only: `keygen`,
+  T13.11.)
 - The binding subcommand and any service-side change: the service's
   socket path setting and its startup or subcommand path (since done by
   slice 1 of [the binding slice](local-socket-binding.md): the setting

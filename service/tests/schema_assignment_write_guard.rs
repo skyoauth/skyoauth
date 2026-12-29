@@ -33,8 +33,8 @@ use skyoauth_service::persistence::{
     self, PgPool,
     registry::{
         self, ASSIGNMENT_ACTIVE, ActivationState, AudienceTenantAssignmentChanges, GrantMode,
-        InvariantKind, KNOWN_CONSTRAINTS, NewServiceGrant, NewServiceIdentity, Profile,
-        RegistryError, Status,
+        HUMAN_ASSIGNMENT_ACTIVE, InvariantKind, KNOWN_CONSTRAINTS, NewServiceGrant,
+        NewServiceIdentity, Profile, RegistryError, Status,
     },
 };
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Postgres};
@@ -114,6 +114,39 @@ const TABLES: [(&str, &str, &str, &str); 2] = [
         "service_grant_resource_server_assignment_active",
     ),
 ];
+
+/// The two tables `0014` and the three tables `0016` put the same guard
+/// on, and its triggers there.
+const HUMAN_TABLES: [(&str, &str); 5] = [
+    (
+        "human_access_policy",
+        "human_access_policy_assignment_active",
+    ),
+    (
+        "oauth_client_resource_server",
+        "oauth_client_resource_server_assignment_active",
+    ),
+    (
+        "oauth_authorization_request",
+        "oauth_authorization_request_assignment_active",
+    ),
+    (
+        "oauth_authorization_code",
+        "oauth_authorization_code_assignment_active",
+    ),
+    ("cli_refresh_family", "cli_refresh_family_assignment_active"),
+];
+
+/// The foreign key through which a guarded table reaches its assignment:
+/// its own `_assignment_fkey`, or, on the two `0016` tables that have none,
+/// the reference to the request or policy row that has one.
+fn assignment_reference(table: &str) -> String {
+    match table {
+        "oauth_authorization_code" => "oauth_authorization_code_request_fkey".to_string(),
+        "cli_refresh_family" => "cli_refresh_family_policy_fkey".to_string(),
+        _ => format!("{table}_assignment_fkey"),
+    }
+}
 
 /// The guard function both triggers run.
 const FUNCTION: &str = "skyoauth_require_active_assignment";
@@ -423,9 +456,15 @@ async fn catalog_pins_the_two_triggers_and_their_function() {
     .await
     .unwrap();
     triggers.sort();
+    // The two triggers here, and the two that `0014` and the three that
+    // `0016` add on the human tables (`HUMAN_ASSIGNMENT_ACTIVE`;
+    // schema_human_anchors.rs and schema_human_native_state.rs pin their
+    // refusals).
     let mut expected: Vec<(String, String, i16, bool, String)> = TABLES
         .iter()
-        .map(|(table, _, _, trigger)| {
+        .map(|(table, _, _, trigger)| (*table, *trigger))
+        .chain(HUMAN_TABLES)
+        .map(|(table, trigger)| {
             (
                 table.to_string(),
                 trigger.to_string(),
@@ -437,10 +476,17 @@ async fn catalog_pins_the_two_triggers_and_their_function() {
         .collect();
     expected.sort();
     assert_eq!(triggers, expected);
+    let mut human: Vec<&str> = HUMAN_TABLES.iter().map(|(_, trigger)| *trigger).collect();
+    human.sort_unstable();
+    assert_eq!(human, HUMAN_ASSIGNMENT_ACTIVE);
 
     // The AFTER INSERT row triggers of each table in firing (name) order:
     // the foreign-key checks, none deferrable, then the guard.
-    for (table, _, _, trigger) in TABLES {
+    for (table, trigger) in TABLES
+        .iter()
+        .map(|(table, _, _, trigger)| (*table, *trigger))
+        .chain(HUMAN_TABLES)
+    {
         let fired: Vec<(String, bool, bool)> = sqlx::query_as(
             "SELECT t.tgname::text, t.tgisinternal, t.tgdeferrable
              FROM pg_trigger t
@@ -469,14 +515,18 @@ async fn catalog_pins_the_two_triggers_and_their_function() {
         if table == "service_grant_resource_server" {
             want.push("service_grant_resource_server_impersonation_frozen");
         }
+        if table == "oauth_authorization_code" {
+            want.push("oauth_authorization_code_of_approved_request");
+        }
         assert_eq!(after, want, "{table}");
         // Its assignment foreign key is one of those immediate checks.
         let deferrable: bool = sqlx::query_scalar(
             "SELECT condeferrable FROM pg_constraint
              WHERE conrelid = to_regclass(quote_ident(current_schema()) || '.' || $1)
-               AND conname = $1 || '_assignment_fkey'",
+               AND conname = $2",
         )
         .bind(table)
+        .bind(assignment_reference(table))
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -504,7 +554,7 @@ async fn catalog_pins_the_two_triggers_and_their_function() {
     let mut names: Vec<&str> = TABLES.iter().map(|(.., trigger)| *trigger).collect();
     names.sort_unstable();
     assert_eq!(names, ASSIGNMENT_ACTIVE);
-    for name in names {
+    for name in names.into_iter().chain(HUMAN_ASSIGNMENT_ACTIVE) {
         assert!(KNOWN_CONSTRAINTS.binary_search(&name).is_ok(), "{name}");
     }
     db.drop([pool]).await;

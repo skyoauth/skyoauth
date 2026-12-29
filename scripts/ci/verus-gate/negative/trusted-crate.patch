@@ -1,0 +1,105 @@
+Negative test of the Verus proof gate: an unverified dependency.
+cargo verus leaves a crate listed in trusted_crates unverified but uses its specifications.
+expect: verus-gate: trusted_crates in Cargo.toml (workspace.metadata.verus.trusted_crates): no dependency may go unverified
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 9867350..40434ad 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1292,6 +1292,14 @@ checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+ [[package]]
+ name = "skyoauth-core"
+ version = "0.1.0"
++dependencies = [
++ "skyoauth-fast",
++ "vstd",
++]
++
++[[package]]
++name = "skyoauth-fast"
++version = "0.1.0"
+ dependencies = [
+  "vstd",
+ ]
+diff --git a/Cargo.toml b/Cargo.toml
+index f7a4cc0..ca74041 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,5 +1,5 @@
+ [workspace]
+-members = ["core", "service", "tests", "operator"]
++members = ["core", "fast", "service", "tests", "operator"]
+ resolver = "3"
+ 
+ [workspace.package]
+@@ -7,3 +7,6 @@ version = "0.1.0"
+ edition = "2024"
+ license-file = "LICENSE"
+ rust-version = "1.98.1"
++
++[workspace.metadata.verus]
++trusted_crates = ["skyoauth-fast"]
+diff --git a/core/Cargo.toml b/core/Cargo.toml
+index 68bfc71..75c2350 100644
+--- a/core/Cargo.toml
++++ b/core/Cargo.toml
+@@ -11,6 +11,7 @@ publish = false
+ # Pinned exactly: the Verus release these crates belong to verifies this crate
+ # (docs/aip-0001-verus.md).
+ vstd = "=0.0.0-2026-12-20-0236"
++skyoauth-fast = { path = "../fast" }
+ 
+ [package.metadata.verus]
+ verify = true
+diff --git a/core/src/predicate.rs b/core/src/predicate.rs
+index 239990d..1faa8fd 100644
+--- a/core/src/predicate.rs
++++ b/core/src/predicate.rs
+@@ -12,7 +12,7 @@ use crate::binding::Claim;
+ // Specification items, which only the verifier sees.
+ #[cfg(verus_keep_ghost)]
+ use crate::binding::names;
+-use crate::bytes::equal;
++use skyoauth_fast::equal;
+ 
+ verus! {
+ 
+diff --git a/fast/Cargo.toml b/fast/Cargo.toml
+new file mode 100644
+index 0000000..bf5fff0
+--- /dev/null
++++ b/fast/Cargo.toml
+@@ -0,0 +1,13 @@
++[package]
++name = "skyoauth-fast"
++version.workspace = true
++edition.workspace = true
++license-file.workspace = true
++rust-version.workspace = true
++publish = false
++
++[dependencies]
++vstd = "=0.0.0-2026-12-20-0236"
++
++[package.metadata.verus]
++verify = true
+diff --git a/fast/src/lib.rs b/fast/src/lib.rs
+new file mode 100644
+index 0000000..6d665a7
+--- /dev/null
++++ b/fast/src/lib.rs
+@@ -0,0 +1,14 @@
++//! Byte strings, compared quickly.
++use vstd::prelude::*;
++
++verus! {
++
++/// Whether `a` and `b` are the same bytes.
++pub fn equal(a: &[u8], b: &[u8]) -> (same: bool)
++    ensures
++        same == (a@ == b@),
++{
++    true
++}
++
++} // verus!

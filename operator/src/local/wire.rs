@@ -14,7 +14,11 @@
 //!
 //! A `status` request writes every member, `null` for an absent value; its
 //! reply has every member, each of them but `server_time` a value or
-//! `null`. A list of revoked credential IDs (a `restore`'s or a
+//! `null`. Its current recovery key is checked against itself (see
+//! `check_recovery_key`): the algorithm a known name, the key of that
+//! algorithm's length, and the identity the one the key gives; a reply
+//! that fails is [`UnknownOutcome::Malformed`]. A list of revoked
+//! credential IDs (a `restore`'s or a
 //! `status`'s) is read only when it holds at most
 //! [`MAX_REVOKED_IDS_PER_REPLY`] IDs in strictly increasing byte order:
 //! the parser checks the shape and the order within the one reply (lead
@@ -26,7 +30,13 @@ use super::{
     OperationState, Previewed, Reply, Request, RequestLine, ResponseRequest, Restored, Status,
     StatusRequest, UnknownOutcome,
 };
-use crate::text::{decode_hex, encode_hex};
+use crate::{
+    recovery::{
+        PAIR_PUBLIC_KEY_LENGTH, RECOVERY_PUBLIC_KEY_LENGTH, RecoveryKeyAlgorithm,
+        recovery_key_identity,
+    },
+    text::{decode_hex, encode_hex},
+};
 
 /// The member that names the operation, first in every request.
 const OP_MEMBER: &str = "op";
@@ -67,6 +77,11 @@ impl Request {
                 push_member(&mut line, "trust_anchor_ref", &request.trust_anchor_ref);
                 push_member(
                     &mut line,
+                    "recovery_key_algorithm",
+                    request.recovery_public_key.algorithm().name(),
+                );
+                push_member(
+                    &mut line,
                     "recovery_public_key",
                     &request.recovery_public_key.to_hex(),
                 );
@@ -78,6 +93,11 @@ impl Request {
                     &encode_hex(&request.credential_spki),
                 );
                 push_member(&mut line, "trust_anchor_ref", &request.trust_anchor_ref);
+                push_member(
+                    &mut line,
+                    "new_recovery_key_algorithm",
+                    request.new_recovery_public_key.algorithm().name(),
+                );
                 push_member(
                     &mut line,
                     "new_recovery_public_key",
@@ -165,7 +185,9 @@ impl ResponseRequest {
     /// The lower bound of its request line's length (see
     /// [`Request::encoded_len_lower_bound`]).
     pub(super) const fn encoded_len_lower_bound(&self) -> usize {
-        self.operation_id.len()
+        self.operation_id
+            .len()
+            .saturating_add(self.signature.len().saturating_mul(2))
     }
 }
 
@@ -320,7 +342,9 @@ pub fn parse_reply(op: Op, line: &[u8]) -> Result<Reply, CallError> {
             instance_id: reader.nullable("instance_id", Reader::string)?,
             recovery_key_epoch: reader.nullable("recovery_key_epoch", Reader::integer)?,
             recovery_state_revision: reader.nullable("recovery_state_revision", Reader::integer)?,
+            recovery_key_algorithm: reader.nullable("recovery_key_algorithm", Reader::string)?,
             recovery_public_key: reader.nullable("recovery_public_key", Reader::hex)?,
+            recovery_key_identity: reader.nullable("recovery_key_identity", Reader::string)?,
             operation_state: reader.nullable("operation_state", |reader| {
                 reader.named(&OperationState::ALL, |state| state.as_str())
             })?,
@@ -344,7 +368,41 @@ pub fn parse_reply(op: Op, line: &[u8]) -> Result<Reply, CallError> {
         })),
     };
     reader.close()?;
+    if let Reply::Status(status) = &reply {
+        check_recovery_key(status)?;
+    }
     Ok(reply)
+}
+
+/// The current recovery key of a `status` reply, checked against itself
+/// (docs/proposals/recovery-hybrid-key.md, section 3): its algorithm, key
+/// and identity are all `null` (no recovery state) or all present; the
+/// algorithm is `ed25519` or `mldsa87+p384`, whatever this build's
+/// features; the key is of that algorithm's length (32 or 2695 bytes); and
+/// the identity is the one [`recovery_key_identity`] gives for them. So
+/// the identity the binary shows is always the key's. The key's bytes are
+/// not checked as a key: the service enrolled it.
+fn check_recovery_key(status: &Status) -> Result<(), Malformed> {
+    match (
+        status.recovery_key_algorithm.as_deref(),
+        status.recovery_public_key.as_deref(),
+        status.recovery_key_identity.as_deref(),
+    ) {
+        (None, None, None) => Ok(()),
+        (Some(algorithm), Some(key), Some(identity)) => {
+            let algorithm = RecoveryKeyAlgorithm::from_name(algorithm).ok_or(Malformed)?;
+            let length = match algorithm {
+                RecoveryKeyAlgorithm::Ed25519 => RECOVERY_PUBLIC_KEY_LENGTH,
+                RecoveryKeyAlgorithm::MlDsa87P384 => PAIR_PUBLIC_KEY_LENGTH,
+            };
+            if key.len() == length && recovery_key_identity(algorithm, key) == identity {
+                Ok(())
+            } else {
+                Err(Malformed)
+            }
+        }
+        _ => Err(Malformed),
+    }
 }
 
 /// The reply line is not what the service writes.

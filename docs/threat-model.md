@@ -945,26 +945,43 @@ holder.
   latest releases", for TLS and the recovery pair; `aws-lc-rs` is not a
   dependency yet. **Migration
   path** (lead proposal, accepted with the 2026-12-11 release-gate ruling;
-  not separately ruled): the per-use rotation
+  not separately ruled then, and made restoration-based on 2026-12-12,
+  below): the per-use rotation
   above (OQ-TM-8). A break-glass transaction signed by the enrolled key
   enrolls a replacement recovery public key of the new scheme and retires
-  the used key; no online path does (OQ-TM-15). In M1a that transaction is
-  an operator restoration, so the move also revokes every operator
-  credential and enrolls a replacement `security_admin` (T13.5). The
+  the used key; no online path does (OQ-TM-15). **Restoration-based**
+  (the owner, 2026-12-12, relayed by the lead): an existing alpha
+  deployment moves its recovery key by an operator restoration, the
+  break-glass transaction, which revokes every operator credential and
+  enrolls a replacement `security_admin` (T13.5), not by an in-place
+  rotation. That the enrolled key and operator state survive to be
+  restored holds for upgrades between tagged releases, which always use
+  a forward migration (never an in-place amendment, so the migration
+  checksums stay stable); an untagged alpha database may be amended in
+  place and is recreated, with no guarantee (the owner's standing rule:
+  upgrades only across tagged public releases, pre-beta migrations may
+  be amended in place). "The first release" is the first release that
+  is not an alpha (the owner, 2026-12-12, relayed by the lead). The
   enrolled key is trusted until that transaction commits, so the move must
-  happen before Ed25519 forgery is practical. The pair's encoding and the
-  versioned format are open:
+  happen before Ed25519 forgery is practical. The versioned (v2) format
+  is confirmed (the owner, 2026-12-12, relayed by the lead); the pair's
+  encoding is open:
   [recovery-key signature format](proposals/recovery-key-signature-format.md).
 - Randomized recovery signing: the provider signs ML-DSA-87 and P-384
   with a random nonce as read (the format note), so the workstation's
-  recovery signer would draw on the OS random source; whether that is
-  accepted is open (the lead is putting it to the owner; the format
-  note's open question).
+  recovery signer draws on the OS random source. **Accepted** (the
+  owner, 2026-12-12, relayed by the lead): the recovery signer is
+  excepted from the operator crate's "no random source" rule; the
+  signer then relies on the OS random source (that AWS-LC seeds from the
+  OS is to verify, the format note); verification stays deterministic
+  ([the format note](proposals/recovery-key-signature-format.md#randomized-signing-decided-2026-12-12)).
 
 **Gaps.** OQ-TM-8, OQ-TM-9 and OQ-TM-15 are decided. The recovery key's
-scheme and provider for the T13.11 release gate are decided (above).
-Open: the pair's encoding and versioned format, and randomized signing
-(the format note).
+scheme and provider for the T13.11 release gate are decided (above), and
+so are, on 2026-12-12 (the owner, relayed by the lead), randomized
+signing (accepted), the v2 signed-message format (confirmed), "the first
+release" (the first non-alpha release) and the restoration-based alpha
+migration (guaranteed across tagged releases only). Open: the pair's encoding (the format note).
 
 ### TM-16 — Runtime and database compromise
 
@@ -981,7 +998,7 @@ preparation supervisor or its translator helper, or a backend.
 | Token-issuing replica (`/oauth/token`, `/oauth/authorize`, `/oauth/confirm`) | Needs public signing to issue access tokens; signer isolation keeps the private key out of the replica when the signer is separately deployed or uses KMS/HSM; the signer enforces structural limits (`typ`/profile, `iss`, registered audience, `exp`−`iat` ≤ 300 s) and logs every signature to the external sink (decided, OQ-TM-16)                                                                               | Isolation protects the key, not the signing service: the signer does not re-check issuance policy, so while compromised the replica can have the signer sign any structurally valid access token for any registered audience or tenant; accepted for v0.1, and each signature is logged externally (OQ-TM-16, decided). Sees proofs, codes and refresh credentials in transit | Design §3.1, §6; T50.3                           |
 | Public signer                                                                | Isolated from public handlers; may be separately deployed or KMS/HSM; retired keys retained through TTL plus skew; emergency disable and rotation with a prepublished standby (decided, OQ-TM-10)                                                                                                                                                                                                                     | Can mint any access token for any audience or tenant until key disable propagates to verifier JWKS caches                                                                                                                                                                                                                                                                     | Design §3.1, §6                                  |
 | PostgreSQL read                                                              | Secrets stored as keyed hashes; retry envelope encrypted with a key outside the database; reviewer and provider credentials are references; no private keys                                                                                                                                                                                                                                                           | Exposes policy, subjects and audit                                                                                                                                                                                                                                                                                                                                            | Design §5.2.2, §7; tasks §3                      |
-| PostgreSQL write                                                             | Store failure never expands privilege; restore preserves one-time state or quarantines; security events also go to an operator-configured append-only, hash-chained external sink (syslog over TLS or OTLP logs); public-signer key enrollment, activation and publication are refused without one, while emergency disable and standby promotion always proceed with an alert and a local record (decided, OQ-TM-12) | Can rewrite policy, role bindings, operator credentials and consumed state; design §9 calls this a separate high-impact risk                                                                                                                                                                                                                                                  | Design §7, §9                                    |
+| PostgreSQL write                                                             | Store failure never expands privilege; restore preserves one-time state or quarantines; security events also go to an operator-configured append-only, hash-chained external sink (syslog over TLS or OTLP logs); public-signer key enrollment, activation and publication are refused without one, while emergency disable and standby promotion always proceed with an alert and a local record (the database audit chain plus the head sequence and hash log line; decided, OQ-TM-12) | Can rewrite policy, role bindings, operator credentials and consumed state; design §9 calls this a separate high-impact risk                                                                                                                                                                                                                                                  | Design §7, §9                                    |
 | Envoy                                                                        | Holds no signing key; backends require the authenticated gateway channel                                                                                                                                                                                                                                                                                                                                              | Sees cookies and tokens in transit; holds its channel credentials; can skip removals                                                                                                                                                                                                                                                                                          | Design §3.1, §4                                  |
 | Route controller                                                             | No signer, WIF or human authority; approvals bind exact plans; old epochs cannot reopen a gate                                                                                                                                                                                                                                                                                                                        | Sole writer and sole reporter of observations for its scope; accepted for v0.1, with backend credential validation compensating (OQ-TM-11, decided)                                                                                                                                                                                                                           | Design §4.2; GW-100–GW-106                       |
 | Preparation supervisor (credentialed)                                        | Scoped API calls and scoped Secret reads only; records only nonsecret dependency metadata; real key material never enters helper input, logs, plans, results or dumps                                                                                                                                                                                                                                                 | Reads the real Secrets in its scope (for example downstream TLS private keys) and is on the credentialed side of the sandbox (design §4.2), so it also carries the route-controller residual                                                                                                                                                                                  | Design §4.2; GW-084, GW-160–GW-163; T32.3, T50.4 |
@@ -1447,7 +1464,7 @@ that ignores a denial keeps sending; the backend is trusted to stop.
   works. Sink delivery failures are alerting events. (tasks Gate M1a
   and §3; ADR-002 item 4). It is implemented under T50.6. The sink TLS
   trust is settled by D6a (tasks §13): the operator's CA file only, no
-  system roots. Still open: alert routing.
+  system roots. Alert routing is T50.6 (lead, 2026-12-27).
   Spec amendments: §6.1. Original question: must audit events and
   alerts also be sent to a store outside PostgreSQL so a database-write
   compromise cannot erase them?

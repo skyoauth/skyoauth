@@ -9,10 +9,20 @@
 //! `audit_sink_config_digest`: while that column is `NULL` (no row yet, or
 //! the server's start mirrored no sink; S8), `$own = NULL` is never true,
 //! and nothing is acquired or advanced.
+//!
+//! The handover (D6d): a cursor under another digest than the policy
+//! row's, which is the forwarder's, is taken by [`acquire_handover`] with
+//! its anchor, the earliest mirror digest change (`change_sink`, outcome
+//! `success`) after the cursor, and moved by [`reset`] to the anchor's
+//! predecessor under the forwarder's digest, a compare and set on the
+//! old position and digest under the holder's live lease. No anchor: the
+//! handover is refused, as before D6d.
 
 use std::time::Duration;
 
 use sqlx::{PgPool, Postgres, Row, Transaction};
+
+use crate::persistence::registry::mirror::{CHANGE_SINK, OUTCOME};
 
 /// Every transaction of the forwarder.
 const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
@@ -29,9 +39,13 @@ const SET_TIMEOUTS: &str = "SELECT set_config('lock_timeout', $1, true), \
 /// replica whose digest differs from the policy row's, or from the one the
 /// cursor was advanced under, never takes or renews the lease. It also
 /// returns the audit chain head as this statement sees it (one snapshot
-/// with the digest check, no row lock): the bound of the cycle's read.
+/// with the digest check, no row lock): the bound of the cycle's read. The
+/// first acquire stamps the forwarder's digest on a cursor that has none
+/// (D6d), so a sink that took the lease and then changed before anything
+/// was acknowledged is still a sink change, handed over.
 const ACQUIRE: &str = "UPDATE audit_sink_cursor \
-     SET lease_owner = $1, lease_expires_at = now() + $2::bigint * interval '1 millisecond' \
+     SET lease_owner = $1, lease_expires_at = now() + $2::bigint * interval '1 millisecond', \
+         config_digest = coalesce(config_digest, $3) \
      WHERE (lease_owner IS NULL OR lease_owner = $1 OR lease_expires_at < now()) \
        AND (config_digest IS NULL OR config_digest = $3) \
        AND $3 = (SELECT audit_sink_config_digest FROM instance_security_policy) \
@@ -58,6 +72,66 @@ const ADVANCE: &str = "UPDATE audit_sink_cursor \
 /// Release: only the holder's own lease.
 const RELEASE: &str = "UPDATE audit_sink_cursor \
      SET lease_owner = NULL, lease_expires_at = NULL WHERE lease_owner = $1";
+
+/// The anchor of a handover (D6d): the earliest event after the cursor
+/// that is the mirror's digest change, the sink-changed record of IR-053
+/// (an instance event, the parameter `$action` the action `change_sink`
+/// and `$outcome` the mirror's outcome on the policy row's `instance_id`;
+/// `record_validation`'s `change_sink` events have outcomes of their own).
+/// The filter is the `0002` partial index
+/// `audit_event_instance_action_object_id_sequence_idx`
+/// (`(action, object_id, sequence DESC) WHERE tenant_id IS NULL`), read
+/// from the cursor's position.
+macro_rules! anchor {
+    ($action:literal, $outcome:literal) => {
+        concat!(
+            "SELECT e.sequence, e.prev_hash FROM audit_event e \
+             WHERE e.tenant_id IS NULL AND e.action = ",
+            $action,
+            " AND e.object_id = (SELECT p.instance_id FROM instance_security_policy p) \
+             AND e.outcome = ",
+            $outcome,
+            " AND e.sequence > (SELECT k.acked_sequence FROM audit_sink_cursor k) \
+             ORDER BY e.sequence LIMIT 1"
+        )
+    };
+}
+
+/// The handover's acquire: `$1` the owner, `$2` the TTL in milliseconds,
+/// `$3` the forwarder's digest, `$4` and `$5` the anchor's action and
+/// outcome. Takes the lease of a cursor advanced (or stamped) under another
+/// digest, while the policy row holds this forwarder's and an anchor
+/// follows the cursor; a live lease of another holder is respected. It
+/// moves no position: [`RESET`] does, after the drain.
+const HANDOVER: &str = concat!(
+    "UPDATE audit_sink_cursor c \
+     SET lease_owner = $1, lease_expires_at = now() + $2::bigint * interval '1 millisecond' \
+     FROM (",
+    anchor!("$4", "$5"),
+    ") anchor \
+     WHERE (c.lease_owner IS NULL OR c.lease_owner = $1 OR c.lease_expires_at < now()) \
+       AND c.config_digest <> $3 \
+       AND $3 = (SELECT audit_sink_config_digest FROM instance_security_policy) \
+     RETURNING c.acked_sequence, c.acked_hash, c.config_digest, \
+       anchor.sequence AS anchor_sequence, anchor.prev_hash AS anchor_prev_hash"
+);
+
+/// Whether an anchor follows the cursor, when [`HANDOVER`] took nothing:
+/// `$1` and `$2` the anchor's action and outcome.
+const ANCHOR: &str = anchor!("$1", "$2");
+
+/// The reset of a handover (compare and set): `$1` the owner, `$2` the TTL
+/// in milliseconds, `$3` the new digest, `$4` the old digest, `$5` the old
+/// `acked_sequence`, `$6` the new one (the anchor's predecessor), `$7` its
+/// hash (the anchor's `prev_hash`). Only under the holder's live lease,
+/// from the cursor the handover's acquire returned, while the policy row
+/// holds the new digest. It also renews the lease.
+const RESET: &str = "UPDATE audit_sink_cursor \
+     SET acked_sequence = $6, acked_hash = $7, config_digest = $3, updated_at = now(), \
+         lease_expires_at = now() + $2::bigint * interval '1 millisecond' \
+     WHERE lease_owner = $1 AND lease_expires_at > now() \
+       AND acked_sequence = $5 AND config_digest = $4 \
+       AND $3 = (SELECT audit_sink_config_digest FROM instance_security_policy)";
 
 /// The timeouts of the forwarder's transactions.
 #[derive(Debug, Clone, Copy)]
@@ -217,6 +291,112 @@ pub(super) async fn advance(
     Ok(updated == 1)
 }
 
+/// The anchor of a handover: the earliest mirror digest change after the
+/// cursor (see the `anchor!` statement).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Anchor {
+    pub(super) sequence: i64,
+    /// `None` for the chain's first event.
+    pub(super) prev_hash: Option<[u8; 32]>,
+}
+
+/// A handover's lease, as [`acquire_handover`] took it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Handover {
+    /// The cursor as it stood, under `digest`.
+    pub(super) from: Acked,
+    /// The digest the cursor was advanced or stamped under: the old sink's.
+    pub(super) digest: [u8; 32],
+    /// The new sink's stream starts with this event.
+    pub(super) anchor: Anchor,
+}
+
+/// The outcome of a handover's acquire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HandoverLease {
+    /// This forwarder holds the lease for the handover.
+    Held(Handover),
+    /// An anchor follows the cursor, but the lease was not taken: another
+    /// holder's live lease, or the cursor or the policy row moved
+    /// meanwhile. The next cycle sees.
+    Busy,
+    /// No mirror digest change follows the cursor: nothing to anchor the
+    /// new sink's stream at, so the handover is refused (fail closed).
+    NoAnchor,
+}
+
+/// Takes the lease for the handover of a cursor advanced or stamped under
+/// another digest than the holder's, which the policy row holds (D6d), and
+/// returns the cursor and the anchor; moves no position.
+pub(super) async fn acquire_handover(
+    pool: &PgPool,
+    holder: &Holder,
+) -> Result<HandoverLease, StoreError> {
+    let mut transaction = begin(pool, holder.timeouts).await?;
+    let row = sqlx::query(HANDOVER)
+        .bind(&holder.owner)
+        .bind(milliseconds(holder.ttl))
+        .bind(&holder.digest[..])
+        .bind(CHANGE_SINK)
+        .bind(OUTCOME)
+        .fetch_optional(&mut *transaction)
+        .await?;
+    let lease = match row {
+        Some(row) => {
+            let digest: Vec<u8> = row.try_get("config_digest")?;
+            HandoverLease::Held(Handover {
+                from: Acked {
+                    sequence: row.try_get("acked_sequence")?,
+                    hash: hash_of(row.try_get("acked_hash")?)?,
+                },
+                digest: hash_of(Some(digest))?.ok_or(StoreError { sqlstate: None })?,
+                anchor: Anchor {
+                    sequence: row.try_get("anchor_sequence")?,
+                    prev_hash: hash_of(row.try_get("anchor_prev_hash")?)?,
+                },
+            })
+        }
+        None => {
+            let anchor = sqlx::query(ANCHOR)
+                .bind(CHANGE_SINK)
+                .bind(OUTCOME)
+                .fetch_optional(&mut *transaction)
+                .await?;
+            match anchor {
+                Some(_) => HandoverLease::Busy,
+                None => HandoverLease::NoAnchor,
+            }
+        }
+    };
+    transaction.commit().await?;
+    Ok(lease)
+}
+
+/// Resets the cursor for the new sink (compare and set; D6d): from
+/// `handover.from` under `handover.digest` to the anchor's predecessor
+/// under the holder's digest, and renews the lease. `false` when no row
+/// matched: the lease was lost, or the cursor or the policy row moved.
+pub(super) async fn reset(
+    pool: &PgPool,
+    holder: &Holder,
+    handover: &Handover,
+) -> Result<bool, StoreError> {
+    let mut transaction = begin(pool, holder.timeouts).await?;
+    let updated = sqlx::query(RESET)
+        .bind(&holder.owner)
+        .bind(milliseconds(holder.ttl))
+        .bind(&holder.digest[..])
+        .bind(&handover.digest[..])
+        .bind(handover.from.sequence)
+        .bind(handover.anchor.sequence - 1)
+        .bind(handover.anchor.prev_hash.as_ref().map(|hash| &hash[..]))
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
+    transaction.commit().await?;
+    Ok(updated == 1)
+}
+
 /// Releases the holder's lease, if it holds it. `false` when it did not.
 pub(super) async fn release(pool: &PgPool, holder: &Holder) -> Result<bool, StoreError> {
     let mut transaction = begin(pool, holder.timeouts).await?;
@@ -258,6 +438,52 @@ mod tests {
         assert!(!ACQUIRE.contains("FOR UPDATE") && !ADVANCE.contains("FOR UPDATE"));
         // The bound comes from the acquire's own statement.
         assert!(ACQUIRE.contains("(SELECT h.sequence FROM audit_chain_head h) AS bound_sequence"));
+        // The first acquire stamps its digest, never over another one.
+        assert!(ACQUIRE.contains("config_digest = coalesce(config_digest, $3)"));
+    }
+
+    /// The handover's statements (D6d): the acquire takes only a cursor
+    /// under another digest, while the policy row holds the forwarder's,
+    /// respecting another live lease, with the earliest anchor after the
+    /// cursor; the reset is a compare and set on all of it under the
+    /// holder's live lease.
+    #[test]
+    fn the_handover_statements_carry_their_guards() {
+        for sql in [HANDOVER, RESET] {
+            assert!(
+                sql.contains(
+                    "$3 = (SELECT audit_sink_config_digest FROM instance_security_policy)"
+                ),
+                "{sql}"
+            );
+            assert!(!sql.contains("FOR UPDATE"), "{sql}");
+        }
+        assert!(HANDOVER.contains(
+            "(c.lease_owner IS NULL OR c.lease_owner = $1 OR c.lease_expires_at < now())"
+        ));
+        assert!(HANDOVER.contains("AND c.config_digest <> $3 "));
+        assert!(!HANDOVER.contains("acked_sequence ="), "{HANDOVER}");
+        assert!(RESET.contains(
+            "WHERE lease_owner = $1 AND lease_expires_at > now() \
+             AND acked_sequence = $5 AND config_digest = $4 "
+        ));
+        assert!(RESET.contains("SET acked_sequence = $6, acked_hash = $7, config_digest = $3,"));
+        for (sql, action, outcome) in [(HANDOVER, "$4", "$5"), (ANCHOR, "$1", "$2")] {
+            assert!(
+                sql.contains(&format!(
+                    "WHERE e.tenant_id IS NULL AND e.action = {action} \
+                     AND e.object_id = (SELECT p.instance_id FROM instance_security_policy p) \
+                     AND e.outcome = {outcome} \
+                     AND e.sequence > (SELECT k.acked_sequence FROM audit_sink_cursor k) \
+                     ORDER BY e.sequence LIMIT 1"
+                )),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            (CHANGE_SINK, OUTCOME),
+            ("instance_security_policy.change_sink", "success")
+        );
     }
 
     #[test]

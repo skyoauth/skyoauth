@@ -3,13 +3,13 @@
 //! T52.3). M1a positive: a registered mTLS `adm` credential with an active
 //! role.
 //!
-//! **A22 partial: the operator registry slice only; A22 M1a stays planned
-//! (scope "operator").** These tests are registered on A22's planned M1a
-//! stage, so they are no evidence for it: the reporter lists their results
-//! as not counted, and they are no claim. They run through the typed
-//! registry API (`skyoauth_service::persistence::registry`: the operator
-//! rows, [`authorize_operator`] and [`authorize_operator_locked`]) against
-//! a real PostgreSQL, one fresh database per test, with no SQL of their own.
+//! **A22 M1a: the operator registry slice.** These tests are registered
+//! on A22's M1a stage (scope "operator"), which is `implemented`; with
+//! the wire, TLS and binary tests they are its evidence. They run through
+//! the typed registry API (`skyoauth_service::persistence::registry`: the
+//! operator rows, [`authorize_operator`] and [`authorize_operator_locked`])
+//! against a real PostgreSQL, one fresh database per test, with no SQL of
+//! their own.
 //! The fixture is local: tenants `ten_a` and `ten_b`, and operators
 //! enrolled through the registry, each with one identity, one credential
 //! and one role binding, all enabled except the credentials of the

@@ -1,10 +1,13 @@
 //! The read path of operations (Q1 of the second-approver proposal,
 //! OQ-API-14, D22 and D29; D4 of the M1a lead decisions, tasks section 13):
-//! [`read_operation`] reads one operation of the flow by its ID and
-//! [`list_operations`] one page of the open ones, each on the path of its
-//! scope, the instance or one tenant ([`ApprovalScope`], the same scope the
-//! approve, cancel and reject take). Both take no row lock and write
-//! nothing.
+//! [`read_operation_in`] reads one operation of the flow by its ID and
+//! [`list_operations_in`] one page of the open ones, each on the path of
+//! its scope, the instance or one tenant ([`ApprovalScope`], the same scope
+//! the approve, cancel and reject take). Both take no row lock and write
+//! nothing. Both are crate-private and run in the caller's transaction:
+//! their one caller is the admin router's bounded read (see "One
+//! snapshot"), and no read of an operation begins a transaction of its
+//! own, so none runs without the router's timeouts.
 //!
 //! # Who
 //!
@@ -21,8 +24,9 @@
 //!    operation is [`OperationReadError::NotFound`], like a missing one, as
 //!    for a cancel on a tenant path (inferred: the requester of every tenant
 //!    kind of the flow is its tenant's `trust_admin`, and the requester of
-//!    every instance kind, the toggle and the four operator kinds of S5c,
-//!    is an instance `security_admin`, already step 1).
+//!    every instance kind, the toggle, the four operator kinds of S5c and
+//!    the two egress kinds, is an instance `security_admin`, already step
+//!    1).
 //!
 //! Any other caller is refused before any operation is read, so it learns
 //! nothing about one, in one of two ways (errors-retry ERR-001, ERR-010,
@@ -45,13 +49,19 @@
 //! # One snapshot
 //!
 //! Each read runs its authorization and its fetch in one transaction,
-//! `REPEATABLE READ` and `READ ONLY`, so both read one snapshot, taken at
-//! the first lookup: a revocation, a disable or a binding change that
-//! commits between the two cannot let the fetch see rows written after it,
-//! and the answer is the state at one instant in which the caller was
-//! authorized. The transaction takes no row lock and writes nothing; on
-//! the primary, a `READ ONLY` transaction at this level cannot fail with
-//! `40001`.
+//! `REPEATABLE READ` and `READ ONLY`, so both read one snapshot: a
+//! revocation, a disable or a binding change that commits between the two
+//! cannot let the fetch see rows written after it, and the answer is the
+//! state at one instant in which the caller was authorized. The
+//! transaction is the caller's, which begins it at this level and ends it:
+//! on the router path, the admin router's bounded read, whose setup
+//! statement (the one that sets the transaction's `lock_timeout` and
+//! `statement_timeout`) is the transaction's first query and so takes the
+//! snapshot, before the first binding lookup here. The transaction takes
+//! no row lock and writes nothing; on the primary, a `READ ONLY`
+//! transaction at this level cannot fail with `40001`. A read's records
+//! are built only once the caller has ended the transaction ([`Fetched`]),
+//! so the connection and the snapshot are released before that work.
 //!
 //! # What is found
 //!
@@ -59,8 +69,13 @@
 //! requester's scope is the path's: a toggle or an operator kind
 //! (`operator_enroll`, `operator_credential_add`,
 //! `operator_role_binding_create`, `operator_role_binding_enable`, a tenant
-//! binding's included) on the instance path, a trust keyset or source kind
-//! on its tenant's path. An operation of another
+//! binding's included) or an egress kind (`egress_allowlist_entry_create`,
+//! `egress_allowlist_entry_enable`) on the instance path, a trust keyset,
+//! source, service grant (`service_grant_create`, `service_grant_update`,
+//! `service_grant_delete`, `service_grant_binding_add`,
+//! `service_grant_audience_add`) or principal binding kind
+//! (`principal_binding_create`, `principal_binding_update`,
+//! `principal_binding_delete`) on its tenant's path. An operation of another
 //! tenant, of the other scope, of another kind (an `approve`, `cancel` or
 //! `reject` row, a recovery challenge), another `trust_admin`'s for a
 //! requester, and a missing one are the one [`OperationReadError::NotFound`]
@@ -73,14 +88,17 @@
 //! decoded: a broken one (an unreadable timestamp, say) is that `NotFound`
 //! too, not a server error.
 //!
-//! [`read_operation`] returns an operation in any state: pending (also once
-//! expired, D22: the outcome stays `pending`), applied, cancelled or
-//! rejected. [`list_operations`] returns the open ones only: unconsumed,
+//! [`read_operation_in`] returns an operation in any state: pending (also
+//! once expired, D22: the outcome stays `pending`), applied, cancelled or
+//! rejected. [`list_operations_in`] returns the open ones only: unconsumed,
 //! unrevoked and unexpired at the caller's `now` (the proposal's read query,
 //! D22), ordered by ID byte-wise in a [`Page`] (at most
 //! [`MAX_PAGE_SIZE`](crate::persistence::registry::MAX_PAGE_SIZE) rows after
-//! the cursor). The request layer must reject a cursor with a NUL character
-//! before it calls (`22021` is otherwise a [`RegistryError::Other`]).
+//! the cursor, and the leading ones whose PostgreSQL size estimates fit the
+//! caller's fetch budget, but always the first), and whether an open one
+//! follows the last of them. The request layer must reject a cursor with a
+//! NUL character before it calls (`22021` is otherwise a
+//! [`RegistryError::Other`]).
 //!
 //! # What is returned
 //!
@@ -101,15 +119,15 @@
 
 use std::{fmt, time::SystemTime};
 
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::PgConnection;
 
 use super::{
     ApprovalScope, OperationKind, RequestDigest, digest::canonical_plan,
     digest::microseconds_since_epoch,
 };
 use crate::persistence::registry::{
-    AdminRole, AdministrativeOperation, OperatorRequest, OperatorScope, Page, RegistryError,
-    authenticate_operator, authorize_operator, get_administrative_operation,
+    AdminRole, AdministrativeOperation, OpenOperations, OperatorRequest, OperatorScope, Page,
+    RegistryError, authenticate_operator, authorize_operator, get_administrative_operation,
     list_open_administrative_operations,
 };
 
@@ -328,88 +346,132 @@ fn record(
     })
 }
 
-/// The one transaction of a read: `REPEATABLE READ` and `READ ONLY`, so
-/// the authorization and the fetch read one snapshot (see the module docs,
-/// "One snapshot").
-const READ_TRANSACTION: &str = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+/// What a read fetched in its transaction: the row or rows as stored, with
+/// the path and the reader that building their records needs. The caller
+/// ends the transaction first and builds after ([`Fetched::record`],
+/// [`Fetched::records`]), so neither the connection nor the snapshot is
+/// held through the decoding and the plans' canonicalization.
+#[must_use = "a fetch is read only once its records are built"]
+#[derive(Debug)]
+pub(crate) struct Fetched<'a, T> {
+    scope: ApprovalScope<'a>,
+    reader: Reader,
+    rows: T,
+}
 
-/// Begins the read's transaction ([`READ_TRANSACTION`]).
-async fn begin_read(pool: &PgPool) -> Result<Transaction<'static, Postgres>, RegistryError> {
-    let mut transaction = pool.begin().await?;
-    sqlx::query(READ_TRANSACTION)
-        .execute(&mut *transaction)
-        .await?;
-    Ok(transaction)
+impl Fetched<'_, AdministrativeOperation> {
+    /// The one row as a record (see [`read_operation_in`]).
+    pub(crate) fn record(self) -> Result<OperationRecord, OperationReadError> {
+        record(self.rows, self.scope, &self.reader)
+    }
+}
+
+impl Fetched<'_, OpenOperations> {
+    /// The page as records (see [`list_operations_in`]), and whether an
+    /// open operation the caller may read follows the last of them
+    /// ([`OpenOperations::more`]): a row without an envelope fails the
+    /// whole page.
+    pub(crate) fn records(self) -> Result<(Vec<OperationRecord>, bool), OperationReadError> {
+        let records = self
+            .rows
+            .operations
+            .into_iter()
+            .map(|row| record(row, self.scope, &self.reader))
+            .collect::<Result<_, _>>()?;
+        Ok((records, self.rows.more))
+    }
 }
 
 /// Reads the operation `operation_id` on the path `scope` for the operator
-/// of `public_identity` (see the module docs): the authorization
+/// of `public_identity` (see the module docs), in the caller's transaction
+/// (`connection`), which it neither begins nor ends: the authorization
 /// ([`OperationReadError::Unauthenticated`] or
 /// [`OperationReadError::Unauthorized`]), then the row
 /// ([`OperationReadError::NotFound`] for every row the caller may not read
-/// here), then its envelope ([`OperationReadError::PlanIntegrity`]). Takes
-/// no row lock and writes nothing.
-pub async fn read_operation(
-    pool: &PgPool,
+/// here); its envelope ([`OperationReadError::PlanIntegrity`]) is checked
+/// by [`Fetched::record`]. Takes no row lock and writes nothing. The
+/// caller (the admin router's bounded read) begins the transaction
+/// `REPEATABLE READ` and `READ ONLY` with its timeouts set first (see the
+/// module docs, "One snapshot"), ends it, and only then builds the record.
+pub(crate) async fn read_operation_in<'a>(
+    connection: &mut PgConnection,
     public_identity: &str,
-    scope: ApprovalScope<'_>,
+    scope: ApprovalScope<'a>,
     operation_id: &str,
-) -> Result<OperationRecord, OperationReadError> {
-    let mut transaction = begin_read(pool).await?;
-    let reader = authorize_reader(&mut transaction, public_identity, scope).await?;
+) -> Result<Fetched<'a, AdministrativeOperation>, OperationReadError> {
+    let reader = authorize_reader(&mut *connection, public_identity, scope).await?;
     let tenant_id = tenant_of(scope);
     if !storable(operation_id) || !tenant_id.is_none_or(storable) {
         return Err(OperationReadError::NotFound);
     }
     let kinds = kinds_of(scope);
     let row = get_administrative_operation(
-        &mut *transaction,
+        &mut *connection,
         tenant_id,
         operation_id,
         &kinds,
         reader.actor(),
     )
     .await?;
-    transaction.commit().await.map_err(RegistryError::from)?;
-    record(row, scope, &reader)
+    Ok(Fetched {
+        scope,
+        reader,
+        rows: row,
+    })
 }
 
 /// One page of the open operations on the path `scope` that the operator
-/// of `public_identity` may read, at `now` (see the module docs): the
-/// authorization ([`OperationReadError::Unauthenticated`] or
-/// [`OperationReadError::Unauthorized`]), then the page, by
-/// ID byte-wise; a `trust_admin` lists only its own. A row of the page
-/// without an envelope fails the whole page with
-/// [`OperationReadError::PlanIntegrity`]. Takes no row lock and writes
-/// nothing.
-pub async fn list_operations(
-    pool: &PgPool,
+/// of `public_identity` may read, at `now` (see the module docs), in the
+/// caller's transaction (`connection`), which it neither begins nor ends,
+/// as [`read_operation_in`]: the authorization
+/// ([`OperationReadError::Unauthenticated`] or
+/// [`OperationReadError::Unauthorized`]), then the page, by ID byte-wise;
+/// a `trust_admin` lists only its own. The page holds at most
+/// `page.limit()` operations and stops before the one that would take the
+/// sum of PostgreSQL's estimates of their sizes over `fetch_budget`, but
+/// holds the first whatever its size
+/// ([`list_open_administrative_operations`]); [`Fetched::records`] says
+/// whether one follows. [`Fetched::records`], called once the caller has
+/// ended the transaction, fails the whole page with
+/// [`OperationReadError::PlanIntegrity`] for a row without an envelope.
+/// Takes no row lock and writes nothing.
+pub(crate) async fn list_operations_in<'a>(
+    connection: &mut PgConnection,
     public_identity: &str,
-    scope: ApprovalScope<'_>,
+    scope: ApprovalScope<'a>,
     now: SystemTime,
     page: Page<'_>,
-) -> Result<Vec<OperationRecord>, OperationReadError> {
-    let mut transaction = begin_read(pool).await?;
-    let reader = authorize_reader(&mut transaction, public_identity, scope).await?;
+    fetch_budget: i64,
+) -> Result<Fetched<'a, OpenOperations>, OperationReadError> {
+    let reader = authorize_reader(&mut *connection, public_identity, scope).await?;
     let tenant_id = tenant_of(scope);
     if !tenant_id.is_none_or(storable) {
-        return Ok(Vec::new());
+        return Ok(Fetched {
+            scope,
+            reader,
+            rows: OpenOperations {
+                operations: Vec::new(),
+                more: false,
+            },
+        });
     }
     let kinds = kinds_of(scope);
     let rows = list_open_administrative_operations(
-        &mut *transaction,
+        &mut *connection,
         tenant_id,
         &kinds,
         reader.actor(),
         now,
         page,
+        fetch_budget,
     )
     .await
     .map_err(OperationReadError::Registry)?;
-    transaction.commit().await.map_err(RegistryError::from)?;
-    rows.into_iter()
-        .map(|row| record(row, scope, &reader))
-        .collect()
+    Ok(Fetched {
+        scope,
+        reader,
+        rows,
+    })
 }
 
 #[cfg(test)]
@@ -468,6 +530,8 @@ mod tests {
                 "operator_credential_add",
                 "operator_role_binding_create",
                 "operator_role_binding_enable",
+                "egress_allowlist_entry_create",
+                "egress_allowlist_entry_enable",
             ]
         );
         assert_eq!(
@@ -477,6 +541,16 @@ mod tests {
                 "trust_keyset_version_enable",
                 "trust_source_create",
                 "trust_source_update",
+                "service_grant_create",
+                "service_grant_update",
+                "service_grant_delete",
+                "service_grant_binding_add",
+                "service_grant_audience_add",
+                "principal_binding_create",
+                "principal_binding_update",
+                "principal_binding_delete",
+                "trust_keyset_create",
+                "trust_keyset_enable",
             ]
         );
     }

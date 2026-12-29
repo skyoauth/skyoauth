@@ -1,10 +1,10 @@
 # Proposal: dry-run and diff of admin writes (T13.3)
 
-Status: Draft, plan only. Nothing here is implemented, and it changes no
-code. Drafted for the lead's review with the S4 slice (the admin router's
-operation reads). Choices marked "(inferred)" are this draft's picks for the
-lead to confirm or change; the open items are listed at the end. It ratifies
-no ADR, ticks no task and changes no contract under `docs/contracts/`.
+Status: approved by the lead with conditions and partly built (section 6,
+2026-12-27). Drafted with the S4 slice (the admin router's operation reads),
+so sections 1 to 5 describe the code of that time. Choices marked
+"(inferred)" are the draft's picks; where section 6 differs, it stands. It
+ratifies no ADR and ticks no task.
 
 T13.3 asks for an operator API "with revisions/diff/dry-run/audit", and the
 M1a lead decisions assign dry-run and diff to it
@@ -75,8 +75,9 @@ plus a diff computed before the rollback (inferred).
   [second-approver proposal](second-approver-gated-writes.md#decisions-provisional-lead-picks-2026-11-23)'s
   D7 runs the database constraints (`0004`,
   `0011`, the unique keys) at the approve only, when the row is written,
-  and D27 lets a request pre-validate only the plainly typed ones. So for a
-  write that goes pending, a dry-run cannot surface the database-constraint
+  and D27 lets a request pre-validate only the plainly typed ones (amended
+  for trust sources, whose request also checks every `CHECK` of the caller's
+  own values). So for a write that goes pending, a dry-run cannot surface the database-constraint
   refusals that only the approve hits: a clean dry-run is no promise that
   the approve applies. D7 also rejected a savepoint dry run at the request
   for the reason that holds here: a write that applies at once runs the
@@ -210,27 +211,76 @@ Two outputs fit, and the plan proposes both, one per kind of write
 
 ## 5. Routes
 
-Not part of this plan's first step, and no route is served before the
-rustls acceptor (D5): the admin router has the reads only. When the writes
-get routes, a dry-run is either `POST .../{object}:dry-run` style sibling
-routes or a `dry_run=true` query parameter on each write route (open item
-2). Either way the handler calls the wrapper of section 1 and never the
-write with a flag.
+Ruled (the lead, 2026-12-27): each write route but the approve, cancel and
+reject of an operation gets a twin with `/admin/v1/dry-run/` in place of
+`/admin/v1/`, at the same method, listed in a route table of its own. Not a
+query parameter: a write refuses any query.
+
+## 6. Rulings and state
+
+The lead's rulings of 2026-12-27, which replace what sections 1, 2 and 5
+say where they differ; the contract is public-api API-164.
+
+- **The runner** is `run_dry_run` (`service/src/admin_http/dry_run.rs`),
+  beside `run_write` in the admin HTTP layer, not a wrapper in
+  `crate::admin` that takes the pool. Both open the transaction through one
+  function, `open_write` (begin, timeouts, anchor and credential checks,
+  IDs). The runner holds the transaction in a type that has no commit, runs
+  `SET CONSTRAINTS ALL IMMEDIATE` after the write and always rolls back.
+- **A pending write** is previewed from what the write returns: every
+  string of the plan that is an ID generated during the run becomes `null`,
+  so no plan needs its own rule.
+- **The row diff** is read with the `GET` renderers and each `GET`'s
+  authorization. As built there is no savepoint: the object is read
+  before the write, first in the write's transaction and with no extra
+  lock, then the write runs, then the object is read again. The basis is
+  checked instead: when the write applies, the `before` read must be of
+  the row the write changed, by the write's own check: of the revision
+  the request expected (an operator's disable, which takes none: of an
+  enabled one; a credential's revocation: of one whose `revoked_at` is
+  unset), or the answer is 503
+  `auth_unavailable` with `Retry-After`, as it is when that read found no
+  object and the write then did. A refusal of the `before` read
+  never replaces the write's own. The events and `mode` come from the
+  audit events the run appended. It shows nothing the caller could not
+  read with a `GET`; a registry test runs each dry run route and its write
+  and checks that every row the write changes is shown, named in
+  `not_shown` or an audit row.
+- **Members beyond the revision.** A tenant's object shows the policy's
+  `single_actor_mode` and `widening_second_approver`, read from the
+  policy row, which the tenant's revision does not cover. The policy's own
+  `single_actor_mode`, `audit_sink_config_digest` and
+  `audit_sink_validated_at` are written without a revision bump, by
+  `start`'s mirror of the deployment configuration and by the sink
+  forwarder's validation record. No dry-run write changes any of these, so
+  the diff carries each from `before` into `after` and never shows it as
+  changed, whatever another writer committed between the two reads. The
+  other `GET` renderers take members only from their object's row and its
+  sets (their other joins are existence checks); the operator and
+  credential objects have no revision.
+- **Effects a rollback does not undo.** No write changes state in the
+  process or wakes another task (the sink forwarder reads committed rows).
+  Two effects remain: IDs are drawn from the generator, and a write that
+  accepts a flagged algorithm, or refuses one, logs it
+  (`signature_algorithm.flagged` or `.refused`), here inside a `dry_run`
+  span. A keyset version create runs its Stage A validation in process, as
+  the write does.
+- **Cost.** A dry run holds the write's row locks, the audit chain head's
+  among them, until its rollback, so it delays other audited writes as a
+  write does, and it leaves no audit event. It takes a credential with the
+  write's authority; nothing limits its rate today.
+- **Built:** the runner, the routes (`ADMIN_DRY_RUN_ROUTES`, 43, the
+  handler chosen by type, so no runtime flag), the preview of a pending
+  operation and the applied answer (public-api API-164), and the operator
+  client's `--dry-run`, a switch of every remote write but the decisions
+  ([the remote client's note](operator-cli-remote.md#t133-the-writes-dry-run-as-built)).
 
 ## Open items
 
-1. **External sink.** D6 is ruled by the user (2026-11-27, relayed by the
-   lead): one syslog-over-TLS forwarder that reads committed events by
-   `sequence`, so a rolled-back dry-run event never reaches the sink;
-   whether a dry-run commits a separate sink event, and of which kind,
-   stays open for the lead.
-2. **Route shape.** Sibling routes or a query parameter, decided with the
-   write routes; the contract (`docs/contracts/public-api.md`) has neither
-   yet.
-3. **Writes with effects outside the database.** Whether a dry-run of a
-   trust keyset version create runs the validation worker (cost, and a
-   worker call that is not rolled back) or previews the database part
-   only and says so.
+1. **External sink.** Ruled: a dry run sends no sink event.
+2. **Route shape.** Ruled (section 5).
+3. **Writes with effects outside the database.** Ruled: a keyset version
+   create's dry run validates as the write does (section 6).
 4. **Generated values in a create's diff.** The picks above (`null` with
    `"generated": true`, `changed: true` for a secret namespace) are
    inferred; a contract may want a different rendering.
@@ -238,8 +288,11 @@ write with a flag.
    with the writes, are now set on every admin write's transaction (5 s and
    30 s, `AdminState` defaults until the S7 listener's configuration; tasks,
    "S7 router hardening: admin write timeouts"); a dry-run wrapper would
-   take the same. The reads (`read_as`) and the lock-free reads before a
-   write's transaction (`authenticate`, `prepare_approval`) still set
-   none. Their refusal maps to a retryable 503 (section 4).
-6. **Contract text.** None of this is in `docs/contracts/`; the response
-   shapes need contract wording before a client relies on them.
+   take the same. The reads (`read_as`, the operation reads) and the
+   lock-free reads before a write's transaction (`authenticate`, the
+   approve's `prepare_approval` reads) run in bounded read transactions
+   (`REPEATABLE READ`, `READ ONLY`, then the same minimum-timeouts
+   statement; S7a-3, [the S7 note](s7-admin-listener.md), 2(c)). Their
+   refusal maps to a retryable 503 (section 4).
+6. **Contract text.** public-api API-164, the applied write's answer
+   included.

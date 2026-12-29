@@ -445,6 +445,22 @@ dated 2026-11-21 (identity-registry :547, `bootstrap.rs:227-228`).
 4. **Spec wording: done** (design :666, :724 and tasks :30, :84, :189 and
    ADR-013 item 7 carry the library-verifies wording).
 
+**Later rulings on the recovery key (T13.11; recorded 2026-12-12).** The
+Ed25519 key, the v1 `M` and the deterministic Ed25519 signature above
+hold for alpha releases (the owner, 2026-12-12, relayed by the lead:
+alpha keeps the Ed25519 recovery key). The first release that is not an
+alpha moves the recovery key to a hybrid ML-DSA-87 + ECDSA P-384 pair
+(the owner, 2026-12-11), signed over a v2 `M` (confirmed, the owner,
+2026-12-12) with randomized signing from the OS random source on the
+workstation (accepted, the owner, 2026-12-12); verification stays inside
+`restore_operator` as ruled here. An existing alpha deployment moves its
+key by an operator restoration, not by an in-place rotation (the owner,
+2026-12-12), guaranteed for upgrades between tagged releases (a forward
+migration) and not for an untagged alpha database, which is recreated. The recovery key stays exempt from the signature algorithm
+policy. The format, the tests and the migration are in
+[the recovery-key signature format note](recovery-key-signature-format.md);
+this proposal's text is not otherwise changed.
+
 ## Reconciliation
 
 Places that call the check the "operator crate"'s, place it in the binary, or

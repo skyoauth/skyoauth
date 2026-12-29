@@ -12,6 +12,9 @@
 //! mirror writes. `SKYOAUTH_SIGNATURE_ALGORITHMS` refuses the same way, and
 //! a widening of the row's policy needs the acknowledgement the refused
 //! start prints (W1 of `docs/proposals/signature-algorithm-policy.md`).
+//! The start's counts of the flagged and blocked keys, and its lockout
+//! WARN when the blocked keys leave no `security_admin` who can sign in,
+//! log only: a count or check that fails is a WARN, never a refusal.
 //!
 //! The database tests need `SKYOAUTH_IT_DATABASE_URL` with `CREATEROLE`
 //! (see `common/mod.rs`); each creates and drops its own database and
@@ -30,7 +33,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use runtime_server::{RuntimeDb, Server, all_output, server_command, spawn_until_listening};
+use runtime_server::{
+    RuntimeDb, Server, all_output, server_command, spawn_until_listening, without_sink_alert,
+};
 use skyoauth_service::persistence::PgPool;
 use sqlx::AssertSqlSafe;
 
@@ -117,7 +122,7 @@ async fn the_mirror_commits_before_the_server_listens_and_logs_each_start() {
     );
     assert!(first < lines.find("listening").unwrap(), "{lines}");
     let text = stop(server, &lines);
-    assert!(!text.contains("WARN"), "{text}");
+    assert!(!without_sink_alert(&text).contains("WARN"), "{text}");
 
     let mut command = server_command(Some(&runtime.url));
     command.env("SKYOAUTH_SINGLE_ACTOR_MODE", "true");
@@ -433,21 +438,27 @@ fn alert_line<'a>(lines: &'a str, alert: &str) -> &'a str {
 /// key, white space or any other syntax, or one that leaves nothing usable,
 /// refuses the start with exit 1 before the server connects, naming the
 /// variable and not the value, so no row is written; `flagged` counts as
-/// usable.
+/// usable, and `blocked` as `refused` (slice 4).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn an_invalid_signature_algorithm_policy_refuses_the_start_without_echoing_it() {
     let runtime = RuntimeDb::create().await;
     for (value, reason) in [
-        ("p256=blocked", "names an unknown state"),
+        ("p256=block", "names an unknown state"),
         ("p256=refused,p256=refused", "names a key more than once"),
         ("p256=refused,P256=refused", "in lowercase ASCII only"),
         ("p256 = refused", "is not a comma-separated list"),
         ("es256=refused", "names an unknown key"),
         ("value-3e9f", "is not a comma-separated list"),
         ("ed25519=refused,p256=refused", "leaves nothing usable"),
+        ("ed25519=blocked,p256=refused", "leaves nothing usable"),
+        ("ed25519=blocked,p256=blocked", "leaves nothing usable"),
         (
             "ed25519=refused,p256=refused,p384=refused,p521=refused,rsa=refused,rsa2048=refused",
+            "refuses every key",
+        ),
+        (
+            "ed25519=blocked,p256=refused,p384=blocked,p521=refused,rsa=blocked,rsa2048=refused",
             "refuses every key",
         ),
     ] {
@@ -502,8 +513,9 @@ async fn a_widening_start_needs_the_acknowledgement_it_prints() {
     assert_eq!(code, Some(1), "{text}");
     assert!(
         text.contains(
-            "SKYOAUTH_SIGNATURE_ALGORITHMS widens p256 against the row, where refused, and \
-             SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING does not acknowledge this change"
+            "SKYOAUTH_SIGNATURE_ALGORITHMS widens p256 against the row, where refused or \
+             blocked, and SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING does not acknowledge \
+             this change"
         ),
         "{text}"
     );
@@ -616,6 +628,279 @@ async fn a_widening_start_needs_the_acknowledgement_it_prints() {
     runtime.drop().await;
 }
 
+/// Slice 4 of the signature algorithm policy at the start: a move from
+/// `refused` into `blocked` is a narrowing, applied without the
+/// acknowledgement, and the start logs, before it listens, one WARN
+/// `signature_algorithm.blocked` per blocked key with the counts of the
+/// enabled keyset versions, operator credentials and checkers on it (a
+/// disabled credential and one on another key are not counted). Leaving
+/// `blocked`, even for `refused`, widens: refused with exit 1 and nothing
+/// written, printing the acknowledgement; with it, the start applies the
+/// change.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_blocked_key_is_counted_at_the_start_and_leaving_it_needs_the_acknowledgement() {
+    const REFUSED: &str =
+        "ed25519=refused,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
+    const BLOCKED: &str =
+        "ed25519=blocked,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
+    let runtime = RuntimeDb::create().await;
+    sqlx::raw_sql(
+        "INSERT INTO admin_identity (id, status, created_at) \
+           VALUES ('adm_a', 'enabled', timestamptz 'epoch' + interval '1790000000 seconds'); \
+         INSERT INTO admin_credential \
+           (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) VALUES \
+           ('crd_a', 'adm_a', 'spki-sha256:a', 'ed25519', 'deployment/operator-ca', 'enabled'), \
+           ('crd_b', 'adm_a', 'spki-sha256:b', 'ed25519', 'deployment/operator-ca', 'disabled'), \
+           ('crd_c', 'adm_a', 'spki-sha256:c', 'p256', 'deployment/operator-ca', 'enabled');",
+    )
+    .execute(&runtime.pool)
+    .await
+    .unwrap();
+    for (policy, stored) in [("ed25519=refused", REFUSED), ("ed25519=blocked", BLOCKED)] {
+        let mut command = server_command(Some(&runtime.url));
+        command.env("SKYOAUTH_SIGNATURE_ALGORITHMS", policy);
+        let (server, lines) = spawn_until_listening(command);
+        let text = stop(server, &lines);
+        assert_eq!(
+            algorithms(&runtime.pool).await.as_deref(),
+            Some(stored),
+            "{text}"
+        );
+        let blocked: Vec<&str> = lines
+            .lines()
+            .filter(|line| line.contains("alert=\"signature_algorithm.blocked\""))
+            .collect();
+        if stored == REFUSED {
+            assert_eq!(blocked, Vec::<&str>::new(), "{lines}");
+        } else {
+            assert_eq!(blocked.len(), 1, "{lines}");
+            assert!(blocked[0].contains(" WARN "), "{lines}");
+            assert!(
+                blocked[0].contains(
+                    "surface=\"start\" key=ed25519 keyset_versions=0 admin_credentials=1 \
+                     checkers=0"
+                ),
+                "{lines}"
+            );
+            let listening = lines.find("listening").unwrap();
+            assert!(lines.find(blocked[0]).unwrap() < listening, "{lines}");
+        }
+    }
+    let before = history(&runtime.pool).await;
+
+    let mut command = server_command(Some(&runtime.url));
+    command.env("SKYOAUTH_SIGNATURE_ALGORITHMS", "ed25519=refused");
+    let (code, text) = run_to_exit(command);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains(
+            "SKYOAUTH_SIGNATURE_ALGORITHMS widens ed25519 against the row, where refused or \
+             blocked"
+        ),
+        "{text}"
+    );
+    let marker = "set SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING to exactly ";
+    let acknowledgement = text[text.find(marker).unwrap() + marker.len()..]
+        .split(|c: char| c.is_whitespace() || c == '"')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(
+        acknowledgement.ends_with(&format!(";{BLOCKED};{REFUSED}")),
+        "{acknowledgement}"
+    );
+    assert!(!text.contains("listening"), "{text}");
+    assert_eq!(history(&runtime.pool).await, before);
+    assert_eq!(algorithms(&runtime.pool).await.as_deref(), Some(BLOCKED));
+
+    let mut command = server_command(Some(&runtime.url));
+    command
+        .env("SKYOAUTH_SIGNATURE_ALGORITHMS", "ed25519=refused")
+        .env(
+            "SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING",
+            &acknowledgement,
+        );
+    let (server, lines) = spawn_until_listening(command);
+    let matched = alert_line(&lines, "signature_algorithm.widening_acknowledged");
+    assert!(matched.contains("matched the widening"), "{matched}");
+    stop(server, &lines);
+    assert_eq!(algorithms(&runtime.pool).await.as_deref(), Some(REFUSED));
+    runtime.drop().await;
+}
+
+/// The output lines of a start with `alert="signature_algorithm.security_admin_lockout"`.
+fn lockout_lines(lines: &str) -> Vec<&str> {
+    lines
+        .lines()
+        .filter(|line| line.contains("alert=\"signature_algorithm.security_admin_lockout\""))
+        .collect()
+}
+
+/// Closes bootstrap as the bootstrap would, as the owner: the recovery
+/// state row with its first key, for the policy row's instance.
+async fn close_bootstrap(pool: &PgPool) {
+    sqlx::raw_sql(
+        "INSERT INTO recovery_key_history (epoch, recovery_key_algorithm, recovery_public_key) \
+           VALUES (1, 'ed25519', \
+           '\\xc050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445a'); \
+         INSERT INTO recovery_state (instance_id, bootstrap_closed, recovery_key_algorithm, \
+           recovery_public_key, recovery_key_epoch) \
+           SELECT instance_id, true, 'ed25519', \
+           '\\xc050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445a', 1 \
+           FROM instance_security_policy",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The words of the start's lockout WARN: the lockout, the restore, and
+/// the start that unblocks with its condition.
+const LOCKOUT_WORDS: [&str; 4] = [
+    "SKYOAUTH_SIGNATURE_ALGORITHMS leaves no active security_admin with an enabled credential \
+     on a key that is not blocked: no security_admin can sign in to the admin API",
+    "A recovery restore with a replacement key on an allowed algorithm ends this",
+    "A start whose SKYOAUTH_SIGNATURE_ALGORITHMS moves a key out of blocked, with the \
+     SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING that start prints, ends it only if an \
+     active security_admin still has an enabled credential on that key",
+    "with none, the restore is the only way out",
+];
+
+/// Slice 4 at the start: when the blocked keys leave no instance
+/// `security_admin` who can sign in (an enabled one with an enabled
+/// credential on a key that is not blocked, as the narrowing writes' guard
+/// counts) and bootstrap is closed, the start logs, before it listens, one
+/// WARN `signature_algorithm.security_admin_lockout` naming the lockout,
+/// the restore, and the unblocking start with its condition (an active
+/// `security_admin` left on a blocked key), and serves; the same WARN when
+/// no `security_admin` is active at all. None while bootstrap is still
+/// open, nor once a `security_admin` has an enabled credential on a key
+/// that is not blocked (one on a disabled credential does not count). A
+/// check that cannot read in time is a WARN of the same alert, not a
+/// refusal.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_start_whose_blocked_key_leaves_no_security_admin_warns_of_the_lockout() {
+    let runtime = RuntimeDb::create().await;
+    let (server, lines) = spawn_until_listening(server_command(Some(&runtime.url)));
+    stop(server, &lines);
+    sqlx::raw_sql(
+        "INSERT INTO admin_identity (id, status) VALUES ('adm_ed', 'enabled'), \
+           ('adm_p', 'enabled'); \
+         INSERT INTO admin_credential \
+           (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) VALUES \
+           ('crd_ed', 'adm_ed', 'spki-sha256:e', 'ed25519', 'deployment/operator-ca', \
+            'enabled'), \
+           ('crd_p_off', 'adm_p', 'spki-sha256:p', 'p256', 'deployment/operator-ca', \
+            'disabled'); \
+         INSERT INTO admin_role_binding (id, admin_id, role, tenant_id, status) VALUES \
+           ('rb_ed', 'adm_ed', 'security_admin', NULL, 'enabled'), \
+           ('rb_p', 'adm_p', 'security_admin', NULL, 'enabled');",
+    )
+    .execute(&runtime.pool)
+    .await
+    .unwrap();
+    let blocked_start = || {
+        let mut command = server_command(Some(&runtime.url));
+        command.env("SKYOAUTH_SIGNATURE_ALGORITHMS", "ed25519=blocked");
+        command
+    };
+
+    // Bootstrap still open: no lockout, although no one could sign in.
+    let (server, lines) = spawn_until_listening(blocked_start());
+    let text = stop(server, &lines);
+    assert!(
+        text.contains("alert=\"signature_algorithm.blocked\""),
+        "{text}"
+    );
+    assert_eq!(lockout_lines(&text), Vec::<&str>::new(), "{text}");
+
+    // Bootstrap closed, adm_p's p256 credential disabled: locked out.
+    close_bootstrap(&runtime.pool).await;
+    let (server, lines) = spawn_until_listening(blocked_start());
+    let text = stop(server, &lines);
+    let lockout = lockout_lines(&text);
+    assert_eq!(lockout.len(), 1, "{text}");
+    assert!(lockout[0].contains(" WARN "), "{text}");
+    assert!(
+        lockout[0].contains("surface=\"start\" blocked_keys=ed25519"),
+        "{text}"
+    );
+    for words in LOCKOUT_WORDS {
+        assert!(lockout[0].contains(words), "{words}: {text}");
+    }
+    let listening = lines.find("listening").unwrap();
+    assert!(lines.find(lockout[0]).unwrap() < listening, "{text}");
+
+    // No active security_admin at all (both bindings disabled, as a library
+    // write may leave it when none was usable): the same WARN, which names
+    // the restore as the only way out then.
+    sqlx::raw_sql("UPDATE admin_role_binding SET status = 'disabled', revision = revision + 1")
+        .execute(&runtime.pool)
+        .await
+        .unwrap();
+    let (server, lines) = spawn_until_listening(blocked_start());
+    let text = stop(server, &lines);
+    let lockout = lockout_lines(&text);
+    assert_eq!(lockout.len(), 1, "{text}");
+    for words in LOCKOUT_WORDS {
+        assert!(lockout[0].contains(words), "{words}: {text}");
+    }
+    sqlx::raw_sql("UPDATE admin_role_binding SET status = 'enabled', revision = revision + 1")
+        .execute(&runtime.pool)
+        .await
+        .unwrap();
+
+    // A security_admin with an enabled p256 credential: no lockout.
+    sqlx::raw_sql(
+        "INSERT INTO admin_credential \
+           (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) VALUES \
+           ('crd_p', 'adm_p', 'spki-sha256:q', 'p256', 'deployment/operator-ca', 'enabled')",
+    )
+    .execute(&runtime.pool)
+    .await
+    .unwrap();
+    let (server, lines) = spawn_until_listening(blocked_start());
+    let text = stop(server, &lines);
+    assert!(
+        text.contains("alert=\"signature_algorithm.blocked\""),
+        "{text}"
+    );
+    assert_eq!(lockout_lines(&text), Vec::<&str>::new(), "{text}");
+
+    // A check that cannot read the bindings in time: a WARN, and it serves.
+    let mut holder = runtime.pool.acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN; LOCK TABLE admin_role_binding IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let mut command = blocked_start();
+    command.env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "1");
+    let (server, lines) = spawn_until_listening(command);
+    let text = stop(server, &lines);
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    drop(holder);
+    let lockout = lockout_lines(&lines);
+    assert_eq!(lockout.len(), 1, "{text}");
+    assert!(lockout[0].contains(" WARN "), "{text}");
+    assert!(
+        lockout[0].contains(
+            "whether a security_admin can still sign in under the blocked keys could not be \
+             checked"
+        ) || lockout[0].contains(
+            "whether a security_admin can still sign in under the blocked keys was not checked \
+             within twice"
+        ),
+        "{text}"
+    );
+    assert!(!lockout[0].contains("recovery restore"), "{text}");
+    runtime.drop().await;
+}
+
 /// The RFC 7517 appendix A.1 P-256 key's coordinates.
 const P256_X: &str = "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4";
 const P256_Y: &str = "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM";
@@ -625,7 +910,8 @@ const P256_Y: &str = "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM";
 /// unreadable by the start's count of the keyset versions on a flagged
 /// key, without being fetched: a WARN, never a refusal. The server logs the
 /// readable version on its key and the unreadable one apart, both before
-/// it listens, and serves.
+/// it listens, and serves. Under a policy with a flagged and a blocked key
+/// the unreadable version is one WARN under each key's alert.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn an_oversized_stored_keyset_is_a_warn_of_the_flagged_count_not_a_refusal() {
@@ -672,6 +958,20 @@ async fn an_oversized_stored_keyset_is_a_warn_of_the_flagged_count_not_a_refusal
     let listening = lines.find("listening").unwrap();
     assert!(lines.find(flagged[1]).unwrap() < listening, "{lines}");
     stop(server, &lines);
+
+    // A mixed policy: the unreadable version is told under each alert.
+    let mut command = server_command(Some(&runtime.url));
+    command.env("SKYOAUTH_SIGNATURE_ALGORITHMS", "p256=flagged,rsa=blocked");
+    let (server, lines) = spawn_until_listening(command);
+    let text = stop(server, &lines);
+    for alert in ["signature_algorithm.flagged", "signature_algorithm.blocked"] {
+        let unreadable: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains(&format!("alert=\"{alert}\"")))
+            .filter(|line| line.contains("unreadable_keyset_versions=1"))
+            .collect();
+        assert_eq!(unreadable.len(), 1, "{alert}: {text}");
+    }
     runtime.drop().await;
 }
 
@@ -792,6 +1092,104 @@ async fn a_timed_out_keyset_count_still_names_the_credentials_and_checkers() {
     assert!(!flagged[1].contains("keyset_versions="), "{text}");
     let listening = lines.find("listening").unwrap();
     assert!(lines.find(flagged[1]).unwrap() < listening, "{text}");
+    runtime.drop().await;
+}
+
+/// When both counts run out of time (a transaction of this test holds
+/// `trust_keyset_version` and `admin_credential` `ACCESS EXCLUSIVE`, and the
+/// acquire timeout is one second) under a policy with a flagged and a
+/// blocked key: each count's WARN comes once under each key's alert, the
+/// blocked key's WARN still comes, without numbers, the flagged key's does
+/// not, and the server listens.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn with_both_counts_timed_out_a_blocked_key_still_warns_under_its_own_alert() {
+    let runtime = RuntimeDb::create().await;
+    let (server, lines) = spawn_until_listening(server_command(Some(&runtime.url)));
+    stop(server, &lines);
+    let mut holder = runtime.pool.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "BEGIN; LOCK TABLE trust_keyset_version, admin_credential IN ACCESS EXCLUSIVE MODE",
+    )
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+
+    let mut command = server_command(Some(&runtime.url));
+    command
+        .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "1")
+        .env("SKYOAUTH_SIGNATURE_ALGORITHMS", "p256=flagged,rsa=blocked");
+    let (server, lines) = spawn_until_listening(command);
+    let text = stop(server, &lines);
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    drop(holder);
+
+    let failed = |what: &str, words: &str| {
+        let could_not = format!("the {what} on {words} could not be counted");
+        let not_in_time = format!("the {what} on {words} were not counted within");
+        move |line: &&str| line.contains(&could_not) || line.contains(&not_in_time)
+    };
+    let flagged = flagged_lines(&lines);
+    assert_eq!(flagged.len(), 2, "{text}");
+    assert_eq!(
+        flagged
+            .iter()
+            .copied()
+            .filter(failed("keyset versions", "flagged keys"))
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        flagged
+            .iter()
+            .copied()
+            .filter(failed("operator credentials and checkers", "flagged keys"))
+            .count(),
+        1,
+        "{text}"
+    );
+    assert!(!lines.contains("key=p256"), "{text}");
+    let blocked: Vec<&str> = lines
+        .lines()
+        .filter(|line| line.contains("alert=\"signature_algorithm.blocked\""))
+        .collect();
+    assert_eq!(blocked.len(), 3, "{text}");
+    assert!(blocked.iter().all(|line| line.contains(" WARN ")), "{text}");
+    assert_eq!(
+        blocked
+            .iter()
+            .copied()
+            .filter(failed("keyset versions", "blocked keys"))
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        blocked
+            .iter()
+            .copied()
+            .filter(failed("operator credentials and checkers", "blocked keys"))
+            .count(),
+        1,
+        "{text}"
+    );
+    let key = blocked
+        .iter()
+        .find(|line| line.contains("surface=\"start\" key=rsa"))
+        .unwrap_or_else(|| panic!("no blocked key line: {text}"));
+    for field in ["keyset_versions=", "admin_credentials=", "checkers="] {
+        assert!(!key.contains(field), "{field}: {text}");
+    }
+    assert!(
+        key.contains("SKYOAUTH_SIGNATURE_ALGORITHMS blocks rsa"),
+        "{text}"
+    );
+    let listening = lines.find("listening").unwrap();
+    assert!(lines.find(key).unwrap() < listening, "{text}");
     runtime.drop().await;
 }
 

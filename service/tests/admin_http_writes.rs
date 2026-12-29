@@ -10,7 +10,9 @@
 //! checked after the authorization and whatever the current value; an
 //! expired operation, which may still be cancelled or rejected but not
 //! approved; and 401 for a credential that authenticates no one on every
-//! route, with nothing written by any refusal.
+//! route, and for a credential on a key the signature algorithm policy
+//! blocks on every write and dry run route (slice 4), with nothing written
+//! by any refusal.
 //!
 //! The operators, tenants, keyset, egress entry and policy row are seeded
 //! with plain SQL; the pending keyset and source operations come from the
@@ -39,8 +41,14 @@ use common::TestDb;
 use serde_json::{Value, json};
 use skyoauth_service::{
     admin_http::{
-        ADMIN_WRITE_ROUTES, AdminState, KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES,
-        POLICY_READ_ROUTES, SOURCE_READ_ROUTES, admin_router, test_support::with_admin_peer,
+        ACTION_READ_ROUTES, ADMIN_DRY_RUN_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES,
+        AdminState, BINDING, BINDING_READ_ROUTES, BINDINGS, CHECKER_READ_ROUTES,
+        EGRESS_READ_ROUTES, GRANT, GRANT_AUDIENCE, GRANT_AUDIENCES, GRANT_BINDING, GRANT_BINDINGS,
+        GRANT_READ_ROUTES, GRANTS, KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES, POLICY_READ_ROUTES,
+        PRINCIPAL, PRINCIPAL_READ_ROUTES, PRINCIPALS, RESOURCE_SERVER_READ_ROUTES, SERVICE,
+        SERVICE_AUDIENCE, SERVICE_AUDIENCES, SERVICE_READ_ROUTES, SERVICES, SOURCE_READ_ROUTES,
+        TENANT, TENANT_READ_ROUTES, TENANTS, admin_router,
+        test_support::{with_admin_peer, with_admin_peer_anchored},
     },
     ids::test_support::SequentialIds,
     jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS},
@@ -1084,13 +1092,203 @@ async fn the_toggle_needs_the_acknowledgement_after_the_authorization() {
     db.drop([pool]).await;
 }
 
+/// `route`, a write's, with its parameters filled in from the seeded
+/// database (or IDs it does not hold).
+fn write_uri(route: &str) -> String {
+    route
+        .replace("{tenant}", "ten_a")
+        .replace("{operation}", "op_1")
+        .replace("{keyset}", "ks_1")
+        .replace("{version}", "tkv_1")
+        .replace("{source}", "tsrc_1")
+        .replace("{admin}", "adm_sec2")
+        .replace("{credential}", "crd_adm_sec2")
+        .replace("{binding}", "rb_adm_sec2")
+        .replace("{entry}", "egr_disc")
+        .replace("{rs}", "rsrv_1")
+        .replace("{assignment}", "asgn_1")
+        .replace("{action}", "act_1")
+        .replace("{checker}", "chk_1")
+        .replace("{principal}", "wld_1")
+        .replace("{service}", "svc_1")
+        .replace("{grant}", "grt_1")
+}
+
+/// A well-formed body of the write `method route` (its approve echoes
+/// `pending`), so a request reaches the store.
+fn write_body(method: &Method, route: &str, pending: &PendingOperation) -> String {
+    let operator_key = json!({
+        "public_key_der": "MCowBQYDK2VwAyEAA6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+        "trust_anchor_ref": "deployment/operator-ca",
+        "acknowledge_widening": true,
+    })
+    .to_string();
+    if route.ends_with("/operators") || route.ends_with("/credentials") {
+        operator_key
+    } else if route.ends_with("/operators/{admin}") || route.ends_with("/credentials/{credential}")
+    {
+        r#"{"status":"disabled"}"#.to_owned()
+    } else if route.ends_with("/operator-roles") {
+        json!({
+            "admin_id": "adm_sec2", "role": "auditor", "tenant_id": null,
+            "acknowledge_widening": true,
+        })
+        .to_string()
+    } else if route.ends_with("/operator-roles/{binding}") {
+        r#"{"status":"disabled","expected_revision":1}"#.to_owned()
+    } else if route.ends_with("/approve") {
+        echo(pending)
+    } else if route.ends_with("/cancel") || route.ends_with("/reject") {
+        "{}".to_owned()
+    } else if route.ends_with("/versions") {
+        json!({
+            "public_jwks": {"keys": [{"kty": "EC", "kid": "k1", "crv": "P-256", "x": A_X, "y": A_Y}]},
+            "effective_at": micros(0), "expires_at": null, "status": "enabled",
+            "provenance": {}, "acknowledge_widening": true,
+        })
+        .to_string()
+    } else if route.ends_with("/versions/{version}") {
+        r#"{"status":"disabled","expected_revision":1}"#.to_owned()
+    } else if route.ends_with("/keysets") {
+        r#"{"name":"k","status":"enabled","acknowledge_widening":true}"#.to_owned()
+    } else if route.ends_with("/keysets/{keyset}") {
+        r#"{"name":"k","status":"disabled","expected_revision":1}"#.to_owned()
+    } else if route.ends_with("/trust-sources") || route.ends_with("/trust-sources/{source}") {
+        let mut source = json!({
+            "name": "keys", "exact_issuer": "https://issuer.example",
+            "discovery_url": null, "token_review_endpoint": null, "ca_bundle_ref": null,
+            "ca_fingerprint": null, "reviewer_credential_ref": null,
+            "review_timeout_ms": null, "audiences": ["https://identity.example.com"],
+            "algorithms": ["ES256"], "proof_bounds": {}, "assertion_profile": "reusable_jwt",
+            "stale_revocation_acknowledged": null, "replay_mode": "reusable",
+            "status": "disabled",
+        });
+        if route.ends_with("/trust-sources") {
+            source["kind"] = json!("uploaded_jwks");
+            source["jwks_keyset_id"] = json!("ks_1");
+            source["acknowledge_widening"] = json!(true);
+        } else {
+            source["expected_revision"] = json!(1);
+        }
+        source.to_string()
+    } else if route.ends_with("/egress-allowlist") {
+        json!({
+            "purpose": "jwks", "exact_destination": "https://issuer.example/jwks",
+            "status": "enabled", "acknowledge_widening": true,
+        })
+        .to_string()
+    } else if route == TENANTS || route == PRINCIPALS {
+        r#"{"name":"t","status":"enabled"}"#.to_owned()
+    } else if route == SERVICES {
+        json!({
+            "name": "s", "max_scopes": ["read"], "max_resource_constraints": {},
+            "resource_server_ids": [], "status": "enabled",
+        })
+        .to_string()
+    } else if route == SERVICE_AUDIENCES {
+        r#"{"resource_server_id":"rsrv_1","expected_revision":1}"#.to_owned()
+    } else if route == SERVICE_AUDIENCE {
+        r#"{"expected_revision":1}"#.to_owned()
+    } else if route == BINDINGS {
+        json!({
+            "name": "b", "trust_source_id": "tsrc_1", "profile": "generic_production",
+            "claim_match_policy": {"sub": "x"}, "workload_principal_id": "wld_1",
+            "status": "enabled", "acknowledge_widening": true,
+        })
+        .to_string()
+    } else if (route == BINDING || route == GRANT) && *method == Method::DELETE {
+        r#"{"expected_revision":1,"acknowledge_widening":true}"#.to_owned()
+    } else if route == GRANTS {
+        json!({
+            "name": "g", "actor_principal_id": "wld_1", "target_service_id": null,
+            "mode": "direct", "scopes": ["read"], "default_scopes": null,
+            "resource_constraints": {}, "max_ttl": 60, "valid_until": null,
+            "status": "enabled", "activation_state": "not_required",
+            "allowed_binding_ids": ["bnd_1"], "resource_server_ids": [],
+            "acknowledge_widening": true,
+        })
+        .to_string()
+    } else if route == GRANT_BINDINGS {
+        r#"{"binding_id":"bnd_1","expected_revision":1,"acknowledge_widening":true}"#.to_owned()
+    } else if route == GRANT_AUDIENCES {
+        r#"{"resource_server_id":"rsrv_1","expected_revision":1,"acknowledge_widening":true}"#
+            .to_owned()
+    } else if route == GRANT_BINDING || route == GRANT_AUDIENCE {
+        r#"{"expected_revision":1}"#.to_owned()
+    } else if route.ends_with("/egress-allowlist/{entry}")
+        || route.ends_with("/resource-servers/{rs}")
+        || route.ends_with("/tenant-assignments/{assignment}")
+        || route == TENANT
+        || route == PRINCIPAL
+        || route == SERVICE
+        || route == BINDING
+        || route == GRANT
+    {
+        r#"{"status":"disabled","expected_revision":1}"#.to_owned()
+    } else if route.ends_with("/actions/{action}") {
+        // An action has no short form: a full replace.
+        json!({
+            "required_scopes": ["read"], "accepted_profiles": ["wif"],
+            "required_resource_dimensions": [], "live_check_required": false,
+            "stream_capable": false, "max_stream_duration_seconds": null,
+            "max_session_lease_seconds": 15, "status": "disabled", "expected_revision": 1,
+        })
+        .to_string()
+    } else if route.ends_with("/actions") {
+        json!({
+            "action_name": "read", "required_scopes": ["read"],
+            "accepted_profiles": ["wif"], "required_resource_dimensions": [],
+            "live_check_required": false, "stream_capable": false,
+            "max_stream_duration_seconds": null, "max_session_lease_seconds": 15,
+            "status": "enabled",
+        })
+        .to_string()
+    } else if route.ends_with("/resource-servers") {
+        json!({
+            "audience": "https://api.example.com", "name": "api",
+            "allowed_profiles": ["wif"], "scopes": ["read"], "constraint_versions": [],
+            "status": "enabled",
+        })
+        .to_string()
+    } else if route.ends_with("/tenant-assignments") {
+        json!({
+            "tenant_id": "ten_a", "allowed_profiles": ["wif"], "allowed_scopes": ["read"],
+            "constraint_versions": [], "status": "enabled",
+        })
+        .to_string()
+    } else if route.ends_with("/checker-identities") {
+        json!({
+            "public_key_der": "MCowBQYDK2VwAyEAA6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+            "status": "enabled",
+        })
+        .to_string()
+    } else if route.ends_with("/checker-identities/{checker}") {
+        // A checker has no short form either: a `null` key keeps the
+        // stored one.
+        r#"{"public_key_der":null,"status":"disabled","expected_revision":1}"#.to_owned()
+    } else if route.ends_with("/checker-identities/{checker}/tenants") {
+        r#"{"tenant_id":"ten_a","expected_revision":1}"#.to_owned()
+    } else if route.ends_with("/checker-identities/{checker}/tenants/{tenant}") {
+        r#"{"expected_revision":1}"#.to_owned()
+    } else {
+        r#"{"widening_second_approver":true,"expected_revision":1}"#.to_owned()
+    }
+}
+
 /// Every write route: no peer, and a credential that authenticates no one,
 /// is 401 with any body; every other method of a route is 404 with a usable
-/// credential (401 without), but the `GET` of an operator list and of the
-/// instance security policy on the same path (200) and the `GET` of the
-/// keyset versions read and of the trust
-/// source reads (403 for an instance `security_admin` without the tenant's
-/// `trust_admin`); nothing is written.
+/// credential (401 without), but the `GET` of an operator list, of the
+/// instance security policy, of the egress allowlist, of the tenant list, of
+/// a tenant and of the resource server list on the same path (200; a
+/// resource server that does not exist 404, and so are the tenant
+/// assignment, resource action and checker reads under it) and the `GET` of
+/// the keyset versions read, of the trust
+/// source reads and of the principal, service identity, principal
+/// binding and service grant reads (403 for an
+/// instance `security_admin` without the tenant's `trust_admin`), and the
+/// other write of a principal binding's or a service grant's path (`PATCH`
+/// and `DELETE`: 400, the body of the one refused by the other, before the
+/// role); nothing is written.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn every_write_route_needs_a_usable_credential() {
@@ -1099,69 +1297,8 @@ async fn every_write_route_needs_a_usable_credential() {
     let pending = pending_version(&pool, "op_1", "tkv_1").await;
     let before = snapshot(&pool).await;
     for (method, route) in ADMIN_WRITE_ROUTES {
-        let uri = route
-            .replace("{tenant}", "ten_a")
-            .replace("{operation}", "op_1")
-            .replace("{keyset}", "ks_1")
-            .replace("{version}", "tkv_1")
-            .replace("{source}", "tsrc_1")
-            .replace("{admin}", "adm_sec2")
-            .replace("{credential}", "crd_adm_sec2")
-            .replace("{binding}", "rb_adm_sec2");
-        let operator_key = json!({
-            "public_key_der": "MCowBQYDK2VwAyEAA6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
-            "trust_anchor_ref": "deployment/operator-ca",
-            "acknowledge_widening": true,
-        })
-        .to_string();
-        let body = if route.ends_with("/operators") || route.ends_with("/credentials") {
-            operator_key
-        } else if route.ends_with("/operators/{admin}")
-            || route.ends_with("/credentials/{credential}")
-        {
-            r#"{"status":"disabled"}"#.to_owned()
-        } else if route.ends_with("/operator-roles") {
-            json!({
-                "admin_id": "adm_sec2", "role": "auditor", "tenant_id": null,
-                "acknowledge_widening": true,
-            })
-            .to_string()
-        } else if route.ends_with("/operator-roles/{binding}") {
-            r#"{"status":"disabled","expected_revision":1}"#.to_owned()
-        } else if route.ends_with("/approve") {
-            echo(&pending)
-        } else if route.ends_with("/cancel") || route.ends_with("/reject") {
-            "{}".to_owned()
-        } else if route.ends_with("/versions") {
-            json!({
-                "public_jwks": {"keys": [{"kty": "EC", "kid": "k1", "crv": "P-256", "x": A_X, "y": A_Y}]},
-                "effective_at": micros(0), "expires_at": null, "status": "enabled",
-                "provenance": {}, "acknowledge_widening": true,
-            })
-            .to_string()
-        } else if route.ends_with("/versions/{version}") {
-            r#"{"status":"disabled","expected_revision":1}"#.to_owned()
-        } else if route.ends_with("/trust-sources") || route.ends_with("/trust-sources/{source}") {
-            let mut source = json!({
-                "name": "keys", "exact_issuer": "https://issuer.example",
-                "discovery_url": null, "token_review_endpoint": null, "ca_bundle_ref": null,
-                "ca_fingerprint": null, "reviewer_credential_ref": null,
-                "review_timeout_ms": null, "audiences": ["https://identity.example.com"],
-                "algorithms": ["ES256"], "proof_bounds": {}, "assertion_profile": "reusable_jwt",
-                "stale_revocation_acknowledged": null, "replay_mode": "reusable",
-                "status": "disabled",
-            });
-            if route.ends_with("/trust-sources") {
-                source["kind"] = json!("uploaded_jwks");
-                source["jwks_keyset_id"] = json!("ks_1");
-                source["acknowledge_widening"] = json!(true);
-            } else {
-                source["expected_revision"] = json!(1);
-            }
-            source.to_string()
-        } else {
-            r#"{"widening_second_approver":true,"expected_revision":1}"#.to_owned()
-        };
+        let uri = write_uri(route);
+        let body = write_body(&method, route, &pending);
         for key in [None, Some(KEY_UNKNOWN), Some(KEY_OFF)] {
             let answer = send(&router, key, method.clone(), &uri, &body).await;
             assert_error(&answer, StatusCode::UNAUTHORIZED, "unauthenticated");
@@ -1180,24 +1317,179 @@ async fn every_write_route_needs_a_usable_credential() {
             let answer = send(&router, None, other.clone(), &uri, &body).await;
             assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{other} {uri}");
             let answer = send(&router, Some(KEY_SEC1), other.clone(), &uri, &body).await;
-            let expected = if other == Method::GET
-                && (OPERATOR_READ_ROUTES.contains(&route) || POLICY_READ_ROUTES.contains(&route))
-            {
-                // The operator lists and the policy's read are an instance
-                // `security_admin`'s.
-                StatusCode::OK
+            let expected = if ADMIN_WRITE_ROUTES.contains(&(other.clone(), route)) {
+                // Another write of the same path (a principal binding's or
+                // a service grant's `PATCH` and `DELETE`): its body is
+                // refused before the role.
+                StatusCode::BAD_REQUEST
             } else if other == Method::GET
-                && (KEYSET_READ_ROUTES.contains(&route) || SOURCE_READ_ROUTES.contains(&route))
+                && (OPERATOR_READ_ROUTES.contains(&route)
+                    || POLICY_READ_ROUTES.contains(&route)
+                    || EGRESS_READ_ROUTES.contains(&route)
+                    || TENANT_READ_ROUTES.contains(&route))
             {
-                // The keyset versions path and the trust source paths are
-                // also reads, which an instance `security_admin` without the
-                // tenant's `trust_admin` may not do.
+                // The operator lists, the policy's read, the egress
+                // allowlist reads and the tenant's read (of the seeded
+                // `ten_a`) are an instance `security_admin`'s.
+                StatusCode::OK
+            } else if other == Method::GET && RESOURCE_SERVER_READ_ROUTES.contains(&route) {
+                // The resource server reads are an instance
+                // `security_admin`'s too: the list is 200, and the seeded
+                // database holds no `rsrv_1` (404).
+                if route.ends_with("{rs}") {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::OK
+                }
+            } else if other == Method::GET
+                && (ASSIGNMENT_READ_ROUTES.contains(&route)
+                    || ACTION_READ_ROUTES.contains(&route)
+                    || CHECKER_READ_ROUTES.contains(&route))
+            {
+                // The tenant assignment, resource action and checker reads
+                // are an instance `security_admin`'s too, under a resource
+                // server the seeded database does not hold (404, the lists
+                // included).
+                StatusCode::NOT_FOUND
+            } else if other == Method::GET
+                && (KEYSET_READ_ROUTES.contains(&route)
+                    || SOURCE_READ_ROUTES.contains(&route)
+                    || PRINCIPAL_READ_ROUTES.contains(&route)
+                    || SERVICE_READ_ROUTES.contains(&route)
+                    || BINDING_READ_ROUTES.contains(&route)
+                    || GRANT_READ_ROUTES.contains(&route))
+            {
+                // The keyset and keyset version paths, the trust source paths and the
+                // principal, service identity, principal binding and
+                // service grant paths are also reads, which an instance
+                // `security_admin` without the tenant's `trust_admin` may
+                // not do.
                 StatusCode::FORBIDDEN
             } else {
                 StatusCode::NOT_FOUND
             };
             assert_eq!(answer.status, expected, "{other} {uri}");
         }
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    db.drop([pool]).await;
+}
+
+/// The trust anchor reference of every seeded credential.
+const ANCHOR: &str = "deployment/operator-ca";
+
+/// The canonical policy with `ed25519`, the key of every seeded credential,
+/// in `state`, every other key `allowed`.
+fn ed25519_policy(state: &str) -> String {
+    format!("ed25519={state},p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed")
+}
+
+/// Writes `policy` into the policy row as the owner (the mirror's column
+/// alone, so the row keeps its revision).
+async fn set_algorithms(pool: &PgPool, policy: &str) {
+    sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+        .bind(policy)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// A response as bytes: its status, every header, and its body.
+type RawAnswer = (StatusCode, Vec<(String, Vec<u8>)>, Vec<u8>);
+
+/// `body` sent to `method uri` by `key`, whose chain verified under `refs`.
+async fn send_anchored(
+    router: &Router,
+    key: &str,
+    refs: &[&str],
+    method: Method,
+    uri: &str,
+    body: &str,
+) -> RawAnswer {
+    let request = Request::builder()
+        .method(&method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    let response = router
+        .clone()
+        .oneshot(with_admin_peer_anchored(request, key, refs))
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
+        .collect();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (status, headers, bytes.to_vec())
+}
+
+/// Slice 4 of the signature algorithm policy: a credential whose stored
+/// key algorithm the policy row marks `blocked` is refused by the anchored
+/// check on every write route and every dry run route, whatever its
+/// operator's role, with a well-formed body: 401 `unauthenticated`, the
+/// status, headers and body bytes of an anchor mismatch, and nothing is
+/// written. With the key `refused` instead (new use only), the same
+/// credential gets past the check on every dry run (none is 401), which
+/// writes nothing either.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_blocked_credential_is_401_on_every_write_and_dry_run_route() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let pending = pending_version(&pool, "op_1", "tkv_1").await;
+    set_algorithms(&pool, &ed25519_policy("blocked")).await;
+    let before = snapshot(&pool).await;
+    let mut dry_runs = Vec::new();
+    for (method, route) in ADMIN_WRITE_ROUTES {
+        let body = write_body(&method, route, &pending);
+        let dry = format!(
+            "/admin/v1/dry-run/{}",
+            route.strip_prefix("/admin/v1/").unwrap()
+        );
+        let mut uris = vec![write_uri(route)];
+        if ADMIN_DRY_RUN_ROUTES.contains(&(method.clone(), dry.as_str())) {
+            uris.push(write_uri(&dry));
+            dry_runs.push((method.clone(), write_uri(&dry), body.clone()));
+        }
+        for uri in &uris {
+            let mismatch = send_anchored(
+                &router,
+                KEY_SEC1,
+                &["deployment/other-ca"],
+                method.clone(),
+                uri,
+                &body,
+            )
+            .await;
+            assert_eq!(mismatch.0, StatusCode::UNAUTHORIZED, "{method} {uri}");
+            assert_eq!(
+                mismatch.2, br#"{"error":"unauthenticated"}"#,
+                "{method} {uri}"
+            );
+            for key in [KEY_SEC1, KEY_TRUST, KEY_AUD] {
+                let blocked =
+                    send_anchored(&router, key, &[ANCHOR], method.clone(), uri, &body).await;
+                assert_eq!(blocked, mismatch, "{key} {method} {uri}");
+            }
+        }
+    }
+    assert_eq!(dry_runs.len(), ADMIN_DRY_RUN_ROUTES.len());
+    assert_eq!(snapshot(&pool).await, before);
+
+    set_algorithms(&pool, &ed25519_policy("refused")).await;
+    for (method, uri, body) in &dry_runs {
+        let (status, _, answer) =
+            send_anchored(&router, KEY_SEC1, &[ANCHOR], method.clone(), uri, body).await;
+        assert_ne!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {uri} {}",
+            String::from_utf8_lossy(&answer)
+        );
     }
     assert_eq!(snapshot(&pool).await, before);
     db.drop([pool]).await;

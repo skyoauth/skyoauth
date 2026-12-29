@@ -33,8 +33,9 @@
 //                     jobs (NOT_CONFORMANCE: service-nextest-junit-N,
 //                     service-nextest-root-junit-N, rust-coverage,
 //                     typescript-coverage, demo-videos-N,
-//                     demo-raw-recordings-N and this reporter's own
-//                     conformance-report-N) may lack a `leg` file; they
+//                     demo-raw-recordings-N, recovery-offline-emit-N,
+//                     recovery-offline-sign-N, gate-verdict-N and this
+//                     reporter's own conformance-report-N) may lack a `leg` file; they
 //                     are ignored. Any other artifact without one, and a
 //                     leg or junit.xml in a subdirectory, is an input error.
 //                     Omitted: no results at all.
@@ -437,11 +438,18 @@ export const MAX_BYTES = { leg: 1024, 'junit.xml': 64 * 1024 * 1024 };
 // conformance-report-N is the JSON this reporter writes in the
 // `conformance-report` job; service-nextest-root-junit-N is the JUnit of
 // that job's root-only run (the `local_transport` tests of skyoauth-service,
-// operator `local_path` and `cli::sign::seed_file_protection_on_unix`, the `pg` target's
+// operator `local_path`, `cli::sign::seed_file_protection_on_unix` and
+// `cli::remote::unix::a_key_file_of_another_owner_is_exit_3`, the `pg` target's
 // `harness::socket_path_fixture` and the `serve_local_socket` wrong-owner test,
 // none of them a scenario test). demo-videos-N holds the demo walk-through
 // videos of demo.yml (scripts/demo), and demo-raw-recordings-N the raw
 // browser recordings of its failed renders; neither is evidence.
+// recovery-offline-emit-N and recovery-offline-sign-N are the files the
+// first two jobs of A64's recovery-offline chain hand to the next (a
+// challenge, a database dump, a signed response; layout §5 Q6): the
+// chain's evidence is the JUnit of its last job, `recovery-offline`.
+// gate-verdict-N is the report gate-verdict.yml uploads, a verdict on a run
+// set, not part of one.
 export const NOT_CONFORMANCE = [
   /^service-nextest-junit-[1-9]\d*$/,
   /^service-nextest-root-junit-[1-9]\d*$/,
@@ -450,6 +458,9 @@ export const NOT_CONFORMANCE = [
   /^conformance-report-[1-9]\d*$/,
   /^demo-videos-[1-9]\d*$/,
   /^demo-raw-recordings-[1-9]\d*$/,
+  /^recovery-offline-emit-[1-9]\d*$/,
+  /^recovery-offline-sign-[1-9]\d*$/,
+  /^gate-verdict-[1-9]\d*$/,
 ];
 
 // What a path is, without following a symbolic link: dir, file, symlink,

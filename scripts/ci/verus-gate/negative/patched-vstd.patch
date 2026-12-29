@@ -1,0 +1,16 @@
+Negative test of the Verus proof gate: a patched vstd.
+vstd is verified without --no-cheating, so a copy may hold any external_body lemma. The check
+reads the manifest before cargo does, so the patch needs no vendored copy.
+expect: verus-gate: [patch] in Cargo.toml: dependencies come from crates.io as locked
+
+diff --git a/Cargo.toml b/Cargo.toml
+index f7a4cc0..ab1bfff 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -7,3 +7,6 @@ version = "0.1.0"
+ edition = "2024"
+ license-file = "LICENSE"
+ rust-version = "1.98.1"
++
++[patch.crates-io]
++vstd = { path = "vendor/vstd" }

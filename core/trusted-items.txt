@@ -1,0 +1,19 @@
+# The reviewed trusted items of skyoauth-core: what Verus assumes about this
+# crate instead of proving it. The Verus proof gate (scripts/ci/verus-gate.sh,
+# scripts/ci/verus-gate/check.py) derives the current set from Verus's VIR
+# log and the sources and requires it to equal this list: an item missing
+# here and an entry no longer derived both fail. One item per line:
+#
+#   PATH KIND REASON
+#
+# PATH is the item's path (crate omitted for its own items), or FILE:LINE
+# for the kinds VIR does not attribute to an item. KIND is one of trusted,
+# trusted_scope, external, external_body, assume, admit,
+# assume_specification, assume_termination, exec_allows_no_decreases_clause,
+# assume_compatibility_with_trait_spec, external_type_specification,
+# external_trait_specification, external_trait_extension, external_derive,
+# assume_external_impl. REASON says why it is acceptable.
+#
+# vstd, Verus and Z3 stay trusted, fixed by the pins in
+# scripts/ci/verus-pins.env and core/Cargo.toml. The pilot's target is no
+# entry at all.

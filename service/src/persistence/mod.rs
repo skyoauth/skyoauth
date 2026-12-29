@@ -1,5 +1,6 @@
 //! PostgreSQL connection pool, schema migrations and the typed registry
-//! surface ([`registry`]).
+//! surface ([`registry`], and [`human`] for the human-login anchors of
+//! `0014`).
 //!
 //! PostgreSQL is the authoritative store. The schema is defined by the
 //! versioned SQL files in `service/migrations/` (no down migrations),
@@ -30,8 +31,14 @@
 //! migration is applied exactly once. The run uses a dedicated connection
 //! that is closed afterwards, so a refused or failed run cannot leave the
 //! lock held by a pooled connection. The lock needs a direct connection, not
-//! a transaction-pooling proxy such as PgBouncer in transaction mode, and
-//! waiting for it has no timeout; a lock timeout is a follow-up.
+//! a transaction-pooling proxy such as PgBouncer in transaction mode.
+//!
+//! No lock wait of a `migrate` run is unbounded: the migration session and
+//! the grants transaction set `lock_timeout` to [`MIGRATE_LOCK_WAIT`]. It
+//! bounds the wait for either advisory lock, and each wait of a migration or
+//! of the grants for a table or row lock that another session holds. A wait
+//! that runs out fails the run with SQLSTATE `55P03`; run `migrate` again
+//! once the other session is done.
 //!
 //! The deployment has two roles (`docs/proposals/runtime-role-split.md`):
 //! the migrate role, which runs [`migrate`] and owns every table and
@@ -84,6 +91,7 @@
 //! errors and trace-level logs do not contain the password.
 
 mod config;
+pub mod human;
 pub mod registry;
 mod runtime_privileges;
 mod start_checks;
@@ -100,7 +108,8 @@ pub use config::{
 #[cfg(test)]
 pub(crate) use config::MAX_CONNECTIONS;
 pub use runtime_privileges::{
-    GrantsStepError, RuntimeRoleError, apply_runtime_privileges, check_runtime_role,
+    GrantsStepError, RuntimeRoleError, apply_runtime_privileges, apply_runtime_privileges_within,
+    check_runtime_role,
 };
 pub use sqlx::{PgPool, migrate::MigrateError};
 pub use start_checks::{
@@ -109,7 +118,18 @@ pub use start_checks::{
     check_schema, connect_runtime, open_runtime,
 };
 
+use std::time::Duration;
+
 use sqlx::{migrate::Migrator, postgres::PgPoolOptions};
+
+/// How long a `migrate` run waits for one lock before it fails.
+pub const MIGRATE_LOCK_WAIT: Duration = Duration::from_secs(60);
+
+/// `wait` as a `lock_timeout` setting. PostgreSQL reads `0` as no timeout,
+/// so a shorter wait than a millisecond becomes one millisecond.
+fn lock_timeout_setting(wait: Duration) -> String {
+    format!("{}ms", wait.as_millis().max(1))
+}
 
 /// The embedded migrations, in version order.
 ///
@@ -133,9 +153,21 @@ pub async fn connect(config: &DatabaseConfig) -> Result<PgPool, sqlx::Error> {
 /// The run therefore gets its own connection, which never returns to the
 /// pool: it is closed here, or on drop if this future is cancelled, and
 /// closing the session releases the lock.
+///
+/// Each lock wait of the run is bounded by [`MIGRATE_LOCK_WAIT`].
 pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
+    migrate_within(pool, MIGRATE_LOCK_WAIT).await
+}
+
+/// [`migrate`] with `lock_wait` as the bound of each lock wait.
+pub async fn migrate_within(pool: &PgPool, lock_wait: Duration) -> Result<(), MigrateError> {
     let mut conn = pool.acquire().await?;
     conn.close_on_drop();
+    // For the whole session, which ends with this run.
+    sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, false)")
+        .bind(lock_timeout_setting(lock_wait))
+        .execute(&mut *conn)
+        .await?;
     // `run_direct` is what `Migrator::run` calls; `run(&mut *conn)` would
     // make this future not `Send` ("`Acquire` is not general enough"). It
     // is `#[doc(hidden)]`, so sqlx is pinned exactly in Cargo.toml.
@@ -154,6 +186,13 @@ mod tests {
     fn migrator_locks_and_refuses_unknown_applied_migrations() {
         assert!(MIGRATOR.locking);
         assert!(!MIGRATOR.ignore_missing);
+    }
+
+    #[test]
+    fn a_lock_wait_is_never_the_zero_that_disables_the_timeout() {
+        assert_eq!(lock_timeout_setting(MIGRATE_LOCK_WAIT), "60000ms");
+        assert_eq!(lock_timeout_setting(Duration::ZERO), "1ms");
+        assert_eq!(lock_timeout_setting(Duration::from_micros(1)), "1ms");
     }
 
     /// Replaces comments, quoted strings and identifiers, and dollar-quoted

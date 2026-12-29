@@ -34,7 +34,8 @@
 //!    verifies nothing.
 //! 3. In one transaction the binary calls [`restore_operator`] with the
 //!    response, optionally after [`preview_recovery_response`], and commits.
-//!    **The restore verifies the Ed25519 signature itself**, against the
+//!    **The restore verifies the signature itself**, by the stored key's
+//!    algorithm (both halves for the pair), against the
 //!    recovery state and the challenge row it has locked (the user's
 //!    ruling, 2026-11-24, the combined shape: no value that stands for
 //!    "verified" crosses a call boundary), then consumes the challenge and
@@ -67,33 +68,50 @@
 //!                    "expected_revision", "expires_at" (µs, as bound), "id",
 //!                    "kind": "operator_restoration", "plan", "tenant_id": null}
 //! request_digest = SHA-256("skyoauth.administrative_operation.v1\n" || C)
-//! M              = "skyoauth.recovery_challenge.v1\n" || C
+//! M              = "skyoauth.recovery_challenge.v2\n" || C
 //! challenge_hash = SHA-256(M)
-//! signature      = Ed25519(recovery private key, M)   (pure, RFC 8032; 64 bytes)
+//! signature      = the stored key's algorithm over M: the pair's 4729 bytes
+//!                  (`recovery_pair`), or Ed25519 (pure, RFC 8032; 64 bytes)
 //! ```
 //!
-//! `C` binds the instance and the key epoch (plan), the replacement (plan),
-//! the recovery state's revision and the expiry. The prefix separates `M`
-//! from the request digest and from any other use of the key; the
-//! signature is over `M`, not its hash. The library computes both
-//! `request_digest` and `challenge_hash` (provisional lead pick,
-//! 2026-11-24; `0005`'s "the service computes it").
+//! `C` binds the instance and the key epoch (plan), the signing key and
+//! the replacement (plan), the recovery state's revision and the expiry.
+//! The prefix separates `M` from the request digest and from any other use
+//! of the key; the signature is over `M`, not its hash. The library
+//! computes both `request_digest` and `challenge_hash` (provisional lead
+//! pick, 2026-11-24; `0005`'s "the service computes it"). The issue writes
+//! the format v2 only (`docs/proposals/recovery-hybrid-key.md`, section 4);
+//! a row of the format v1, which only a database from before the cutover
+//! holds, is `NotLibraryEncoding` at the restore and the preview.
 //!
 //! # Keys
 //!
-//! A recovery public key is the raw 32-byte Ed25519 key (identity-registry
-//! section 5.2; lead pick dated 2026-11-21, provisional). At every
-//! enrollment point, the bootstrap key
-//! ([`bootstrap_instance`]), the plan's `new_recovery_public_key` at the
-//! issue and again at the restore, a key is refused unless it is 32 bytes
-//! that decode to a curve point, encode that point canonically (decoded and
-//! re-encoded, the bytes are the same: the crate's decoding accepts
-//! non-canonical encodings), and are not of small order (provisional lead
-//! pick, 2026-11-24). The current key is checked the same way when a
-//! response is verified ([`NotRestorableReason::WeakKey`]), and the
-//! signature is checked with `ed25519-dalek`'s `verify_strict`, which also
-//! refuses an `S` not below the group order, a non-canonical `R` and a
-//! small-order `R` or key.
+//! A recovery public key is of the algorithm stored with it
+//! (`docs/proposals/recovery-hybrid-key.md`, sections 2 and 5):
+//! `mldsa87+p384`, the 2695-byte pair encoding that
+//! [`PairPublicKey`](super::PairPublicKey) parses (its checks, the
+//! ML-DSA-87 weak-key rule included), or `ed25519`, the raw 32-byte key,
+//! only in a build with the `ed25519-recovery` feature. At every
+//! enrollment point, the bootstrap key ([`bootstrap_instance`]), the plan's
+//! `new_recovery_public_key` at the issue and again at the restore, a key
+//! is refused unless it passes its algorithm's checks; an Ed25519 key must
+//! be 32 bytes that decode to a curve point, encode that point canonically
+//! (decoded and re-encoded, the bytes are the same: the crate's decoding
+//! accepts non-canonical encodings), and not be of small order
+//! (provisional lead pick, 2026-11-24). The current key is checked the
+//! same way when a response is verified ([`NotRestorableReason::WeakKey`]),
+//! and the signature is checked by its algorithm: both halves of the pair,
+//! or `ed25519-dalek`'s `verify_strict`, which also refuses an `S` not
+//! below the group order, a non-canonical `R` and a small-order `R` or key.
+//!
+//! A key once enrolled is never enrolled again: `recovery_key_history`
+//! holds every key enrolled, and a new key that is in it, by its identity
+//! or, for a pair, by either half inside another pair, is refused, as is
+//! an Ed25519 key after a pair (no downgrade). The issue refuses them with
+//! [`ChallengeError::RecoveryKeyRetired`] and
+//! [`ChallengeError::RecoveryKeyAlgorithm`], the restore and the preview
+//! with [`RestoreError::RecoveryKeyRefused`] (a row written by other
+//! means); the history's unique indexes back it.
 //!
 //! # Issue
 //!
@@ -104,7 +122,12 @@
 //!    `bootstrap_closed` is false, is [`ChallengeError::NotIssuable`]; so is
 //!    a plan whose `instance_id` or `recovery_key_epoch` is not the row's,
 //!    or whose new key is the current one (a restore of it could only meet
-//!    [`RestoreError::RecoveryKeyUnchanged`]). `expected_revision` is the
+//!    [`RestoreError::RecoveryKeyUnchanged`]), or that names a current key
+//!    other than the row's; a new key that is a downgrade is
+//!    [`ChallengeError::RecoveryKeyAlgorithm`] and one in the history
+//!    [`ChallengeError::RecoveryKeyRetired`] (see "Keys"). The plan stored
+//!    and signed is the format v2: the caller's, with the row's key and
+//!    algorithm added (see "The plan"). `expected_revision` is the
 //!    row's `revision`, read here; `C` is computed from exactly the values
 //!    the insert binds (the ID, the revision, `expires_at` floored to the
 //!    microsecond, the plan), since both hashes are immutable once
@@ -140,14 +163,18 @@
 //!
 //! # The plan
 //!
-//! The caller builds the plan but the replacement's `public_identity`,
-//! which the issue adds (below); the registry fills in nothing else. It is
-//! a JSON object with exactly eight members (lead ruling; closed,
-//! provisional lead pick, 2026-11-24): the string `instance_id`, the
-//! integer `recovery_key_epoch` (no column), and the replacement the signer
-//! approves: the strings `admin_id`, `credential_id`, `binding_id`,
-//! `public_identity` and `trust_anchor_ref`, and `new_recovery_public_key`,
-//! the new 32-byte key as 64 lowercase hexadecimal digits. A plan with any
+//! The caller builds the plan but the replacement's `public_identity` and
+//! the current key, which the issue adds (below). As stored, it is a JSON
+//! object with exactly eleven members (the format v2, closed;
+//! `docs/proposals/recovery-hybrid-key.md`, section 4): the string
+//! `instance_id`, the integer `recovery_key_epoch` (no column), the
+//! signing key, `recovery_key_algorithm` and `recovery_public_key` (lowercase
+//! hexadecimal digits), copied from the state row, and the replacement the
+//! signer approves: the strings `admin_id`, `credential_id`, `binding_id`,
+//! `public_identity` and `trust_anchor_ref`, `new_recovery_key_algorithm`
+//! (stated by the caller) and `new_recovery_public_key`, the new key as
+//! lowercase hexadecimal digits. A caller's plan that names the current
+//! key must name the state row's. A plan with any
 //! other member is refused, so the issue never stores a challenge that the
 //! workstation would not sign or that no restore could use: a reserved
 //! `admin_id`, a `trust_anchor_ref` that
@@ -173,7 +200,7 @@
 //! derives from the DER key; the test-only `IssueChallenge`, which has no
 //! key, records `ed25519`. The column is outside the plan and outside `C`
 //! and `M`: the workstation signs what it signed before, and the plan keeps
-//! its eight members. It is `NULL` on every other kind of operation (a
+//! its eleven members. It is `NULL` on every other kind of operation (a
 //! check of `0005`), canonical text (another check) and named in the row's
 //! immutability trigger, and the runtime role may insert it but not update
 //! it.
@@ -225,12 +252,24 @@
 //!    second-approver flow); unconsumed (`Consumed`), unrevoked
 //!    (`Revoked`), outcome `issued` (`WrongKind`); `now < expires_at`
 //!    (`Expired`); its plan's `instance_id` and `recovery_key_epoch` and its
-//!    `expected_revision` are the state's (`NotBound`); `C` and `M`, rebuilt
-//!    from the row, hash to its stored `request_digest` and `challenge_hash`,
-//!    so a row whose stored digest or hash is not the library's encoding of
-//!    that row is refused (`NotLibraryEncoding`); the state's key passes the
-//!    checks of "Keys" (`WeakKey`); the signature is 64 bytes and verifies
-//!    over `M` with the state's key (`BadSignature`);
+//!    `expected_revision` are the state's (`NotBound`); `C` and `M` of the
+//!    format v2, rebuilt from the row, hash to its stored `request_digest`
+//!    and `challenge_hash`, so a row whose stored digest or hash is not the
+//!    library's encoding of that row, a row of the format v1 included, is
+//!    refused (`NotLibraryEncoding`); the state's algorithm is known and its
+//!    key passes the checks of "Keys" (`WeakKey`); the plan's
+//!    `recovery_key_algorithm` and `recovery_public_key` are the state's
+//!    (`NotBound`); the signature is of the algorithm's length and verifies
+//!    over `M` with the state's key (`BadSignature`). The stored key is
+//!    parsed before the plan's key is compared with it, so a stored key that
+//!    does not parse is `WeakKey` whatever key the plan names
+//!    (`docs/proposals/recovery-hybrid-key.md`, section 4). An Ed25519 key
+//!    in a build without the `ed25519-recovery` feature, with the plan the
+//!    issue wrote, fails earlier: the plan names that Ed25519 key, which the
+//!    v2 plan checks of the rebuild of `M` refuse, so it is
+//!    `NotLibraryEncoding`; only a plan that names a pair (a row written by
+//!    other means) reaches `WeakKey`. Both are `not_restorable` on the
+//!    wire;
 //! 4. consumes the challenge (see "Consume"), at `now`, bound to the row's
 //!    own values, against the state it holds;
 //! 5. takes the replacement from the consumed plan and checks it as the
@@ -240,8 +279,11 @@
 //!    challenge this module issued (its issue refuses both, and the key can
 //!    become equal only through a rotation, which advances the epoch and so
 //!    retires the challenge), so both stay as defence against a row written
-//!    by other means (inferred); then reads `credential_key_algorithm` from
-//!    the locked row and refuses a `NULL` or an unknown value,
+//!    by other means (inferred); then refuses a new key that is a downgrade
+//!    (an Ed25519 key after a pair) or in the history
+//!    ([`RestoreError::RecoveryKeyRefused`]; see "Keys"); then reads
+//!    `credential_key_algorithm` from the locked row and refuses a `NULL`
+//!    or an unknown value,
 //!    [`NotRestorableReason::KeyAlgorithm`], then reads the policy row
 //!    `FOR SHARE` and refuses an algorithm its signature algorithm policy
 //!    refuses the same way (see "The replacement key's algorithm");
@@ -262,11 +304,15 @@
 //!    [`RegistryError::AlreadyExists`] naming `admin_identity_pkey`,
 //!    `admin_credential_pkey`, `admin_credential_public_identity_key` (a key
 //!    registered before, revoked or not) or `admin_role_binding_pkey`;
-//! 8. rotates the key: `recovery_public_key` the new key,
-//!    `recovery_key_epoch` and `revision` one more, so the used key is
-//!    retired (OQ-TM-8; the `0005` trigger
+//! 8. rotates the key: `recovery_key_algorithm` and `recovery_public_key`
+//!    the new key's, `recovery_key_epoch` and `revision` one more, so the
+//!    used key is retired (OQ-TM-8; the `0005` trigger
 //!    `skyoauth_check_recovery_key_rotation` requires the epoch to advance
-//!    exactly when the key changes). No other path replaces the key
+//!    exactly when the key changes), and inserts the new key's
+//!    `recovery_key_history` row at the new epoch (a `23505` on one of the
+//!    history's unique indexes, which step 5's check leaves to a write by
+//!    other means, is [`RegistryError::AlreadyExists`] naming it). No other
+//!    path replaces the key
 //!    (OQ-TM-15). The statement is bound to the state step 2 locked; under
 //!    that lock it cannot miss, and a miss is still `NotRestorable`
 //!    ([`NotRestorableReason::NotBound`], inferred);
@@ -581,21 +627,28 @@ use sqlx::{
 };
 
 use super::{
-    AdminRole, AuditActor, AuditEvent, DEPLOYMENT_OPERATOR_ACTOR, JsonObject, KeyAlgorithm,
-    NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewAuditEvent,
+    AdminRole, AuditActor, AuditEvent, DEPLOYMENT_OPERATOR_ACTOR, ED25519_RECOVERY, JsonObject,
+    KeyAlgorithm, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewAuditEvent,
     RECOVERY_PUBLIC_KEY_LENGTH, RegistryError, Status, append_audit_event, create_admin_identity,
     create_admin_role_binding,
     events::{YEAR_OUT_OF_RANGE, in_envelope_years},
     get_signature_algorithm_policy, insert_admin_credential, is_reserved_actor_id, micros,
     model::{Origin, json, required_timestamp, since_epoch, timestamp},
     operator::{check_trust_anchor_ref, derive_public_identity},
-    recovery_key_actor, share_signature_algorithm_policy,
+    recovery_key_actor,
+    recovery_pair::{ED25519_ALGORITHM, PAIR_PUBLIC_KEY_LENGTH, RecoveryKeyAlgorithm},
+    recovery_v2::{
+        PLAN_NEW_RECOVERY_KEY_ALGORITHM, PLAN_RECOVERY_KEY_ALGORITHM, PLAN_RECOVERY_PUBLIC_KEY,
+        RecoveryKey, encode_challenge_v2, lowercase_hex, verify_recovery_response_v2,
+    },
+    share_signature_algorithm_policy,
 };
 use crate::algorithm_enforcement::{
     ADMIN_CREDENTIAL_FLAGGED, Refused, check_new_use, flagged_use_id, warn_flagged,
 };
 use crate::algorithm_policy::AlgorithmPolicy;
-use crate::operation::{DigestEnvelope, NotCanonical};
+use crate::hex::lowercase;
+use crate::identity::{Ed25519PointError, ed25519_point};
 
 /// The TTL of a challenge when the caller has no other: 5 minutes (LT-107;
 /// OQ-LT-17, Decided, lead decision 2026-11-19).
@@ -637,10 +690,6 @@ pub const PLAN_TRUST_ANCHOR_REF: &str = "trust_anchor_ref";
 /// The plan member that holds the new recovery public key, 64 lowercase
 /// hexadecimal digits.
 pub const PLAN_NEW_RECOVERY_PUBLIC_KEY: &str = "new_recovery_public_key";
-
-/// The domain-separation prefix of the signed challenge `M`, with its
-/// newline (see the module docs, "What is signed").
-const CHALLENGE_PREFIX: &[u8] = b"skyoauth.recovery_challenge.v1\n";
 
 /// The action of the issue event (inferred; see the module docs).
 const ISSUE_ACTION: &str = "administrative_operation.create";
@@ -687,7 +736,8 @@ const KEY_SMALL_ORDER: &str = "recovery public key is a small-order Ed25519 poin
 /// The recovery state row: its columns.
 macro_rules! state_columns {
     () => {
-        "SELECT instance_id, bootstrap_closed, recovery_public_key, recovery_key_epoch, revision \
+        "SELECT instance_id, bootstrap_closed, recovery_key_algorithm, recovery_public_key, \
+         recovery_key_identity, recovery_key_epoch, revision \
          FROM recovery_state"
     };
 }
@@ -770,12 +820,28 @@ const REVOKE_ALL_CREDENTIALS: &str = "UPDATE admin_credential \
      WHERE revoked_at IS NULL RETURNING id";
 
 /// Step 8 of a restore. `$1` the instance, `$2` the new key, `$3` the
-/// current epoch.
+/// current epoch, `$4` the new key's algorithm.
 const ROTATE_RECOVERY_KEY: &str = "UPDATE recovery_state \
-     SET recovery_public_key = $2, recovery_key_epoch = recovery_key_epoch + 1, \
-         revision = revision + 1 \
+     SET recovery_public_key = $2, recovery_key_algorithm = $4, \
+         recovery_key_epoch = recovery_key_epoch + 1, revision = revision + 1 \
      WHERE instance_id = $1 AND recovery_key_epoch = $3 \
      RETURNING recovery_key_epoch, revision";
+
+/// The history row of a key enrolled at bootstrap or by step 8 of a
+/// restore, written after the state row (`0005`). `$1` the epoch, `$2` the
+/// algorithm, `$3` the key. Shared with bootstrap.
+pub(super) const INSERT_RECOVERY_KEY_HISTORY: &str = "INSERT INTO recovery_key_history \
+     (epoch, recovery_key_algorithm, recovery_public_key) VALUES ($1, $2, $3)";
+
+/// Whether a key is in the recovery key history: its identity `$1`, or,
+/// for a pair, its ML-DSA-87 half `$2` or its P-384 half `$3` (`NULL` for
+/// an Ed25519 key) inside a stored pair. The expressions are those of the
+/// history's unique indexes.
+const RECOVERY_KEY_IN_HISTORY: &str = "SELECT EXISTS (SELECT FROM recovery_key_history h \
+     WHERE h.recovery_key_identity = $1 \
+        OR (h.recovery_key_algorithm = 'mldsa87+p384' \
+            AND (sha384(substring(h.recovery_public_key FROM 5 FOR 2592)) = sha384($2::bytea) \
+              OR sha384(substring(h.recovery_public_key FROM 2599 FOR 97)) = sha384($3::bytea))))";
 
 /// Step 9 of a restore.
 const MARK_RESTORED: &str = "UPDATE administrative_operation \
@@ -803,6 +869,7 @@ const STATUS_BARRIER: &str = "SELECT FROM recovery_state FOR SHARE";
 /// timeout allows.
 const READ_STATUS: &str = concat!(
     "SELECT s.instance_id AS state_instance_id, s.bootstrap_closed, s.recovery_public_key, \
+     s.recovery_key_algorithm, s.recovery_key_identity, \
      s.recovery_key_epoch, s.revision AS state_revision, \
      (SELECT p.instance_id FROM instance_security_policy p) AS policy_instance_id, \
      o.id, o.tenant_id, o.actor_id, o.kind, o.expected_revision, o.immutable_plan, \
@@ -837,10 +904,16 @@ const READ_STATUS: &str = concat!(
 pub struct RecoveryState {
     pub instance_id: String,
     pub bootstrap_closed: bool,
-    /// The current recovery public key, the raw 32-byte Ed25519 key of the
-    /// identity-registry section 5.2 pick (the database allows 1 to 8192
-    /// bytes).
+    /// The current recovery key's algorithm, as stored:
+    /// [`ED25519_ALGORITHM`](super::ED25519_ALGORITHM) or
+    /// [`PAIR_ALGORITHM`](super::PAIR_ALGORITHM) (`0005` checks it).
+    pub recovery_key_algorithm: String,
+    /// The current recovery public key in its algorithm's encoding: the raw
+    /// 32-byte Ed25519 key, or the 2695-byte pair encoding.
     pub recovery_public_key: Vec<u8>,
+    /// The key's recovery identity, as the database generates it
+    /// ([`recovery_key_identity`](super::recovery_key_identity)).
+    pub recovery_key_identity: String,
     /// The epoch of that key; 1 for the bootstrap key.
     pub recovery_key_epoch: i64,
     pub revision: i64,
@@ -851,10 +924,21 @@ impl FromRow<'_, PgRow> for RecoveryState {
         Ok(Self {
             instance_id: row.try_get("instance_id")?,
             bootstrap_closed: row.try_get("bootstrap_closed")?,
+            recovery_key_algorithm: row.try_get("recovery_key_algorithm")?,
             recovery_public_key: row.try_get("recovery_public_key")?,
+            recovery_key_identity: row.try_get("recovery_key_identity")?,
             recovery_key_epoch: row.try_get("recovery_key_epoch")?,
             revision: row.try_get("revision")?,
         })
+    }
+}
+
+impl RecoveryState {
+    /// The stored key, if it passes its stored algorithm's checks (and, for
+    /// `ed25519`, only in a build with the `ed25519-recovery` feature).
+    fn key(&self) -> Option<RecoveryKey> {
+        RecoveryKeyAlgorithm::from_name(&self.recovery_key_algorithm)
+            .and_then(|algorithm| RecoveryKey::from_bytes(algorithm, &self.recovery_public_key))
     }
 }
 
@@ -867,10 +951,13 @@ pub struct ChallengeIssue<'a> {
     pub operation_id: &'a str,
     /// [`OPERATOR_RESTORATION`], the only kind of M1a.
     pub kind: &'a str,
-    /// A JSON object with the seven members of a restoration but
+    /// A JSON object with the members of a restoration but
     /// [`PLAN_PUBLIC_IDENTITY`]: the string [`PLAN_INSTANCE_ID`], the
-    /// integer [`PLAN_RECOVERY_KEY_EPOCH`] and the rest of the replacement
-    /// (see the module docs, "The plan"); no secrets. A plan that has a
+    /// integer [`PLAN_RECOVERY_KEY_EPOCH`] and the rest of the replacement,
+    /// [`PLAN_NEW_RECOVERY_KEY_ALGORITHM`] included, and, optionally, the
+    /// state's key ([`PLAN_RECOVERY_KEY_ALGORITHM`] and
+    /// [`PLAN_RECOVERY_PUBLIC_KEY`], which the issue adds otherwise; see the
+    /// module docs, "The plan"); no secrets. A plan that has a
     /// `public_identity` member is refused: the registry derives it.
     pub plan: &'a JsonObject,
     /// The DER `SubjectPublicKeyInfo` of the replacement credential's mTLS
@@ -901,10 +988,13 @@ pub struct IssueChallenge<'a> {
     pub operation_id: &'a str,
     /// As [`ChallengeIssue::kind`].
     pub kind: &'a str,
-    /// A JSON object with exactly the eight members of a restoration: the
-    /// string [`PLAN_INSTANCE_ID`], the integer [`PLAN_RECOVERY_KEY_EPOCH`]
-    /// and the replacement, its [`PLAN_PUBLIC_IDENTITY`] included (see the
-    /// module docs, "The plan"); no secrets.
+    /// A JSON object with the members of a restoration: the string
+    /// [`PLAN_INSTANCE_ID`], the integer [`PLAN_RECOVERY_KEY_EPOCH`] and the
+    /// replacement, its [`PLAN_PUBLIC_IDENTITY`] included, and, optionally,
+    /// the state's key, as for [`ChallengeIssue::plan`]; no secrets. Test
+    /// only, [`PLAN_NEW_RECOVERY_KEY_ALGORITHM`] may be left out, and is then
+    /// inferred from the new key's length (the recovery-hybrid-key
+    /// proposal, section 5).
     pub immutable_plan: &'a JsonObject,
     /// As [`ChallengeIssue::ttl`].
     pub ttl: Duration,
@@ -956,6 +1046,19 @@ enum Credential<'a> {
     /// operation row records `ed25519`.
     #[cfg(any(test, feature = "test-support"))]
     InPlan,
+}
+
+impl Credential<'_> {
+    /// Whether the plan's new key's algorithm may be inferred from its
+    /// length when the plan does not state it: for the test-only input
+    /// only (the proposal, section 5).
+    const fn infers_algorithm(self) -> bool {
+        match self {
+            Self::Key(_) => false,
+            #[cfg(any(test, feature = "test-support"))]
+            Self::InPlan => true,
+        }
+    }
 }
 
 impl sealed::Sealed for ChallengeIssue<'_> {}
@@ -1023,6 +1126,14 @@ pub enum ChallengeError {
     /// 2), checked after step 1; the server logs a WARN
     /// `signature_algorithm.refused` naming the algorithm. No detail.
     AlgorithmRefused,
+    /// The new recovery key's algorithm is not acceptable: a downgrade
+    /// (`ed25519` replacing a pair), or `ed25519` in a build without the
+    /// `ed25519-recovery` feature (`docs/proposals/recovery-hybrid-key.md`,
+    /// section 7). No detail.
+    RecoveryKeyAlgorithm,
+    /// The new recovery key, or one of its halves, is in the recovery key
+    /// history: a retired key is never enrolled again. No detail.
+    RecoveryKeyRetired,
     /// Invalid input or a store failure. [`RegistryError::Retry`] means
     /// retry the whole transaction.
     Store(RegistryError),
@@ -1034,6 +1145,8 @@ impl PartialEq for ChallengeError {
             (self, other),
             (Self::NotIssuable, Self::NotIssuable)
                 | (Self::AlgorithmRefused, Self::AlgorithmRefused)
+                | (Self::RecoveryKeyAlgorithm, Self::RecoveryKeyAlgorithm)
+                | (Self::RecoveryKeyRetired, Self::RecoveryKeyRetired)
         )
     }
 }
@@ -1045,6 +1158,10 @@ impl fmt::Display for ChallengeError {
             Self::AlgorithmRefused => f.write_str(
                 "the replacement key's algorithm is refused by the signature algorithm policy",
             ),
+            Self::RecoveryKeyAlgorithm => {
+                f.write_str("the new recovery key's algorithm is not accepted")
+            }
+            Self::RecoveryKeyRetired => f.write_str("the new recovery key was enrolled before"),
             Self::Store(err) => write!(f, "recovery challenge failed: {err}"),
         }
     }
@@ -1053,7 +1170,10 @@ impl fmt::Display for ChallengeError {
 impl std::error::Error for ChallengeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::NotIssuable | Self::AlgorithmRefused => None,
+            Self::NotIssuable
+            | Self::AlgorithmRefused
+            | Self::RecoveryKeyAlgorithm
+            | Self::RecoveryKeyRetired => None,
             Self::Store(err) => Some(err),
         }
     }
@@ -1077,8 +1197,10 @@ impl From<sqlx::Error> for ChallengeError {
 pub struct SignedRecoveryResponse<'a> {
     /// The restoration challenge the signature answers.
     pub operation_id: &'a str,
-    /// The Ed25519 signature over the challenge's `M`, 64 bytes; any other
-    /// length is [`NotRestorableReason::BadSignature`] at step 3.
+    /// The signature over the challenge's `M` by the current recovery key,
+    /// of its stored algorithm: 64 bytes for `ed25519`, 4729 for
+    /// `mldsa87+p384`; any other length is
+    /// [`NotRestorableReason::BadSignature`] at step 3.
     pub signature: &'a [u8],
 }
 
@@ -1166,17 +1288,24 @@ pub enum NotRestorableReason {
     /// Not an issued `operator_restoration` challenge of no tenant by
     /// `deployment_operator`.
     WrongKind,
-    /// The plan's instance or epoch, or the expected revision, is not the
-    /// recovery state's.
+    /// The plan's instance, epoch, recovery key or its algorithm, or the
+    /// expected revision, is not the recovery state's.
     NotBound,
     /// The stored request digest or challenge hash is not the library's
-    /// encoding of the row.
+    /// encoding of the row, or the row is a challenge of the format v1,
+    /// issued before the cutover (it is issued again), or its plan fails
+    /// the v2 plan checks (a plan naming an Ed25519 key in a build without
+    /// the `ed25519-recovery` feature among them).
     NotLibraryEncoding,
-    /// The current recovery key is not usable: not 32 bytes, not a
-    /// canonically encoded point, or of small order.
+    /// The current recovery key does not pass its stored algorithm's
+    /// checks (for `ed25519`: not 32 bytes, not a canonically encoded
+    /// point, or of small order, or a build without the `ed25519-recovery`
+    /// feature when the plan names a pair; for a pair, the proposal's
+    /// section 2).
     WeakKey,
-    /// The signature is not 64 bytes, or does not verify over the
-    /// challenge with the current recovery key.
+    /// The signature is not of the stored algorithm's length and encoding,
+    /// or does not verify over the challenge with the current recovery key
+    /// (for a pair: either half, or both).
     BadSignature,
     /// The challenge row records no algorithm of the replacement key
     /// (`credential_key_algorithm` is `NULL`, or not `ed25519` or `p256`),
@@ -1204,6 +1333,11 @@ pub enum RestoreError {
     NotRestorable(NotRestorableReason),
     /// The new recovery key is the current one, which must be retired.
     RecoveryKeyUnchanged,
+    /// The new recovery key is no longer acceptable: a downgrade, an
+    /// algorithm this build does not enroll, or a key or half in the
+    /// recovery key history (re-checked at the restore, since the binary
+    /// may change between the issue and the restore). No detail.
+    RecoveryKeyRefused,
     /// The caller's transaction does not run at `READ COMMITTED`, the only
     /// level at which a restore sees every enrolled credential (see the
     /// module docs, "READ COMMITTED only"). Not retryable as is: the caller
@@ -1218,6 +1352,7 @@ impl PartialEq for RestoreError {
         match (self, other) {
             (Self::NotRestorable(a), Self::NotRestorable(b)) => a == b,
             (Self::RecoveryKeyUnchanged, Self::RecoveryKeyUnchanged)
+            | (Self::RecoveryKeyRefused, Self::RecoveryKeyRefused)
             | (Self::UnsupportedIsolation, Self::UnsupportedIsolation) => true,
             _ => false,
         }
@@ -1253,6 +1388,9 @@ impl fmt::Display for RestoreError {
             Self::RecoveryKeyUnchanged => {
                 f.write_str("the new recovery public key is the current one")
             }
+            Self::RecoveryKeyRefused => {
+                f.write_str("the new recovery public key is no longer accepted")
+            }
             Self::UnsupportedIsolation => {
                 f.write_str("operator restoration runs only at READ COMMITTED")
             }
@@ -1264,9 +1402,10 @@ impl fmt::Display for RestoreError {
 impl std::error::Error for RestoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::NotRestorable(_) | Self::RecoveryKeyUnchanged | Self::UnsupportedIsolation => {
-                None
-            }
+            Self::NotRestorable(_)
+            | Self::RecoveryKeyUnchanged
+            | Self::RecoveryKeyRefused
+            | Self::UnsupportedIsolation => None,
             Self::Store(err) => Some(err),
         }
     }
@@ -1495,37 +1634,33 @@ fn from_micros(microseconds: i64) -> Option<SystemTime> {
     }
 }
 
-/// Whether `value` is 1 to 2048 bytes.
-fn bounded(value: &str) -> bool {
+/// Whether `value` is 1 to 2048 bytes. Shared with `super::recovery_v2`.
+pub(super) fn bounded(value: &str) -> bool {
     (1..=MAX_EXACT_STRING).contains(&value.len())
 }
 
 /// The recovery key in `bytes`, if it passes the checks of the module
 /// docs, "Keys": 32 bytes, a point, canonically encoded, not of small
 /// order. Otherwise the fixed message of the first check it fails. Shared
-/// with [`bootstrap_instance`](super::bootstrap_instance), with
-/// `crate::local_transport`, which checks a request's key before it calls
-/// the registry, and with [`crate::identity`], whose Ed25519 key check of an
-/// mTLS key it is.
-pub(crate) fn recovery_key(bytes: &[u8]) -> Result<VerifyingKey, &'static str> {
+/// with `super::recovery_v2`, whose [`RecoveryKey::from_bytes`] checks an
+/// `ed25519` key with it. The point checks are
+/// [`ed25519_point`](crate::identity::ed25519_point)'s.
+pub(super) fn recovery_key(bytes: &[u8]) -> Result<VerifyingKey, &'static str> {
     let bytes: &[u8; RECOVERY_PUBLIC_KEY_LENGTH] = bytes.try_into().map_err(|_| KEY_LENGTH)?;
-    // ZIP-215 decoding: accepts a `y` at or above the field prime and a
-    // negative zero `x`, so the re-encoding below is the canonical check.
-    let key = VerifyingKey::from_bytes(bytes).map_err(|_| KEY_UNDECODABLE)?;
-    if key.to_edwards().compress().as_bytes() != bytes {
-        return Err(KEY_NOT_CANONICAL);
-    }
-    if key.is_weak() {
-        return Err(KEY_SMALL_ORDER);
-    }
-    Ok(key)
+    ed25519_point(bytes).map_err(|err| match err {
+        Ed25519PointError::Undecodable => KEY_UNDECODABLE,
+        Ed25519PointError::NotCanonical => KEY_NOT_CANONICAL,
+        Ed25519PointError::SmallOrder => KEY_SMALL_ORDER,
+    })
 }
 
 /// Whether `signature` verifies over `message` with the recovery key
 /// `key` (step 3 of a restore): [`NotRestorableReason::WeakKey`] for a key
 /// [`recovery_key`] refuses, then [`NotRestorableReason::BadSignature`]
 /// for a signature that is not 64 bytes or that `verify_strict` refuses.
-fn verify_signature(
+/// Shared with `super::recovery_v2`, which verifies an Ed25519 signature
+/// of the format v2 with it.
+pub(super) fn verify_signature(
     key: &[u8],
     message: &[u8],
     signature: &[u8],
@@ -1538,43 +1673,8 @@ fn verify_signature(
         .map_err(|_| NotRestorableReason::BadSignature)
 }
 
-/// `C`, `M` and their hashes (see the module docs, "What is signed").
-#[derive(Debug, PartialEq, Eq)]
-struct Encoded {
-    request_digest: [u8; 32],
-    challenge: Vec<u8>,
-    challenge_hash: [u8; 32],
-}
-
-/// Encodes the challenge with this ID, expected revision, expiry (whole
-/// microseconds since the Unix epoch) and plan.
-fn encode_challenge(
-    id: &str,
-    expected_revision: i64,
-    expires_at_us: i64,
-    plan: &JsonObject,
-) -> Result<Encoded, NotCanonical> {
-    let envelope = DigestEnvelope {
-        id,
-        tenant_id: None,
-        actor_id: DEPLOYMENT_OPERATOR_ACTOR,
-        kind: OPERATOR_RESTORATION,
-        expected_revision,
-        expires_at_us,
-        plan,
-    };
-    let canonical = envelope.canonical_json()?;
-    let mut challenge = Vec::with_capacity(CHALLENGE_PREFIX.len() + canonical.len());
-    challenge.extend_from_slice(CHALLENGE_PREFIX);
-    challenge.extend_from_slice(canonical.as_bytes());
-    Ok(Encoded {
-        request_digest: *envelope.digest()?.as_bytes(),
-        challenge_hash: Sha256::digest(&challenge).into(),
-        challenge,
-    })
-}
-
-/// The eight members of a restoration plan.
+/// The eight members every restoration plan has; the caller also gives
+/// [`PLAN_NEW_RECOVERY_KEY_ALGORITHM`] (see the module docs, "The plan").
 const PLAN_MEMBERS: [&str; 8] = [
     PLAN_INSTANCE_ID,
     PLAN_RECOVERY_KEY_EPOCH,
@@ -1584,6 +1684,15 @@ const PLAN_MEMBERS: [&str; 8] = [
     PLAN_PUBLIC_IDENTITY,
     PLAN_TRUST_ANCHOR_REF,
     PLAN_NEW_RECOVERY_PUBLIC_KEY,
+];
+
+/// The three members of the format v2 beside [`PLAN_MEMBERS`]: the issue
+/// copies the first two from the recovery state row.
+#[cfg(test)]
+const PLAN_MEMBERS_V2: [&str; 3] = [
+    PLAN_RECOVERY_KEY_ALGORITHM,
+    PLAN_RECOVERY_PUBLIC_KEY,
+    PLAN_NEW_RECOVERY_KEY_ALGORITHM,
 ];
 
 /// A plan that passed [`parse_plan`].
@@ -1596,7 +1705,12 @@ struct Plan<'a> {
     binding_id: &'a str,
     public_identity: &'a str,
     trust_anchor_ref: &'a str,
-    new_recovery_public_key: [u8; RECOVERY_PUBLIC_KEY_LENGTH],
+    /// The new key, of the plan's `new_recovery_key_algorithm`.
+    new_recovery_public_key: RecoveryKey,
+    /// The plan's `recovery_key_algorithm` and `recovery_public_key`, when
+    /// it has them (a plan as stored; the issue fills them in from the
+    /// state row and refuses a plan whose values are not the row's).
+    recovery_key: Option<(&'a str, &'a str)>,
 }
 
 /// The plan's instance and epoch: a string and an `i64` JSON integer.
@@ -1611,8 +1725,9 @@ fn plan_text<'a>(plan: &'a JsonObject, name: &str) -> Option<&'a str> {
     plan.get(name).and_then(Value::as_str)
 }
 
-/// The value of one lowercase hexadecimal digit.
-fn hex_digit(digit: u8) -> Option<u8> {
+/// The value of one lowercase hexadecimal digit. Shared with
+/// `super::recovery_v2`.
+pub(super) fn hex_digit(digit: u8) -> Option<u8> {
     match digit {
         b'0'..=b'9' => Some(digit - b'0'),
         b'a'..=b'f' => Some(digit - b'a' + 10),
@@ -1620,22 +1735,38 @@ fn hex_digit(digit: u8) -> Option<u8> {
     }
 }
 
-/// The key in the plan's form, 64 lowercase hexadecimal digits, as bytes.
-fn plan_key(value: &str) -> Option<[u8; RECOVERY_PUBLIC_KEY_LENGTH]> {
-    let digits = value.as_bytes();
-    if digits.len() != 2 * RECOVERY_PUBLIC_KEY_LENGTH {
-        return None;
+/// The algorithm of a key whose encoding has `length` bytes: 32 bytes
+/// `ed25519`, 2695 `mldsa87+p384`. Only the test-only inputs infer it
+/// (`docs/proposals/recovery-hybrid-key.md`, section 5, ruled 2026-12-19);
+/// a production input states it.
+pub(super) fn inferred_algorithm(key: &[u8]) -> Option<RecoveryKeyAlgorithm> {
+    match key.len() {
+        RECOVERY_PUBLIC_KEY_LENGTH => Some(RecoveryKeyAlgorithm::Ed25519),
+        PAIR_PUBLIC_KEY_LENGTH => Some(RecoveryKeyAlgorithm::MlDsa87P384),
+        _ => None,
     }
-    let mut key = [0; RECOVERY_PUBLIC_KEY_LENGTH];
-    for (byte, [high, low]) in key.iter_mut().zip(digits.as_chunks::<2>().0) {
-        *byte = (hex_digit(*high)? << 4) | hex_digit(*low)?;
+}
+
+/// The algorithm of the plan's new key: its
+/// [`PLAN_NEW_RECOVERY_KEY_ALGORITHM`], or, when `infer` (the test-only
+/// input) and the member is absent, the one [`inferred_algorithm`] gives
+/// for the key's length. `None` when neither names a known algorithm.
+fn new_key_algorithm(plan: &JsonObject, infer: bool) -> Option<RecoveryKeyAlgorithm> {
+    match plan.get(PLAN_NEW_RECOVERY_KEY_ALGORITHM) {
+        Some(value) => value.as_str().and_then(RecoveryKeyAlgorithm::from_name),
+        None if infer => plan_text(plan, PLAN_NEW_RECOVERY_PUBLIC_KEY)
+            .and_then(lowercase_hex)
+            .and_then(|key| inferred_algorithm(&key)),
+        None => None,
     }
-    Some(key)
 }
 
 /// The checks of a restoration plan (see the module docs, "The plan" and
-/// "Validation"), at the issue, the preview and step 5 of the restore.
-fn parse_plan(plan: &JsonObject) -> Result<Plan<'_>, RegistryError> {
+/// "Validation"), at the issue, the preview and step 5 of the restore:
+/// the eight members of [`PLAN_MEMBERS`] and the new key's algorithm
+/// ([`new_key_algorithm`], inferred only when `infer`), and, optionally,
+/// the state's key as the format v2 stores it; no other member.
+fn parse_plan(plan: &JsonObject, infer: bool) -> Result<Plan<'_>, RegistryError> {
     let Some((instance_id, recovery_key_epoch)) = plan_binding(plan) else {
         return Err(encode_error(
             "plan lacks a string instance_id or an integer recovery_key_epoch",
@@ -1661,16 +1792,38 @@ fn parse_plan(plan: &JsonObject) -> Result<Plan<'_>, RegistryError> {
              trust_anchor_ref",
         ));
     };
-    let Some(new_recovery_public_key) = text(PLAN_NEW_RECOVERY_PUBLIC_KEY).and_then(plan_key)
-    else {
+    let Some(new_algorithm) = new_key_algorithm(plan, infer) else {
         return Err(encode_error(
-            "plan new_recovery_public_key is not 64 lowercase hexadecimal digits",
+            "plan new_recovery_key_algorithm is not a recovery key algorithm",
         ));
     };
-    // The eight are present, so any other member makes the plan longer.
-    if plan.len() != PLAN_MEMBERS.len() {
+    let Some(new_key) = text(PLAN_NEW_RECOVERY_PUBLIC_KEY).and_then(lowercase_hex) else {
         return Err(encode_error(
-            "plan has a member other than the eight of an operator restoration",
+            "plan new_recovery_public_key is not lowercase hexadecimal digits",
+        ));
+    };
+    let recovery_key = match (
+        plan.get(PLAN_RECOVERY_KEY_ALGORITHM),
+        plan.get(PLAN_RECOVERY_PUBLIC_KEY),
+    ) {
+        (None, None) => None,
+        (Some(Value::String(algorithm)), Some(Value::String(key))) => {
+            Some((&algorithm[..], &key[..]))
+        }
+        _ => {
+            return Err(encode_error(
+                "plan recovery_key_algorithm and recovery_public_key are not two strings",
+            ));
+        }
+    };
+    // The members read are present, so any other member makes the plan
+    // longer.
+    let read = PLAN_MEMBERS.len()
+        + usize::from(plan.contains_key(PLAN_NEW_RECOVERY_KEY_ALGORITHM))
+        + if recovery_key.is_some() { 2 } else { 0 };
+    if plan.len() != read {
+        return Err(encode_error(
+            "plan has a member other than those of an operator restoration",
         ));
     }
     if is_reserved_actor_id(admin_id) {
@@ -1680,7 +1833,11 @@ fn parse_plan(plan: &JsonObject) -> Result<Plan<'_>, RegistryError> {
         return Err(encode_error("public identity is empty or over 2048 bytes"));
     }
     check_trust_anchor_ref(trust_anchor_ref)?;
-    recovery_key(&new_recovery_public_key).map_err(encode_error)?;
+    let Some(new_recovery_public_key) = RecoveryKey::from_bytes(new_algorithm, &new_key) else {
+        return Err(encode_error(
+            "plan new_recovery_public_key is not a valid key of its algorithm",
+        ));
+    };
     Ok(Plan {
         instance_id,
         recovery_key_epoch,
@@ -1690,6 +1847,7 @@ fn parse_plan(plan: &JsonObject) -> Result<Plan<'_>, RegistryError> {
         public_identity,
         trust_anchor_ref,
         new_recovery_public_key,
+        recovery_key,
     })
 }
 
@@ -1730,22 +1888,26 @@ fn issued_plan<'a>(
 fn validate_issue<'p>(
     request: &sealed::IssueFields<'_>,
     plan: &'p JsonObject,
-) -> Result<(PgInterval, Plan<'p>), RegistryError> {
+) -> Result<(PgInterval, Plan<'p>), ChallengeError> {
     if request.kind != OPERATOR_RESTORATION {
-        return Err(encode_error(
-            "recovery challenge kind is not operator_restoration",
-        ));
+        return Err(encode_error("recovery challenge kind is not operator_restoration").into());
     }
-    let plan = parse_plan(plan)?;
+    // An Ed25519 replacement in a build without the Ed25519 switch is the
+    // issue's own refusal, not a malformed plan (the proposal, section 7).
+    let infer = request.credential.infers_algorithm();
+    if new_key_algorithm(plan, infer) == Some(RecoveryKeyAlgorithm::Ed25519) && !ED25519_RECOVERY {
+        return Err(ChallengeError::RecoveryKeyAlgorithm);
+    }
+    let plan = parse_plan(plan, infer)?;
     if request.ttl < MIN_CHALLENGE_TTL || request.ttl > MAX_CHALLENGE_TTL {
-        return Err(encode_error("challenge TTL is not 1 second to 15 minutes"));
+        return Err(encode_error("challenge TTL is not 1 second to 15 minutes").into());
     }
     audit_time(request.now)?;
     let expires_at = request
         .now
         .checked_add(request.ttl)
         .ok_or_else(|| encode_error("timestamp out of range"))?;
-    Ok((since_epoch(expires_at)?, plan))
+    Ok((since_epoch(expires_at).map_err(RegistryError::from)?, plan))
 }
 
 /// Reads the recovery state, or `None` before bootstrap. Takes no lock.
@@ -1803,23 +1965,66 @@ async fn issue_steps(
     };
     if state.instance_id != parsed.instance_id
         || state.recovery_key_epoch != parsed.recovery_key_epoch
-        || state.recovery_public_key[..] == parsed.new_recovery_public_key[..]
     {
         return Err(ChallengeError::NotIssuable);
+    }
+    // The key that signs: the stored one. An Ed25519 key in a build without
+    // the Ed25519 switch signs no challenge; a stored key that fails its
+    // checks (only a row written by other means) none either.
+    let Some(current) = state.key() else {
+        return Err(
+            if state.recovery_key_algorithm == ED25519_ALGORITHM && !ED25519_RECOVERY {
+                ChallengeError::RecoveryKeyAlgorithm
+            } else {
+                ChallengeError::NotIssuable
+            },
+        );
+    };
+    let current_hex = lowercase(current.encoding());
+    // A plan that names the state's key already must name it exactly.
+    if parsed.recovery_key.is_some_and(|(algorithm, key)| {
+        algorithm != current.algorithm().name() || key != current_hex
+    }) {
+        return Err(ChallengeError::NotIssuable);
+    }
+    let new = &parsed.new_recovery_public_key;
+    // The new key is not the current one (a restore of it could only meet
+    // `RecoveryKeyUnchanged`), not a downgrade, and not in the history.
+    if *new == current {
+        return Err(ChallengeError::NotIssuable);
+    }
+    if !accepted_replacement(Some(current.algorithm()), new.algorithm()) {
+        return Err(ChallengeError::RecoveryKeyAlgorithm);
+    }
+    if in_history(&mut **transaction, new).await? {
+        return Err(ChallengeError::RecoveryKeyRetired);
     }
     // Step 1, continued: the policy row `FOR SHARE` and the replacement
     // key's algorithm against its signature algorithm policy (slice 2).
     let policy = share_signature_algorithm_policy(transaction).await?;
     let flagged = check_new_use(&policy, ISSUE_SURFACE, key_algorithm.policy_key())
         .map_err(|Refused| ChallengeError::AlgorithmRefused)?;
+    // The plan of the format v2: the caller's, with the state's key and
+    // both algorithms, as stored and signed.
+    let mut plan = plan.clone();
+    plan.insert(
+        PLAN_RECOVERY_KEY_ALGORITHM.into(),
+        Value::String(current.algorithm().name().into()),
+    );
+    plan.insert(PLAN_RECOVERY_PUBLIC_KEY.into(), Value::String(current_hex));
+    plan.insert(
+        PLAN_NEW_RECOVERY_KEY_ALGORITHM.into(),
+        Value::String(new.algorithm().name().into()),
+    );
     // `C` from exactly the values the insert binds.
-    let encoded = encode_challenge(
+    let encoded = encode_challenge_v2(
         request.operation_id,
         state.revision,
         expires_at.microseconds,
-        plan,
+        &plan,
     )
-    .map_err(|NotCanonical| encode_error("plan has no canonical form"))?;
+    .map_err(|_| encode_error("plan is not a restoration plan of the format v2"))?;
+    let plan = &plan;
 
     // Step 2: the event, before the operation that references it.
     let audit_event = append_audit_event(
@@ -1843,10 +2048,10 @@ async fn issue_steps(
         .bind(request.operation_id)
         .bind(DEPLOYMENT_OPERATOR_ACTOR)
         .bind(request.kind)
-        .bind(&encoded.request_digest[..])
+        .bind(&encoded.request_digest()[..])
         .bind(state.revision)
         .bind(Json(plan))
-        .bind(&encoded.challenge_hash[..])
+        .bind(&encoded.challenge_hash()[..])
         .bind(expires_at)
         .bind(ISSUED)
         .bind(&audit_event.id)
@@ -1869,7 +2074,7 @@ async fn issue_steps(
             "expires_at",
         )?,
         expected_revision: row.try_get("expected_revision")?,
-        challenge: encoded.challenge,
+        challenge: encoded.message().to_vec(),
         audit_event,
     })
 }
@@ -2016,20 +2221,88 @@ fn check_challenge(
     {
         return Err(NotRestorableReason::NotBound);
     }
-    let encoded = encode_challenge(
+    // A row of the format v1 (issued before the cutover) has no v2 plan:
+    // it is refused here, and the operator issues a new challenge.
+    let challenge = encode_challenge_v2(
         &row.id,
         row.expected_revision,
         expires_at_us,
         &row.immutable_plan,
     )
-    .map_err(|NotCanonical| NotRestorableReason::NotLibraryEncoding)?;
-    if row.request_digest[..] != encoded.request_digest[..]
-        || challenge_hash != &encoded.challenge_hash[..]
+    .map_err(|_| NotRestorableReason::NotLibraryEncoding)?;
+    if row.request_digest[..] != challenge.request_digest()[..]
+        || challenge_hash != &challenge.challenge_hash()[..]
     {
         return Err(NotRestorableReason::NotLibraryEncoding);
     }
-    verify_signature(&state.recovery_public_key, &encoded.challenge, signature)?;
+    // By the STORED algorithm only, never the signature's length: the
+    // stored key parsed first (`WeakKey`), then the plan's key and
+    // algorithm against it (`NotBound`), then the signature
+    // (`BadSignature`).
+    let algorithm = RecoveryKeyAlgorithm::from_name(&state.recovery_key_algorithm)
+        .ok_or(NotRestorableReason::WeakKey)?;
+    verify_recovery_response_v2(algorithm, &state.recovery_public_key, &challenge, signature)?;
     Ok(expires_at_us)
+}
+
+/// Whether `new` may replace the current recovery key of `state` (the
+/// restore's step 5, and the preview's): not the current key
+/// ([`RestoreError::RecoveryKeyUnchanged`]); not a downgrade nor an
+/// algorithm this build does not enroll, and neither the key nor a half of
+/// it in the recovery key history ([`RestoreError::RecoveryKeyRefused`]).
+/// The issue refused all of these already; they are checked again since
+/// the binary may change between the issue and the restore.
+async fn check_replacement(
+    transaction: &mut Transaction<'_, Postgres>,
+    state: &RecoveryState,
+    new: &RecoveryKey,
+) -> Result<(), RestoreError> {
+    if new.algorithm().name() == state.recovery_key_algorithm
+        && new.encoding() == &state.recovery_public_key[..]
+    {
+        return Err(RestoreError::RecoveryKeyUnchanged);
+    }
+    let current = RecoveryKeyAlgorithm::from_name(&state.recovery_key_algorithm);
+    if !accepted_replacement(current, new.algorithm())
+        || in_history(&mut **transaction, new).await?
+    {
+        return Err(RestoreError::RecoveryKeyRefused);
+    }
+    Ok(())
+}
+
+/// Whether a new key of `new` may replace a current key of `current`: a
+/// pair always; an Ed25519 key only in a build with the `ed25519-recovery`
+/// feature and only while the current key is Ed25519 (no downgrade; the
+/// proposal, section 6).
+fn accepted_replacement(current: Option<RecoveryKeyAlgorithm>, new: RecoveryKeyAlgorithm) -> bool {
+    match new {
+        RecoveryKeyAlgorithm::MlDsa87P384 => true,
+        RecoveryKeyAlgorithm::Ed25519 => {
+            ED25519_RECOVERY && current == Some(RecoveryKeyAlgorithm::Ed25519)
+        }
+    }
+}
+
+/// Whether `key`, or a half of it when it is a pair, is in the recovery key
+/// history ([`RECOVERY_KEY_IN_HISTORY`]).
+async fn in_history<'e>(
+    executor: impl PgExecutor<'e>,
+    key: &RecoveryKey,
+) -> Result<bool, sqlx::Error> {
+    let (mldsa87, p384) = match key {
+        RecoveryKey::Ed25519(_) => (None, None),
+        RecoveryKey::Pair(pair) => {
+            let encoding = &pair.as_bytes()[..];
+            (Some(&encoding[4..2596]), Some(&encoding[2598..]))
+        }
+    };
+    sqlx::query_scalar(RECOVERY_KEY_IN_HISTORY)
+        .bind(key.identity())
+        .bind(mldsa87)
+        .bind(p384)
+        .fetch_one(executor)
+        .await
 }
 
 /// Reports the recovery state, the state of [`StatusQuery::operation_id`]
@@ -2132,7 +2405,9 @@ fn recovery_state_of(row: &PgRow) -> Result<Option<RecoveryState>, sqlx::Error> 
     Ok(Some(RecoveryState {
         instance_id,
         bootstrap_closed: row.try_get("bootstrap_closed")?,
+        recovery_key_algorithm: row.try_get("recovery_key_algorithm")?,
         recovery_public_key: row.try_get("recovery_public_key")?,
+        recovery_key_identity: row.try_get("recovery_key_identity")?,
         recovery_key_epoch: row.try_get("recovery_key_epoch")?,
         revision: row.try_get("state_revision")?,
     }))
@@ -2312,10 +2587,8 @@ async fn preview_steps(
         return Err(NotRestorableReason::NotFound.into());
     };
     let expires_at_us = check_challenge(&state, &row, response.signature, now)?;
-    let plan = parse_plan(&row.immutable_plan)?;
-    if state.recovery_public_key[..] == plan.new_recovery_public_key[..] {
-        return Err(RestoreError::RecoveryKeyUnchanged);
-    }
+    let plan = parse_plan(&row.immutable_plan, false)?;
+    check_replacement(transaction, &state, &plan.new_recovery_public_key).await?;
     let key_algorithm = recorded_key_algorithm(&row)?;
     // The policy row read as the rest, without a lock.
     let policy = get_signature_algorithm_policy(&mut **transaction).await?;
@@ -2453,12 +2726,11 @@ async fn restore_steps(
     let Some(consumed_plan) = consume(transaction, &state, &row, now).await? else {
         return Err(NotRestorableReason::Consumed.into());
     };
-    // Step 5: the replacement the signer approved; the used key is retired;
-    // the replacement key's algorithm, from the locked row, outside the plan.
-    let plan = parse_plan(&consumed_plan)?;
-    if state.recovery_public_key[..] == plan.new_recovery_public_key[..] {
-        return Err(RestoreError::RecoveryKeyUnchanged);
-    }
+    // Step 5: the replacement the signer approved; the used key is retired,
+    // and the replacement is still acceptable; the replacement key's
+    // algorithm, from the locked row, outside the plan.
+    let plan = parse_plan(&consumed_plan, false)?;
+    check_replacement(transaction, &state, &plan.new_recovery_public_key).await?;
     let key_algorithm = recorded_key_algorithm(&row)?;
     // The policy row `FOR SHARE`, after the operation row (slice 2).
     let policy = share_signature_algorithm_policy(transaction).await?;
@@ -2508,11 +2780,14 @@ async fn restore_steps(
     )
     .await?;
 
-    // Step 8: rotate the recovery key.
+    // Step 8: rotate the recovery key, then the new key's history row (the
+    // state first, as bootstrap; the foreign key is checked at commit).
+    let new_key = &plan.new_recovery_public_key;
     let rotated = sqlx::query(ROTATE_RECOVERY_KEY)
         .bind(&state.instance_id)
-        .bind(&plan.new_recovery_public_key[..])
+        .bind(new_key.encoding())
         .bind(state.recovery_key_epoch)
+        .bind(new_key.algorithm().name())
         .fetch_optional(&mut **transaction)
         .await?;
     let Some(rotated) = rotated else {
@@ -2520,6 +2795,12 @@ async fn restore_steps(
     };
     let recovery_key_epoch: i64 = rotated.try_get("recovery_key_epoch")?;
     let recovery_state_revision: i64 = rotated.try_get("revision")?;
+    sqlx::query(INSERT_RECOVERY_KEY_HISTORY)
+        .bind(recovery_key_epoch)
+        .bind(new_key.algorithm().name())
+        .bind(new_key.encoding())
+        .execute(&mut **transaction)
+        .await?;
 
     // Step 9: the operation's outcome.
     sqlx::query(MARK_RESTORED)
@@ -2603,13 +2884,16 @@ async fn restore_steps(
     })
 }
 
-#[cfg(test)]
+// With the Ed25519 switch only: the plans here name Ed25519 keys; the
+// build without it has its own test (`tests/ed25519_recovery_off.rs`).
+#[cfg(all(test, feature = "ed25519-recovery"))]
 mod tests {
     use std::{error::Error as _, time::UNIX_EPOCH};
 
     use ed25519_dalek::{Signer as _, SigningKey, Verifier as _};
     use serde_json::json;
 
+    use super::super::PAIR_ALGORITHM;
     use super::*;
 
     /// RFC 8032 section 7.1, test 1: the secret key, the public key and the
@@ -2677,6 +2961,7 @@ mod tests {
             (PLAN_BINDING_ID, "rb_new"),
             (PLAN_PUBLIC_IDENTITY, "spki-sha256:new"),
             (PLAN_TRUST_ANCHOR_REF, "deployment/operator-ca"),
+            (PLAN_NEW_RECOVERY_KEY_ALGORITHM, ED25519_ALGORITHM),
             (PLAN_NEW_RECOVERY_PUBLIC_KEY, RFC_PUBLIC),
         ] {
             plan.entry(name).or_insert_with(|| json!(member));
@@ -2705,14 +2990,24 @@ mod tests {
         }
     }
 
-    /// The checks before any statement, on the plan [`issued_plan`] gives.
+    /// The checks before any statement, on the plan [`issued_plan`] gives;
+    /// a refusal other than a store error panics.
     fn validate_issue<'a>(
         request: &sealed::IssueFields<'a>,
     ) -> Result<(PgInterval, Plan<'a>), RegistryError> {
-        match issued_plan(request)? {
+        let result = match issued_plan(request)? {
             (std::borrow::Cow::Borrowed(plan), _) => super::validate_issue(request, plan),
             (std::borrow::Cow::Owned(_), _) => panic!("a plan of a DER key: use issued_plan"),
-        }
+        };
+        result.map_err(|err| match err {
+            ChallengeError::Store(err) => err,
+            other => panic!("not a store error: {other:?}"),
+        })
+    }
+
+    /// An Ed25519 key of the plan, as [`parse_plan`] reads it.
+    fn ed25519(hex: &str) -> RecoveryKey {
+        RecoveryKey::from_bytes(RecoveryKeyAlgorithm::Ed25519, &bytes::<32>(hex)).unwrap()
     }
 
     #[track_caller]
@@ -2876,14 +3171,11 @@ mod tests {
             plan.insert(name.into(), json!(""));
             assert!(validate_issue(&issue(&plan)).is_ok(), "{name}");
         }
-        let message = "plan new_recovery_public_key is not 64 lowercase hexadecimal digits";
+        let message = "plan new_recovery_public_key is not lowercase hexadecimal digits";
         for bad in [
             None,
             Some(json!(1)),
             Some(json!(null)),
-            Some(json!("")),
-            Some(json!(&RFC_PUBLIC[2..])),
-            Some(json!(format!("{RFC_PUBLIC}00"))),
             Some(json!(&RFC_PUBLIC[1..])),
             Some(json!(RFC_PUBLIC.to_uppercase())),
             Some(json!(format!("{}g0", &RFC_PUBLIC[..62]))),
@@ -2898,11 +3190,45 @@ mod tests {
             };
             assert_eq!(encode(validate_issue(&issue(&plan))), message, "{bad:?}");
         }
-        assert_eq!(
-            plan_key("0123456789abcdef".repeat(4).as_str()),
-            Some(bytes("0123456789abcdef".repeat(4).as_str()))
+        // Hexadecimal, but not a key of the stated algorithm.
+        let message = "plan new_recovery_public_key is not a valid key of its algorithm";
+        for bad in [
+            String::new(),
+            RFC_PUBLIC[2..].to_owned(),
+            format!("{RFC_PUBLIC}00"),
+            "11".repeat(PAIR_PUBLIC_KEY_LENGTH),
+        ] {
+            let mut plan = good_plan();
+            plan.insert(PLAN_NEW_RECOVERY_PUBLIC_KEY.into(), json!(bad));
+            assert_eq!(encode(validate_issue(&issue(&plan))), message, "{bad}");
+        }
+        // The algorithm: a known name, exactly; a 32-byte key is no pair.
+        for bad in [
+            json!("Ed25519"),
+            json!("ed25519 "),
+            json!("mldsa87"),
+            json!(""),
+            json!(1),
+            json!(null),
+        ] {
+            let mut plan = good_plan();
+            plan.insert(PLAN_NEW_RECOVERY_KEY_ALGORITHM.into(), bad.clone());
+            assert_eq!(
+                encode(validate_issue(&issue(&plan))),
+                "plan new_recovery_key_algorithm is not a recovery key algorithm",
+                "{bad}"
+            );
+        }
+        let mut plan = good_plan();
+        plan.insert(
+            PLAN_NEW_RECOVERY_KEY_ALGORITHM.into(),
+            json!(PAIR_ALGORITHM),
         );
-        assert_eq!(plan_key(RFC_PUBLIC), Some(bytes(RFC_PUBLIC)));
+        assert_eq!(encode(validate_issue(&issue(&plan))), message);
+        assert_eq!(
+            lowercase_hex("0123456789abcdef".repeat(4).as_str()),
+            Some(bytes::<32>("0123456789abcdef".repeat(4).as_str()).to_vec())
+        );
         let plan = good_plan();
         let (_, parsed) = validate_issue(&issue(&plan)).unwrap();
         assert_eq!(
@@ -2915,16 +3241,176 @@ mod tests {
                 binding_id: "rb_new",
                 public_identity: "spki-sha256:new",
                 trust_anchor_ref: "deployment/operator-ca",
-                new_recovery_public_key: bytes(RFC_PUBLIC),
+                new_recovery_public_key: ed25519(RFC_PUBLIC),
+                recovery_key: None,
             }
         );
     }
 
-    /// The plan is closed to its eight members, and what a restore would
-    /// refuse is refused at the issue (provisional lead pick, 2026-11-24).
+    /// The new key's algorithm is stated by a production input, and
+    /// inferred from the key's length only by the test-only input when the
+    /// plan does not state it (section 5 of
+    /// `docs/proposals/recovery-hybrid-key.md`).
+    #[test]
+    fn only_the_test_only_input_infers_the_new_keys_algorithm() {
+        let mut plan = good_plan();
+        plan.remove(PLAN_NEW_RECOVERY_KEY_ALGORITHM);
+        let (_, parsed) = validate_issue(&issue(&plan)).unwrap();
+        assert_eq!(parsed.new_recovery_public_key, ed25519(RFC_PUBLIC));
+        assert_eq!(
+            inferred_algorithm(&[0; 32]),
+            Some(RecoveryKeyAlgorithm::Ed25519)
+        );
+        assert_eq!(
+            inferred_algorithm(&[0; PAIR_PUBLIC_KEY_LENGTH]),
+            Some(RecoveryKeyAlgorithm::MlDsa87P384)
+        );
+        for length in [0, 31, 33, PAIR_PUBLIC_KEY_LENGTH - 1] {
+            assert_eq!(inferred_algorithm(&vec![0; length]), None, "{length}");
+        }
+        // A length of no algorithm: nothing to infer.
+        plan.insert(PLAN_NEW_RECOVERY_PUBLIC_KEY.into(), json!("11".repeat(33)));
+        assert_eq!(
+            encode(validate_issue(&issue(&plan))),
+            "plan new_recovery_key_algorithm is not a recovery key algorithm"
+        );
+        // A production input (a DER key) never infers it.
+        let mut stated = good_plan();
+        stated.remove(PLAN_PUBLIC_IDENTITY);
+        let mut unstated = stated.clone();
+        unstated.remove(PLAN_NEW_RECOVERY_KEY_ALGORITHM);
+        let spki = [
+            &[
+                0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+            ][..],
+            &bytes::<32>(RFC_PUBLIC),
+        ]
+        .concat();
+        let checked = |plan: &JsonObject| {
+            let request = sealed::IssueFields {
+                credential: Credential::Key(&spki),
+                ..issue(plan)
+            };
+            let (full, _) = issued_plan(&request).unwrap();
+            super::validate_issue(&request, &full).map(drop)
+        };
+        assert_eq!(checked(&stated).ok(), Some(()));
+        match checked(&unstated) {
+            Err(ChallengeError::Store(RegistryError::Other(sqlx::Error::Encode(err)))) => {
+                assert_eq!(
+                    err.to_string(),
+                    "plan new_recovery_key_algorithm is not a recovery key algorithm"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A plan as stored carries the current key too, as two strings, both
+    /// or neither; the issue compares them with the state row's.
+    #[test]
+    fn the_plan_may_carry_the_current_key_as_two_strings() {
+        let mut plan = good_plan();
+        plan.insert(PLAN_RECOVERY_KEY_ALGORITHM.into(), json!(ED25519_ALGORITHM));
+        plan.insert(PLAN_RECOVERY_PUBLIC_KEY.into(), json!(hex(&[0x11; 32])));
+        assert_eq!(plan.len(), PLAN_MEMBERS.len() + PLAN_MEMBERS_V2.len());
+        let expected = hex(&[0x11; 32]);
+        let (_, parsed) = validate_issue(&issue(&plan)).unwrap();
+        assert_eq!(
+            parsed.recovery_key,
+            Some((ED25519_ALGORITHM, expected.as_str()))
+        );
+        for (algorithm, key) in [
+            (Some(json!(ED25519_ALGORITHM)), None),
+            (None, Some(json!(expected))),
+            (Some(json!(1)), Some(json!(expected))),
+            (Some(json!(ED25519_ALGORITHM)), Some(json!(null))),
+        ] {
+            let mut plan = good_plan();
+            if let Some(algorithm) = algorithm.clone() {
+                plan.insert(PLAN_RECOVERY_KEY_ALGORITHM.into(), algorithm);
+            }
+            if let Some(key) = key.clone() {
+                plan.insert(PLAN_RECOVERY_PUBLIC_KEY.into(), key);
+            }
+            assert_eq!(
+                encode(validate_issue(&issue(&plan))),
+                "plan recovery_key_algorithm and recovery_public_key are not two strings",
+                "{algorithm:?} {key:?}"
+            );
+        }
+    }
+
+    /// Step 3's order with the stored algorithm: the stored key is parsed
+    /// (`WeakKey`) before the plan's key is compared with it (`NotBound`),
+    /// so a stored key no algorithm reads is `WeakKey` even when the plan
+    /// names another key (the lead's ruling for PR 2, 2026-12-27).
+    #[test]
+    fn a_stored_key_is_parsed_before_the_plans_key_is_compared() {
+        let signer = SigningKey::from_bytes(&bytes(RFC_SECRET));
+        let mut plan = good_plan();
+        plan.insert(PLAN_RECOVERY_KEY_ALGORITHM.into(), json!(ED25519_ALGORITHM));
+        plan.insert(PLAN_RECOVERY_PUBLIC_KEY.into(), json!(RFC_PUBLIC));
+        plan.insert(PLAN_NEW_RECOVERY_PUBLIC_KEY.into(), json!(hex(&[0x11; 32])));
+        let expires = 1_790_000_300_000_000;
+        let challenge = encode_challenge_v2("op_1", 1, expires, &plan).unwrap();
+        let row = ChallengeRow {
+            id: "op_1".into(),
+            tenant_id: None,
+            actor_id: DEPLOYMENT_OPERATOR_ACTOR.into(),
+            kind: OPERATOR_RESTORATION.into(),
+            request_digest: challenge.request_digest().to_vec(),
+            expected_revision: 1,
+            immutable_plan: plan,
+            challenge_hash: Some(challenge.challenge_hash().to_vec()),
+            consumed: false,
+            revoked: false,
+            outcome: ISSUED.into(),
+            credential_key_algorithm: Some("ed25519".into()),
+            expires_at_us: Some(expires),
+        };
+        let state = |algorithm: &str, key: &[u8]| RecoveryState {
+            instance_id: "01936f4e-8a2b-7c3d-9e4f-0123456789ab".into(),
+            bootstrap_closed: true,
+            recovery_key_algorithm: algorithm.into(),
+            recovery_public_key: key.to_vec(),
+            recovery_key_identity: String::new(),
+            recovery_key_epoch: 1,
+            revision: 1,
+        };
+        let signature = signer.sign(challenge.message()).to_bytes();
+        let now = since_epoch(now()).unwrap();
+        let check = |state: &RecoveryState| check_challenge(state, &row, &signature, now);
+        assert_eq!(
+            check(&state(ED25519_ALGORITHM, &bytes::<32>(RFC_PUBLIC))),
+            Ok(expires)
+        );
+        // Another stored key than the plan's: `NotBound`.
+        assert_eq!(
+            check(&state(ED25519_ALGORITHM, &[0x11; 32])),
+            Err(NotRestorableReason::NotBound)
+        );
+        // A stored key its algorithm does not read, or an algorithm that is
+        // none: `WeakKey`, though the plan's key is another one too.
+        for (algorithm, key) in [
+            (ED25519_ALGORITHM, bytes::<32>(SMALL_ORDER[0]).to_vec()),
+            (ED25519_ALGORITHM, vec![0x11; 31]),
+            (PAIR_ALGORITHM, bytes::<32>(RFC_PUBLIC).to_vec()),
+            ("ed448", bytes::<32>(RFC_PUBLIC).to_vec()),
+        ] {
+            assert_eq!(
+                check(&state(algorithm, &key)),
+                Err(NotRestorableReason::WeakKey),
+                "{algorithm}"
+            );
+        }
+    }
+
+    /// The plan is closed to its members, and what a restore would refuse
+    /// is refused at the issue (provisional lead pick, 2026-11-24).
     #[test]
     fn the_plan_is_closed_and_checked_as_a_restore_checks_it() {
-        assert_eq!(good_plan().len(), 8);
+        assert_eq!(good_plan().len(), 9);
         for (name, value) in [
             ("operation", json!("restore")),
             ("nonce", json!("n")),
@@ -2937,7 +3423,7 @@ mod tests {
             plan.insert(name.into(), value);
             assert_eq!(
                 encode(validate_issue(&issue(&plan))),
-                "plan has a member other than the eight of an operator restoration",
+                "plan has a member other than those of an operator restoration",
                 "{name}"
             );
         }
@@ -2992,24 +3478,24 @@ mod tests {
         let mut plan = good_plan();
         plan.insert(PLAN_TRUST_ANCHOR_REF.into(), json!("ca\u{a0}\u{2028}"));
         assert!(validate_issue(&issue(&plan)).is_ok());
-        // The new key: the checks of "Keys", with their messages.
+        // The new key: the checks of "Keys", one message.
         let refused = SMALL_ORDER
             .iter()
-            .map(|key| (key.to_string(), KEY_SMALL_ORDER))
-            .chain(
-                NON_CANONICAL
-                    .iter()
-                    .map(|key| (key.to_string(), KEY_NOT_CANONICAL)),
-            )
-            .chain(UNDECODABLE.iter().map(|key| (hex(key), KEY_UNDECODABLE)));
-        for (key, message) in refused {
+            .chain(NON_CANONICAL.iter())
+            .map(|key| key.to_string())
+            .chain(UNDECODABLE.iter().map(|key| hex(key)));
+        for key in refused {
             let mut plan = good_plan();
             plan.insert(PLAN_NEW_RECOVERY_PUBLIC_KEY.into(), json!(key));
-            assert_eq!(encode(validate_issue(&issue(&plan))), message, "{key}");
+            assert_eq!(
+                encode(validate_issue(&issue(&plan))),
+                "plan new_recovery_public_key is not a valid key of its algorithm",
+                "{key}"
+            );
         }
     }
 
-    /// A DER input's plan is the caller's seven members and the identity
+    /// A DER input's plan is the caller's eight members and the identity
     /// derived from the key; a plan with an identity of its own is refused,
     /// and so is a key the derivation refuses, with its typed error, before
     /// the other checks.
@@ -3036,7 +3522,7 @@ mod tests {
         assert_eq!(*plan, expected);
         // The algorithm goes to the row, never into the signed plan.
         assert_eq!(key_algorithm, KeyAlgorithm::Ed25519);
-        assert_eq!(plan.len(), PLAN_MEMBERS.len());
+        assert_eq!(plan.len(), PLAN_MEMBERS.len() + 1);
         let (_, parsed) = super::validate_issue(&request, &plan).unwrap();
         assert_eq!(parsed.public_identity, derived);
         // A P-256 key (RFC 6979 A.2.5) records `p256`.
@@ -3213,42 +3699,23 @@ mod tests {
         );
     }
 
-    /// The pinned `C` and `M` of a fixed challenge, for the workstation to
-    /// conform to; the hashes computed independently of this code (Python's
-    /// `hashlib` over the same bytes).
+    /// The issue signs the format v2 only: the caller's plan with the
+    /// current key's two members added is a plan of the format v2, its `M`
+    /// starts with the v2 prefix, and its request digest is the
+    /// second-approver flow's over the same `C`. The bytes of `M` are
+    /// pinned in `super::recovery_v2`'s tests.
     #[test]
-    fn the_signed_message_is_pinned() {
-        let plan = good_plan();
-        let encoded = encode_challenge("op_1", 1, 1_790_000_300_000_000, &plan).unwrap();
-        let canonical = concat!(
-            r#"{"actor_id":"deployment_operator","expected_revision":1,"#,
-            r#""expires_at":1790000300000000,"id":"op_1","kind":"operator_restoration","#,
-            r#""plan":{"admin_id":"adm_new","binding_id":"rb_new","credential_id":"crd_new","#,
-            r#""instance_id":"01936f4e-8a2b-7c3d-9e4f-0123456789ab","#,
-            r#""new_recovery_public_key":"#,
-            r#""d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a","#,
-            r#""public_identity":"spki-sha256:new","recovery_key_epoch":1,"#,
-            r#""trust_anchor_ref":"deployment/operator-ca"},"tenant_id":null}"#
+    fn the_issue_signs_the_format_v2() {
+        let mut plan = good_plan();
+        plan.insert(PLAN_RECOVERY_KEY_ALGORITHM.into(), json!(ED25519_ALGORITHM));
+        plan.insert(PLAN_RECOVERY_PUBLIC_KEY.into(), json!(hex(&[0x11; 32])));
+        let encoded = encode_challenge_v2("op_1", 1, 1_790_000_300_000_000, &plan).unwrap();
+        assert!(
+            encoded
+                .message()
+                .starts_with(b"skyoauth.recovery_challenge.v2\n")
         );
-        assert_eq!(CHALLENGE_PREFIX, b"skyoauth.recovery_challenge.v1\n");
-        assert_eq!(
-            encoded.challenge,
-            [
-                &b"skyoauth.recovery_challenge.v1\n"[..],
-                canonical.as_bytes()
-            ]
-            .concat()
-        );
-        assert_eq!(
-            hex(&encoded.request_digest),
-            "34694852ec1514d9054822e6a5c7b650637176d5b16ab18bf4442d9531170808"
-        );
-        assert_eq!(
-            hex(&encoded.challenge_hash),
-            "38bfce122a7807a760f2e556496415859ce931a2589e0b9f4098f3eaf23bbcf4"
-        );
-        // The request digest is the second-approver flow's over the same C.
-        let envelope = DigestEnvelope {
+        let envelope = crate::operation::DigestEnvelope {
             id: "op_1",
             tenant_id: None,
             actor_id: "deployment_operator",
@@ -3257,28 +3724,12 @@ mod tests {
             expires_at_us: 1_790_000_300_000_000,
             plan: &plan,
         };
-        assert_eq!(envelope.canonical_json().unwrap(), canonical);
         assert_eq!(
             envelope.digest().unwrap().as_bytes(),
-            &encoded.request_digest
+            encoded.request_digest()
         );
-        // Every input changes M.
-        let mut other = good_plan();
-        other.insert(PLAN_ADMIN_ID.into(), json!("adm_other"));
-        for changed in [
-            encode_challenge("op_2", 1, 1_790_000_300_000_000, &plan),
-            encode_challenge("op_1", 2, 1_790_000_300_000_000, &plan),
-            encode_challenge("op_1", 1, 1_790_000_300_000_001, &plan),
-            encode_challenge("op_1", 1, 1_790_000_300_000_000, &other),
-        ] {
-            let changed = changed.unwrap();
-            assert_ne!(changed.challenge, encoded.challenge);
-            assert_ne!(changed.challenge_hash, encoded.challenge_hash);
-            assert_ne!(changed.request_digest, encoded.request_digest);
-        }
-        let mut fraction = good_plan();
-        fraction.insert("x".into(), json!(1.5));
-        assert_eq!(encode_challenge("op_1", 1, 0, &fraction), Err(NotCanonical));
+        // The caller's plan alone (no current key) is no plan of the v2.
+        assert!(encode_challenge_v2("op_1", 1, 1_790_000_300_000_000, &good_plan()).is_err());
     }
 
     /// The audit writer's years, as in bootstrap, for every call.
@@ -3348,6 +3799,23 @@ mod tests {
         assert_eq!(error.to_string(), "a recovery challenge cannot be issued");
         assert_eq!(format!("{error:?}"), "NotIssuable");
         assert!(error.source().is_none());
+        for (error, display, debug) in [
+            (
+                ChallengeError::RecoveryKeyAlgorithm,
+                "the new recovery key's algorithm is not accepted",
+                "RecoveryKeyAlgorithm",
+            ),
+            (
+                ChallengeError::RecoveryKeyRetired,
+                "the new recovery key was enrolled before",
+                "RecoveryKeyRetired",
+            ),
+        ] {
+            assert_eq!(error.to_string(), display);
+            assert_eq!(format!("{error:?}"), debug);
+            assert!(error.source().is_none());
+            assert_ne!(error, ChallengeError::NotIssuable);
+        }
         assert_eq!(ChallengeError::NotIssuable, ChallengeError::NotIssuable);
         let store = ChallengeError::from(sqlx::Error::PoolClosed);
         assert_ne!(store, ChallengeError::from(sqlx::Error::PoolClosed));
@@ -3369,6 +3837,11 @@ mod tests {
                 RestoreError::UnsupportedIsolation,
                 "operator restoration runs only at READ COMMITTED",
                 "UnsupportedIsolation",
+            ),
+            (
+                RestoreError::RecoveryKeyRefused,
+                "the new recovery public key is no longer accepted",
+                "RecoveryKeyRefused",
             ),
         ] {
             assert_eq!(error.to_string(), display);
@@ -3468,6 +3941,8 @@ mod tests {
             REVOKE_ALL_CREDENTIALS,
             ROTATE_RECOVERY_KEY,
             MARK_RESTORED,
+            INSERT_RECOVERY_KEY_HISTORY,
+            RECOVERY_KEY_IN_HISTORY,
         ] {
             // Plain statements: no clock, one statement, and a conflict is
             // the database's `23505`.

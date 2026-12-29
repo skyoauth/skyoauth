@@ -14,7 +14,7 @@
 //! in a private 0700 directory, `--service-uid` the directory's owner read
 //! from its metadata (so the socket path checks pass for any user, root
 //! included), serving the golden reply lines of
-//! `tests/conformance/fixtures/_wire/local_transport.v1.json` (the bytes
+//! `tests/conformance/fixtures/_wire/local_transport.v2.json` (the bytes
 //! the real service sent) and checking that each request line received is
 //! the fixture's golden request, byte for byte, and how many connections
 //! were made. Every outcome: each command's output, every member of a
@@ -107,6 +107,12 @@ fn online_usage_errors_are_exit_2() {
         arguments
     };
     let key = "c050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445a";
+    // A recovery key is given by its HEX or its public key file: the
+    // message names both.
+    let required = |flag: &str| match flag {
+        "--recovery-key" | "--new-recovery-key" => format!("{flag} or {flag}-file is required"),
+        other => format!("{other} is required"),
+    };
     let bootstrap_flags = [
         "--instance-id",
         "SENTINEL-INSTANCE",
@@ -239,7 +245,7 @@ fn online_usage_errors_are_exit_2() {
                 arguments.push(argument);
             }
         }
-        cases.push((arguments, format!("{left_out} is required")));
+        cases.push((arguments, required(left_out)));
     }
     let uid_message = "--service-uid is not a UID: an integer from 0 to 4294967295 in its \
                        shortest decimal form";
@@ -295,7 +301,7 @@ fn online_usage_errors_are_exit_2() {
                     arguments.push(argument);
                 }
             }
-            cases.push((arguments, format!("{} is required", flags[at])));
+            cases.push((arguments, required(flags[at])));
         }
         let mut arguments = vec![command];
         arguments.extend(flags);
@@ -406,9 +412,10 @@ fn the_help_names_the_online_commands() {
     assert!(!help.stdout.contains("not implemented"), "{help:?}");
     for text in [
         "skyoauth-operator bootstrap SOCKET --instance-id ID --credential-spki FILE\n      \
-         --trust-anchor REF --recovery-key HEX",
+         --trust-anchor REF\n      (--recovery-key HEX | --recovery-key-file FILE)",
         "skyoauth-operator issue-challenge SOCKET --credential-spki FILE\n      \
-         --trust-anchor REF --new-recovery-key HEX --out FILE",
+         --trust-anchor REF --out FILE\n      \
+         (--new-recovery-key HEX | --new-recovery-key-file FILE)",
         "skyoauth-operator restore SOCKET --response FILE",
         "skyoauth-operator preview SOCKET --response FILE",
         "skyoauth-operator status SOCKET [--challenge FILE | --response FILE]",
@@ -429,9 +436,14 @@ fn the_help_names_the_online_commands() {
         "issue-challenge creates --out, a new\nfile",
         "revoked_credential_ids_complete: yes or no",
         "On a\nplatform without Unix sockets, the online commands exit 2.",
-        "; 5 the outcome of a write (bootstrap, issue-challenge, restore)\nis unknown: do not \
-         repeat a bootstrap or a restore, reconcile first as the\nmessage says; an \
-         issue-challenge cannot be reconciled: issue again;",
+        "; 5 the outcome of a write (bootstrap, issue-challenge, restore,\na remote decision, \
+         a remote trust source, trust keyset, keyset version,\npolicy, egress\nallowlist, \
+         role binding, \
+         principal binding or service grant write, an\noperator disable or a credential \
+         revocation, an enrollment or\na credential add, a\nresource server, tenant assignment, \
+         action, checker, tenant, \
+         principal\nor service write)\nis unknown: do not repeat a bootstrap, a restore or a remote write,\nreconcile \
+         first as the message says; an issue-challenge cannot be\nreconciled: issue again;",
         "after a write that succeeded, the message says what was\ncommitted, as does an issue \
          whose --out cannot then be written; a 5 stays\n5, and such a write whose standard \
          error cannot be written either is 5)",
@@ -590,4 +602,4 @@ fn online_commands_exit_2_without_unix_sockets() {
 
 mod parse;
 #[cfg(unix)]
-mod unix;
+pub(super) mod unix;

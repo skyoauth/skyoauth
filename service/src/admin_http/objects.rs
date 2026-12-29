@@ -1,11 +1,17 @@
 //! The wire bodies of the objects a write applies (S4-1; the later write
 //! slices reuse them): a keyset version, a trust source, the instance
 //! security policy and, since S5d, an operator identity, its credential and
-//! a role binding, as an approval returns them ([`AppliedObject`]) and as a
-//! direct write does; a keyset's versions read lists each version as the
-//! same [`KeysetVersionObject`], and each single-object read answers its
-//! row as the same type its writes answer. The registry models derive no `Serialize`, so each
-//! body is built here, member by member, from the row the library returned
+//! a role binding, an egress allowlist entry, since S3c-3a, a service
+//! grant and a trust keyset (the parent of its versions, which its own
+//! routes, `keyset_parents`, answer too), as an approval
+//! returns them ([`AppliedObject`]) and as a direct write does, and, since
+//! S10a-1 to S10a-5 and S10a-7, a resource server, an audience tenant assignment, a resource action, a checker, a
+//! tenant, a workload or service principal and a service identity, which no
+//! approval returns (their writes are never gated); a keyset's versions
+//! read lists each version as the same [`KeysetVersionObject`], and each
+//! single-object read answers its row as the same type its writes answer.
+//! The registry models derive no `Serialize`, so each body is built here,
+//! member by member, from the row the library returned
 //! (see the module docs of [`crate::admin_http`], "Objects").
 //!
 //! No body holds a secret or a private key member: a source names its CA
@@ -16,18 +22,21 @@
 //! `skyoauth.audit-sink.v1` and one 0x00 byte, then the canonical JSON of
 //! the sink's endpoint, its effective `server_name` and its CA and client
 //! certificate digests, never a key or a file path; see
-//! `crate::audit_sink`), and an operator credential is
+//! `crate::audit_sink`), an operator credential is
 //! given by its public identity (`spki-sha256:`, the digest of the public
-//! key) and its trust anchor reference, never by the key's bytes.
+//! key) and its trust anchor reference, never by the key's bytes, and a
+//! checker by its public mTLS identity, the same digest.
 
-use std::time::SystemTime;
+use std::{collections::BTreeMap, time::SystemTime};
 
 use serde::Serialize;
 
 use crate::operation::{Applied, microseconds_since_epoch};
 use crate::persistence::registry::{
     AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding,
-    InstanceSecurityPolicy, JsonObject, RegistryError, TrustKeysetVersion,
+    AudienceTenantAssignment, EgressAllowlistEntry, InstanceSecurityPolicy, JsonObject, Principal,
+    PrincipalBinding, Profile, RegistryError, Rendered, ResourceAction, ResourceServer,
+    ResourceServerChecker, ServiceGrant, ServiceIdentity, Tenant, TrustKeyset, TrustKeysetVersion,
     TrustKeysetVersionSummary, TrustSource,
 };
 use crate::trust::DisabledSource;
@@ -341,7 +350,40 @@ pub(super) struct EnrolledObject {
     credential: CredentialObject,
 }
 
+impl OperatorObject {
+    /// The operator's ID.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl CredentialObject {
+    /// The credential's ID.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl RoleBindingObject {
+    /// The binding's ID.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl EgressEntryObject {
+    /// The entry's ID.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 impl EnrolledObject {
+    /// The new operator's ID and its credential's.
+    pub(super) fn ids(&self) -> (&str, &str) {
+        (self.operator.id(), self.credential.id())
+    }
+
     pub(super) fn new(
         identity: AdminIdentity,
         credential: AdminCredential,
@@ -378,6 +420,407 @@ impl From<AdminRoleBinding> for RoleBindingObject {
     }
 }
 
+/// An egress allowlist entry (IR-152): the instance view's members, its
+/// `purpose`, its `exact_destination`, its `status` and its `revision`,
+/// with no tenant (an entry is instance-global).
+#[derive(Debug, Serialize)]
+pub(super) struct EgressEntryObject {
+    id: String,
+    purpose: &'static str,
+    exact_destination: String,
+    status: &'static str,
+    revision: i64,
+}
+
+impl From<EgressAllowlistEntry> for EgressEntryObject {
+    fn from(entry: EgressAllowlistEntry) -> Self {
+        Self {
+            id: entry.id,
+            purpose: entry.purpose.as_str(),
+            exact_destination: entry.exact_destination,
+            status: entry.status.as_str(),
+            revision: entry.revision,
+        }
+    }
+}
+
+/// An egress allowlist entry as the tenant view lists it (IR-152, public-api
+/// §7.1, the `/admin/v1/tenants/{tenant}/egress-allowlist` row): the entry
+/// a tenant operator chooses from, its `id`, `purpose`, `exact_destination`
+/// and `status`, in the instance view's order, without its `revision`
+/// (only an instance `security_admin` writes an entry, so only the instance
+/// view, [`EgressEntryObject`], answers the revision a write expects).
+#[derive(Debug, Serialize)]
+pub(super) struct EgressViewObject {
+    id: String,
+    purpose: &'static str,
+    exact_destination: String,
+    status: &'static str,
+}
+
+impl From<EgressAllowlistEntry> for EgressViewObject {
+    fn from(entry: EgressAllowlistEntry) -> Self {
+        Self {
+            id: entry.id,
+            purpose: entry.purpose.as_str(),
+            exact_destination: entry.exact_destination,
+            status: entry.status.as_str(),
+        }
+    }
+}
+
+/// A resource server (IR-070, IR-071): every column of its row,
+/// `allowed_profiles` and `status` by their stored names and
+/// `constraint_versions` the stored list, each element any JSON value.
+#[derive(Debug, Serialize)]
+pub(super) struct ResourceServerObject {
+    id: String,
+    audience: String,
+    name: String,
+    allowed_profiles: Vec<&'static str>,
+    scopes: Vec<String>,
+    /// Always set but where a read (the single `GET`, an element of the
+    /// list) or the short disable's answer holds a stored value that cannot
+    /// be rendered (`null`; [`Rendered`]): a resource server never stores
+    /// `null` there.
+    constraint_versions: Option<Vec<serde_json::Value>>,
+    status: &'static str,
+    revision: i64,
+}
+
+impl From<ResourceServer> for ResourceServerObject {
+    fn from(server: ResourceServer) -> Self {
+        Self {
+            id: server.id,
+            audience: server.audience,
+            name: server.name,
+            allowed_profiles: (server.allowed_profiles.into_iter())
+                .map(Profile::as_str)
+                .collect(),
+            scopes: server.scopes,
+            constraint_versions: Some(server.constraint_versions),
+            status: server.status.as_str(),
+            revision: server.revision,
+        }
+    }
+}
+
+/// A read's answer, and the short disable's: the row as read or written,
+/// its `constraint_versions` `null` when the stored value cannot be
+/// rendered (the placeholder of [`Rendered`] is never answered).
+impl From<Rendered<ResourceServer>> for ResourceServerObject {
+    fn from(read: Rendered<ResourceServer>) -> Self {
+        let mut object = Self::from(read.row);
+        if !read.rendered {
+            object.constraint_versions = None;
+        }
+        object
+    }
+}
+
+impl ResourceServerObject {
+    /// The resource server's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// An audience tenant assignment (identity-registry section 7.2): every
+/// column of its row, `allowed_profiles` and `status` by their stored names
+/// and `constraint_versions` the stored list, each element any JSON value.
+#[derive(Debug, Serialize)]
+pub(super) struct AssignmentObject {
+    id: String,
+    resource_server_id: String,
+    tenant_id: String,
+    allowed_profiles: Vec<&'static str>,
+    allowed_scopes: Vec<String>,
+    /// Always set but where a read (the single `GET`, an element of the
+    /// list) or the short disable's answer holds a stored value that cannot
+    /// be rendered (`null`; [`Rendered`]): an assignment never stores `null`
+    /// there.
+    constraint_versions: Option<Vec<serde_json::Value>>,
+    status: &'static str,
+    revision: i64,
+}
+
+impl From<AudienceTenantAssignment> for AssignmentObject {
+    fn from(assignment: AudienceTenantAssignment) -> Self {
+        Self {
+            id: assignment.id,
+            resource_server_id: assignment.resource_server_id,
+            tenant_id: assignment.tenant_id,
+            allowed_profiles: (assignment.allowed_profiles.into_iter())
+                .map(Profile::as_str)
+                .collect(),
+            allowed_scopes: assignment.allowed_scopes,
+            constraint_versions: Some(assignment.constraint_versions),
+            status: assignment.status.as_str(),
+            revision: assignment.revision,
+        }
+    }
+}
+
+/// A read's answer, and the short disable's: the row as read or written,
+/// its `constraint_versions` `null` when the stored value cannot be
+/// rendered (the placeholder of [`Rendered`] is never answered).
+impl From<Rendered<AudienceTenantAssignment>> for AssignmentObject {
+    fn from(read: Rendered<AudienceTenantAssignment>) -> Self {
+        let mut object = Self::from(read.row);
+        if !read.rendered {
+            object.constraint_versions = None;
+        }
+        object
+    }
+}
+
+impl AssignmentObject {
+    /// The assignment's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// A resource action (identity-registry section 7.4): every column of its
+/// row, `accepted_profiles` and `status` by their stored names. Its lists
+/// hold strings only (their domains, `0003`), so every stored row renders;
+/// the only member that may be `null` is `max_stream_duration_seconds`.
+#[derive(Debug, Serialize)]
+pub(super) struct ActionObject {
+    id: String,
+    resource_server_id: String,
+    action_name: String,
+    required_scopes: Vec<String>,
+    accepted_profiles: Vec<&'static str>,
+    required_resource_dimensions: Vec<String>,
+    live_check_required: bool,
+    stream_capable: bool,
+    max_stream_duration_seconds: Option<i32>,
+    max_session_lease_seconds: i32,
+    status: &'static str,
+    revision: i64,
+}
+
+impl From<ResourceAction> for ActionObject {
+    fn from(action: ResourceAction) -> Self {
+        Self {
+            id: action.id,
+            resource_server_id: action.resource_server_id,
+            action_name: action.action_name,
+            required_scopes: action.required_scopes,
+            accepted_profiles: (action.accepted_profiles.into_iter())
+                .map(Profile::as_str)
+                .collect(),
+            required_resource_dimensions: action.required_resource_dimensions,
+            live_check_required: action.live_check_required,
+            stream_capable: action.stream_capable,
+            max_stream_duration_seconds: action.max_stream_duration_seconds,
+            max_session_lease_seconds: action.max_session_lease_seconds,
+            status: action.status.as_str(),
+            revision: action.revision,
+        }
+    }
+}
+
+impl ActionObject {
+    /// The action's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// A checker (identity-registry section 7.3, `ResourceServerChecker`):
+/// every member of the model in its order, `key_algorithm` and `status` by
+/// their stored names, `public_mtls_identity` the `spki-sha256:` identity
+/// the server derived from the key (never the key's bytes) and
+/// `allowed_tenant_ids` its tenant set, sorted byte-wise. Every column is
+/// text within its `CHECK` or a text row of its tenant set (`0003`), so
+/// every stored row renders and no member is ever `null`.
+#[derive(Debug, Serialize)]
+pub(super) struct CheckerObject {
+    id: String,
+    resource_server_id: String,
+    public_mtls_identity: String,
+    key_algorithm: &'static str,
+    allowed_tenant_ids: Vec<String>,
+    status: &'static str,
+    revision: i64,
+}
+
+impl From<ResourceServerChecker> for CheckerObject {
+    fn from(checker: ResourceServerChecker) -> Self {
+        Self {
+            id: checker.id,
+            resource_server_id: checker.resource_server_id,
+            public_mtls_identity: checker.public_mtls_identity,
+            key_algorithm: checker.key_algorithm.as_str(),
+            allowed_tenant_ids: checker.allowed_tenant_ids,
+            status: checker.status.as_str(),
+            revision: checker.revision,
+        }
+    }
+}
+
+impl CheckerObject {
+    /// The checker's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// A tenant: every column of its row, then the two read-only mirrors of
+/// the instance security policy every answer of a tenant carries
+/// (public-api, the `/admin/v1/tenants/{tenant}` row), read from the policy
+/// row with the tenant ([`TenantObject::new`]). `secret_namespace` is the
+/// stored opaque value, which no write body names.
+#[derive(Debug, Serialize)]
+pub(super) struct TenantObject {
+    id: String,
+    name: String,
+    secret_namespace: String,
+    status: &'static str,
+    /// Whole microseconds since the Unix epoch.
+    created_at: i64,
+    revision: i64,
+    single_actor_mode: bool,
+    widening_second_approver: bool,
+}
+
+impl TenantObject {
+    /// The tenant `tenant` with the policy's `(single_actor_mode,
+    /// widening_second_approver)`, as
+    /// [`get_tenant_policy_mirrors`](crate::persistence::registry::get_tenant_policy_mirrors)
+    /// reads them. A creation time an `i64` of microseconds cannot hold is
+    /// [`RegistryError::UnreadableTimestamp`]: a 500, as for every object's
+    /// time.
+    pub(super) fn new(
+        tenant: Tenant,
+        (single_actor_mode, widening_second_approver): (bool, bool),
+    ) -> Result<Self, RegistryError> {
+        let created_at = microseconds(tenant.created_at, "tenant", "created_at", &tenant.id)?;
+        Ok(Self {
+            id: tenant.id,
+            name: tenant.name,
+            secret_namespace: tenant.secret_namespace,
+            status: tenant.status.as_str(),
+            created_at,
+            revision: tenant.revision,
+            single_actor_mode,
+            widening_second_approver,
+        })
+    }
+
+    /// The tenant's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// A workload or service principal (identity-registry section 5.1): every
+/// column of its row, `kind` and `status` by their stored names and
+/// `created_at` in whole microseconds. A human principal is never answered
+/// (no route under a tenant's path reads one). Its columns are text within
+/// their `CHECK`s and its creation time within the `0007` range check, so a
+/// stored principal always renders; with that check dropped, a time an
+/// `i64` of microseconds cannot hold is [`RegistryError::UnreadableTimestamp`].
+#[derive(Debug, Serialize)]
+pub(super) struct PrincipalObject {
+    id: String,
+    tenant_id: String,
+    kind: &'static str,
+    name: String,
+    status: &'static str,
+    /// Whole microseconds since the Unix epoch.
+    created_at: i64,
+    revision: i64,
+}
+
+impl TryFrom<Principal> for PrincipalObject {
+    type Error = RegistryError;
+
+    fn try_from(principal: Principal) -> Result<Self, RegistryError> {
+        let created_at = microseconds(
+            principal.created_at,
+            "principal",
+            "created_at",
+            &principal.id,
+        )?;
+        Ok(Self {
+            id: principal.id,
+            tenant_id: principal.tenant_id,
+            kind: principal.kind.as_str(),
+            name: principal.name,
+            status: principal.status.as_str(),
+            created_at,
+            revision: principal.revision,
+        })
+    }
+}
+
+impl PrincipalObject {
+    /// The principal's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// A service identity (identity-registry section 5.1, `ServiceIdentity`):
+/// every column of its row and its audiences, `status` by its stored name,
+/// `max_scopes` the stored list and `max_resource_constraints` the stored
+/// object. Its ID is its service principal's.
+#[derive(Debug, Serialize)]
+pub(super) struct ServiceObject {
+    id: String,
+    tenant_id: String,
+    name: String,
+    max_scopes: Vec<String>,
+    /// Always set but where a read (the single `GET`, an element of the
+    /// list), the short disable's answer or an audience removal's holds a
+    /// stored value that cannot be rendered (`null`; [`Rendered`]): an
+    /// identity never stores `null` there.
+    max_resource_constraints: Option<JsonObject>,
+    /// Sorted byte-wise.
+    resource_server_ids: Vec<String>,
+    status: &'static str,
+    revision: i64,
+}
+
+impl From<ServiceIdentity> for ServiceObject {
+    fn from(identity: ServiceIdentity) -> Self {
+        Self {
+            id: identity.id,
+            tenant_id: identity.tenant_id,
+            name: identity.name,
+            max_scopes: identity.max_scopes,
+            max_resource_constraints: Some(identity.max_resource_constraints),
+            resource_server_ids: identity.resource_server_ids,
+            status: identity.status.as_str(),
+            revision: identity.revision,
+        }
+    }
+}
+
+/// A read's answer, the short disable's and an audience removal's: the row
+/// as read or written, its `max_resource_constraints` `null` when the
+/// stored value cannot be rendered (the placeholder of [`Rendered`] is never
+/// answered).
+impl From<Rendered<ServiceIdentity>> for ServiceObject {
+    fn from(read: Rendered<ServiceIdentity>) -> Self {
+        let mut object = Self::from(read.row);
+        if !read.rendered {
+            object.max_resource_constraints = None;
+        }
+        object
+    }
+}
+
+impl ServiceObject {
+    /// The service identity's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 /// The object an approval applied, serialized as the object itself.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
@@ -391,6 +834,171 @@ pub(super) enum AppliedObject {
     OperatorCredential(CredentialObject),
     /// An `operator_role_binding_create`'s or `_enable`'s binding.
     OperatorRoleBinding(RoleBindingObject),
+    /// An `egress_allowlist_entry_create`'s or `_enable`'s entry.
+    EgressAllowlistEntry(EgressEntryObject),
+    /// A `service_grant_create`'s, `_update`'s, `_binding_add`'s or
+    /// `_audience_add`'s grant, or a `service_grant_delete`'s as it was.
+    ServiceGrant(Box<ServiceGrantObject>),
+    /// A `principal_binding_create`'s or `_update`'s binding, or a
+    /// `principal_binding_delete`'s as it was.
+    PrincipalBinding(PrincipalBindingObject),
+    /// A `trust_keyset_create`'s or `_enable`'s keyset.
+    Keyset(KeysetObject),
+}
+
+/// A trust keyset, the parent of its versions: every column of its row,
+/// as the approve of a keyset kind answers it, `status` by its stored name.
+/// The keyset routes (`keyset_parents`) answer their rows as the same type.
+#[derive(Debug, Serialize)]
+pub(super) struct KeysetObject {
+    id: String,
+    tenant_id: String,
+    name: String,
+    status: &'static str,
+    revision: i64,
+}
+
+impl KeysetObject {
+    /// The keyset's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl From<TrustKeyset> for KeysetObject {
+    fn from(keyset: TrustKeyset) -> Self {
+        Self {
+            id: keyset.id,
+            tenant_id: keyset.tenant_id,
+            name: keyset.name,
+            status: keyset.status.as_str(),
+            revision: keyset.revision,
+        }
+    }
+}
+
+/// A principal binding: every column of its row, as the approve of a
+/// binding kind answers it (the binding routes, S10a-8, answer their rows
+/// as the same type). `profile` and `status` by their stored names, and
+/// `claim_match_policy` the stored object of strings (the `0004` check
+/// keeps it one, so every stored binding renders).
+#[derive(Debug, Serialize)]
+pub(super) struct PrincipalBindingObject {
+    id: String,
+    tenant_id: String,
+    name: String,
+    trust_source_id: String,
+    profile: &'static str,
+    claim_match_policy: BTreeMap<String, String>,
+    workload_principal_id: String,
+    status: &'static str,
+    revision: i64,
+}
+
+impl From<PrincipalBinding> for PrincipalBindingObject {
+    fn from(binding: PrincipalBinding) -> Self {
+        Self {
+            id: binding.id,
+            tenant_id: binding.tenant_id,
+            name: binding.name,
+            trust_source_id: binding.trust_source_id,
+            profile: binding.profile.as_str(),
+            claim_match_policy: binding.claim_match_policy,
+            workload_principal_id: binding.workload_principal_id,
+            status: binding.status.as_str(),
+            revision: binding.revision,
+        }
+    }
+}
+
+impl PrincipalBindingObject {
+    /// The binding's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// A service grant: every column of its row and its two lists, as the
+/// approve of a grant kind answers it (the grant routes, S10a-9, answer
+/// their rows as the same type). `mode`, `status` and `activation_state` by
+/// their stored names, both lists sorted byte-wise. The approve's row was
+/// read strictly, so every member renders; `resource_constraints` is the
+/// stored object.
+#[derive(Debug, Serialize)]
+pub(super) struct ServiceGrantObject {
+    id: String,
+    tenant_id: String,
+    name: String,
+    actor_principal_id: String,
+    target_service_id: Option<String>,
+    mode: &'static str,
+    scopes: Vec<String>,
+    default_scopes: Option<Vec<String>>,
+    /// Always set but where a read (the single `GET`, an element of the
+    /// list), the short disable's answer or a list removal's holds a stored
+    /// value that cannot be rendered (`null`; [`Rendered`]): a grant never
+    /// stores `null` there.
+    resource_constraints: Option<JsonObject>,
+    /// Seconds.
+    max_ttl: i32,
+    /// Whole microseconds since the Unix epoch, `null` for no end.
+    valid_until: Option<i64>,
+    status: &'static str,
+    activation_state: &'static str,
+    allowed_binding_ids: Vec<String>,
+    resource_server_ids: Vec<String>,
+    revision: i64,
+}
+
+impl TryFrom<ServiceGrant> for ServiceGrantObject {
+    type Error = RegistryError;
+
+    fn try_from(grant: ServiceGrant) -> Result<Self, RegistryError> {
+        let valid_until = grant
+            .valid_until
+            .map(|at| microseconds(at, "service_grant", "valid_until", &grant.id))
+            .transpose()?;
+        Ok(Self {
+            id: grant.id,
+            tenant_id: grant.tenant_id,
+            name: grant.name,
+            actor_principal_id: grant.actor_principal_id,
+            target_service_id: grant.target_service_id,
+            mode: grant.mode.as_str(),
+            scopes: grant.scopes,
+            default_scopes: grant.default_scopes,
+            resource_constraints: Some(grant.resource_constraints),
+            max_ttl: grant.max_ttl,
+            valid_until,
+            status: grant.status.as_str(),
+            activation_state: grant.activation_state.as_str(),
+            allowed_binding_ids: grant.allowed_binding_ids,
+            resource_server_ids: grant.resource_server_ids,
+            revision: grant.revision,
+        })
+    }
+}
+
+/// A read's answer, the short disable's and a list removal's: the row as
+/// read or written, its `resource_constraints` `null` when the stored value
+/// cannot be rendered (the placeholder of [`Rendered`] is never answered).
+impl TryFrom<Rendered<ServiceGrant>> for ServiceGrantObject {
+    type Error = RegistryError;
+
+    fn try_from(read: Rendered<ServiceGrant>) -> Result<Self, RegistryError> {
+        let mut object = Self::try_from(read.row)?;
+        if !read.rendered {
+            object.resource_constraints = None;
+        }
+        Ok(object)
+    }
+}
+
+impl ServiceGrantObject {
+    /// The grant's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
 }
 
 impl TryFrom<Applied> for AppliedObject {
@@ -411,6 +1019,10 @@ impl TryFrom<Applied> for AppliedObject {
                 Self::OperatorCredential(credential.try_into()?)
             }
             Applied::OperatorRoleBinding(binding) => Self::OperatorRoleBinding(binding.into()),
+            Applied::EgressAllowlistEntry(entry) => Self::EgressAllowlistEntry(entry.into()),
+            Applied::ServiceGrant(grant) => Self::ServiceGrant(Box::new(grant.try_into()?)),
+            Applied::PrincipalBinding(binding) => Self::PrincipalBinding(binding.into()),
+            Applied::Keyset(keyset) => Self::Keyset(keyset.into()),
         })
     }
 }
@@ -422,6 +1034,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::operation::RenderedGrant;
     use crate::persistence::registry::{AssertionProfile, ReplayMode, Status, TrustSourceKind};
 
     fn object(value: Value) -> JsonObject {
@@ -448,6 +1061,29 @@ mod tests {
 
     fn body(object: &impl Serialize) -> Value {
         serde_json::to_value(object).unwrap()
+    }
+
+    /// A keyset, the parent of its versions: every column, the status by
+    /// its stored name.
+    #[test]
+    fn a_keyset_body() {
+        for (status, name) in [(Status::Enabled, "enabled"), (Status::Disabled, "disabled")] {
+            let keyset = TrustKeyset {
+                id: "tks_1".into(),
+                tenant_id: "ten_a".into(),
+                name: "partner-keys".into(),
+                status,
+                revision: 2,
+            };
+            let applied = AppliedObject::try_from(Applied::Keyset(keyset)).unwrap();
+            assert_eq!(
+                body(&applied),
+                json!({
+                    "id": "tks_1", "tenant_id": "ten_a", "name": "partner-keys",
+                    "status": name, "revision": 2,
+                })
+            );
+        }
     }
 
     /// A keyset version: its members, times in microseconds, no key set.
@@ -741,6 +1377,161 @@ mod tests {
         assert_eq!(
             body(&CredentialSummaryObject::try_from(summary).unwrap()),
             json!({"id": "crd_1", "admin_id": "adm_1", "status": "enabled", "revoked_at": null})
+        );
+    }
+
+    /// An egress entry approved: exactly the instance view's members and
+    /// its revision, `purpose` and `status` by their stored names, no
+    /// tenant.
+    #[test]
+    fn an_egress_entry_body() {
+        use crate::persistence::registry::{EgressAllowlistEntry, EgressPurpose};
+        let entry = EgressAllowlistEntry {
+            id: "egr_1".into(),
+            purpose: EgressPurpose::TokenReview,
+            exact_destination: "https://k8s.example/apis/authentication.k8s.io/v1/tokenreviews"
+                .into(),
+            status: Status::Enabled,
+            revision: 2,
+        };
+        assert_eq!(
+            body(&AppliedObject::try_from(Applied::EgressAllowlistEntry(entry)).unwrap()),
+            json!({
+                "id": "egr_1", "purpose": "token_review",
+                "exact_destination": "https://k8s.example/apis/authentication.k8s.io/v1/tokenreviews",
+                "status": "enabled", "revision": 2,
+            })
+        );
+    }
+
+    /// A grant approved: exactly its columns and both lists, `mode`,
+    /// `status` and `activation_state` by their stored names,
+    /// `resource_constraints` as the stored object (not the plan's text),
+    /// `valid_until` in microseconds or `null`; a time an `i64` cannot hold
+    /// is an unreadable timestamp.
+    #[test]
+    fn a_service_grant_body() {
+        use crate::persistence::registry::{ActivationState, GrantMode};
+        let grant = ServiceGrant {
+            id: "grt_1".into(),
+            tenant_id: "ten_a".into(),
+            name: "grant-1".into(),
+            actor_principal_id: "wld_1".into(),
+            target_service_id: Some("svc_1".into()),
+            mode: GrantMode::Delegation,
+            scopes: vec!["read".into()],
+            default_scopes: None,
+            resource_constraints: object(json!({"ratio": 1.5, "a": [1]})),
+            max_ttl: 300,
+            valid_until: Some(UNIX_EPOCH + Duration::from_micros(1_790_000_000_123_456)),
+            status: Status::Enabled,
+            activation_state: ActivationState::NotRequired,
+            allowed_binding_ids: vec!["bnd_1".into(), "bnd_2".into()],
+            resource_server_ids: vec!["rs_1".into()],
+            revision: 3,
+        };
+        assert_eq!(
+            body(&AppliedObject::try_from(Applied::ServiceGrant(grant.clone())).unwrap()),
+            json!({
+                "id": "grt_1", "tenant_id": "ten_a", "name": "grant-1",
+                "actor_principal_id": "wld_1", "target_service_id": "svc_1",
+                "mode": "delegation", "scopes": ["read"], "default_scopes": null,
+                "resource_constraints": {"a": [1], "ratio": 1.5}, "max_ttl": 300,
+                "valid_until": 1_790_000_000_123_456_i64, "status": "enabled",
+                "activation_state": "not_required",
+                "allowed_binding_ids": ["bnd_1", "bnd_2"], "resource_server_ids": ["rs_1"],
+                "revision": 3,
+            })
+        );
+        let direct = ServiceGrant {
+            target_service_id: None,
+            mode: GrantMode::Direct,
+            valid_until: None,
+            default_scopes: Some(vec![]),
+            ..grant.clone()
+        };
+        let direct = body(&AppliedObject::try_from(Applied::ServiceGrant(direct)).unwrap());
+        // The size bound's rendering of a grant is this body's length.
+        for grant in [
+            grant.clone(),
+            ServiceGrant {
+                target_service_id: None,
+                default_scopes: Some(vec!["read".into()]),
+                valid_until: None,
+                ..grant.clone()
+            },
+        ] {
+            let measured = RenderedGrant {
+                id: &grant.id,
+                tenant_id: &grant.tenant_id,
+                name: &grant.name,
+                actor_principal_id: &grant.actor_principal_id,
+                target_service_id: grant.target_service_id.as_deref(),
+                mode: grant.mode.as_str(),
+                scopes: &grant.scopes,
+                default_scopes: grant.default_scopes.as_deref(),
+                resource_constraints: &grant.resource_constraints,
+                max_ttl: grant.max_ttl,
+                valid_until: grant
+                    .valid_until
+                    .map(|at| microseconds(at, "service_grant", "valid_until", "grt_1").unwrap()),
+                status: grant.status.as_str(),
+                activation_state: grant.activation_state.as_str(),
+                allowed_binding_ids: &grant.allowed_binding_ids,
+                resource_server_ids: &grant.resource_server_ids,
+                revision: grant.revision,
+            }
+            .encoded_len();
+            let answered = AppliedObject::try_from(Applied::ServiceGrant(grant)).unwrap();
+            assert_eq!(measured, serde_json::to_vec(&answered).unwrap().len());
+        }
+        assert_eq!(
+            (
+                &direct["target_service_id"],
+                &direct["mode"],
+                &direct["valid_until"],
+                &direct["default_scopes"]
+            ),
+            (&Value::Null, &json!("direct"), &Value::Null, &json!([]))
+        );
+        let far = ServiceGrant {
+            valid_until: Some(UNIX_EPOCH + Duration::from_secs(u64::MAX / 1_000_000)),
+            ..grant
+        };
+        let err = AppliedObject::try_from(Applied::ServiceGrant(far)).unwrap_err();
+        let RegistryError::UnreadableTimestamp { table, column, .. } = &err else {
+            panic!("{err:?}");
+        };
+        assert_eq!((*table, *column), ("service_grant", "valid_until"));
+    }
+
+    /// A binding approved: exactly its columns, `profile` and `status` by
+    /// their stored names, `claim_match_policy` an object of strings.
+    #[test]
+    fn a_principal_binding_body() {
+        use crate::persistence::registry::BindingProfile;
+        let binding = PrincipalBinding {
+            id: "bnd_1".into(),
+            tenant_id: "ten_a".into(),
+            name: "deploy-main".into(),
+            trust_source_id: "tsrc_1".into(),
+            profile: BindingProfile::GithubProduction,
+            claim_match_policy: BTreeMap::from([
+                ("repository".into(), "org/repo".into()),
+                ("ref".into(), "refs/heads/main".into()),
+            ]),
+            workload_principal_id: "wld_1".into(),
+            status: Status::Disabled,
+            revision: 2,
+        };
+        assert_eq!(
+            body(&AppliedObject::try_from(Applied::PrincipalBinding(binding)).unwrap()),
+            json!({
+                "id": "bnd_1", "tenant_id": "ten_a", "name": "deploy-main",
+                "trust_source_id": "tsrc_1", "profile": "github_production",
+                "claim_match_policy": {"ref": "refs/heads/main", "repository": "org/repo"},
+                "workload_principal_id": "wld_1", "status": "disabled", "revision": 2,
+            })
         );
     }
 

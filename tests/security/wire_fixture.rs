@@ -1,9 +1,9 @@
 //! The wire side shared by the A22 and A49 wire tests
-//! (`security::a22_wire`, `security::a49_wire`) and the demo journey
-//! `demo::m1a_6`; a helper module of the `pg` target, not a scenario (no
+//! (`security::a22_wire`, `security::a49_wire`), whose error catalogue the
+//! demo journey `demo::m1a_6` reads too; a helper module of the `pg` target, not a scenario (no
 //! test, no name matching `a\d\d_`).
 //!
-//! Both drive the admin read router of slice S4
+//! The A22 and A49 wire tests drive the admin read router of slice S4
 //! (`skyoauth_service::admin_http::admin_router`) with
 //! `tower::ServiceExt::oneshot` through
 //! `admin_http::test_support::with_admin_peer`, the tests' fake acceptor,
@@ -40,7 +40,7 @@ use std::{
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
-    http::{HeaderMap, Request, StatusCode, header},
+    http::{HeaderMap, Method, Request, StatusCode, header},
 };
 use ed25519_dalek::SigningKey;
 use serde_json::{Map, Value};
@@ -224,14 +224,56 @@ pub(crate) async fn get_with(
     }
 }
 
+/// A write (`method`, `uri`, `body` as `Content-Type: application/json`)
+/// through `router`, with the verified peer `peer` when given and
+/// `headers`, checked to carry every header given before it is sent, as
+/// [`get_with`] checks a `GET`.
+pub(crate) async fn write_with(
+    router: &Router,
+    peer: Option<&str>,
+    method: &Method,
+    uri: &str,
+    body: &str,
+    headers: &[(&str, String)],
+) -> Answer {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    let mut request = request.body(Body::from(body.to_owned())).unwrap();
+    if let Some(peer) = peer {
+        request = with_admin_peer(request, peer);
+    }
+    for (name, value) in headers {
+        assert!(
+            request
+                .headers()
+                .get_all(*name)
+                .iter()
+                .any(|sent| sent == value.as_str()),
+            "{uri}: the request does not carry {name}: {value}"
+        );
+    }
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    Answer {
+        status,
+        headers,
+        body,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Keys
 
-/// The canonical public identity of the Ed25519 key with secret `seed`
-/// repeated: `identity::canonical_public_identity` of its DER
-/// `SubjectPublicKeyInfo` (RFC 8410), the form the acceptor will compute.
-/// `harness::wire_fixture_keys` pins `key(1)` and `key(2)`.
-pub(crate) fn key(seed: u8) -> String {
+/// The DER `SubjectPublicKeyInfo` (RFC 8410) of the Ed25519 key with secret
+/// `seed` repeated.
+pub(crate) fn spki_der(seed: u8) -> Vec<u8> {
     const ED25519_SPKI_PREFIX: [u8; 12] = [
         0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
     ];
@@ -240,7 +282,14 @@ pub(crate) fn key(seed: u8) -> String {
         .to_bytes();
     let mut spki = ED25519_SPKI_PREFIX.to_vec();
     spki.extend_from_slice(&public);
-    canonical_public_identity(&spki).unwrap()
+    spki
+}
+
+/// The canonical public identity of [`spki_der`]`(seed)`:
+/// `identity::canonical_public_identity` of it, the form the acceptor will
+/// compute. `harness::wire_fixture_keys` pins `key(1)` and `key(2)`.
+pub(crate) fn key(seed: u8) -> String {
+    canonical_public_identity(&spki_der(seed)).unwrap()
 }
 
 // ---------------------------------------------------------------------------

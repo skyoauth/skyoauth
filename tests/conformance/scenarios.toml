@@ -4,7 +4,7 @@
 # Hand-edit gates_passed, the scenario columns and the stages. The generator
 # rewrites the entry order, matrix_sha256, the contracts and the comments.
 
-gates_passed = ["M0"]
+gates_passed = ["M0", "M1a"]
 
 [[scenario]]
 id = "A01"
@@ -74,20 +74,14 @@ layers = ["security"]
 envs = ["hermetic", "pg"]
 harness = ["FX", "GH with per-source JWKS fetch counter", "UC"]
 owners = ["T11.5", "T11.7", "T21.3", "T52.1"]
+note = "The whole row is M2's (2026-12-27): both halves need the token verifiers."
 positive = "selected source verifies"
 negative = "wrong iss/kid/aud, asserting no verifier call and no discovery/JWKS fetch for any non-selected source"
 matrix_sha256 = "cb9bb3166eab74fbeade9ceb2653d9182bce367510199b2a12fe5d60cb2184d1"
 
 [[scenario.stage]]
-milestone = "M1a"
-scope = "verifier selection"
-legs = ["scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"]
-status = "planned"
-tests = []
-
-[[scenario.stage]]
 milestone = "M2"
-scope = "exchange"
+scope = "full row"
 legs = ["scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"]
 status = "planned"
 tests = []
@@ -100,20 +94,24 @@ envs = ["pg"]
 harness = ["PG", "UC"]
 owners = ["T11.3", "T11.6", "T11.9", "T13.8", "T24.2"]
 note = "The signature algorithm policy's refusal of a re-enable under a narrowed set is A65's (`tests/security/a65.rs`)."
-positive = "old and new keys valid in the overlap, with parent/source/binding/grant IDs unchanged"
-negative = "each key outside its window"
+positive = "parent/source/binding/grant IDs unchanged across an overlapping rotation; M2 adds old and new keys valid in the overlap"
+negative = "each key outside its window (M2)"
 matrix_sha256 = "6696cc6b4667526db2eac6068e43c2d5a887700924c91acf93c425950af442a2"
 
 [[scenario.stage]]
 milestone = "M1a"
-scope = "keyset lifecycle"
+scope = "keyset lifecycle (keys outside their window are M2's)"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "438e96daee219886663d21b491b5e05f3db73b58a343f7172ba18e697aef2b55"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a04::a04_pos_rotation_overlaps_versions_and_keeps_every_id",
   "nextest:skyoauth-scenarios/pg/security::a04::a04_pos_concurrent_uploads_add_overlapping_versions_under_one_parent",
   "nextest:skyoauth-scenarios/pg/security::a04::a04_pos_a_gated_version_create_waits_for_a_second_approver",
   "nextest:skyoauth-scenarios/pg/security::a04::a04_pos_a_live_kid_with_its_own_key_or_a_disjoint_window_is_accepted",
+  "nextest:skyoauth-scenarios/pg/security::a04_binary::a04_pos_an_audited_rotation_over_the_served_routes_overlaps_and_keeps_every_id",
+  "nextest:skyoauth-scenarios/pg/security::a04_binary::a04_pos_a_gated_rotation_over_the_served_routes_waits_for_each_approval",
+  "nextest:skyoauth-scenarios/pg/security::a04_binary::a04_pos_a_gated_re_enable_over_the_served_routes_waits_for_a_second_approver",
   "nextest:skyoauth-scenarios/pg/security::a04::a04_neg_empty_or_inverted_windows_are_refused",
   "nextest:skyoauth-scenarios/pg/security::a04::a04_neg_stale_or_foreign_rotation_steps_change_nothing",
   "nextest:skyoauth-scenarios/pg/security::a04::a04_neg_concurrent_rotation_steps_have_one_winner",
@@ -122,11 +120,18 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a04::a04_neg_a_conflicting_version_created_disabled_is_refused_at_enable",
   "nextest:skyoauth-scenarios/pg/security::a04::a04_neg_upload_checks_refuse_a_bad_key_set_before_any_write",
   "nextest:skyoauth-scenarios/pg/security::a04::a04_neg_a_key_outside_the_create_allowed_algorithms_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a04_binary_refusals::a04_neg_a_conflicting_key_in_the_overlap_is_refused_over_the_served_routes",
+  "nextest:skyoauth-scenarios/pg/security::a04_binary_refusals::a04_neg_a_conflicting_key_in_the_overlap_is_refused_before_it_goes_pending",
+  "nextest:skyoauth-scenarios/pg/security::a04_binary_refusals::a04_neg_the_approve_of_a_version_that_now_conflicts_is_not_approvable",
+  "nextest:skyoauth-scenarios/pg/security::a04_binary_refusals::a04_neg_a_ninth_enabled_version_is_refused_at_the_cap",
+  "nextest:skyoauth-scenarios/pg/security::a04_binary_refusals::a04_neg_stale_or_foreign_rotation_steps_over_the_served_routes_change_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a04_binary_refusals::a04_neg_an_empty_or_inverted_window_is_refused_over_the_served_routes",
+  "nextest:skyoauth-scenarios/pg/security::a04_binary_refusals::a04_neg_an_empty_or_inverted_window_is_refused_whatever_the_gate",
 ]
 
 [[scenario.stage]]
 milestone = "M2"
-scope = "exchange through the overlap"
+scope = "exchange through the overlap, and keys outside their window"
 legs = ["scenarios-pg/x86_64"]
 status = "planned"
 tests = []
@@ -140,15 +145,20 @@ harness = ["UC", "FX"]
 owners = ["T11.2", "T11.3", "T11.5", "T11.8", "T24.3", "T52.1"]
 note = "The signature algorithm policy's refusals at keyset upload and trust source writes are A65's (`tests/security/a65.rs`)."
 positive = "public-only JWK"
-negative = "private members, jku, x5u, embedded jwk, unsafe key URL; a `discovery_url` or `token_review_endpoint` with no enabled matching egress allowlist entry rejected on create or change, a discovered `jwks_uri` with no enabled `jwks` entry not fetched, no new discovery or JWKS fetch through a disabled entry (IR-152); M2 adds disallowed issuer/alg, conflicting kid across a fetched issuer keyset's versions (verifier, T24.3; the upload-time kid check at create and enable is A04's, T11.3), cross-tenant keyset"
+negative = "upload with private members, `jku`, `x5u` or an embedded `jwk`; a `discovery_url` or `token_review_endpoint` with no enabled matching egress allowlist entry rejected on create or change (IR-152); M2 adds token-header `jku`, `x5u` and embedded `jwk`, unsafe key URL, a discovered `jwks_uri` with no enabled `jwks` entry not fetched, no new discovery or JWKS fetch through a disabled entry, disallowed issuer/alg, conflicting kid across a fetched issuer keyset's versions (verifier, T24.3; the upload-time kid check at create and enable is A04's, T11.3), cross-tenant keyset"
 matrix_sha256 = "38d5da59b73f237d10ec57d4518aa8ab0522c6bbf67c5abb4affab307d9e1dc8"
 
 [[scenario.stage]]
 milestone = "M1a"
-scope = "upload, token-header and egress-allowlist rejection"
+scope = "upload and egress-allowlist rejection"
 legs = ["scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "e11d785108a36a574d6766f556e63ad8766ab2c98d04aad6413d0351e134cc17"
 tests = [
+  "nextest:skyoauth-scenarios/hermetic/security::a05_hermetic::a05_pos_a_public_only_set_is_accepted_as_its_public_projection",
+  "nextest:skyoauth-scenarios/hermetic/security::a05_hermetic::a05_neg_a_private_member_refuses_the_whole_upload_whatever_its_value",
+  "nextest:skyoauth-scenarios/hermetic/security::a05_hermetic::a05_neg_a_key_url_or_certificate_reference_refuses_the_whole_upload_whatever_its_target",
+  "nextest:skyoauth-scenarios/hermetic/security::a05_hermetic::a05_neg_an_embedded_jwk_or_a_header_member_refuses_the_whole_upload",
   "nextest:skyoauth-scenarios/pg/security::a05::a05_pos_destination_with_an_enabled_matching_egress_entry_is_accepted",
   "nextest:skyoauth-scenarios/pg/security::a05::a05_pos_public_only_jwks_upload_is_accepted",
   "nextest:skyoauth-scenarios/pg/security::a05::a05_neg_approval_after_its_egress_entry_is_disabled_is_refused",
@@ -157,11 +167,28 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a05::a05_neg_source_create_without_an_enabled_matching_egress_entry_is_refused",
   "nextest:skyoauth-scenarios/pg/security::a05::a05_neg_upload_with_key_reference_members_is_refused",
   "nextest:skyoauth-scenarios/pg/security::a05::a05_neg_upload_with_private_members_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a05_binary::a05_neg_the_binary_keyset_upload_with_a_private_member_or_key_reference_is_refused_with_the_gate_off",
+  "nextest:skyoauth-scenarios/pg/security::a05_binary::a05_neg_the_binary_keyset_upload_with_a_private_member_or_key_reference_is_refused_with_the_gate_on",
+  "nextest:skyoauth-scenarios/pg/security::a05_binary::a05_neg_the_binary_egress_create_of_an_unsafe_destination_is_refused_with_the_gate_off",
+  "nextest:skyoauth-scenarios/pg/security::a05_binary::a05_neg_the_binary_egress_create_of_an_unsafe_destination_is_refused_with_the_gate_on",
+  "nextest:skyoauth-scenarios/pg/security::a05_binary_sources::a05_neg_the_binary_trust_source_create_without_an_enabled_matching_egress_entry_is_refused_with_the_gate_off",
+  "nextest:skyoauth-scenarios/pg/security::a05_binary_sources::a05_neg_the_binary_trust_source_create_without_an_enabled_matching_egress_entry_is_refused_with_the_gate_on",
+  "nextest:skyoauth-scenarios/pg/security::a05_binary_sources::a05_neg_the_binary_trust_source_change_without_an_enabled_matching_egress_entry_is_refused_with_the_gate_off",
+  "nextest:skyoauth-scenarios/pg/security::a05_binary_sources::a05_neg_the_binary_trust_source_change_without_an_enabled_matching_egress_entry_is_refused_with_the_gate_on",
+  "nextest:skyoauth-scenarios/pg/security::a05_binary_sources::a05_neg_the_binary_approve_after_its_egress_entry_is_disabled_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a05_wire::a05_neg_egress_create_of_an_unsafe_or_unacknowledged_destination_is_refused_over_the_router",
+  "nextest:skyoauth-scenarios/pg/security::a05_wire::a05_neg_egress_create_of_an_unsafe_or_unacknowledged_destination_is_refused_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a05_wire::a05_neg_keyset_upload_with_a_private_member_or_key_reference_is_refused_over_the_router",
+  "nextest:skyoauth-scenarios/pg/security::a05_wire::a05_neg_keyset_upload_with_a_private_member_or_key_reference_is_refused_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a05_wire::a05_neg_trust_source_create_without_an_enabled_matching_egress_entry_is_refused_over_the_router",
+  "nextest:skyoauth-scenarios/pg/security::a05_wire::a05_neg_trust_source_create_without_an_enabled_matching_egress_entry_is_refused_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a05_wire::a05_neg_trust_source_change_without_an_enabled_matching_egress_entry_is_refused_over_the_router",
+  "nextest:skyoauth-scenarios/pg/security::a05_wire::a05_neg_trust_source_change_without_an_enabled_matching_egress_entry_is_refused_over_tls",
 ]
 
 [[scenario.stage]]
 milestone = "M2"
-scope = "generic issuer keysets"
+scope = "generic issuer keysets, token-header and fetch rejection"
 legs = ["scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"]
 status = "planned"
 tests = []
@@ -563,7 +590,8 @@ matrix_sha256 = "153d162687572075c2155403b0554e662174fccad7a60a2685adf791ec02b12
 milestone = "M1a"
 scope = "operator"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "0db1c67df5ec55c28d2b4aa80d8e1b654ff4eebae3352a0ea3165516f65524e4"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a22::a22_pos_locked_lookup_equals_the_plain_lookup_and_the_same_none_for_every_lever",
   "nextest:skyoauth-scenarios/pg/security::a22::a22_pos_registered_credential_with_active_role_authorizes",
@@ -590,7 +618,108 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_each_lever_flips_the_trust_source_reads_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role",
   "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_the_policy_read_is_one_403_for_every_credential_but_an_instance_security_admin",
   "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_each_lever_flips_the_policy_read_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role",
+  "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_the_identity_read_is_every_bound_operators_and_no_header_changes_it",
+  "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_each_lever_flips_the_identity_read_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_a_binding",
   "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_before_bootstrap_the_policy_read_refuses_every_other_credential_before_its_503",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_pos_a_registered_mtls_credential_with_the_role_reads_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_an_unregistered_but_valid_chain_is_the_same_401_as_no_peer",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_registered_credential_without_the_role_is_one_403",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_refused_handshake_reads_nothing_and_writes_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_the_listener_offers_the_schemes_the_harness_lists",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_tls_1_2_only_client_is_refused_by_the_real_listener",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_pos_the_servers_identity_of_the_presented_key_is_the_leafs_canonical_identity",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_credential_registered_under_reference_a_is_a_401_when_only_reference_b_verifies_the_chain",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_pos_the_cross_certified_chain_authorizes_under_either_reference",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_revoked_credential_is_the_401_of_no_peer_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_credential_created_disabled_or_of_a_disabled_identity_is_the_401_of_no_peer",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_disabled_binding_is_the_403_of_a_usable_credential_without_the_role_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_claims::a22_neg_no_token_claim_or_session_authenticates_or_authorises_any_route_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_claims::a22_neg_a_disabled_binding_or_identity_is_not_undone_by_a_token_claim_or_session_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_claims::a22_neg_no_token_claim_or_session_widens_a_role_holding_credential_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_writes::a22_pos_a_gated_operator_write_is_202_pending_and_a_second_admin_approves_it_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_writes::a22_neg_an_instance_auditor_write_is_403_and_writes_nothing_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_writes::a22_neg_a_write_after_the_credential_state_changes_on_an_open_connection_is_refused_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_writes::a22_neg_a_write_body_over_64_kib_is_400_invalid_request_and_one_at_64_kib_is_served_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_writes::a22_neg_the_content_type_and_query_rules_of_a_write_hold_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_write_refusals::a22_neg_each_write_route_without_a_usable_credential_is_one_401_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_write_refusals::a22_neg_a_malformed_write_is_the_400_of_its_bytes_before_any_credential_check_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_write_refusals::a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or_authorises_a_write_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_write_refusals::a22_neg_each_write_route_is_one_403_for_a_usable_credential_without_its_role_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_write_refusals::a22_neg_a_write_the_server_cannot_frame_writes_nothing_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_dry_run::a22_neg_each_dry_run_is_its_writes_401_or_403",
+  "nextest:skyoauth-scenarios/pg/security::a22_dry_run::a22_neg_a_dry_run_writes_nothing_and_shows_no_more_than_its_caller_reads",
+  "nextest:skyoauth-scenarios/pg/security::a22_dry_run::a22_neg_a_gated_dry_run_stores_no_operation",
+  "nextest:skyoauth-scenarios/pg/security::a22_dry_run::a22_neg_a_dry_run_shows_nothing_of_another_tenants_objects",
+  "nextest:skyoauth-scenarios/pg/security::a22_dry_run::a22_neg_a_dry_run_reference_to_another_tenants_object_is_the_answer_to_a_missing_one",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_pos_the_binary_reads_the_instance_operation_the_listener_serves",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_neg_the_binary_of_a_tenant_trust_admin_on_another_tenant_is_forbidden",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_neg_the_binary_with_a_certificate_of_another_ca_ends_in_the_handshake",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_neg_the_binary_with_an_unenrolled_certificate_is_refused_unauthenticated",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_neg_the_binary_with_another_instance_id_stops_at_the_identity",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_pos_the_binary_pages_through_the_operations_the_listener_serves",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_neg_the_binary_with_a_revoked_credential_is_refused_unauthenticated",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_neg_the_binary_of_a_disabled_identity_is_refused_unauthenticated",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_neg_the_binary_with_a_disabled_role_binding_is_refused_forbidden",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_keyset_reads::a22_pos_the_binary_lists_and_gets_the_keyset_versions_the_listener_serves",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_keyset_reads::a22_neg_the_binary_keyset_version_reads_off_their_scope_are_refused",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes::a22_neg_the_binary_does_not_decide_an_operation_twice",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes::a22_neg_the_binary_does_not_send_an_approve_whose_digest_or_revision_is_not_the_reviewed_ones",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes::a22_neg_the_binary_is_refused_a_stale_approve_and_can_still_cancel_it",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes::a22_neg_the_binary_of_the_requester_is_refused_its_own_approve",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes::a22_pos_the_binary_approves_a_gated_toggle_on_and_off",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes::a22_pos_the_binary_cancels_as_the_requester_and_rejects_as_another_admin",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_tenant::a22_neg_the_binary_approve_of_an_update_of_a_moved_source_is_not_approvable",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_tenant::a22_neg_the_binary_approve_on_another_or_an_unknown_tenant_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_tenant::a22_neg_the_binary_of_a_tenant_requester_is_refused_its_own_approve",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_tenant::a22_pos_the_binary_approves_a_tenant_trust_source_create_as_a_security_admin",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_tenant::a22_pos_the_binary_approves_a_trust_source_update_past_revision_one",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_tenant::a22_pos_the_binary_disables_a_trust_source_at_once_with_the_gate_on",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_tenant_keysets::a22_pos_the_binary_creates_enables_and_disables_a_keyset_version",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_direct::a22_pos_the_binary_creates_and_updates_a_trust_source_at_once_with_the_gate_off",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_direct::a22_neg_the_binary_trust_source_update_and_disable_at_a_stale_revision_are_refused",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_direct::a22_pos_the_binary_creates_and_enables_a_keyset_version_at_once_with_the_gate_off",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_direct::a22_neg_the_binary_keyset_version_enable_and_disable_at_a_stale_revision_are_refused",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_direct::a22_neg_the_binary_keyset_version_create_over_the_128_kib_cap_is_refused_and_one_at_it_is_created",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_conflicts::a22_neg_the_binary_trust_source_create_that_cannot_apply_is_a_conflict",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_conflicts::a22_neg_the_binary_approve_of_a_trust_source_create_that_cannot_apply_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_conflicts::a22_neg_the_binary_keyset_version_create_of_an_incompatible_key_is_a_conflict",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_conflicts::a22_neg_the_binary_keyset_version_create_past_eight_enabled_is_a_conflict",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_conflicts::a22_neg_the_binary_approve_of_an_incompatible_keyset_version_create_is_not_approvable",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_tenant_modes::a22_neg_the_binary_create_in_a_disabled_tenant_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_tenant_modes::a22_neg_the_binary_approve_in_a_disabled_tenant_is_refused_until_it_is_enabled",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_tenant_modes::a22_pos_the_binary_creates_under_single_actor_mode_apply_only_for_a_security_admin",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_policy::a22_pos_the_binary_toggle_applies_at_once_under_single_actor_mode_and_is_pending_once_it_is_off",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_policy::a22_neg_the_binary_toggle_at_a_stale_revision_is_refused_in_either_mode",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_policy::a22_neg_the_binary_policy_get_and_update_without_the_instance_security_admin_role_are_forbidden",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_writes_policy::a22_pos_the_binary_reads_and_toggles_the_instance_security_policy",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_dry_run::a22_neg_the_binary_prints_no_preview_of_a_refused_dry_run",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_dry_run::a22_pos_the_binary_dry_runs_a_gated_write_as_pending",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_dry_run::a22_pos_the_binary_dry_runs_a_single_actor_write_as_applied",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_dry_run::a22_pos_the_binary_dry_runs_every_write_and_writes_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_egress::a22_neg_the_binary_get_of_an_absent_entry_is_not_found_and_an_auditors_read_forbidden",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_egress::a22_neg_the_binary_repeated_create_with_the_gate_on_is_another_operation_whose_approve_is_not_approvable",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_egress::a22_pos_the_binary_create_pending_with_the_gate_on_is_approved_by_a_second_admin",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_egress::a22_pos_the_binary_creates_entries_applied_at_once_with_the_gate_off",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_egress::a22_pos_the_binary_enable_pending_with_the_gate_on_is_approved_and_a_disable_applies_at_once",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_egress::a22_pos_the_binary_enables_and_disables_an_entry_at_its_expected_revision",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_egress::a22_pos_the_binary_pages_through_the_egress_allowlist_the_listener_serves",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_egress_tenant::a22_neg_the_binary_tenant_view_is_forbidden_to_every_other_caller",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_egress_tenant::a22_pos_the_binary_reads_a_tenants_view_of_the_egress_allowlist",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators::a22_neg_the_binary_reads_a_credential_only_on_its_own_operators_path",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators::a22_neg_the_binary_reads_without_the_instance_security_admin_role_are_forbidden",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators::a22_pos_the_binary_gets_each_operator_credential_and_binding_the_listener_serves",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators::a22_pos_the_binary_pages_through_the_operators_credentials_and_bindings_the_listener_serves",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_enroll::a22_neg_the_binary_credential_adds_the_listener_refuses_write_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_enroll::a22_pos_the_binary_enrollment_and_credential_add_pending_are_approved",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_enroll::a22_pos_the_binary_enrolls_an_operator_and_adds_a_credential_at_once",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_narrow::a22_neg_the_binary_narrowing_of_the_last_active_instance_security_admin_is_conflict",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_narrow::a22_neg_the_binary_narrowings_the_listener_refuses_write_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_narrow::a22_pos_the_binary_narrows_an_operator_and_a_credential_then_finds_them_already_so",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_roles::a22_neg_the_binary_binding_create_in_a_scope_its_role_does_not_take_is_invalid",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_roles::a22_neg_the_binary_binding_writes_in_a_disabled_tenant_are_tenant_disabled",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_roles::a22_neg_the_binary_disable_of_the_last_active_instance_security_admin_is_conflict",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_roles::a22_pos_the_binary_creates_disables_and_enables_bindings_of_both_scopes_at_once",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary_operators_roles::a22_pos_the_binary_queues_binding_writes_of_both_scopes_and_approves_them",
 ]
 
 [[scenario.stage]]
@@ -890,15 +1019,16 @@ envs = ["pg"]
 harness = ["REP", "PG", "local verifier", "OP", "barriers"]
 owners = ["T13.3", "T13.4", "T13.5", "T13.6", "T13.10"]
 note = "The signature algorithm policy's refusals of the keys bootstrap and a restore enroll are A65's (`tests/security/a65.rs`)."
-positive = "one bootstrap, signed recovery restores"
-negative = "concurrent or reopened bootstrap, forged IdP admin, revoked key, replayed recovery"
-matrix_sha256 = "7b89c680d6d9bc86a68e5975551fc41a268855d1cb49cdf9ceba16475e09bb07"
+positive = "one bootstrap, signed recovery restores; a restore signed by the hybrid recovery pair, the move from an Ed25519 key to the pair"
+negative = "concurrent or reopened bootstrap, forged IdP admin, revoked key, replayed recovery; a single or tampered half, a downgrade replacement, a retired key or half enrolled again, a v1 challenge after the cutover, a replayed pair response or its `(r, n − s)` variant"
+matrix_sha256 = "15fbaf1a0efa3282615cdb7c87276c28f1c48ccd62167d1270d24c5c7ae32775"
 
 [[scenario.stage]]
 milestone = "M1a"
 scope = "full row"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "b91dbf47586ce741b447de7aa4ed485b83f106b4e84e60b5f7968a44b8875841"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a32::a32_pos_one_bootstrap_enrolls_one_operator_and_closes",
   "nextest:skyoauth-scenarios/pg/security::a32::a32_pos_signed_recovery_restores_a_replacement_operator",
@@ -913,6 +1043,29 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a32::a32_neg_blocked_restores_follow_the_holder_commit_or_rollback",
   "nextest:skyoauth-scenarios/pg/security::a32::a32_neg_concurrent_bootstraps_across_replicas_have_one_winner",
   "nextest:skyoauth-scenarios/pg/security::a32::a32_neg_concurrent_restores_across_replicas_have_one_winner",
+  "nextest:skyoauth-scenarios/pg/security::a32_local::a32_neg_a_second_bootstrap_over_the_socket_is_conflict_and_writes_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a32_local::a32_neg_concurrent_bootstraps_over_the_socket_have_one_winner",
+  "nextest:skyoauth-scenarios/pg/security::a32_local::a32_neg_a_replayed_restore_over_the_socket_is_not_restorable_and_writes_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a32_local::a32_neg_the_socket_takes_no_bootstrap_of_a_wrong_shape_and_writes_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a32_binary::a32_pos_the_binary_bootstraps_once_and_a_signed_recovery_restores",
+  "nextest:skyoauth-scenarios/pg/security::a32_binary_bootstrap::a32_neg_a_closed_bootstrap_is_not_reopened_through_the_binary",
+  "nextest:skyoauth-scenarios/pg/security::a32_binary_recovery::a32_neg_a_replayed_recovery_through_the_binary_is_not_restorable",
+  "nextest:skyoauth-scenarios/pg/security::a32_binary::a32_neg_a_restored_away_key_is_refused_by_both_served_surfaces",
+  "nextest:skyoauth-scenarios/pg/security::a32_binary_recovery::a32_neg_an_expired_recovery_through_the_binary_is_not_restorable",
+  "nextest:skyoauth-scenarios/pg/security::a32_binary_bootstrap::a32_neg_concurrent_binary_bootstraps_across_replicas_have_one_winner",
+  "nextest:skyoauth-scenarios/pg/security::a32_binary_forged::a32_neg_forged_idp_admin_input_bootstraps_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a32_binary_forged::a32_neg_forged_idp_admin_input_restores_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a32_pair::a32_pos_a_pair_signed_recovery_restores_through_the_binary",
+  "nextest:skyoauth-scenarios/pg/security::a32_pair::a32_pos_an_ed25519_key_moves_to_the_pair_through_the_binary",
+  "nextest:skyoauth-scenarios/pg/security::a32_pair::a32_pos_the_r_n_minus_s_variant_restores_an_unused_challenge",
+  "nextest:skyoauth-scenarios/pg/security::a32_pair_served::a32_pos_a_pair_restores_between_the_built_binaries",
+  "nextest:skyoauth-scenarios/pg/security::a32_pair::a32_neg_a_single_half_of_the_pair_signature_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a32_pair::a32_neg_a_tampered_half_of_the_pair_signature_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a32_pair::a32_neg_a_downgrade_from_the_pair_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a32_pair::a32_neg_a_retired_key_or_half_is_not_enrolled_again",
+  "nextest:skyoauth-scenarios/pg/security::a32_pair::a32_neg_a_retired_key_is_not_used_again",
+  "nextest:skyoauth-scenarios/pg/security::a32_pair::a32_neg_a_v1_challenge_or_response_after_the_cutover_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a32_pair::a32_neg_a_replayed_pair_response_or_its_variant_is_refused",
 ]
 
 [[scenario]]
@@ -1016,10 +1169,16 @@ matrix_sha256 = "54c411ddc3361ca66c6b388d40b70fb0f8c2ed8090acc3d52612cf333281df1
 milestone = "M1a"
 scope = "full row"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "ca759105417a455fffac4c58c2f705785d23afe6f1fb2623e4a68cd71222bc32"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a37::a37_pos_complete_policy_stored_per_profile",
   "nextest:skyoauth-scenarios/pg/security::a37::a37_pos_optional_predicate_omitted_is_unconstrained",
+  "nextest:skyoauth-scenarios/pg/security::a37::a37_pos_optional_predicate_removal_with_widening_approval_applies",
+  "nextest:skyoauth-scenarios/pg/security::a37::a37_pos_gated_optional_predicate_removal_applies_once_a_second_security_admin_approves",
+  "nextest:skyoauth-scenarios/pg/security::a37::a37_neg_optional_predicate_removal_without_widening_approval_refused",
+  "nextest:skyoauth-scenarios/pg/security::a37::a37_neg_predicate_removal_cannot_be_self_approved",
+  "nextest:skyoauth-scenarios/pg/security::a37::a37_neg_required_predicate_removed_through_the_audited_write_refused",
   "nextest:skyoauth-scenarios/pg/security::a37::a37_neg_profile_change_needs_new_required_set",
   "nextest:skyoauth-scenarios/pg/security::a37::a37_neg_required_predicate_empty_refused",
   "nextest:skyoauth-scenarios/pg/security::a37::a37_neg_required_predicate_missing_refused",
@@ -1165,7 +1324,7 @@ id = "A43"
 kind = "scenario"
 layers = ["security"]
 envs = ["pg", "envoy-k3s"]
-harness = ["PG", "RB"]
+harness = ["PG", "admin listener (mTLS)", "RB"]
 owners = ["T14.1", "T14.2", "T52.6"]
 positive = "A uses its own audience"
 negative = "B writes, grants or issues on A's audience, RB tenant mismatch"
@@ -1173,9 +1332,10 @@ matrix_sha256 = "dd4f186ad62721fe80cc783152f7ab2f5d60de550e99242aeabfa0a052d7f8c
 
 [[scenario.stage]]
 milestone = "M1a"
-scope = "write"
+scope = "write (exact registered audience)"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "7ef443eb5d06b4348f7aa61d69163fd05c5737ab58815721c03b01207c8f7401"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a43::a43_pos_reference_through_an_enabled_assignment_is_accepted",
   "nextest:skyoauth-scenarios/pg/security::a43::a43_pos_tenant_references_its_own_assigned_audiences",
@@ -1185,6 +1345,19 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a43::a43_neg_concurrent_registrations_have_one_winner_per_key",
   "nextest:skyoauth-scenarios/pg/security::a43::a43_neg_reference_outside_own_assignment_is_one_refusal",
   "nextest:skyoauth-scenarios/pg/security::a43::a43_neg_reference_through_a_disabled_assignment_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a43_admin::a43_pos_instance_and_tenant_admins_write_their_own_audience_records",
+  "nextest:skyoauth-scenarios/pg/security::a43_admin::a43_neg_grant_audience_add_needs_its_tenants_trust_admin",
+  "nextest:skyoauth-scenarios/pg/security::a43_admin::a43_neg_tenant_admin_cannot_change_an_assignment",
+  "nextest:skyoauth-scenarios/pg/security::a43_admin::a43_neg_tenant_admin_cannot_register_or_shadow_an_audience",
+  "nextest:skyoauth-scenarios/pg/security::a43_admin::a43_neg_tenant_admin_cannot_self_assign_an_audience",
+  "nextest:skyoauth-scenarios/pg/security::a43_wire::a43_pos_instance_security_admin_assigns_and_tenant_a_uses_its_own_audience_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a43_wire::a43_neg_tenant_b_cannot_put_tenant_a_audience_on_its_service_or_grant_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a43_wire::a43_neg_tenant_trust_admins_cannot_assign_or_change_an_assignment_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a43_wire::a43_neg_tenant_trust_admins_cannot_register_shadow_or_change_a_resource_server_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a43_wire::a43_neg_with_the_gate_on_naming_another_tenants_audience_stores_no_operation",
+  "nextest:skyoauth-scenarios/pg/security::a43_wire_recheck::a43_pos_a_pending_grant_write_whose_assignment_stays_enabled_is_applied_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a43_wire_recheck::a43_neg_a_disabled_assignment_or_another_tenants_audience_refuses_every_reference_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a43_wire_recheck::a43_neg_a_pending_grant_write_whose_assignment_is_disabled_is_never_applied_over_tls",
 ]
 
 [[scenario.stage]]
@@ -1296,7 +1469,8 @@ matrix_sha256 = "b8a76c42ecc0b3468a3c006debfde7a70ba2459b3024ee44de57c474227cea8
 milestone = "M1a"
 scope = "workload"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "5e0a9180e9411ad1c97aabe0fcd213913f85284b194da0260371eda8bb2fc5ad"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_a_distinct_security_admin_approval_applies_the_toggle",
   "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_single_actor_mode_lets_one_security_admin_toggle_at_once",
@@ -1334,6 +1508,21 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_a_short_disable_of_stored_bounds_beyond_f64_range_applies_and_answers_them_clamped",
   "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_a_short_disable_of_stored_bounds_too_deep_to_render_applies_and_answers_null",
   "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_a_short_disable_of_stored_bounds_beyond_f64_precision_applies_and_answers_them_rounded",
+  "nextest:skyoauth-scenarios/pg/security::a48_tls::a48_neg_self_approval_over_tls_is_forbidden_and_writes_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a48_tls::a48_neg_cancel_and_reject_authority_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a48_tls::a48_neg_a_wrong_echo_or_stale_revision_is_refused_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a48_tls::a48_neg_an_expired_operation_is_not_approvable_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a48_tls::a48_neg_a_settled_operation_is_not_approvable_again_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a48_grants_tls::a48_pos_a_grant_created_over_tls_waits_for_a_distinct_approver_then_reads_back_with_its_audit",
+  "nextest:skyoauth-scenarios/pg/security::a48_grants_tls::a48_pos_grant_list_additions_over_tls_wait_for_a_distinct_approver_and_removals_apply_at_once",
+  "nextest:skyoauth-scenarios/pg/security::a48_grants_tls::a48_neg_a_pending_grant_create_over_tls_is_never_applied_by_its_requester_or_a_role_less_approver",
+  "nextest:skyoauth-scenarios/pg/security::a48_grants_tls::a48_neg_each_step_of_the_grant_chain_over_tls_without_its_role_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a48_chain::a48_pos_the_workload_chain_runs_from_an_empty_installation_through_the_served_surfaces",
+  "nextest:skyoauth-scenarios/pg/security::a48_chain_policy::a48_pos_single_actor_mode_from_the_deployment_lets_the_bootstrapped_admin_toggle_at_once",
+  "nextest:skyoauth-scenarios/pg/security::a48_chain_policy::a48_neg_an_online_write_of_single_actor_mode_or_the_audit_sink_fields_is_refused_over_the_listener",
+  "nextest:skyoauth-scenarios/pg/security::a48_chain_workload::a48_pos_the_workload_chain_reaches_a_grant_with_the_binary_and_each_step_needs_its_role",
+  "nextest:skyoauth-scenarios/pg/security::a48_server_start::a48_pos_the_server_start_mirrors_single_actor_mode_and_one_admin_toggles_at_once",
+  "nextest:skyoauth-scenarios/pg/security::a48_server_start::a48_neg_a_server_start_without_single_actor_mode_leaves_the_toggle_pending",
 ]
 
 [[scenario.stage]]
@@ -1356,15 +1545,23 @@ matrix_sha256 = "0fb40dd305c037f499345153c5c0c07e2f84c0fed98645bd38ef22379e80842
 
 [[scenario.stage]]
 milestone = "M1a"
-scope = "IDs, export, reapply"
+scope = "IDs"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "6955d9749b496ef4800b63bf37500420299ba6f7074524b773b40f56f1f6ca55"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a49::a49_pos_every_created_object_takes_its_id_from_the_generator",
   "nextest:skyoauth-scenarios/pg/security::a49::a49_pos_identical_labels_in_two_tenants_get_distinct_generated_ids",
+  "nextest:skyoauth-scenarios/pg/security::a49_reads::a49_pos_each_trust_admin_reads_its_own_objects",
+  "nextest:skyoauth-scenarios/pg/security::a49_reads::a49_neg_a_read_on_the_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist",
+  "nextest:skyoauth-scenarios/pg/security::a49_reads::a49_neg_another_tenants_object_read_on_own_path_is_the_404_of_a_missing_one",
+  "nextest:skyoauth-scenarios/pg/security::a49_trust_ids::a49_pos_identical_trust_object_labels_in_two_tenants_get_distinct_generated_ids",
   "nextest:skyoauth-scenarios/pg/security::a49::a49_neg_a_name_in_another_tenant_neither_collides_nor_shows",
   "nextest:skyoauth-scenarios/pg/security::a49::a49_neg_a_refused_create_consumes_no_id",
   "nextest:skyoauth-scenarios/pg/security::a49::a49_neg_other_tenants_principal_id_is_not_found_as_a_missing_one",
+  "nextest:skyoauth-scenarios/pg/security::a49_services::a49_pos_identical_service_binding_and_grant_labels_in_two_tenants_get_distinct_generated_ids",
+  "nextest:skyoauth-scenarios/pg/security::a49_services::a49_neg_a_refused_service_binding_or_grant_create_consumes_no_id",
+  "nextest:skyoauth-scenarios/pg/security::a49_services_probe::a49_neg_other_tenants_service_binding_or_grant_id_is_not_found_as_a_missing_one",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_pos_each_reader_reads_its_own_tenants_operations",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_other_tenants_operation_on_own_path_is_the_404_of_a_missing_one",
@@ -1398,11 +1595,25 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_pos_the_policy_reads_as_the_object_its_toggle_and_approve_answered",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_the_policy_read_without_a_usable_peer_is_one_401",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_an_unserved_policy_path_or_method_is_the_routers_answer",
+  "nextest:skyoauth-scenarios/pg/security::a49_workload_wire::a49_pos_each_trust_admin_applies_its_workload_writes_on_its_own_path",
+  "nextest:skyoauth-scenarios/pg/security::a49_workload_wire::a49_neg_a_workload_write_on_the_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist",
+  "nextest:skyoauth-scenarios/pg/security::a49_workload_wire::a49_neg_another_tenants_workload_object_on_own_path_is_the_404_of_a_missing_one",
+  "nextest:skyoauth-scenarios/pg/security::a49_workload_refs::a49_neg_a_body_reference_to_another_tenants_object_is_the_answer_to_a_missing_one",
+  "nextest:skyoauth-scenarios/pg/security::a49_workload_instance::a49_pos_the_instance_security_admin_applies_the_instance_writes",
+  "nextest:skyoauth-scenarios/pg/security::a49_workload_instance::a49_neg_a_tenant_trust_admin_on_the_instance_routes_gets_one_answer_for_existing_and_missing_ids",
+  "nextest:skyoauth-scenarios/pg/security::a49_workload_instance::a49_neg_the_workload_write_routes_without_a_usable_peer_are_one_401",
+  "nextest:skyoauth-scenarios/pg/security::a49_tls::a49_pos_each_reader_reads_its_own_tenants_operations_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a49_tls::a49_neg_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a49_tls::a49_neg_a_revoked_credential_or_disabled_identity_of_a_tenant_admin_is_the_401_of_no_peer",
+  "nextest:skyoauth-scenarios/pg/security::a49_tls::a49_neg_a_disabled_binding_of_a_tenant_admin_is_the_403_of_no_tenant_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a49_tls::a49_neg_a_binding_on_a_disabled_tenant_is_the_403_of_no_binding_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a49_workload_labels::a49_pos_identical_labels_over_the_routes_get_distinct_generated_ids",
+  "nextest:skyoauth-scenarios/pg/security::a49_workload_labels::a49_neg_a_create_that_names_its_own_id_is_refused",
 ]
 
 [[scenario.stage]]
 milestone = "M2"
-scope = "exchange"
+scope = "exchange, export and reapply"
 legs = ["scenarios-pg/x86_64"]
 status = "planned"
 tests = []
@@ -1489,27 +1700,40 @@ layers = ["security"]
 envs = ["pg"]
 harness = ["PG", "UC", "OP", "restore fixture"]
 owners = ["T10.5", "T10.11", "T12.10"]
-note = "M1b forward migration: over the repository's own migration chain, from a database seeded at an earlier version to head; from the first tagged release on, the start point is the previous tagged release."
+note = "M1b forward migration: over the repository's own migration chain, from a database seeded at an earlier version to head; from the first tagged release on, the start point is the previous tagged release. Since 2026-12-27 the export/import round-trip and the rejection of an active record at startup or import are the M2 stage's; M1a evidences that the database refuses to store one."
 positive = "disabled/requires_reapproval record round-trips through export/import and stays unchanged across restart and forward migration (M1b)"
 negative = "enabled/approved create or import rejected, enabling PATCH rejected, startup/import with an active unsupported record (seeded by restore fixture) rejected without rewriting it; the same restore-fixture startup/import case after forward migration (M1b)"
 matrix_sha256 = "e21a9edc840e10b9906382c02f18bcf6a2297ecbf922a85b8600021e94a7a8c3"
 
 [[scenario.stage]]
 milestone = "M1a"
-scope = "disabled-record lifecycle"
+scope = "disabled record: create and PATCH refusal, restart, database refusal of an active record"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "5fbf8c16e6b684472d43d8b7601ea9bfd69e23bd54df17f79e2b3ec391b56c4b"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a53::a53_pos_dormant_record_stored_and_read_back",
   "nextest:skyoauth-scenarios/pg/security::a53::a53_neg_enabled_create_refused",
   "nextest:skyoauth-scenarios/pg/security::a53::a53_neg_enabled_reapproval_cleared_create_refused",
   "nextest:skyoauth-scenarios/pg/security::a53::a53_neg_enabling_patch_refused",
   "nextest:skyoauth-scenarios/pg/security::a53::a53_neg_reapproval_cleared_create_refused",
+  "nextest:skyoauth-scenarios/pg/security::a53::a53_neg_the_database_refuses_to_store_an_active_record",
+  "nextest:skyoauth-scenarios/pg/security::a53_server_start::a53_pos_a_dormant_impersonation_grant_is_unchanged_across_restarts_of_the_built_server",
+  "nextest:skyoauth-scenarios/pg/security::a53_wire::a53_pos_a_dormant_impersonation_grant_created_over_tls_reads_back_unchanged_gate_off_and_on",
+  "nextest:skyoauth-scenarios/pg/security::a53_wire::a53_neg_an_enabled_or_reapproval_cleared_impersonation_create_over_tls_is_refused_writing_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a53_wire::a53_neg_an_activating_patch_or_list_addition_of_a_dormant_grant_over_tls_is_refused_writing_nothing",
 ]
 
 [[scenario.stage]]
 milestone = "M1b"
-scope = "forward migration"
+scope = "forward migration (startup and import rejection are M2's)"
+legs = ["scenarios-pg/x86_64"]
+status = "planned"
+tests = ["nextest:skyoauth-scenarios/pg/security::a53_migration::a53_pos_dormant_record_unchanged_across_a_forward_migration"]
+
+[[scenario.stage]]
+milestone = "M2"
+scope = "export/import round-trip, startup and import rejection"
 legs = ["scenarios-pg/x86_64"]
 status = "planned"
 tests = []
@@ -1521,26 +1745,31 @@ layers = ["conformance", "integration"]
 envs = ["pg", "envoy-k3s"]
 harness = ["TRm with token-file swap (PR)", "K3 kubelet rotation (nightly)"]
 owners = ["T10.5", "T11.11", "T13.8", "T21.6", "T23.1", "T23.5", "T23.6"]
-positive = "reusable enrollment/import of a TokenReview/projected source accepted (M1a); renews with the same token, then with the rotated token (M2)"
-negative = "single_use enrollment/import on a TokenReview/projected source"
+positive = "reusable enrollment of a TokenReview/projected source accepted (M1a); reusable import accepted, and renews with the same token, then with the rotated token (M2)"
+negative = "single_use enrollment on a TokenReview/projected source; single_use import (M2)"
 matrix_sha256 = "ccb6b97d5650f0cf6392ecccfc8ba44cc76c77f21283f86115b6335d30f478e3"
 
 [[scenario.stage]]
 milestone = "M1a"
-scope = "single_use rejection"
+scope = "single_use rejection (at import: M2)"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "7287763443574ff96ef78a5623419b81d73b8be377e301df300d3bcf9d6e84e7"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a54::a54_pos_reusable_token_review_or_projected_source_is_accepted",
   "nextest:skyoauth-scenarios/pg/security::a54::a54_neg_gated_single_use_write_is_refused_and_writes_nothing",
   "nextest:skyoauth-scenarios/pg/security::a54::a54_neg_gated_single_use_write_is_refused_by_the_second_approver_flow",
   "nextest:skyoauth-scenarios/pg/security::a54::a54_neg_single_use_create_on_token_review_or_projected_source_is_refused",
   "nextest:skyoauth-scenarios/pg/security::a54::a54_neg_single_use_update_on_token_review_or_projected_source_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a54_wire::a54_neg_single_use_source_write_is_refused_over_the_router",
+  "nextest:skyoauth-scenarios/pg/security::a54_wire::a54_neg_single_use_source_write_is_refused_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a54_wire::a54_neg_single_use_source_write_is_refused_through_the_second_approver_over_the_router",
+  "nextest:skyoauth-scenarios/pg/security::a54_wire::a54_neg_single_use_source_write_is_refused_through_the_second_approver_over_tls",
 ]
 
 [[scenario.stage]]
 milestone = "M2"
-scope = "renewal"
+scope = "renewal, reusable import, and single_use rejection at import"
 legs = ["scenarios-pg/x86_64", "scenarios-envoy-k3s/x86_64", "scenarios-envoy-k3s-nightly"]
 status = "planned"
 tests = []
@@ -1791,10 +2020,10 @@ layers = ["integration"]
 envs = ["hermetic", "pg", "native-3os"]
 harness = ["OP on Linux", "Linux service", "SoftHSM2"]
 owners = ["T13.3", "T13.5", "T13.7", "T13.10"]
-note = "The signature algorithm policy's refusals of the remote client's key forms are A65's (slice 2: the local socket's reply shape under `p256 = flagged` is `tests/harness/local_client_round_trip.rs`; the remote client's key forms are not built)."
-positive = "remote scoped write against the Linux service; offline recovery via the three-job chain on injected clocks, plus one same-job Linux run in real time (Q6); a challenge signed within its TTL accepted (hermetic)"
-negative = "key export into the pod, wrong-instance challenge, expired challenge at the TTL boundary (hermetic), unsupported adapter fails explicitly"
-matrix_sha256 = "147b7741442d35b778535e29e4db4e3160d2560d85cfdc41500f295b02c27c35"
+note = "The remote client loads Ed25519 and P-256 keys; enforcing the signature algorithm policy on them at the TLS handshake is deferred to a later stage, and neither this entry nor A65's M1a stage claims it (the local socket's reply shape under `p256 = flagged` is `tests/harness/local_client_round_trip.rs`). M1a has the hardware-signer interface only: a signer that fails is refused with no fallback. Adapter selection and PKCS#11 with SoftHSM2 are a gate before the first release, not a milestone gate."
+positive = "remote scoped write against the Linux service; offline recovery via the three-job chain on injected clocks, plus one same-job Linux run in real time (Q6); a challenge signed within its TTL accepted (hermetic); the chain with a hybrid pair: `keygen` makes the new recovery pair (its key file never leaves the emit job), `sign --key-file` signs with the committed TEST-ONLY pair's key file, and the response restores at the carried clock"
+negative = "key export into the pod, wrong-instance challenge, expired challenge at the TTL boundary (hermetic), unsupported adapter fails explicitly; the pair's response replayed; a key file of another mode than 0600 or of another owner refused before anything is signed, with no response written"
+matrix_sha256 = "33608ac76092b0ad746177084fb2b855f8b32197aeaa9ff7b0409adbf945d3db"
 
 [[scenario.stage]]
 milestone = "M1a"
@@ -1806,8 +2035,36 @@ legs = [
   "operator/ubuntu",
   "recovery-offline/ubuntu",
 ]
-status = "planned"
-tests = []
+status = "implemented"
+implemented_sha256 = "be0aa7f2cc5110c531eae99edfa9365e9931b5bd9c85ab5f377abebc67bc78a3"
+tests = [
+  "nextest:skyoauth-scenarios/hermetic/security::a64_hermetic::a64_pos_a_challenge_signed_within_its_ttl_is_accepted",
+  "nextest:skyoauth-scenarios/hermetic/security::a64_hermetic::a64_neg_a_challenge_is_refused_from_its_expiry",
+  "nextest:skyoauth-scenarios/hermetic/security::a64_hermetic::a64_neg_a_challenge_expiring_past_the_longest_ttl_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a64_remote::a64_pos_a_scoped_remote_write_applies_on_the_served_binary_audited_for_the_operators_key",
+  "nextest:skyoauth-scenarios/pg/security::a64_remote::a64_neg_a_remote_write_outside_the_operators_scope_is_refused_and_writes_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a64_remote::a64_neg_no_private_key_bytes_reach_the_served_database_log_or_output",
+  "nextest:skyoauth-scenarios/pg/security::a64_remote_approve::a64_pos_an_approve_sent_by_the_operator_applies_on_the_served_binary",
+  "nextest:skyoauth-operator/operator/cli::a64::a64_pos_a_software_key_file_signs_a_challenge_offline",
+  "nextest:skyoauth-operator/operator/cli::a64::a64_neg_a_seed_file_others_can_read_or_a_link_is_refused_before_signing",
+  "nextest:skyoauth-operator/operator/cli::a64::a64_neg_a_challenge_for_another_instance_is_refused_offline",
+  "nextest:skyoauth-operator/operator/cli::a64::a64_neg_the_local_requests_carry_no_private_key_material",
+  "nextest:skyoauth-operator/operator/cli::a64::a64_neg_the_remote_enrollment_carries_only_the_public_key",
+  "nextest:skyoauth-operator/operator/cli::a64::a64_neg_a_private_key_given_as_the_public_key_is_refused_before_any_connection",
+  "nextest:skyoauth-operator/operator/cli::a64::a64_neg_an_unsupported_key_source_is_refused_with_no_fallback_to_the_key_file",
+  "nextest:skyoauth-operator/operator/signature::a64_neg_a_signer_that_fails_is_refused_with_no_fallback",
+  "nextest:skyoauth-operator/recovery_offline/applied::a64_pos_the_offline_response_restores_at_the_carried_clock",
+  "nextest:skyoauth-operator/recovery_offline/real_time::a64_pos_one_recovery_in_real_time_on_the_served_binary",
+  "nextest:skyoauth-operator/recovery_offline/applied::a64_neg_a_replayed_offline_response_is_refused",
+  "nextest:skyoauth-operator/recovery_offline/applied::a64_neg_the_offline_response_is_refused_for_another_instance",
+  "nextest:skyoauth-operator/recovery_offline/applied::a64_neg_the_offline_response_is_refused_from_its_expiry",
+  "nextest:skyoauth-operator/recovery_offline/secrets::a64_neg_the_chains_dump_and_artifacts_hold_no_private_seed",
+  "nextest:skyoauth-operator/recovery_offline/restored_state::a64_neg_the_imported_dump_keeps_a_consumed_proof_consumed",
+  "nextest:skyoauth-operator/recovery_offline/restored_state::a64_neg_the_imported_dump_keeps_bootstrap_closed",
+  "nextest:skyoauth-operator/recovery_offline/pair::a64_pos_the_offline_chain_with_a_keygen_pair_and_a_key_file_restores",
+  "nextest:skyoauth-operator/recovery_offline/pair::a64_neg_a_replayed_pair_response_is_refused",
+  "nextest:skyoauth-operator/recovery_offline/pair::a64_neg_a_key_file_of_another_mode_or_owner_is_refused_before_signing",
+]
 
 [[scenario]]
 id = "A65"
@@ -1824,7 +2081,8 @@ matrix_sha256 = "6e1bc258e5a134855e3ef1305502e472cc257337bed295a90bfd6c11a32bb56
 milestone = "M1a"
 scope = "full row"
 legs = ["scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"]
-status = "planned"
+status = "implemented"
+implemented_sha256 = "2d111d12f5270377c74eba03757fdabb246dc4d6d256c35534c39b038b591b54"
 tests = [
   "nextest:skyoauth-scenarios/pg/security::a65::a65_pos_each_key_takes_each_state_and_a_key_not_named_stays_allowed",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_a_malformed_setting_refuses_the_start_naming_only_the_variable",
@@ -1847,6 +2105,7 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_without_the_column_grant_the_mirror_writes_nothing",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_the_column_check_admits_only_a_canonical_text",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_an_unreadable_stored_policy_refuses_the_start_and_writes_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_leaving_a_stored_blocked_policy_needs_the_acknowledgement",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_pos_the_default_policy_changes_nothing",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_a_key_algorithm_column_admits_only_ed25519_or_p256_and_has_no_default",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_a_challenge_algorithm_is_canonical_and_only_on_a_restoration",
@@ -1872,6 +2131,32 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a65::a65_pos_a_flagged_key_writes_one_use_event_only_when_the_write_applies",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_no_flagged_use_event_on_a_pending_a_refused_or_a_bootstrap_write",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_an_unreadable_policy_refuses_every_key_entry_with_policy_unavailable",
+  "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_a_stored_blocked_policy_refuses_new_use_by_writes_and_approvals",
+  "nextest:skyoauth-scenarios/pg/security::a65_issue::a65_neg_a_challenge_issue_for_a_refused_replacement_key_is_algorithm_refused",
+  "nextest:skyoauth-scenarios/pg/security::a65_issue::a65_neg_a_socket_issue_challenge_for_a_refused_replacement_key_is_an_invalid_request",
+  "nextest:skyoauth-scenarios/pg/security::a65_server_start::a65_neg_the_server_binary_refuses_a_malformed_or_nothing_usable_policy_without_listening",
+  "nextest:skyoauth-scenarios/pg/security::a65_server_start::a65_pos_the_server_binary_mirrors_a_narrowing_at_restart",
+  "nextest:skyoauth-scenarios/pg/security::a65_server_start::a65_neg_the_server_binary_refuses_a_widening_without_its_acknowledgement",
+  "nextest:skyoauth-scenarios/pg/security::a65_server_start::a65_pos_the_server_binary_applies_a_widening_with_its_exact_acknowledgement",
+  "nextest:skyoauth-scenarios/pg/security::a65_served::a65_neg_the_served_operator_enrollment_and_credential_add_of_a_refused_key_are_refused",
+  "nextest:skyoauth-scenarios/pg/security::a65_served::a65_neg_a_blocked_credential_is_refused_over_the_listener_as_a_disabled_one_is",
+  "nextest:skyoauth-scenarios/pg/security::a65_served::a65_neg_the_served_checker_create_of_a_refused_key_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a65_served::a65_neg_the_served_keyset_upload_of_a_refused_key_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a65_served::a65_neg_the_served_socket_issue_of_a_refused_replacement_key_is_refused",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_pos_each_key_takes_each_state_and_unset_or_empty_is_every_key_allowed",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_neg_a_malformed_setting_is_refused_naming_only_the_variable",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_neg_refusing_ed25519_and_p256_or_every_key_leaves_nothing_usable",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_pos_refusing_ed25519_alone_or_one_rsa_size_leaves_something_usable",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_neg_a_move_out_of_refused_flagged_included_widens_exactly_that_key",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_pos_flagged_to_allowed_and_every_narrowing_widen_nothing",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_pos_the_acknowledgement_is_the_event_or_initial_then_both_canonical_texts",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_neg_a_stored_text_that_is_not_canonical_reads_as_no_policy",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_pos_a_2048_bit_modulus_is_rsa2048_and_2049_to_8192_bits_rsa_on_upload_and_stored",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_neg_a_2047_bit_modulus_is_refused_by_the_size_floor_not_the_policy",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_neg_a_refused_key_is_refused_for_upload_with_its_typed_error",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_pos_under_a_refused_key_every_other_key_is_still_accepted_for_upload",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_pos_rs256_and_ps256_name_both_rsa_sizes_so_refusing_rsa2048_alone_keeps_them",
+  "nextest:skyoauth-scenarios/hermetic/security::a65_hermetic::a65_neg_an_enrollment_of_a_refused_identity_key_is_refused_and_of_the_other_key_is_not",
 ]
 
 [[scenario]]

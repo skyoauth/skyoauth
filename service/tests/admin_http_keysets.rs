@@ -1808,7 +1808,8 @@ async fn the_versions_read_lists_each_version_as_its_writes_answer_it() {
 /// The versions read pages by ID with the lists' query: `limit` (clamped
 /// to `1..=500`) and the cursor `after`, `next` the last ID of the page
 /// when a version follows it and `null` otherwise, a full last page
-/// included (unlike the other lists); a malformed query is 400, also with a
+/// included (as the trust sources list and the operation lists); a
+/// malformed query is 400, also with a
 /// peer that authenticates no one (the request's bytes first).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
@@ -2358,7 +2359,8 @@ async fn the_version_read_has_the_versions_reads_checks_in_its_order() {
 // The versions read's provenance budget
 
 /// The page budget (public-api, the keyset versions row): 1 MiB of the
-/// page body as written, but for a single version larger than that; also
+/// page body as written, except a page of one version, listed alone
+/// whatever its size; also
 /// the bound of what a page fetches, by each version's `provenance` text
 /// as PostgreSQL prints it (an estimate).
 const BUDGET: usize = 1_048_576;
@@ -2873,7 +2875,8 @@ async fn a_version_over_the_provenance_budget_is_listed_alone() {
     let (versions, _) = page(&get(&router, Some(KEY_TRUST), VERSIONS_A).await);
     let pad = versions[0]["provenance"]["pad"].as_str().unwrap();
     assert_eq!(pad.len(), large - 11);
-    // Only a page of a single version larger than 1 MiB has a larger body.
+    // Only a page of one version, listed alone whatever its size, has a
+    // body over 1 MiB.
     let pages = walk_sized(&router, VERSIONS_A, "").await;
     let lens: Vec<bool> = pages.iter().map(|(_, len)| *len > BUDGET).collect();
     assert_eq!(lens, [true, false, true]);

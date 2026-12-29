@@ -45,6 +45,44 @@ SKYOAUTH_IT_DATABASE_URL=postgres://ci_pg_user:ci_pg_secret_1@localhost:5432/ci_
   cargo coverage -- --include-ignored
 ```
 
+### Verified core
+
+`core/` (`skyoauth-core`) holds scope resolution, binding selection and the
+required predicates, verified with Verus
+([AIP-0001](docs/aip-0001-verus.md)). It also holds the decisions that approve
+a pending `service_grant_create`: a distinct approver and an open, verified
+operation, each dependency step in the service's lock order, and the written
+row and its audit records to commit. No production caller uses it yet.
+Ordinary `cargo` builds and tests it without the verifier. The CI job
+`verus-proof` runs the proof gate, which also runs locally (Linux x86_64,
+7 to 17 minutes on 4 cores, most of it building Verus and the proof):
+
+```bash
+bash scripts/ci/verus-gate.sh
+```
+
+It builds Verus `0.2026.12.20.7c69201` (which the crate's `vstd` pin
+belongs to) from source with its Rust and Z3 versions
+(`scripts/ci/verus-pins.env`), verifies `vstd` and the crate, the crate with
+no assumed proofs and a total public API (`--no-cheating -V
+check-api-safety`), and checks that every executable body of the ordinary
+build is verified and that the trusted items are those in
+`core/trusted-items.txt`; then it runs its negative tests. Before it builds
+anything it checks that the crate is a lib alone, without build script or
+features, whose dependencies are the pinned ones. The crate's sources may
+use only the attributes, macros and imports that
+`scripts/ci/verus-gate/check.py` allows: no cfg but on the ghost imports
+listed in `core/ghost-imports.txt`. With Verus installed, the proof alone
+is:
+
+```bash
+cargo verus verify --locked -p skyoauth-core --fwd-verus-args-to roots -- --no-cheating -V check-api-safety
+```
+
+The flags after `--` reach the crate alone, since Verus refuses to build
+`vstd` with `--no-cheating`. A rerun over unchanged sources verifies nothing and still exits 0: check for
+the `verification results::` lines.
+
 ### Database migrations
 
 The server requires `SKYOAUTH_DATABASE_URL`, the runtime URL, and never
@@ -194,7 +232,9 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   closes; a stop while the socket is being bound exits 0 without serving.
 - Runners serialize on a session-level advisory lock, so `migrate` needs a
   direct connection, not a transaction-pooling proxy such as PgBouncer in
-  transaction mode. Waiting for the lock has no timeout yet (follow-up).
+  transaction mode. A `migrate` run waits at most 60 seconds for any one
+  lock (the runners' lock, or a table or row another session holds) and
+  then fails; run it again once that session is done.
   The supported way to put the runtime URL behind such a pooler is a
   pooler that tracks protocol-level named prepared statements (reportedly
   PgBouncer 1.21 or later with `max_prepared_statements` above 0; not
@@ -234,7 +274,10 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   `CA:TRUE` certificate from a default `openssl req -x509` fails with
   `CaUsedAsEndEntity`. Other `PG*` variables (`PGHOST`, `PGUSER`,
   `PGSSLROOTCERT` and so on) are still read for settings the URL omits; put
-  what matters in the URL.
+  what matters in the URL. The database TLS is sqlx's `rustls` client with
+  the `aws-lc-rs` provider; it offers X25519MLKEM768 first, then X25519
+  (sqlx builds the configuration itself, so the service turns on rustls's
+  `prefer-post-quantum` feature to set that order).
 - The migrate URL and the runtime URL are checked and get this TLS default
   each on its own: nothing written in one is inherited by the other, and
   errors name the variable that was read. The ambient `PG*` variables
@@ -293,8 +336,8 @@ tests that need a superuser themselves (the last row):
 | Test role privilege                                         | Needed by                                       |
 | ----------------------------------------------------------- | ----------------------------------------------- |
 | `CREATEDB`                                                  | every database test                             |
-| `CREATEROLE`                                                | the tests that create roles: in `service/tests`, the search-path tests, `runtime_privileges.rs` (login roles, and also `NOLOGIN` roles and a `CREATEROLE` role) and every test that runs as the runtime role (`TestDb::runtime_role`, `runtime_login` and `runtime_pool`), `policy_mirror.rs` among them, and `serve_start.rs`, `serve_audit_sink.rs`, `serve_policy_mirror.rs`, `serve_local_socket.rs` and `shutdown.rs`, which start the server as a `runtime_login`; in the `pg` scenarios, A24 (`a24_neg_store_failure_never_consumes`), A25 (`a25_neg_store_failure_is_not_a_miss`), the A48 tests that start the server's startup mirror on the runtime pool (`security::a48`, every test whose fixture is `Policy::Mirrored`) and the harness's teardown and runtime role tests. The runtime role is one per test database, `<database>_runtime`, `NOLOGIN`, with the grants file applied to it in that database only and dropped with it; the runtime pool's login inherits it |
-| `GRANT SET ON PARAMETER session_replication_role TO <role>` | the replica-role tests in `service/tests` (`migrations.rs` and the `schema_*.rs` files), which `SET session_replication_role` and fail with SQLSTATE 42501 without it, and `the_role_check_refuses_a_stored_replica_session_replication_role`, `a_role_wide_stored_replica_setting_is_refused_whatever_its_case` and `a_stored_replica_setting_for_every_role_in_the_database_is_refused` in `service/tests/start_checks.rs`, which store the setting with `ALTER ROLE … SET`, `ALTER ROLE ALL IN DATABASE … SET` and `ALTER DATABASE … SET`, and `the_runtime_pool_refuses_a_connection_with_a_replica_replication_role`, `the_start_checks_refuse_a_session_with_a_replica_replication_role` and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `service/tests/serve_start.rs`, which store it with `ALTER ROLE … SET`; the `pg` scenarios do not need it |
+| `CREATEROLE`                                                | the tests that create roles: in `service/tests`, the search-path tests, `runtime_privileges.rs` (login roles, and also `NOLOGIN` roles and a `CREATEROLE` role) and every test that runs as the runtime role (`TestDb::runtime_role`, `runtime_login` and `runtime_pool`), `policy_mirror.rs` among them, and `serve_start.rs`, `serve_audit_sink.rs`, `serve_policy_mirror.rs`, `serve_local_socket.rs` and `shutdown.rs`, which start the server as a `runtime_login`; in the `pg` scenarios, A24 (`a24_neg_store_failure_never_consumes`), A25 (`a25_neg_store_failure_is_not_a_miss`), the A48 tests that start the server's startup mirror on the runtime pool (`security::a48`, every test whose fixture is `Policy::Mirrored`), the A48 grant chain over TLS (`security::a48_grants_tls`), the A48 chains from an empty installation (`security::a48_chain`, `security::a48_chain_policy` and `security::a48_chain_workload`) and the server binary's start (`security::a48_server_start`), `demo::m1a_1`, `demo::m1a_2`, `demo::m1a_4`, `demo::m1a_5` and `demo::m1a_6`, which start the startup mirror and the servers on runtime pools, and the harness's teardown and runtime role tests. The runtime role is one per test database, `<database>_runtime`, `NOLOGIN`, with the grants file applied to it in that database only and dropped with it; the runtime pool's login inherits it |
+| `GRANT SET ON PARAMETER session_replication_role TO <role>` | the replica-role tests in `service/tests` (`migrations.rs` and the `schema_*.rs` files), which `SET session_replication_role` and fail with SQLSTATE 42501 without it, and `the_role_check_refuses_a_stored_replica_session_replication_role`, `a_role_wide_stored_replica_setting_is_refused_whatever_its_case` and `a_stored_replica_setting_for_every_role_in_the_database_is_refused` in `service/tests/start_checks.rs`, which store the setting with `ALTER ROLE … SET`, `ALTER ROLE ALL IN DATABASE … SET` and `ALTER DATABASE … SET`, and `the_runtime_pool_refuses_a_connection_with_a_replica_replication_role`, `the_start_checks_refuse_a_session_with_a_replica_replication_role` and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `service/tests/serve_start.rs`, which store it with `ALTER ROLE … SET`; of the `pg` scenarios only `a53_neg_the_database_refuses_to_store_an_active_record` in `tests/security/a53.rs` and `a53_pos_dormant_record_unchanged_across_a_forward_migration` in `tests/security/a53_migration.rs` need it |
 | `GRANT pg_signal_backend TO <role>`                         | the `pg` scenarios: each drops its database with `DROP DATABASE … WITH (FORCE)`, which may terminate only backends of roles whose privileges the role has, unless it is in `pg_signal_backend`; a backend of another role still connected (an autovacuum worker, or a session of a test's login role) otherwise makes the drop fail with SQLSTATE 42501, which the harness retries for 5 seconds before it fails the test. In `service/tests`, the tests that hold a pool of a login role they create, the runtime-role tests (`TestDb::runtime_pool`), some of `runtime_privileges.rs` and `start_checks.rs`, and the tests of `serve_start.rs`, `serve_audit_sink.rs`, `serve_policy_mirror.rs`, `serve_local_socket.rs` and `shutdown.rs` whose server, a subprocess, holds a pool of one among them: one that fails can leave that role's sessions open, and a role that is not a superuser then cannot drop the database without `pg_signal_backend`, so the database is left behind; and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `serve_start.rs`, which terminates its login's session with `pg_terminate_backend` and fails without it |
 | superuser                                                   | seven tests: `the_runtime_role_check_refuses_members_of_a_superuser_role` in `service/tests/runtime_privileges.rs`, which creates a `SUPERUSER` role, and six in `service/tests/start_checks.rs`: `the_grants_step_refuses_members_of_the_server_file_and_program_roles` (grants `pg_execute_server_program` and `pg_write_server_files`), `the_role_check_refuses_a_role_that_may_set_session_replication_role` and `the_probe_refusal_names_the_login_and_the_role_it_ran_as` (grant `SET` on the parameter to another role), `the_role_check_refuses_a_superuser_and_a_member_of_one` (creates a `SUPERUSER` role), `a_stored_replica_setting_for_every_role_everywhere_is_refused_by_name` (stores `ALTER ROLE ALL SET session_replication_role`, for every database, in a transaction it never commits) and `the_role_check_refuses_a_member_of_pg_maintain_from_postgresql_17_on` (grants `pg_maintain`; on PostgreSQL 16 or earlier it returns before it asks, so there only six need one); as a role that is not a superuser each prints a notice and passes (nextest and libtest capture a passing test's output, so the notice shows only with nextest's `--no-capture` or `--success-output`, or libtest's `--nocapture` or `--show-output`), or fails when `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set to a non-empty value, as CI sets it |
 
@@ -303,8 +346,8 @@ tests that need a superuser themselves (the last row):
 | Variable                                             | Meaning                                                                                                                                                                                                                                                                     |
 | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `SKYOAUTH_SINGLE_ACTOR_MODE`                         | A security-posture switch: `true` lets one `security_admin` make the gated writes alone, with no second approver. Exactly `true` or `false`; unset or empty is `false`.                                                                                                     |
-| `SKYOAUTH_SIGNATURE_ALGORITHMS`                      | The signature algorithm policy: a comma-separated list of `key=state`, for example `p256=flagged,rsa2048=refused`. The keys are `ed25519`, `p256`, `p384`, `p521`, `rsa2048` and `rsa`; the states `allowed`, `flagged` and `refused`. Unset or empty: every key `allowed`. |
-| `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` | Set only for the one start that widens the policy (a key `refused` in the row and flagged, allowed or not named in the variable above): exactly `<event>;<from>;<to>`, the value a refused start prints. Remove it after that start.                                        |
+| `SKYOAUTH_SIGNATURE_ALGORITHMS`                      | The signature algorithm policy: a comma-separated list of `key=state`, for example `p256=flagged,rsa2048=refused`. The keys are `ed25519`, `p256`, `p384`, `p521`, `rsa2048` and `rsa`; the states `allowed`, `flagged`, `refused` and `blocked`. Unset or empty: every key `allowed`. |
+| `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` | Set only for the one start that widens the policy (a key `refused` in the row and flagged, allowed or not named in the variable above, or a key `blocked` in the row and in any other state in the variable): exactly `<event>;<from>;<to>`, the value a refused start prints. Remove it after that start. |
 
 `single_actor_mode`, the audit sink and the signature algorithm policy are
 deployment configuration, read only online (IR-053;
@@ -326,17 +369,73 @@ The policy row mirrors them, and a change takes effect at the next start:
   change is an audit event: `create`, `change_sink`, `mirror` or
   `change_algorithms` (`instance_security_policy.*`, actor `system`, in
   that order). The server never writes `widening_second_approver`.
-- The signature algorithm policy only records and warns so far: no write
-  or request is refused by it yet. A key that is `flagged` gets one WARN
-  `signature_algorithm.flagged` at each start, with the number of
-  enabled keyset versions that hold a key of it. `ed25519` not `allowed`
-  logs a WARN that the recovery key is exempt; it stays Ed25519.
+- A `refused` key is refused for new use: an operator enrollment or
+  credential add, a checker create, rotation or re-enable, a keyset
+  version upload or re-enable, a trust source create that names it or an update that adds it (a name
+  already stored stays; `RS256` and `PS256` only when both `rsa` and
+  `rsa2048` are refused), the
+  approval of a pending one of these, bootstrap, and a recovery
+  challenge's issue and restore. What is already in use keeps working.
+- A `blocked` key is refused for new use exactly as a `refused` one is.
+  In addition, an operator credential on it no longer authenticates:
+  every admin request it makes is 401 `unauthenticated`, the answer to a
+  disabled credential, also on a connection opened before the start that
+  blocked it, and the server logs a WARN `signature_algorithm.blocked`
+  naming the credential's ID. The TLS handshake itself still completes.
+  A pending operation that credential requested cannot be approved (409
+  `conflict`, as for a disabled requester) until its key is no longer
+  blocked. Checkers and keyset versions on a blocked key are not refused
+  yet: their verification is not built. Each start logs one WARN
+  `signature_algorithm.blocked` per blocked key, with the number of
+  enabled keyset versions, operator credentials and checkers on it; a
+  count that fails or runs out of time is a WARN under that alert too,
+  and the per-key WARN then comes without its numbers.
+- Before a start that blocks a key, upgrade every replica to a build that
+  enforces `blocked`: an older build checks only a credential's anchor,
+  so a credential on the blocked key still signs in on a replica that
+  runs it. Then confirm that an instance `security_admin` can sign in
+  with a credential on a key that stays usable. Do not rely on the
+  start's counts for this: they are logged only after the mirror has
+  committed the block, and they count enabled operator credentials
+  whatever their role.
+- Blocking the key of every `security_admin` credential is allowed and
+  locks every `security_admin` out. After bootstrap, a start that leaves
+  no `security_admin` with an enabled credential on a key that is not
+  blocked logs a WARN `signature_algorithm.security_admin_lockout` that
+  names the lockout and the ways out (a check that fails or runs out of
+  time is a WARN too, never a refusal). A recovery restore with a
+  replacement key on an allowed algorithm always ends it (the recovery
+  key itself is outside the policy); the restore revokes every operator
+  credential and enrolls the replacement as an instance `security_admin`.
+  A start whose `SKYOAUTH_SIGNATURE_ALGORITHMS` moves the key out of
+  `blocked`, with the acknowledgement that start prints (below), ends it
+  only if an active instance `security_admin` (enabled identity and role
+  binding) still has an enabled credential on that key, which then signs
+  in again. With no active `security_admin` left at all, the restore is
+  the only way out.
+- Online, an operator disable, credential revocation or role binding
+  disable (and its dry run) that would leave no `security_admin` with an
+  enabled credential on a key that is not blocked is refused (409
+  `conflict`), so only a start can cause that lockout. The requester is
+  itself such a `security_admin` (one on a blocked key gets 401), so the
+  refusal applies to every online request, except one whose own key a
+  start blocks while the request runs.
+- A `flagged` key is accepted. An applied write that takes one into use,
+  other than bootstrap, also appends a `<entity>.use_flagged_algorithm`
+  audit event, and each start logs one WARN `signature_algorithm.flagged`
+  per flagged key, with the number of enabled keyset versions that hold a
+  key of it.
+- `ed25519` not `allowed`
+  logs a WARN that the recovery key is exempt; it stays Ed25519. The
+  recovery key stays outside the policy: no key names it.
 - `SKYOAUTH_SIGNATURE_ALGORITHMS` with an unknown key or state, a key
   named twice, white space or any other syntax stops the start: exit 1,
   an error naming the variable, never its value. So does a policy that
-  refuses both `ed25519` and `p256`, or every key.
+  refuses both `ed25519` and `p256`, or every key; `blocked` counts as
+  `refused` here.
 - A start that widens the policy against the row (a key `refused` there
-  and flagged, allowed or not named in the variable) stops with exit 1 and
+  and flagged, allowed or not named in the variable, or a key `blocked`
+  there and in any other state, `refused` included) stops with exit 1 and
   writes nothing, unless `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING`
   is exactly the value the refusal prints: the ID of the latest
   `change_algorithms` event (`initial` before the first), the row's policy
@@ -376,8 +475,9 @@ The configuration, its digest, its startup validation and the forwarder
 are implemented (`skyoauth_service::audit_sink`), and the server reads
 these variables after its start checks:
 
-- No variable set: one INFO line (`no audit sink is configured`), and the
-  server serves as before; no event is forwarded.
+- No variable set: one warning-level alert, `audit_sink.not_configured`
+  (`no audit sink is configured`), and the server serves as before; no event
+  is forwarded.
 - A partial or invalid configuration (below) never stops the server: it
   starts and serves as usual, forwards nothing, and raises
   `audit_sink.config_invalid` (error), naming the variable, never its
@@ -403,7 +503,31 @@ these variables after its start checks:
   time. A failure clears a stored time for an unchanged digest, which
   logs `audit_sink.validation_cleared` (WARN); the sink then reads as not
   configured until a validation passes. Each write appends an
-  `instance_security_policy.change_sink` audit event.
+  `instance_security_policy.change_sink` audit event with outcome
+  `validated` or `validation_cleared`; the start's own `change_sink`
+  events read `success`.
+- A restart with another sink hands the forwarder's cursor over to it:
+  the new sink's stream starts with the earliest
+  `instance_security_policy.change_sink` event with outcome `success`
+  after what the previous sink confirmed (the start that changed the
+  sink wrote it), and the events before it are not sent to the new sink.
+  The handover is logged at INFO. With no such event the forwarder
+  refuses and logs `audit_sink.sink_changed`. When the
+  `SKYOAUTH_AUDIT_SINK_PREVIOUS_*` variables (below) give the sink the
+  cursor was under, the forwarder first sends it the events it had not
+  confirmed, through that change event: best effort, at most 30 seconds,
+  and the handover goes on if it fails (`audit_sink.previous_drain_failed`,
+  error). A partial or invalid previous set logs
+  `audit_sink.previous_config_invalid` (error, naming the variable) and
+  nothing is drained; one for another sink is not drained either (the
+  handover line is a WARN then). Remove the previous set after the
+  handover.
+- The forwarder that holds the cursor's lease sends the sink a heartbeat
+  every 60 seconds, the first a minute after forwarding starts: an RFC
+  5424 message with MSGID `heartbeat` (the event frames have `audit`)
+  whose message is `{"head_hash":"<hex>","head_sequence":N}`, the
+  database chain's head (`head_hash` is `null` at sequence 0). A
+  heartbeat the sink does not confirm is a failed delivery, as a batch is.
 - A stop signal (SIGTERM or Ctrl-C) ends the task with the listener: a
   validation or a batch in progress is dropped (the cursor moves only
   after a confirmed batch, so delivery stays at least once), and the
@@ -419,6 +543,7 @@ these variables after its start checks:
 | `SKYOAUTH_AUDIT_SINK_SERVER_NAME`      | The name the sink's certificate must carry, a DNS name or an IP address; defaults to the endpoint's host (an IP address then needs an IP SAN) |
 | `SKYOAUTH_AUDIT_SINK_CLIENT_CERT_FILE` | Optional mutual TLS: a PEM file of the client certificate chain, leaf first; set with the key file or not at all                              |
 | `SKYOAUTH_AUDIT_SINK_CLIENT_KEY_FILE`  | Optional mutual TLS: a PEM file holding exactly one private key (PKCS#8, SEC 1 or PKCS#1); set with the certificate file or not at all        |
+| `SKYOAUTH_AUDIT_SINK_PREVIOUS_*`       | Optional, for a sink change: `ENDPOINT`, `CA_FILE`, `SERVER_NAME`, `CLIENT_CERT_FILE` and `CLIENT_KEY_FILE` of the previous sink, by the same rules; read only when a sink is configured |
 
 - An empty variable counts as unset. No variable at all means no sink is
   configured. A partial configuration (the endpoint without the CA file, a
@@ -440,11 +565,22 @@ these variables after its start checks:
   client certificate file, the leaf and each intermediate, must parse as
   an X.509 certificate (as `rustls`'s certificate checks parse one), so a
   malformed intermediate is refused before the digest is computed.
-- The client key may be RSA of 2048 to 4096 bits (PKCS#8 or PKCS#1), ECDSA
-  on P-256 or P-384 (PKCS#8 or SEC 1) or Ed25519 (PKCS#8), the kinds the
-  `ring` provider signs with. Any other kind (ECDSA on P-521, Ed448, RSA
-  outside 2048 to 4096 bits) is refused as an unsupported key, and so is a
-  key that does not match the client certificate.
+- The client key may be RSA of 2048 to 8192 bits (PKCS#8 or PKCS#1), ECDSA
+  on P-256, P-384 or P-521 (PKCS#8 or SEC 1) or Ed25519 (PKCS#8), the kinds
+  the `aws-lc-rs` provider signs with, and the supported kinds. Any other
+  kind that the provider does not load (Ed448, ECDSA on another curve, RSA
+  outside 2048 to 8192 bits) is refused as an unsupported key, and so is a
+  key that does not match the client certificate. P-521 and RSA above 4096 bits came with the move from the
+  `ring` provider to `aws-lc-rs`
+  ([plan](docs/proposals/aws-lc-rs-migration-plan.md), PR 1); TLS is
+  outside the signature algorithm policy. The supported kinds are the ones
+  listed above. The sink does not restrict beyond what the provider loads
+  and verifies, so the provider also loads ML-DSA-44, -65 and -87 client
+  keys and its verifier has ML-DSA signature schemes for a peer
+  certificate: that is an unadvertised consequence of the provider, in both
+  directions (the client key and the sink's certificate), not a supported
+  kind, with no fixture or test here (tracked in the tasks: refuse or pin
+  ML-DSA client keys).
 - The endpoint's host is not an unspecified address: `0.0.0.0`, `[::]` and
   `[::ffff:0.0.0.0]` are refused. A DNS name, in the endpoint or the server
   name, is ASCII: a U-label (a name with non-ASCII characters) is refused;
@@ -473,11 +609,20 @@ these variables after its start checks:
   (`resolve`, `connect`, `handshake`, `certificate_untrusted`,
   `certificate_name`, `certificate_expired`, `protocol`, `peer_alert`,
   `write`, `drain`, `peer_silent`, `timeout`).
-- The sink's certificate must use a key the `ring` provider verifies (RSA,
-  ECDSA on P-256 or P-384, Ed25519): we do not offer the P-521 signature
-  schemes, so a sink certificate with a P-521 key fails validation, as
-  `peer_alert` when the sink answers with an alert (a review observation;
-  the test fixtures hold no P-521 certificate).
+- The sink's certificate must use a key the `aws-lc-rs` provider verifies
+  (the supported ones: RSA, ECDSA on P-256, P-384 or P-521, Ed25519; the
+  verifier also has ML-DSA schemes, not a supported kind, see above); a P-521 sink certificate
+  validates (a test fixture holds one, and so does a P-521 client key).
+- The client offers the key exchange groups X25519MLKEM768 (the hybrid
+  post-quantum group, preferred), X25519, P-256 and P-384, in that order,
+  with key shares for X25519MLKEM768 and X25519, so a sink with X25519 but
+  without the hybrid group completes a fresh handshake without a retry when
+  it selects X25519; a sink that supports X25519 but prefers P-256 can
+  still ask for a P-256 share and cost a retry. `rustls` remembers the group a server negotiated and
+  may offer only that share on a reconnect to the same name, so a
+  reconnect to another backend behind that name that supports neither the
+  remembered group may need a retry. TLS 1.2 uses the classical groups
+  only.
 - The configuration digest covers the endpoint, the effective server name
   and the SHA-256 of each CA and client certificate, not the file paths or
   the key: a rotated certificate changes it.
@@ -493,6 +638,90 @@ these variables after its start checks:
   `audit_sink_cursor` (migration `0012`), and it forwards nothing unless
   the instance policy row holds this configuration's digest, which the
   server's start writes.
+
+### Admin listener
+
+The admin listener serves the admin API (`/admin/v1/...`) over HTTP/1.1
+on a private, mutual-TLS listener of its own, beside `SKYOAUTH_ADDR`
+(S7b of the [admin listener proposal](docs/proposals/s7-admin-listener.md),
+which holds the full specification). It is off unless
+`SKYOAUTH_ADMIN_ADDR` is set: without it, the server logs one INFO line and
+serves no admin API. A partial or invalid configuration refuses the start
+(exit 1). The refusal names the variable and never repeats a value, a
+file's path or content, or key or certificate material; it may name a
+trust anchor reference from the trust anchors file.
+
+| Variable                              | Meaning                                                                                                                                                                      |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SKYOAUTH_ADMIN_ADDR`                 | `host:port`, resolved at start; every address it resolves to is bound. Unset or empty: no admin listener                                                                     |
+| `SKYOAUTH_ADMIN_TLS_CERT_FILE`        | Required with the address: a PEM file of the listener's certificate chain, leaf first, `CERTIFICATE` sections only, at least one                                            |
+| `SKYOAUTH_ADMIN_TLS_KEY_FILE`         | Required with the address: a PEM file of exactly one private key (PKCS#8, SEC 1 or PKCS#1): Ed25519, ECDSA P-256, P-384 or P-521, or RSA of 2048 to 8192 bits; it must match the chain's first certificate |
+| `SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE`   | Required with the address: a JSON object mapping each trust anchor reference (`trust_anchor_ref`: 1 to 2048 bytes, no space or control character) to the path of its client CA bundle, a PEM file of `CERTIFICATE` sections only, at least one; 1 to 16 references |
+| `SKYOAUTH_ADMIN_MAX_CONNECTIONS`      | TCP connections at once, handshakes included: 1 to 1024, default 64                                                                                                          |
+| `SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS`      | `lock_timeout` of every admin transaction: 1 to 60000, default 5000, at most the statement bound                                                                             |
+| `SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS` | `statement_timeout` of every admin transaction: 1 to 300000, default 30000; below 5000 it also needs `SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS` set to at most it                        |
+
+- Without `SKYOAUTH_ADMIN_ADDR`, setting (to a non-empty value; an empty
+  value counts as unset) `SKYOAUTH_ADMIN_TLS_CERT_FILE`,
+  `SKYOAUTH_ADMIN_TLS_KEY_FILE`, `SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE` or
+  `SKYOAUTH_ADMIN_MAX_CONNECTIONS` refuses the start, naming
+  `SKYOAUTH_ADMIN_ADDR`. The two timeouts are the exception: without the
+  address they are not read at all, so even an invalid value is ignored
+  and the server starts with the admin listener off. With the address,
+  an invalid timeout refuses the start, naming its variable.
+- Each file, the CA bundles included, is a non-empty regular file of at
+  most 1 MiB.
+- A resolved admin address (of a port other than 0) may not be on the
+  same port as an address the HTTP listener is bound to when the two
+  addresses are the same (an IPv4-mapped IPv6 address read as IPv4) or
+  either is a wildcard; the same rule holds between the admin addresses
+  themselves. A wildcard address (`0.0.0.0`, `[::]`) is served with a
+  WARN: the admin listener is for a private network only.
+- No CA (subject and public key) may sit in two references' bundles.
+  Advice, not a requirement:
+  prefer client CAs with a P-256 or Ed25519 key. A client that knows an
+  anchor's name can send a crafted chain at the intermediate cap (3)
+  that costs a signature check against that anchor for each partial
+  path, before it is authenticated. Measured in #398 (release build, 4
+  vCPUs, 16 bundles each holding one anchor of the name, the chain at the
+  cap; medians, not a bound): the handshake's pass costs a median of
+  about 20 ms per call with P-256 anchors, 10 ms with Ed25519, 54 ms with
+  P-384, 90 ms with P-521 and 77 ms with RSA-8192, and the pass after the
+  handshake about the same again. These are medians of one measurement,
+  not a latency ceiling: the earlier measurement's worst case per crafted
+  handshake, both passes, was about 175 ms (P-521), and a slower or
+  busier host costs more.
+- With the admin listener configured, it needs a database pool of at
+  least 3 connections: with `SKYOAUTH_DATABASE_MAX_CONNECTIONS` below 3
+  the start is refused with a message that names that variable. Its
+  requests in flight are capped at the pool's size less 2; a request
+  over the cap is answered at once 503 `auth_unavailable` with
+  `Retry-After: 1`, nothing of it started.
+- The listener speaks TLS 1.3 only, with the key exchange groups
+  X25519MLKEM768 and X25519 only (a client must offer one of them), and
+  no session tickets or early data. Its only ALPN protocol is
+  `http/1.1`: a client must offer it, and may offer others beside it
+  (`h2` and `http/1.1`, say, negotiates `http/1.1`); a client that offers
+  no ALPN, or a list without `http/1.1`, is not served.
+- The client must present a certificate chain that verifies under one of
+  the bundles. It may send at most 3 certificates after the leaf,
+  including any it does not need: the verifier counts every certificate
+  after the leaf toward the cap, used on the verified path or not. Only
+  the leaf and the intermediates on the verified path are checked for
+  `clientAuth`: each of them that has an extended key usage extension
+  must list it. Its leaf's key must
+  be Ed25519 or ECDSA P-256 (any other leaf key is refused at the
+  handshake); the CAs of its chain may sign with Ed25519, ECDSA P-256,
+  P-384 or P-521, or RSA (PKCS#1 or PSS) of 2048 to 8192 bits. ML-DSA is
+  refused everywhere.
+- After the handshake, an unknown path or method is answered 404 without
+  any credential check. A request to an admin route that reaches
+  authentication (a malformed path, query or body is answered 400 before
+  the credential is looked up) needs an admin credential enrolled with the leaf's key whose `trust_anchor_ref` is a
+  reference the chain verified under, and that is usable (enabled,
+  unrevoked, of an enabled operator); otherwise it is answered 401. A
+  usable credential without a role binding that grants the request is
+  answered 403.
 
 ## Operator
 
@@ -522,6 +751,279 @@ command that reconciles it (for `issue-challenge`, which cannot be
 reconciled: issue again); `preview` and `status` only read and change
 nothing. They are in
 [the online commands proposal](docs/proposals/operator-cli-online.md).
+One remote command (Unix only), `remote status`, reads the admin
+listener's instance identity over mutual TLS (TLS 1.3 only, `--ca` alone
+as trust, the client's `--cert` chain and its PKCS#8 `--key`, a key
+matched with the first `--cert` certificate before any connection) and
+compares it byte for byte with `--instance-id`. Its exit codes: 0 when
+it matches; 2 for a usage error (a wait out of range, 51 to 1000000000
+seconds, included), before any file is read; 3 when a credential file
+cannot be read as required (its I/O, or its type, owner or permissions),
+or the result cannot be written;
+1 when a credential file's contents are refused (a key that is not the
+first `--cert` certificate's included), for another instance or for an
+error of the admin catalogue; 6 only for a failure of the exchange (the
+connection, the handshake, the client's checks, a wait run out, a
+malformed or uncatalogued response). Nothing is changed; it never exits
+5. Thirty-two remote reads (Unix only), `remote operations list` and `get`,
+`remote tenants list` and `get` (the instance's tenants, each one's name,
+`secret_namespace`, status and the instance policy's two mirrors; a get's
+`--tenant`), `remote principals list` and `get` (the workload and service
+principals of a `--tenant`, each one's kind, name and status, never a
+human principal; a get's `--principal`), `remote services list` and `get`
+(the service identities of a `--tenant`, each one's name, `max_scopes`,
+`max_resource_constraints`, audiences and status; a get's `--service`),
+`remote bindings list` and `get` (the principal bindings of a `--tenant`,
+each one's name, trust source, profile, `claim_match_policy`, workload
+principal and status; a get's `--binding`),
+`remote grants list` and `get` (the service grants of a `--tenant`, each
+one's name, actor, target service, mode, scopes, default scopes, resource
+constraints, `max_ttl`, `valid_until`, status, activation state, bindings,
+audiences and revision; a get's `--grant`),
+`remote resource-servers list` and `get` (the instance's resource servers;
+a get's `--resource-server`), `remote tenant-assignments list` and `get`
+(the tenant assignments of a `--resource-server`; a get's
+`--assignment`), `remote actions list` and `get` (the actions of a
+`--resource-server`; a get's `--action`), `remote checkers list` and
+`get` (the checker identities of a `--resource-server`, each one's key
+identity, algorithm and tenant set, never key material; a get's
+`--checker`),
+`remote trust-sources list` and `get`, `remote keysets list` and `get`,
+`remote keyset-versions list`
+and `get`, `remote egress-allowlist list` and `get`, `remote operators
+list` and `get`, `remote credentials list` and `get` and `remote
+operator-roles list` and `get`, make the same
+connection and
+instance check, then send their one `GET` on it: the instance's
+operations, or a tenant's with `--tenant`, a tenant's trust sources,
+a tenant's trust keysets (a get's `--keyset`; each keyset's name, status
+and revision),
+the versions of a tenant's keyset (`--tenant` and `--keyset`; each
+version's fingerprint, window, status, provenance and revision, never its
+keys), the entries of the instance's egress allowlist (a get's
+`--entry`; each entry's purpose, exact destination, status and revision;
+a list with `--tenant` reads the tenant's view of them instead, a tenant
+`trust_admin`'s or `auditor`'s, without the revision),
+the instance's operators (a get's `--operator`), an operator's
+credentials (`--operator`, a get's `--credential`; each one's status and
+revocation time, a get's also its public identity and trust anchor
+reference, never key material) and the role bindings (a get's
+`--binding`; each one's operator, role, tenant or `null`, status and
+revision).
+A list prints one page and its `next`, the `--after` of the following
+page (`null` after the last); each response must be exactly its route's
+shape, at most 1 MiB. Their exit codes are those of `remote status`.
+Three remote decisions (Unix only), `remote operations approve`, `cancel`
+and `reject`, read and print the operation for review on one connection
+(an approve's `--request-digest` and `--expected-revision` must match it,
+else exit 1 and the decision is not sent), then send the decision on a
+second connection to the same server certificate: exit 0 applied, 1
+refused, 6 the decision not sent, and 5 when it was sent and its outcome
+is unknown (read the operation with `remote operations get` before
+running it again). Three trust source writes (Unix only), `remote
+trust-sources create`, `update` and `disable`, send the write on one
+connection after the instance check (create and update the `--body`
+file, a JSON object of at most 64 KiB checked for syntax only): exit 0
+when it is applied, and exit 0 too when it is pending, not applied until
+a distinct `security_admin` approves it; 1 refused, 6 not sent, 5 sent
+with its outcome unknown (reconcile as the message says before running
+it again). Two trust keyset writes (Unix only), `remote keysets create`
+and `update`, write a tenant's keysets, the parents of their versions,
+the same way, with no body file (create its `--name` and `--status`;
+update a `--keyset`'s name and status, a full replace, at an
+`--expected-revision`), with the same exit codes; there is no `disable`,
+since the service serves no short disable of a keyset: an update with
+`--status disabled` disables it. Every create, enabled or disabled, and
+every re-enable (a disabled keyset updated to `enabled`) without
+`--acknowledge-widening` is sent and the service's refusal reported
+(exit 1); every other update is applied at once. Three keyset version writes (Unix only), `remote
+keyset-versions create`, `enable` and `disable`, are sent the same way
+(create the `--body` file, a JSON object of at most 128 KiB checked for
+syntax only; enable and disable a `--version` at an
+`--expected-revision`, with no body file), with the same exit codes; a
+create or an enable without `--acknowledge-widening` is sent and the
+service's refusal reported (exit 1), and a disable is never gated.
+`remote instance-security-policy get` (Unix only) reads the instance
+security policy as the other reads do, and `remote
+instance-security-policy update` sets its `widening_second_approver`
+(`--widening-second-approver true|false` at an `--expected-revision`,
+with no body file) as a keyset version enable is sent, with the same
+exit codes; setting it to `false` without `--acknowledge-widening` is
+sent and the service's refusal reported (exit 1). Three egress allowlist
+writes (Unix only), `remote egress-allowlist create`, `enable` and
+`disable`, write the instance's allowlist with no `--tenant` and no body
+file (create its `--purpose`, `--exact-destination` and `--status`;
+enable and disable an `--entry` at an `--expected-revision`), with the
+same exit codes; a create (a disabled one too) or an enable without
+`--acknowledge-widening` is sent and the service's refusal reported (exit
+1), and a disable is never gated. Three role binding writes (Unix only),
+`remote operator-roles create`, `enable` and `disable`, write the role
+bindings the same way, with no body file (create its `--operator`,
+`--role` and optional `--tenant`, the binding's scope, the instance's
+without it; enable and disable a `--binding` at an
+`--expected-revision`), with the same exit codes; a create or an enable
+without `--acknowledge-widening` is sent and the service's refusal
+reported (exit 1), and a disable is never gated. Three resource server
+writes (Unix only), `remote resource-servers create`, `update` and
+`disable`, write the instance's resource servers (create and update the
+`--body` file, a JSON object of at most 64 KiB checked for syntax only;
+update and disable a `--resource-server` at an `--expected-revision`);
+none is gated or takes `--acknowledge-widening`: exit 0 applied, 1
+refused, 6 not sent, 5 sent with its outcome unknown. Three tenant
+assignment writes (Unix only), `remote tenant-assignments create`,
+`update` and `disable`, write the tenant assignments of a
+`--resource-server` the same way (create and update the `--body` file:
+a create's takes the `tenant_id`, an update's the four mutable members,
+`allowed_profiles`, `allowed_scopes`, `constraint_versions` and `status`;
+update and disable an `--assignment` at an `--expected-revision`), with
+the same exit codes; none is gated or takes
+`--acknowledge-widening`. Two action writes (Unix only), `remote actions
+create` and `update`, write the actions of a `--resource-server` the same
+way (create and update the `--body` file: a create's takes the
+`action_name` and every member below, an update's the eight mutable
+members, `required_scopes`, `accepted_profiles`,
+`required_resource_dimensions`, `live_check_required`, `stream_capable`,
+`max_stream_duration_seconds` (`null` for none),
+`max_session_lease_seconds` and `status`; update an `--action` at an
+`--expected-revision`), with the same exit codes; there is no `disable`,
+since the service serves no short disable of an action: an update whose
+body has the `status` `disabled` disables it, and that body must hold the
+other seven members at their current values, as `remote actions get
+--json` shows them (an update replaces all eight). The action bodies and
+objects changed with these members, so upgrade the operator and the
+service together. Four checker writes
+(Unix only), `remote checkers create`, `update`, `tenants add` and
+`tenants remove`, write the checker identities of a `--resource-server`
+the same way, each body the command's own: a create sends the
+`--public-key` file's key (read as an enrollment's) and `--status`; an
+update of a `--checker` at an `--expected-revision` sends `--status` and
+either a new `--public-key` (a rotation) or none (the key kept); `tenants
+add` and `tenants remove` add a `--tenant` to the checker's tenant set or
+remove it (a `DELETE`) at an `--expected-revision`. They have the same
+exit codes; there is no `disable`, since the service serves no short
+disable of a checker: an update with `--status disabled` and no
+`--public-key` disables it. A key the service never takes (other than
+an Ed25519 or uncompressed P-256 `SubjectPublicKeyInfo` with a valid
+point) is still sent,
+and a success to it is exit 5. Three tenant writes (Unix only), `remote
+tenants create`, `update` and `disable`, write the instance's tenants the
+same way, each body the command's own: a create sends `--name` and
+`--status` (the tenant's ID and `secret_namespace` are the service's); an
+update of a `--tenant` at an `--expected-revision` sends both (a full
+replace); a disable sends `{"status":"disabled"}` with the revision. They
+have the same exit codes; none is gated or takes `--acknowledge-widening`,
+a disabled tenant takes only a write that keeps its name
+(`tenant_disabled`), and since a name is neither unique nor fixed, an
+unknown create is reconciled by reviewing the list with independent
+confirmation, never by a name found or not. A create, or an update to
+`disabled`, refuses a name that the widest update could not carry within
+the service's 64 KiB body (exit 3, nothing sent), since the one way to
+enable a disabled tenant is an update carrying its name. Three principal
+writes (Unix only), `remote principals create`, `update` and `disable`,
+write the principals of a `--tenant` the same way, each body the
+command's own: a create sends `--name` and `--status` and makes a
+workload principal (its ID is the service's); an update of a
+`--principal` at an `--expected-revision` sends both (a full replace, of a
+workload or a service principal); a disable sends
+`{"status":"disabled"}` with the revision. They have the same exit codes;
+none is gated or takes `--acknowledge-widening`. `--name` must be one the
+service stores, 1 to 2048 bytes with no control character (else exit 2,
+nothing sent); it is unique among the tenant's principals of one kind but
+can be changed by an update, so after an unknown create a workload
+principal of that name means the name is held (do not run it again), and
+none is reconciled by reviewing the list with independent confirmation.
+A disabled tenant takes no create, and of an update only one that keeps
+the name and leaves the principal disabled (`tenant_disabled`). Five
+service identity writes (Unix only), `remote services create`, `update`
+and `disable`, and `remote services audiences add` and `audiences
+remove`, write the service identities of a `--tenant` the same way, with
+the same exit codes; none is gated or takes `--acknowledge-widening`. A
+create sends the `--body` file (`name`, `max_scopes`,
+`max_resource_constraints`, `resource_server_ids` and `status`, read as a
+resource server's) and makes a service principal and its identity, one
+ID, the service's; an update of a `--service` at an
+`--expected-revision` sends its file (a full replace of all but the
+audiences, or `{"status":"disabled"}` alone, the short disable); a
+disable sends the short disable; `audiences add` and `audiences remove`
+add or remove a `--resource-server` (a `DELETE`) at an
+`--expected-revision`. A body the service refuses is still sent, and a
+success to it is exit 5. There is no short enable: an update to
+`enabled` enables a disabled service, and may change its name, scopes and
+constraints at once. After an unknown
+create, a service or a service principal of that name means the name is
+held (do not run it again), and none is reconciled by reviewing the list
+with independent confirmation. Four principal binding writes (Unix only),
+`remote bindings create`, `update`, `disable` and `delete`, write the
+principal bindings of a `--tenant` the same way, with the same exit
+codes. A create sends the `--body` file (`name`, `trust_source_id`,
+`profile`, `claim_match_policy`, `workload_principal_id` and `status`);
+an update of a `--binding` at an `--expected-revision` sends its file (a
+full replace of the name, profile, policy and status, or
+`{"status":"disabled"}` alone, the short disable); a disable sends the
+short disable; a delete sends `{"expected_revision":N}` (a `DELETE`).
+Every create, delete and update but a disable-only one widens access:
+without `--acknowledge-widening` the service refuses it
+(`widening_not_acknowledged`); with it, the write is applied or left
+pending for a distinct `security_admin`'s approval (a pending create's
+plan must hold complete records of its trust source and workload
+principal of the `--tenant`, else exit 5; a decision on a binding
+operation needs its `--tenant`). A disable is applied at once and takes
+no flag. A body the service refuses is still sent, and
+a success to it is exit 5. A create has no idempotency key and a pending
+create reads no name, so a repeat can queue a second operation or, once
+the first binding's name has changed, make a second binding: a binding
+or an operation found by the name is only a candidate. Eight service
+grant writes (Unix only), `remote grants create`, `update`, `disable`
+and `delete`, and `remote grants bindings add` and `remove` and `remote
+grants audiences add` and `remove`, write the service grants of a
+`--tenant` the same way, with the same exit codes. A create sends the
+`--body` file (`name`, `actor_principal_id`, `target_service_id`, `mode`,
+`scopes`, `default_scopes`, `resource_constraints`, `max_ttl`,
+`valid_until`, `status`, `activation_state`, `allowed_binding_ids` and
+`resource_server_ids`); an update of a `--grant` at an
+`--expected-revision` sends its file (a full replace of the eight mutable
+members, or `{"status":"disabled"}` alone, the short disable); a disable
+sends the short disable; a delete sends `{"expected_revision":N}` (a
+`DELETE`); `bindings add` and `audiences add` send the `--binding` or the
+`--resource-server` with the revision, and the removals delete it from
+the grant's list. Every create but a dormant impersonation grant's
+(`impersonation`, `disabled`, `requires_reapproval`, applied at once),
+every delete, every addition and every update but a disable-only one
+widens access: without `--acknowledge-widening` the service refuses it;
+with it, the write is applied or left pending for a distinct
+`security_admin`'s approval (a pending plan must hold complete records of
+the rows it names, else exit 5; a decision on a grant operation needs its
+`--tenant`, and an approve checks the answer against the plan). A
+disable and a removal are applied at once and take no flag. A body the
+service refuses is still sent, and a success to it is exit 5. After an
+unknown create, a grant of that name is only a candidate: its actor,
+target and mode, both lists and every other member sent are compared,
+and it is run again only with independent confirmation. Two narrowings (Unix
+only), `remote operators disable` (an `--operator`) and `remote
+credentials revoke` (a `--credential` of an `--operator`), send exactly
+`{"status":"disabled"}` the same way, with the same exit codes; neither
+is ever gated nor acknowledged; a repeat the service refuses
+(`stale_revision`) is followed by one read of the row (never a second
+`PATCH`), reported already disabled or revoked (exit 0) or, if still
+enabled, an unexpected state (exit 1); and one that would leave no
+active instance `security_admin` is refused (`conflict`). Two widenings (Unix only), `remote operators enroll` (a new
+operator and its first credential) and `remote credentials add` (a
+credential of an `--operator`), send the `--public-key` file's key (DER
+or one `PUBLIC KEY` PEM section, never a private key) and its
+`--trust-anchor-ref` the same way, with the same exit codes; a
+`--public-key` file that cannot be read or is not one public key is exit
+3, nothing sent; either
+without `--acknowledge-widening` is sent and the service's refusal
+reported (exit 1), and no message shows the key, the file or the
+reference. A flag's value may also be given as `--flag=VALUE`, the one
+way to give a value that begins with `--`. Every S9b remote family is
+built (the workload object families follow as S10b, of which
+`resource-servers`, `tenant-assignments`, `actions`, `checkers`,
+`tenants`, `principals`, `services`, `bindings` and `grants` are built);
+S9b's are in
+[the remote client proposal](docs/proposals/operator-cli-remote.md),
+whose [overview](docs/proposals/operator-cli-remote.md#s9b-as-built-overview)
+lists the commands, the exit codes they share and the open rows.
 
 ```bash
 cargo test -p skyoauth-operator --all-features
@@ -568,22 +1070,24 @@ GitHub Actions runs on pushes to `main` and on pull requests:
   the JUnit report for the leg `scenarios-pg/x86_64`. Scenario tests are not
   `#[ignore]`d: without the database they fail. To run them locally, set
   that variable to a role with `CREATEDB` and `CREATEROLE`, and, unless it
-  is a superuser, membership in `pg_signal_backend` (the table above), and
-  run `cargo test -p skyoauth-scenarios --test pg`.
+  is a superuser, membership in `pg_signal_backend` and `SET` on the
+  `session_replication_role` parameter (the table above), and run
+  `cargo test -p skyoauth-scenarios --test pg`.
 - Service tests (nextest): `cargo nextest run --workspace --exclude
   skyoauth-scenarios --all-features --profile ci --run-ignored all` on x86_64 Linux, with the pinned cargo-nextest and the `ci`
   profile in `.config/nextest.toml` (no retries, no fail-fast). Its JUnit
   report (`target/nextest/ci/junit.xml`) is uploaded as a workflow artifact
   even when tests fail. nextest skips doctests; the Rust job runs them.
-  The job then runs five selections again as root, with a second local
+  The job then runs six selections again as root, with a second local
   user in `SKYOAUTH_IT_PEER_USER` (`--profile ci-root`, through
   `scripts/ci/root-transport-run.sh`), also when the first run failed:
   `skyoauth-service`'s `local_transport` integration tests and its
   `serve_local_socket` test
   `a_socket_directory_of_another_uid_refuses_the_start` (a socket
   directory, or a directory above it, of another UID refuses the start),
-  the operator's `local_path` module and its CLI test
-  `cli::sign::seed_file_protection_on_unix`, and the scenario harness's
+  the operator's `local_path` module and its CLI tests
+  `cli::sign::seed_file_protection_on_unix` and
+  `cli::remote::unix::a_key_file_of_another_owner_is_exit_3`, and the scenario harness's
   `socket_path_fixture` module, whose cross-UID and root-only checks only
   print a notice and pass without root and that user. The step fails unless every listed
   test ran and passed, the root-only tests the script names among them

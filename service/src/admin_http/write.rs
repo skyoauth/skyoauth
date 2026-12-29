@@ -2,8 +2,8 @@
 //! [`crate::admin_http`], "Writes"): the body extractor [`AdminWrite`], the
 //! path and query mapping [`parameter`], the body member helper
 //! [`required`], the path check [`no_nul`], the credential check
-//! [`authenticate`], the transaction helper [`run_write`] and the response
-//! envelope [`Written`]. The routes of S4-1 (approve, cancel, reject, the
+//! [`authenticate`], the transaction helpers [`begin_bounded`] (which the
+//! reads share) and [`run_write`] and the response envelope [`Written`]. The routes of S4-1 (approve, cancel, reject, the
 //! policy toggle) and S4-3 (the keyset version writes) are their production
 //! callers; the items only a later slice calls carry an `expect(dead_code)`
 //! that names it.
@@ -11,6 +11,7 @@
 use std::{
     collections::BTreeSet,
     fmt,
+    marker::PhantomData,
     pin::Pin,
     time::{Duration, SystemTime},
 };
@@ -31,6 +32,8 @@ use serde::{
 };
 use sqlx::{Postgres, Transaction};
 
+use super::dry_run::{Preview, Previewed};
+use super::operations::{bounded_read, end_read};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::{IdError, IdGenerator, IdKind};
 use crate::jwk::Algorithm;
@@ -54,26 +57,29 @@ pub const KEYSET_UPLOAD_BODY_LIMIT: usize = 128 * 1024;
 /// default.
 const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
-/// The `lock_timeout` of every write's transaction (lead decision,
+/// The `lock_timeout` of every write's and read's transaction (lead decision,
 /// 2026-12-12; tasks, "S7 router hardening", admin write timeouts): a write
 /// that waits longer for a lock, a row another session holds and never
 /// releases, say, fails with `55P03` and answers 503 `auth_unavailable`
-/// with `Retry-After: 1`, having written nothing. The
+/// with `Retry-After: 1`, having written nothing. Every `GET`'s read
+/// transaction takes the same bound (S7 note, 2(c)): a read that waits
+/// longer, behind a table lock, answers the same 503. The
 /// [`AdminState`](super::AdminState) default and the default of
 /// `SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS` ([`AdminTimeouts`](super::AdminTimeouts));
 /// an upper bound only: a stricter session setting wins
 /// ([`effective_bound`]).
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The `statement_timeout` of every write's transaction (as
+/// The `statement_timeout` of every write's and read's transaction (as
 /// [`DEFAULT_LOCK_TIMEOUT`], `SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS`): a
 /// statement that runs longer, a lock wait included, fails with `57014`,
 /// the same 503.
 pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The write transaction's `lock_timeout` and `statement_timeout`: for
-/// each, the minimum of the session's own value (the login role's or the
-/// database's setting, which apply at session start; a setting on the
+/// An admin transaction's `lock_timeout` and `statement_timeout`, a
+/// write's or a read's ([`begin_bounded`]): for each, the minimum of the
+/// session's own value (the login role's or the database's setting, which
+/// apply at session start; a setting on the
 /// `NOLOGIN` group role is not applied to its members, and a startup
 /// option of the connection overrides a stricter role value) and the state's
 /// bound, `$1` and `$2` in whole milliseconds, a session value of 0 meaning
@@ -107,8 +113,8 @@ pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// on every supported PostgreSQL, 15 and later) rather than parse
 /// `current_setting`, which prints a value in the largest unit that
 /// divides it (`1min`). Should the unit ever differ, the statement returns
-/// no row, which `run_write` refuses as an error (500): a write never runs
-/// with a bound it could not compare.
+/// no row, which [`begin_bounded`] refuses as an error (500): neither a
+/// write nor a read runs with a bound it could not compare.
 const SET_TIMEOUTS: &str = "SELECT \
        pg_catalog.set_config('lock_timeout', \
          (CASE WHEN l.setting::bigint = 0 THEN $1::bigint \
@@ -150,6 +156,36 @@ fn timeout_millis(bound: Duration) -> i64 {
     let millis = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
     // Within `i64` once clamped.
     i64::try_from(millis.clamp(1, MAX_TIMEOUT_MILLIS)).unwrap_or(i64::MAX)
+}
+
+/// Begins one admin transaction on the state's pool with `begin`, its
+/// `BEGIN` statement (a write's [`BEGIN`]; a read's `BEGIN ISOLATION LEVEL
+/// REPEATABLE READ, READ ONLY`, [`bounded_read`](super::operations::bounded_read)),
+/// and runs [`SET_TIMEOUTS`] with the state's bounds as its first statement,
+/// so that every later statement of the transaction is bounded. The
+/// isolation level and access mode are part of `BEGIN`: PostgreSQL refuses
+/// a `SET TRANSACTION` after the transaction's first query, which this
+/// statement is.
+///
+/// A failure of either is the [`RegistryError`] it converts to, the
+/// transaction rolled back: [`SET_TIMEOUTS`] returning no row (a unit other
+/// than `ms`) is `Other(RowNotFound)`, a 500, so no admin transaction runs
+/// with a bound it could not compare.
+pub(super) async fn begin_bounded(
+    state: &AdminState,
+    begin: &'static str,
+) -> Result<Transaction<'static, Postgres>, RegistryError> {
+    let mut transaction = state.pool.begin_with(begin).await?;
+    let timeouts = sqlx::query(SET_TIMEOUTS)
+        .bind(timeout_millis(state.lock_timeout))
+        .bind(timeout_millis(state.statement_timeout))
+        .fetch_one(&mut *transaction)
+        .await;
+    if let Err(err) = timeouts {
+        rollback(transaction).await;
+        return Err(err.into());
+    }
+    Ok(transaction)
 }
 
 /// A write request's verified peer and its body, `T`, or the request's
@@ -199,16 +235,23 @@ fn timeout_millis(bound: Duration) -> i64 {
 /// its own 400 `text/plain` before the peer is checked. The handler maps
 /// the `Result` with [`parameter`], in its body, after this extractor has
 /// checked the peer: 401 without one, then 400 `invalid_request`.
+///
+/// `R` is the handler's [`Runner`]: [`Commit`] for a write's route, the dry
+/// run's ([`Dry`](super::dry_run::Dry)) for its twin under
+/// `/admin/v1/dry-run/`, which this extractor hands the body marked
+/// acknowledged ([`AcknowledgeWidening`]) once it parsed.
 #[derive(Debug)]
-pub(super) struct AdminWrite<T, const LIMIT: usize = WRITE_BODY_LIMIT> {
+pub(super) struct AdminWrite<T, const LIMIT: usize = WRITE_BODY_LIMIT, R = Commit> {
     pub(super) peer: AdminPeer,
     pub(super) body: T,
+    pub(super) runner: PhantomData<fn() -> R>,
 }
 
-impl<S, T, const LIMIT: usize> FromRequest<S> for AdminWrite<T, LIMIT>
+impl<S, T, const LIMIT: usize, R> FromRequest<S> for AdminWrite<T, LIMIT, R>
 where
     S: Send + Sync,
-    T: DeserializeOwned + Send,
+    T: DeserializeOwned + AcknowledgeWidening + Send,
+    R: Runner,
 {
     type Rejection = AdminHttpError;
 
@@ -223,13 +266,132 @@ where
         let Ok(bytes) = to_bytes(body, LIMIT).await else {
             return Err(AdminHttpError::INVALID_REQUEST);
         };
-        let Ok(body) = serde_json::from_slice::<T>(&bytes) else {
+        let Ok(mut body) = serde_json::from_slice::<T>(&bytes) else {
             return Err(AdminHttpError::INVALID_REQUEST);
         };
         if !is_strict_json(&bytes) || !is_object(&bytes) {
             return Err(AdminHttpError::INVALID_REQUEST);
         }
-        Ok(Self { peer, body })
+        R::prepare(&mut body);
+        Ok(Self {
+            peer,
+            body,
+            runner: PhantomData,
+        })
+    }
+}
+
+/// A write body's `acknowledge_widening`, which a dry run sets before the
+/// write runs (public-api API-164: the dry run runs the write as
+/// acknowledged). Every body type an [`AdminWrite`] parses implements it,
+/// so a new body does not compile without saying what it does; one without
+/// the member does nothing, and still refuses the member as unknown (400),
+/// since the parse comes first.
+pub(super) trait AcknowledgeWidening {
+    /// Marks the body acknowledged: its `acknowledge_widening`, if it has
+    /// one, is `true`.
+    fn acknowledge_widening(&mut self);
+}
+
+/// A body that takes no `acknowledge_widening` ([`AcknowledgeWidening`]
+/// does nothing).
+macro_rules! no_acknowledgement {
+    ($($body:ty),+ $(,)?) => {
+        $(impl $crate::admin_http::write::AcknowledgeWidening for $body {
+            fn acknowledge_widening(&mut self) {}
+        })+
+    };
+}
+
+/// A body whose `acknowledge_widening` member ([`AcknowledgeWidening`]) is
+/// set.
+macro_rules! acknowledgement {
+    ($($body:ty),+ $(,)?) => {
+        $(impl $crate::admin_http::write::AcknowledgeWidening for $body {
+            fn acknowledge_widening(&mut self) {
+                self.acknowledge_widening = true;
+            }
+        })+
+    };
+}
+
+pub(super) use {acknowledgement, no_acknowledgement};
+
+no_acknowledgement!(RemoveBody);
+
+/// How a write handler runs its write, chosen when the route is registered
+/// (no flag at run time): [`Commit`] runs it ([`run_write`]) and answers
+/// [`Written`]; the dry run's ([`Dry`](super::dry_run::Dry)) runs it and
+/// rolls it back ([`run_dry_run`](super::dry_run::run_dry_run)), answering
+/// what it would do. A handler generic over it is the same code on both
+/// routes.
+pub(super) trait Runner: Send + Sync + 'static {
+    /// The answer of a write that `call` returned `Written<O, P>` for.
+    type Answer<O, P>: IntoResponse + Send
+    where
+        O: Serialize + Send,
+        P: Serialize + Send;
+
+    /// What the body extractor does to a parsed body before the handler
+    /// sees it.
+    fn prepare<T: AcknowledgeWidening>(body: &mut T);
+
+    /// Runs `call` as [`run_write`] does, the dry run reading the rows that
+    /// `preview` names around it; a write ignores `preview`.
+    fn run<'a, const N: usize, O, P, E, F>(
+        state: &'a AdminState,
+        peer: &'a AdminPeer,
+        kinds: [IdKind; N],
+        preview: Preview<O>,
+        call: F,
+    ) -> impl Future<Output = Result<Self::Answer<O, P>, AdminHttpError>> + Send + 'a
+    where
+        O: Serialize + Send + 'a,
+        P: Previewed + Serialize + Send + 'a,
+        E: fmt::Debug + Send + 'a,
+        for<'e> AdminHttpError: From<&'e E>,
+        F: for<'t> FnOnce(
+                &'t mut Transaction<'static, Postgres>,
+                WriteCall<'t, N>,
+            ) -> CallFuture<'t, Result<Written<O, P>, E>>
+            + Send
+            + 'a;
+}
+
+/// The [`Runner`] of a write's own route: [`run_write`].
+#[derive(Debug)]
+pub(super) enum Commit {}
+
+impl Runner for Commit {
+    type Answer<O, P>
+        = Written<O, P>
+    where
+        O: Serialize + Send,
+        P: Serialize + Send;
+
+    fn prepare<T: AcknowledgeWidening>(_: &mut T) {}
+
+    fn run<'a, const N: usize, O, P, E, F>(
+        state: &'a AdminState,
+        peer: &'a AdminPeer,
+        kinds: [IdKind; N],
+        preview: Preview<O>,
+        call: F,
+    ) -> impl Future<Output = Result<Written<O, P>, AdminHttpError>> + Send + 'a
+    where
+        O: Serialize + Send + 'a,
+        P: Previewed + Serialize + Send + 'a,
+        E: fmt::Debug + Send + 'a,
+        for<'e> AdminHttpError: From<&'e E>,
+        F: for<'t> FnOnce(
+                &'t mut Transaction<'static, Postgres>,
+                WriteCall<'t, N>,
+            ) -> CallFuture<'t, Result<Written<O, P>, E>>
+            + Send
+            + 'a,
+    {
+        drop(preview);
+        run_write(state, peer, kinds, call)
     }
 }
 
@@ -288,6 +450,17 @@ pub(super) fn no_nul<'a>(
     } else {
         Ok(())
     }
+}
+
+/// The body of a list-set removal, a `DELETE` of the member's path (a
+/// checker's tenant, a service identity's audience): exactly
+/// `{"expected_revision":<integer>}`, the revision of the set's owner. The
+/// member is the path's, so a member naming it (`tenant_id`,
+/// `resource_server_id`) is unknown (400), as is any other.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RemoveBody {
+    pub(super) expected_revision: i64,
 }
 
 /// The `deserialize_with` of every nullable member of a write body that
@@ -406,7 +579,7 @@ pub(super) struct WriteCall<'a, const N: usize> {
     pub(super) clock: &'a dyn Clock,
 }
 
-/// The future of a [`run_write`] call, boxed: an `async` closure that
+/// The future of a [`run_write`] (or dry run's) call, boxed: an `async` closure that
 /// borrows the transaction would make the handler's future `Send` for one
 /// lifetime only, which `axum` refuses. A call is
 /// `|transaction, call| Box::pin(async move { ... })`.
@@ -421,7 +594,8 @@ pub(super) type CallFuture<'t, R> = Pin<Box<dyn Future<Output = R> + Send + 't>>
 ///    minimum of the session's own setting and the state's bound
 ///    ([`DEFAULT_LOCK_TIMEOUT`] and [`DEFAULT_STATEMENT_TIMEOUT`] by
 ///    default; [`effective_bound`]), for that transaction only
-///    ([`SET_TIMEOUTS`]), before any
+///    ([`SET_TIMEOUTS`], through [`begin_bounded`], which the reads'
+///    transactions share), before any
 ///    other statement: they bound every later step, the credential check
 ///    included (it takes no row lock, but waits for a table lock such as a
 ///    migration's) and every lock the library call takes (the operator,
@@ -429,9 +603,12 @@ pub(super) type CallFuture<'t, R> = Pin<Box<dyn Future<Output = R> + Send + 't>>
 ///    either bound fails with `55P03` or `57014`, which maps to 503
 ///    `auth_unavailable` with `Retry-After: 1`, and the transaction is
 ///    rolled back: nothing is written, whichever statement it stopped.
-/// 3. [`authenticate_operator`] in that transaction: a peer that names no
-///    usable credential is 401 `unauthenticated`, the same bytes as no
-///    peer. The library write's own `Unauthorized` is then a 403 only.
+/// 3. The anchored check ([`AdminPeer::check_anchor`]) and then
+///    [`authenticate_operator`], in that transaction: a peer whose
+///    credential's `trust_anchor_ref` is not one of the trust anchor
+///    references its chain verified under, and a peer that names no usable
+///    credential, are 401 `unauthenticated`, the same bytes as no peer. The
+///    library write's own `Unauthorized` is then a 403 only.
 /// 4. One new ID of each of `kinds` from the state's generator: a failure is
 ///    500 `server_error` (D1: nothing written).
 /// 5. `call`, with the transaction and a [`WriteCall`].
@@ -440,12 +617,14 @@ pub(super) type CallFuture<'t, R> = Pin<Box<dyn Future<Output = R> + Send + 't>>
 ///    `From<&E> for AdminHttpError` of `error`); a 5xx is logged with the
 ///    error's `Debug`, which holds no value of the request.
 ///
-/// What a handler runs before this, outside any transaction, is not
-/// bounded by these timeouts: the approve's and a keyset version create's
-/// [`authenticate`], and the approve's `prepare_approval`. They are plain
-/// reads that take no row lock, so a held row never blocks them; only a
-/// table lock that conflicts with a read (an `ACCESS EXCLUSIVE` one, such
-/// as a migration's) would.
+/// What a handler reads before this runs in bounded read transactions of
+/// its own, each ended before the handler goes on (the S7 note, 2(c)): the
+/// approve's and a keyset version create's [`authenticate`], and the
+/// approve's approval reads (`approvals`), ended before the plan is
+/// parsed. They take no row lock, so a held row never blocks them; a table
+/// lock that conflicts with a read (an `ACCESS EXCLUSIVE` one, such as a
+/// migration's) holds them no longer than these bounds, the same 503 with
+/// `Retry-After: 1`.
 ///
 /// A `COMMIT` that fails with a SQLSTATE maps as the same error from any
 /// other step would ([`RegistryError::from`], then
@@ -476,20 +655,42 @@ where
     E: fmt::Debug,
     for<'e> AdminHttpError: From<&'e E>,
 {
-    let mut transaction = match state.pool.begin_with(BEGIN).await {
+    let (mut transaction, input) = open_write(state, peer, kinds, state.ids.as_ref()).await?;
+    match call(&mut transaction, input).await {
+        Ok(value) => match transaction.commit().await {
+            Ok(()) => Ok(value),
+            Err(err) => Err(commit_failed(err)),
+        },
+        Err(err) => {
+            rollback(transaction).await;
+            Err(failed(&err))
+        }
+    }
+}
+
+/// [`run_write`]'s steps 1 to 4, which a dry run
+/// ([`run_dry_run`](super::dry_run::run_dry_run)) takes too, so that the two
+/// cannot differ before the write: the write's transaction and the
+/// [`WriteCall`], with IDs from `generator`. A refusal rolls the transaction
+/// back.
+pub(super) async fn open_write<'a, const N: usize>(
+    state: &'a AdminState,
+    peer: &'a AdminPeer,
+    kinds: [IdKind; N],
+    generator: &'a dyn IdGenerator,
+) -> Result<(Transaction<'static, Postgres>, WriteCall<'a, N>), AdminHttpError> {
+    // Steps 1 and 2: never a write with no bound set.
+    let mut transaction = match begin_bounded(state, BEGIN).await {
         Ok(transaction) => transaction,
-        Err(err) => return Err(failed::<RegistryError>(&err.into())),
+        Err(err) => return Err(failed::<RegistryError>(&err)),
     };
-    // One row, or `RowNotFound` (a unit other than `ms`, see
-    // [`SET_TIMEOUTS`]): never a write with no bound set.
-    let timeouts = sqlx::query(SET_TIMEOUTS)
-        .bind(timeout_millis(state.lock_timeout))
-        .bind(timeout_millis(state.statement_timeout))
-        .fetch_one(&mut *transaction)
-        .await;
-    if let Err(err) = timeouts {
+    // Step 3: the anchor first, then the credential. A read's transaction
+    // runs the same check in `bounded_read`; a write's is not a read's
+    // (`READ COMMITTED`, not `READ ONLY`) and is rolled back before the
+    // answer, so it checks here.
+    if let Err(err) = peer.check_anchor(&mut transaction).await {
         rollback(transaction).await;
-        return Err(failed::<RegistryError>(&err.into()));
+        return Err(err);
     }
     match authenticate_operator(&mut *transaction, peer.public_identity()).await {
         Ok(true) => {}
@@ -502,7 +703,6 @@ where
             return Err(failed::<RegistryError>(&err));
         }
     }
-    let generator = state.ids.as_ref();
     let ids = match new_ids(generator, kinds) {
         Ok(ids) => ids,
         Err(err) => {
@@ -518,34 +718,52 @@ where
         now: state.clock.now(),
         clock: state.clock.as_ref(),
     };
-    match call(&mut transaction, input).await {
-        Ok(value) => match transaction.commit().await {
-            Ok(()) => Ok(value),
-            Err(err) => Err(commit_failed(err)),
-        },
-        Err(err) => {
-            rollback(transaction).await;
-            Err(failed(&err))
-        }
-    }
+    Ok((transaction, input))
 }
 
-/// [`run_write`]'s credential check (its step 3) on the pool, outside any
-/// transaction: 401 `unauthenticated` for a peer that names no usable
-/// credential, the bytes of no peer; a store failure maps as
-/// [`RegistryError`]. For a handler that must read before its transaction
-/// and must not answer that read's own refusal (a 403) to a credential that
-/// authenticates no one: the approve, whose `prepare_approval` runs outside
-/// any transaction (`approvals`). [`run_write`] checks again in its
-/// transaction.
+/// [`run_write`]'s credential check (its step 3) before the write's
+/// transaction, in a read transaction of its own
+/// ([`bounded_read`](super::operations::bounded_read): `REPEATABLE READ`,
+/// `READ ONLY`, the state's timeouts set first, as every `GET`'s). The
+/// transaction is ended before this returns only once the credential check
+/// has answered (its `COMMIT`, for a usable credential and for one that
+/// authenticates no one) or failed (its `ROLLBACK`, awaited). A refusal of
+/// the anchored check (in `bounded_read`) is returned at once and the
+/// transaction, which wrote nothing, rolls back as it drops: its `ROLLBACK`
+/// may still be running after the error is returned. The anchored check
+/// ([`AdminPeer::check_anchor`], run by `bounded_read`) first, then the
+/// credential, 401 `unauthenticated` for a peer whose
+/// credential's `trust_anchor_ref` is not one of its references and for a
+/// peer that names no usable credential, the bytes of no peer; a store
+/// failure maps as
+/// [`RegistryError`], a wait past either bound (`55P03`, `57014`, behind a
+/// table lock: the check takes no row lock) being 503 `auth_unavailable`
+/// with `Retry-After: 1`, as nothing was written (the S7 note, 2(c)). For a
+/// handler that must work before its transaction and must not answer that
+/// work's own refusal (a 403, a 400) to a credential that authenticates no
+/// one, nor spend a Stage A worker on it: the approve, whose approval reads
+/// and parse come before its transaction (`approvals`), and a keyset
+/// version create, whose upload is validated before it (`keysets`).
+/// [`run_write`] checks again in its transaction.
 pub(super) async fn authenticate(
     state: &AdminState,
     peer: &AdminPeer,
 ) -> Result<(), AdminHttpError> {
-    match authenticate_operator(&state.pool, peer.public_identity()).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(AdminHttpError::UNAUTHENTICATED),
-        Err(err) => Err(failed::<RegistryError>(&err)),
+    // The anchor (in `bounded_read`) first, then the credential.
+    let mut transaction = bounded_read(state, peer).await?;
+    match authenticate_operator(&mut *transaction, peer.public_identity()).await {
+        Ok(usable) => {
+            end_read(transaction).await?;
+            if usable {
+                Ok(())
+            } else {
+                Err(AdminHttpError::UNAUTHENTICATED)
+            }
+        }
+        Err(err) => {
+            rollback(transaction).await;
+            Err(failed::<RegistryError>(&err))
+        }
     }
 }
 
@@ -642,8 +860,60 @@ impl<O: Serialize, P: Serialize> IntoResponse for Written<O, P> {
     }
 }
 
+/// The body parser the route modules' unit tests share (in `tests`, which
+/// the source scans leave out, as they do every unit test).
+#[cfg(test)]
+pub(super) use tests::test_body;
+
 #[cfg(test)]
 mod tests {
+    /// The body parser the route modules' unit tests share.
+    pub(in crate::admin_http) mod test_body {
+        use axum::{
+            body::Body,
+            extract::{FromRequest, Request},
+            http::header,
+        };
+        use serde::de::DeserializeOwned;
+
+        use crate::admin_http::{
+            AdminHttpError, AdminPeer,
+            write::{AcknowledgeWidening, AdminWrite, WRITE_BODY_LIMIT},
+        };
+
+        /// `body` as the request layer reads a write body: a `PATCH` with a
+        /// JSON content type and a peer (an Ed25519 key, as in `peer.rs`).
+        pub(in crate::admin_http) async fn parse<
+            T: DeserializeOwned + AcknowledgeWidening + Send,
+        >(
+            body: &str,
+        ) -> Result<T, AdminHttpError> {
+            let mut request = Request::builder()
+                .method("PATCH")
+                .uri("/")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap();
+            request.extensions_mut().insert(
+                AdminPeer::from_peer_spki(
+                    &[
+                        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+                        0x51, 0xf4, 0x58, 0x9a, 0x4c, 0xc7, 0x8f, 0xa1, 0xb0, 0xb8, 0xb6, 0x2c,
+                        0x23, 0xeb, 0x53, 0x90, 0x68, 0x97, 0x4c, 0x29, 0xee, 0x0c, 0x6a, 0x22,
+                        0x94, 0x40, 0x51, 0x8d, 0x91, 0x63, 0xf0, 0xe4,
+                    ],
+                    [],
+                )
+                .unwrap(),
+            );
+            Ok(
+                AdminWrite::<T, WRITE_BODY_LIMIT>::from_request(request, &())
+                    .await?
+                    .body,
+            )
+        }
+    }
+
     use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
     use axum::{
@@ -662,9 +932,13 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::admin_http::dry_run::{Dry, DryAnswer, Target, run_dry_run};
     use crate::admin_http::{
-        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, INSTANCE_OPERATIONS, KEYSET_READ_ROUTES,
-        OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, SOURCE_READ_ROUTES, admin_router, finish, routes,
+        ACTION_READ_ROUTES, ADMIN_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES,
+        BINDING_READ_ROUTES, CHECKER_READ_ROUTES, EGRESS_READ_ROUTES, ErrorCode, GRANT_READ_ROUTES,
+        IDENTITY_READ_ROUTES, INSTANCE_OPERATIONS, KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES,
+        POLICY_READ_ROUTES, PRINCIPAL_READ_ROUTES, RESOURCE_SERVER_READ_ROUTES,
+        SERVICE_READ_ROUTES, SOURCE_READ_ROUTES, TENANT_READ_ROUTES, admin_router, finish, routes,
     };
     use crate::operation::SystemClock;
 
@@ -676,7 +950,7 @@ mod tests {
     ];
 
     fn peer() -> AdminPeer {
-        AdminPeer::from_peer_spki(&ED25519_SPKI).unwrap()
+        AdminPeer::from_peer_spki(&ED25519_SPKI, []).unwrap()
     }
 
     /// The test write routes: a create, an update and a delete on one path
@@ -687,6 +961,7 @@ mod tests {
     const PROBES: &str = "/admin/v1/test-probes";
     const PROBE: &str = "/admin/v1/test-probes/{probe}";
     const UPLOADS: &str = "/admin/v1/test-uploads";
+    const DRY_PROBES: &str = "/admin/v1/test-dry-probes";
     const TEST_WRITE_ROUTES: [(Method, &str); 5] = [
         (Method::POST, PROBES),
         (Method::PATCH, PROBE),
@@ -740,6 +1015,10 @@ mod tests {
     struct UploadBody {
         public_jwks: serde_json::Value,
     }
+
+    acknowledgement!(ProbeBody);
+    // Any JSON object: the body of the serve loop's unit test handlers too.
+    no_acknowledgement!(NullableBody, UploadBody, serde_json::Value);
 
     /// What a probe's call returns.
     #[derive(Debug, Serialize)]
@@ -863,12 +1142,46 @@ mod tests {
         State(state): State<AdminState>,
         write: AdminWrite<ProbeBody>,
     ) -> Result<Written<ProbeObject, PendingProbe>, AdminHttpError> {
-        let AdminWrite { peer, body } = write;
+        let AdminWrite { peer, body, .. } = write;
         let object = run_write(&state, &peer, [IdKind::TrustSource], |transaction, call| {
             Box::pin(probe(transaction, call, body))
         })
         .await?;
         Ok(Written::Created(object))
+    }
+
+    /// [`create_probe`]'s write as a dry run, with no object to read: the
+    /// answer has no change, and the IDs the run generated. A transaction
+    /// that is not `READ COMMITTED` fails the `isolation` probe (409). The
+    /// `shows-policy` probe shows the policy as the object it created, read
+    /// under the policy's `GET` authorization, which the probe's own write
+    /// does not check.
+    async fn dry_probe(
+        State(state): State<AdminState>,
+        write: AdminWrite<ProbeBody, WRITE_BODY_LIMIT, Dry>,
+    ) -> Result<DryAnswer, AdminHttpError> {
+        let AdminWrite { peer, body, .. } = write;
+        let preview = if body.name == "shows-policy" {
+            Preview::create(|_: &ProbeObject| vec![Target::Policy])
+        } else {
+            Preview::create(|_: &ProbeObject| Vec::new())
+        };
+        run_dry_run(
+            &state,
+            &peer,
+            [IdKind::TrustSource],
+            preview,
+            |transaction, call| {
+                Box::pin(async move {
+                    let object = probe(transaction, call, body).await?;
+                    match object.isolation.as_deref() {
+                        None | Some("read committed") => Ok(Written::<_, ()>::Created(object)),
+                        Some(_) => Err(RegistryError::Guard),
+                    }
+                })
+            },
+        )
+        .await
     }
 
     /// Applied with `acknowledge_widening`, else pending.
@@ -877,7 +1190,7 @@ mod tests {
         path: Result<Path<String>, PathRejection>,
         write: AdminWrite<ProbeBody>,
     ) -> Result<Written<ProbeObject, PendingProbe>, AdminHttpError> {
-        let AdminWrite { peer, body } = write;
+        let AdminWrite { peer, body, .. } = write;
         let Path(id) = parameter(path)?;
         run_write(&state, &peer, [], |transaction, call| {
             Box::pin(async move {
@@ -910,7 +1223,7 @@ mod tests {
         State(state): State<AdminState>,
         write: AdminWrite<UploadBody, KEYSET_UPLOAD_BODY_LIMIT>,
     ) -> Result<Written<usize, ()>, AdminHttpError> {
-        let AdminWrite { peer, body } = write;
+        let AdminWrite { peer, body, .. } = write;
         let size = body.public_jwks.to_string().len();
         run_write(&state, &peer, [], |_, _| {
             Box::pin(async move { Ok::<_, RegistryError>(size) })
@@ -926,6 +1239,7 @@ mod tests {
             .route(PROBES, post(create_probe))
             .route(PROBE, patch(update_probe).delete(update_probe))
             .route(UPLOADS, post(upload))
+            .route(DRY_PROBES, post(dry_probe))
             .route(INSTANCE_OPERATIONS, post(create_probe));
         finish(routes().merge(writes), state)
     }
@@ -968,7 +1282,7 @@ mod tests {
         )
     }
 
-    async fn extract<T: DeserializeOwned + Send, const LIMIT: usize>(
+    async fn extract<T: DeserializeOwned + AcknowledgeWidening + Send, const LIMIT: usize>(
         request: Request,
     ) -> Result<AdminWrite<T, LIMIT>, AdminHttpError> {
         AdminWrite::<T, LIMIT>::from_request(request, &()).await
@@ -1453,18 +1767,40 @@ mod tests {
     /// What a route answers with a peer, by method: its own handler for a
     /// write method that `writes` lists for it (`Some(true)`) and for the
     /// `GET` of a read of [`ADMIN_ROUTES`], [`OPERATOR_READ_ROUTES`],
-    /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`] or
-    /// [`POLICY_READ_ROUTES`] (`Some(false)`), the fallback (404) for any
+    /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`],
+    /// [`POLICY_READ_ROUTES`], [`IDENTITY_READ_ROUTES`],
+    /// [`EGRESS_READ_ROUTES`], [`RESOURCE_SERVER_READ_ROUTES`],
+    /// [`ASSIGNMENT_READ_ROUTES`], [`ACTION_READ_ROUTES`],
+    /// [`CHECKER_READ_ROUTES`], [`TENANT_READ_ROUTES`],
+    /// [`PRINCIPAL_READ_ROUTES`], [`SERVICE_READ_ROUTES`],
+    /// [`BINDING_READ_ROUTES`] or [`GRANT_READ_ROUTES`] (`Some(false)`),
+    /// the fallback (404) for any
     /// other method (`None`). Built from the tables, so a path that is a
     /// read and a write (an operator list and its create, the keyset
     /// versions read and their create, a trust source read and its write,
-    /// the policy's read and its toggle) expects both handlers.
+    /// an egress allowlist read and its write, a resource server read and
+    /// its write, a tenant assignment read and its write, a resource action
+    /// read and its write, a checker read and its write, a tenant's read and
+    /// its update, a principal, service, binding or grant read and its
+    /// writes, the
+    /// policy's read and its toggle) expects both handlers.
     fn handled_by(route: &str, writes: &[(Method, &str)], method: &Method) -> Option<bool> {
         let read = ADMIN_ROUTES.contains(&route)
             || OPERATOR_READ_ROUTES.contains(&route)
             || KEYSET_READ_ROUTES.contains(&route)
             || SOURCE_READ_ROUTES.contains(&route)
-            || POLICY_READ_ROUTES.contains(&route);
+            || POLICY_READ_ROUTES.contains(&route)
+            || IDENTITY_READ_ROUTES.contains(&route)
+            || EGRESS_READ_ROUTES.contains(&route)
+            || RESOURCE_SERVER_READ_ROUTES.contains(&route)
+            || ASSIGNMENT_READ_ROUTES.contains(&route)
+            || ACTION_READ_ROUTES.contains(&route)
+            || CHECKER_READ_ROUTES.contains(&route)
+            || TENANT_READ_ROUTES.contains(&route)
+            || PRINCIPAL_READ_ROUTES.contains(&route)
+            || SERVICE_READ_ROUTES.contains(&route)
+            || BINDING_READ_ROUTES.contains(&route)
+            || GRANT_READ_ROUTES.contains(&route);
         if writes
             .iter()
             .any(|(write, path)| *path == route && write == method)
@@ -1553,19 +1889,50 @@ mod tests {
         }
     }
 
-    /// A body the production write route `route` accepts, so that its
-    /// request passes the request layer (and its handler reaches the store).
-    fn valid_body(route: &str) -> &'static str {
-        if route.ends_with("/approve") {
+    /// A body the production write route `route` accepts on `method`, so
+    /// that its request passes the request layer (and its handler reaches
+    /// the store). A binding's and a grant's paths are the ones with two
+    /// writes.
+    fn valid_body(method: &Method, route: &str) -> &'static str {
+        if (route == crate::admin_http::BINDING
+            || route == crate::admin_http::GRANT
+            || route == crate::admin_http::GRANT_BINDING
+            || route == crate::admin_http::GRANT_AUDIENCE)
+            && method == Method::DELETE
+        {
+            r#"{"expected_revision":1}"#
+        } else if route == crate::admin_http::GRANTS {
+            r#"{"name":"g","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"direct","scopes":["read"],"default_scopes":null,"resource_constraints":{},"max_ttl":60,"valid_until":null,"status":"enabled","activation_state":"not_required","allowed_binding_ids":["rb_1"],"resource_server_ids":[]}"#
+        } else if route == crate::admin_http::GRANT_BINDINGS {
+            r#"{"binding_id":"rb_1","expected_revision":1}"#
+        } else if route == crate::admin_http::GRANT_AUDIENCES {
+            r#"{"resource_server_id":"rsrv_1","expected_revision":1}"#
+        } else if route == crate::admin_http::BINDINGS {
+            r#"{"name":"b","trust_source_id":"tsrc_1","profile":"generic_production","claim_match_policy":{"sub":"x"},"workload_principal_id":"wld_1","status":"enabled"}"#
+        } else if route.ends_with("/approve") {
             r#"{"request_digest":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","expected_revision":1}"#
         } else if route.ends_with("/cancel") || route.ends_with("/reject") {
             "{}"
         } else if route == crate::admin_http::INSTANCE_SECURITY_POLICY {
             r#"{"widening_second_approver":true,"expected_revision":1}"#
+        } else if route == crate::admin_http::KEYSETS {
+            r#"{"name":"k","status":"enabled"}"#
+        } else if route == crate::admin_http::KEYSET {
+            // A keyset has no short form: its update replaces the name and
+            // the status.
+            r#"{"name":"k","status":"disabled","expected_revision":1}"#
         } else if route == crate::admin_http::KEYSET_VERSIONS {
             r#"{"public_jwks":{"keys":[{"kty":"EC","kid":"k1","crv":"P-256","x":"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4","y":"4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM"}]},"effective_at":0,"expires_at":null,"status":"enabled","provenance":{}}"#
         } else if route == crate::admin_http::KEYSET_VERSION
             || route == crate::admin_http::OPERATOR_ROLE
+            || route == crate::admin_http::EGRESS_ENTRY
+            || route == crate::admin_http::RESOURCE_SERVER
+            || route == crate::admin_http::TENANT_ASSIGNMENT
+            || route == crate::admin_http::TENANT
+            || route == crate::admin_http::PRINCIPAL
+            || route == crate::admin_http::SERVICE
+            || route == crate::admin_http::BINDING
+            || route == crate::admin_http::GRANT
         {
             r#"{"status":"disabled","expected_revision":1}"#
         } else if route == crate::admin_http::OPERATORS
@@ -1578,6 +1945,36 @@ mod tests {
             r#"{"status":"disabled"}"#
         } else if route == crate::admin_http::OPERATOR_ROLES {
             r#"{"admin_id":"adm_1","role":"auditor","tenant_id":null}"#
+        } else if route == crate::admin_http::EGRESS_ALLOWLIST {
+            r#"{"purpose":"jwks","exact_destination":"https://idp.example/jwks","status":"enabled"}"#
+        } else if route == crate::admin_http::RESOURCE_SERVERS {
+            r#"{"audience":"https://api.example","name":"api","allowed_profiles":["wif"],"scopes":["read"],"constraint_versions":[],"status":"enabled"}"#
+        } else if route == crate::admin_http::TENANT_ASSIGNMENTS {
+            r#"{"tenant_id":"ten_a","allowed_profiles":["wif"],"allowed_scopes":["read"],"constraint_versions":[],"status":"enabled"}"#
+        } else if route == crate::admin_http::RESOURCE_ACTIONS {
+            r#"{"action_name":"a","required_scopes":["read"],"accepted_profiles":["wif"],"required_resource_dimensions":[],"live_check_required":false,"stream_capable":false,"max_stream_duration_seconds":null,"max_session_lease_seconds":15,"status":"enabled"}"#
+        } else if route == crate::admin_http::RESOURCE_ACTION {
+            // An action has no short form: its update replaces every
+            // mutable column.
+            r#"{"required_scopes":["read"],"accepted_profiles":["wif"],"required_resource_dimensions":[],"live_check_required":false,"stream_capable":false,"max_stream_duration_seconds":null,"max_session_lease_seconds":15,"status":"disabled","expected_revision":1}"#
+        } else if route == crate::admin_http::CHECKER_IDENTITIES {
+            r#"{"public_key_der":"MCowBQYDK2VwAyEA","status":"enabled"}"#
+        } else if route == crate::admin_http::CHECKER_IDENTITY {
+            // A checker has no short form either: a `null` key keeps the
+            // stored one.
+            r#"{"public_key_der":null,"status":"disabled","expected_revision":1}"#
+        } else if route == crate::admin_http::CHECKER_TENANTS {
+            r#"{"tenant_id":"ten_a","expected_revision":1}"#
+        } else if route == crate::admin_http::CHECKER_TENANT {
+            r#"{"expected_revision":1}"#
+        } else if route == crate::admin_http::TENANTS || route == crate::admin_http::PRINCIPALS {
+            r#"{"name":"t","status":"enabled"}"#
+        } else if route == crate::admin_http::SERVICES {
+            r#"{"name":"s","max_scopes":["read"],"max_resource_constraints":{},"resource_server_ids":[],"status":"enabled"}"#
+        } else if route == crate::admin_http::SERVICE_AUDIENCES {
+            r#"{"resource_server_id":"rsrv_1","expected_revision":1}"#
+        } else if route == crate::admin_http::SERVICE_AUDIENCE {
+            r#"{"expected_revision":1}"#
         } else if route == crate::admin_http::TRUST_SOURCES {
             r#"{"name":"s","kind":"uploaded_jwks","exact_issuer":"https://i.example","discovery_url":null,"jwks_keyset_id":"ks_1","token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["a"],"algorithms":["ES256"],"proof_bounds":{},"assertion_profile":"reusable_jwt","stale_revocation_acknowledged":null,"replay_mode":"reusable","status":"enabled"}"#
         } else if route == crate::admin_http::TRUST_SOURCE {
@@ -1594,7 +1991,7 @@ mod tests {
     #[tokio::test]
     async fn every_real_write_route_reaches_the_store_with_a_valid_body() {
         for (method, route) in ADMIN_WRITE_ROUTES {
-            let body = valid_body(route);
+            let body = valid_body(&method, route);
             let path = filled(route);
             let mut refused = vec![format!("{path}?x=1"), format!("{path}?")];
             refused.extend(with_malformed_segment(route));
@@ -1607,6 +2004,14 @@ mod tests {
                 ("xcredential", "xcreden%00tial"),
                 ("xbinding", "xbin%00ding"),
                 ("xsource", "xsou%00rce"),
+                ("xentry", "xen%00try"),
+                ("xrs", "xr%00s"),
+                ("xassignment", "xassign%00ment"),
+                ("xaction", "xac%00tion"),
+                ("xchecker", "xche%00cker"),
+                ("xprincipal", "xprin%00cipal"),
+                ("xservice", "xser%00vice"),
+                ("xgrant", "xgr%00ant"),
             ] {
                 if path.contains(segment) {
                     refused.push(path.replacen(segment, with_nul, 1));
@@ -1878,7 +2283,8 @@ mod tests {
     /// The helper against a real PostgreSQL server: the transaction's
     /// level, the credential check, the ID failure, commit and rollback,
     /// the 503s of a serialization failure and of a failed `COMMIT`, and
-    /// the transaction's timeouts.
+    /// the transaction's timeouts, and the reads' transaction and its
+    /// timeouts.
     /// Needs `SKYOAUTH_IT_DATABASE_URL`, as the `service/tests` database
     /// tests (see `service/tests/common/mod.rs`).
     mod database {
@@ -1888,7 +2294,8 @@ mod tests {
         use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 
         use super::*;
-        use crate::admin_http::test_support::with_admin_peer;
+        use crate::admin_http::operations::{bounded_read, end_read};
+        use crate::admin_http::test_support::{with_admin_peer, with_admin_peer_anchored};
         use crate::ids::test_support::SequentialIds;
         use crate::persistence::{self, DatabaseConfig};
 
@@ -1906,7 +2313,14 @@ mod tests {
         impl Db {
             /// A fresh database, migrated, with the operator `adm_probe`
             /// (credential [`KEY`], no binding), the probe tables, and a
-            /// pool whose sessions default to `REPEATABLE READ`.
+            /// pool whose sessions default to `REPEATABLE READ`. Every
+            /// session, the setup pool's (migration and seed) included,
+            /// starts with no `lock_timeout` and no `statement_timeout` (0,
+            /// startup parameters of every connection, which take
+            /// precedence over a role's or a database's settings): a known
+            /// baseline, so that a login role or a database with timeouts
+            /// of its own cannot change a test's bounds, which the minimum
+            /// rule would otherwise cut.
             async fn create() -> Self {
                 let admin_url = std::env::var("SKYOAUTH_IT_DATABASE_URL")
                     .ok()
@@ -1937,7 +2351,8 @@ mod tests {
                 };
                 let connect = PgConnectOptions::from_str(&db.admin_url)
                     .unwrap()
-                    .database(&db.name);
+                    .database(&db.name)
+                    .options([("lock_timeout", "0"), ("statement_timeout", "0")]);
                 let config =
                     DatabaseConfig::new(connect.clone(), None, 2, Duration::from_secs(10)).unwrap();
                 let setup = persistence::connect(&config).await.unwrap();
@@ -2045,7 +2460,8 @@ mod tests {
             .unwrap();
         }
 
-        /// The response of `body` sent by `identity` to `method path`.
+        /// The response of `body` sent by `identity` to `method path`, from
+        /// the fake acceptor's unchecked peer (`with_admin_peer`).
         async fn send(
             state: &AdminState,
             identity: &str,
@@ -2053,23 +2469,38 @@ mod tests {
             path: &str,
             body: &str,
         ) -> (StatusCode, Option<String>, serde_json::Value) {
-            let request = with_admin_peer(
-                request(
-                    &method,
-                    path,
-                    Some("application/json"),
-                    body.to_owned(),
-                    None,
-                ),
-                identity,
+            send_as(state, identity, None, method, path, body).await
+        }
+
+        /// [`send`] from a peer whose chain verified under the trust anchor
+        /// references `refs` (`with_admin_peer_anchored`), or, for `None`,
+        /// from the unchecked peer.
+        async fn send_as(
+            state: &AdminState,
+            identity: &str,
+            refs: Option<&[&str]>,
+            method: Method,
+            path: &str,
+            body: &str,
+        ) -> (StatusCode, Option<String>, serde_json::Value) {
+            let request = request(
+                &method,
+                path,
+                Some("application/json"),
+                body.to_owned(),
+                None,
             );
+            let request = match refs {
+                None => with_admin_peer(request, identity),
+                Some(refs) => with_admin_peer_anchored(request, identity, refs),
+            };
             let response = test_router(state.clone()).oneshot(request).await.unwrap();
             let status = response.status();
             let retry_after = response
                 .headers()
                 .get(header::RETRY_AFTER)
                 .map(|value| value.to_str().unwrap().to_owned());
-            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
             (status, retry_after, serde_json::from_slice(&bytes).unwrap())
         }
 
@@ -2308,6 +2739,122 @@ mod tests {
             db.drop().await;
         }
 
+        /// A dry run returns what its call returned and every ID it
+        /// generated, and keeps nothing; its errors, the deferred triggers'
+        /// included, are the write's; and the pool serves a write after it.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_dry_run_rolls_back_and_runs_the_deferred_triggers() {
+            let db = Db::create().await;
+            let state = state_of(&db);
+            let dry = async |identity: &str, name: &str| {
+                let body = format!(r#"{{"name":"{name}","expected_revision":0}}"#);
+                send(&state, identity, Method::POST, DRY_PROBES, &body).await
+            };
+
+            let (status, _, body) = dry(KEY, "dry").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "dry_run": true,
+                    "mode": "success",
+                    "acknowledgement_required": false,
+                    "events": [],
+                    "changes": [],
+                    "not_shown": [],
+                    "generated": [],
+                })
+            );
+            assert_eq!(rows(db.pool(), "dry").await, 0);
+
+            // 409 unless the transaction is READ COMMITTED.
+            let (status, _, _) = dry(KEY, "isolation").await;
+            assert_eq!(status, StatusCode::OK);
+
+            for (name, status, code) in [
+                ("fail", StatusCode::CONFLICT, "conflict"),
+                // Deferred: raised only because the run forces them.
+                ("commit-SK001", StatusCode::CONFLICT, "conflict"),
+                (
+                    "commit-40001",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "auth_unavailable",
+                ),
+                (
+                    "commit-23505",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                ),
+            ] {
+                let (actual, _, body) = dry(KEY, name).await;
+                assert_eq!((actual, body), (status, error(code)), "{name}");
+                assert_eq!(rows(db.pool(), name).await, 0, "{name}");
+            }
+
+            let (status, _, body) = dry("key_unknown", "dry").await;
+            assert_eq!(
+                (status, body),
+                (StatusCode::UNAUTHORIZED, error("unauthenticated"))
+            );
+
+            let count: i64 = sqlx::query_scalar(
+                "SELECT (SELECT count(*) FROM write_probe) \
+                   + (SELECT count(*) FROM write_probe_commit)",
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(count, 0);
+            let (status, _, _) = create(&state, KEY, "after").await;
+            assert_eq!(status, StatusCode::CREATED);
+            db.drop().await;
+        }
+
+        /// A dry run shows an object only to a caller its `GET` route
+        /// authorizes, whatever the write authorized: the `shows-policy`
+        /// probe, which needs no role, shows the policy, an instance
+        /// `security_admin`'s read. Without the binding it is that read's
+        /// 403, and nothing is kept; with it, the policy.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_dry_run_shows_only_what_the_caller_may_read() {
+            let db = Db::create().await;
+            let state = state_of(&db);
+            sqlx::raw_sql(
+                "INSERT INTO instance_security_policy \
+                   (instance_id, widening_second_approver, single_actor_mode) \
+                   VALUES ('019a9f3c-5b2e-7c41-9d8e-0123456789ab', true, false)",
+            )
+            .execute(db.pool())
+            .await
+            .unwrap();
+            let body = r#"{"name":"shows-policy","expected_revision":0}"#;
+
+            let (status, _, answer) = send(&state, KEY, Method::POST, DRY_PROBES, body).await;
+            assert_eq!(
+                (status, answer),
+                (StatusCode::FORBIDDEN, error("forbidden"))
+            );
+            assert_eq!(rows(db.pool(), "shows-policy").await, 0);
+
+            sqlx::raw_sql(
+                "INSERT INTO admin_role_binding (id, admin_id, role, tenant_id, status) \
+                   VALUES ('rb_probe', 'adm_probe', 'security_admin', NULL, 'enabled')",
+            )
+            .execute(db.pool())
+            .await
+            .unwrap();
+            let (status, _, answer) = send(&state, KEY, Method::POST, DRY_PROBES, body).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let change = &answer["changes"][0];
+            assert_eq!(change["kind"], "instance_security_policy");
+            assert_eq!(change["before"], serde_json::Value::Null);
+            assert_eq!(change["after"]["widening_second_approver"], true);
+            assert_eq!(rows(db.pool(), "shows-policy").await, 0);
+            db.drop().await;
+        }
+
         /// The simple-query message of sqlx's `COMMIT`: `Q`, the length
         /// (4 + 7) and the text with its NUL.
         const COMMIT_MESSAGE: &[u8] = b"Q\0\0\0\x0bCOMMIT\0";
@@ -2405,6 +2952,28 @@ mod tests {
 
         /// The session's `lock_timeout` and `statement_timeout`, as
         /// `current_setting` reads them, space separated.
+        /// A pool of `size` connections to `db` whose sessions set both
+        /// timeouts explicitly to none (0, startup options of the
+        /// connection), whatever the login role's or the database's own
+        /// settings are (an `ALTER ROLE ... SET lock_timeout = '50ms'`,
+        /// say): a test of the state's bounds then measures those alone,
+        /// and a bound that is not applied leaves the wait unbounded.
+        async fn untimed_pool(db: &Db, size: u32) -> PgPool {
+            let pool = PgPoolOptions::new()
+                .max_connections(size)
+                .acquire_timeout(Duration::from_secs(10))
+                .connect_with(
+                    PgConnectOptions::from_str(&db.admin_url)
+                        .unwrap()
+                        .database(&db.name)
+                        .options([("lock_timeout", "0"), ("statement_timeout", "0")]),
+                )
+                .await
+                .unwrap();
+            assert_eq!(session_timeouts(&pool).await, "0 0");
+            pool
+        }
+
         async fn session_timeouts(pool: &PgPool) -> String {
             sqlx::query_scalar(
                 "SELECT current_setting('lock_timeout') || ' ' \
@@ -2467,6 +3036,134 @@ mod tests {
             assert_eq!(status, StatusCode::CONFLICT);
             assert_eq!(session_timeouts(&pool).await, before);
             assert_eq!(rows(&pool, "timeouts").await, 2);
+            pool.close().await;
+            db.drop().await;
+        }
+
+        /// A read's transaction (`bounded_read`, every `GET`'s) is
+        /// `REPEATABLE READ` and `READ ONLY` and runs with the state's two
+        /// bounds by the write's minimum rule (a stricter session value
+        /// wins), and neither outlives it: on a pool of one connection, the
+        /// session reads its own settings again after the read's `COMMIT`.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn the_timeouts_hold_for_the_read_transaction_only() {
+            let db = Db::create().await;
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(10))
+                .connect_with(
+                    PgConnectOptions::from_str(&db.admin_url)
+                        .unwrap()
+                        .database(&db.name),
+                )
+                .await
+                .unwrap();
+            let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_write_timeouts(Duration::from_millis(1234), Duration::from_millis(4567));
+            for (session, inside, after) in [
+                ("0", "1234ms 4567ms", "0 0"),
+                ("100", "100ms 4567ms", "100ms 0"),
+            ] {
+                // The session's own values: a digit string of the table.
+                sqlx::raw_sql(AssertSqlSafe(format!(
+                    "SET lock_timeout = {session}; SET statement_timeout = 0"
+                )))
+                .execute(&pool)
+                .await
+                .unwrap();
+                // The unchecked peer: its anchored check runs no statement.
+                let mut transaction = bounded_read(&state, &peer_of(KEY, None)).await.unwrap();
+                let read: String = sqlx::query_scalar(
+                    "SELECT current_setting('lock_timeout') || ' ' \
+                       || current_setting('statement_timeout') || ' ' \
+                       || current_setting('transaction_isolation') || ' ' \
+                       || current_setting('transaction_read_only')",
+                )
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap();
+                assert_eq!(read, format!("{inside} repeatable read on"), "{session}");
+                end_read(transaction).await.unwrap();
+                assert_eq!(session_timeouts(&pool).await, after, "{session}");
+            }
+            pool.close().await;
+            db.drop().await;
+        }
+
+        /// Every `GET` reads in a bounded transaction: a session that holds
+        /// a lock the read's credential lookup waits for (an `ACCESS
+        /// EXCLUSIVE` lock of `admin_credential`, as a migration's) delays
+        /// every path of the seventeen read tables
+        /// (`crate::admin_http::tests::read_paths`, the thirty-nine read
+        /// routes, checked to be exactly the router's `GET` routes) by the
+        /// `lock_timeout`, or by the `statement_timeout` when that is the
+        /// shorter, within [200 ms, 2 s) (the S7 note, 2(c)), 503
+        /// `auth_unavailable` with `Retry-After: 1`; once the lock is
+        /// released, the same read answers (403 here: the probe operator
+        /// holds no binding). The session's own `lock_timeout` and
+        /// `statement_timeout` are both set to none ([`untimed_pool`]), so
+        /// that neither a login role's nor a database's own setting can
+        /// answer sooner than the state's bound, and a read the bound
+        /// misses waits past the test's guard.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_held_table_lock_bounds_every_read() {
+            let db = Db::create().await;
+            let bound = Duration::from_millis(200);
+            let ceiling = Duration::from_secs(2);
+            let long = Duration::from_secs(30);
+            let hang = Duration::from_secs(10);
+            // Every read table's routes, filled as the router's own tests
+            // fill them, and exactly the router's `GET` routes: a read
+            // route added to the router, in a table or not, is either
+            // covered here or fails this.
+            let paths = crate::admin_http::tests::read_paths();
+            let mut covered = paths.clone();
+            covered.sort();
+            let mut routed = crate::admin_http::tests::registered_read_paths();
+            routed.sort();
+            assert_eq!(covered, routed, "a GET route this test does not read");
+            assert_eq!(paths.len(), 39, "a read route added: {paths:?}");
+            let pool = untimed_pool(&db, 2).await;
+            let state_with = |lock, statement| {
+                AdminState::new(pool.clone(), Arc::new(Fixed))
+                    .with_ids(Arc::new(SequentialIds::new()))
+                    .with_write_timeouts(lock, statement)
+            };
+            let mut holder = db.pool().begin().await.unwrap();
+            sqlx::raw_sql("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            for (lock, statement) in [(bound, long), (long, bound)] {
+                let state = state_with(lock, statement);
+                for path in &paths {
+                    let start = std::time::Instant::now();
+                    let (status, retry, body) =
+                        tokio::time::timeout(hang, send(&state, KEY, Method::GET, path, ""))
+                            .await
+                            .expect("the read waits no longer than its bound");
+                    let elapsed = start.elapsed();
+                    assert_eq!(
+                        (status, retry.as_deref()),
+                        (StatusCode::SERVICE_UNAVAILABLE, Some("1")),
+                        "{path} {lock:?} {statement:?}"
+                    );
+                    assert_eq!(body, error("auth_unavailable"), "{path}");
+                    assert!(
+                        elapsed >= bound && elapsed < ceiling,
+                        "{path} {lock:?} {statement:?} {elapsed:?}"
+                    );
+                }
+            }
+            holder.rollback().await.unwrap();
+            let state = state_with(bound, bound);
+            for path in &paths {
+                let (status, retry, body) = send(&state, KEY, Method::GET, path, "").await;
+                assert_eq!((status, retry), (StatusCode::FORBIDDEN, None), "{path}");
+                assert_eq!(body, error("forbidden"), "{path}");
+            }
             pool.close().await;
             db.drop().await;
         }
@@ -2610,7 +3307,9 @@ mod tests {
         /// A statement that runs past the `statement_timeout`, waiting for
         /// no lock, is 503 `auth_unavailable` with `Retry-After: 1`, not
         /// before the bound, and the call's insert is rolled back; a
-        /// `lock_timeout` shorter than the statement does not cut it.
+        /// `lock_timeout` shorter than the statement does not cut it. The
+        /// pool's sessions have no timeouts of their own ([`Db::create`]),
+        /// so the state's bounds are the transaction's.
         #[tokio::test]
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
         async fn a_statement_past_the_statement_timeout_is_503_and_writes_nothing() {
@@ -2643,13 +3342,18 @@ mod tests {
         /// EXCLUSIVE` lock of `admin_credential`, as a migration's) delays
         /// the write by the `lock_timeout` only, 503 `auth_unavailable`
         /// with `Retry-After: 1`, and nothing is written; once the lock is
-        /// released, the same write applies.
+        /// released, the same write applies. The session's own timeouts
+        /// are set to none ([`untimed_pool`]), so that a login role's or a
+        /// database's setting cannot answer first.
         #[tokio::test]
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
         async fn a_held_table_lock_bounds_the_credential_check() {
             let db = Db::create().await;
             let bound = Duration::from_millis(150);
-            let state = state_of(&db).with_write_timeouts(bound, Duration::from_secs(10));
+            let pool = untimed_pool(&db, 2).await;
+            let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()))
+                .with_write_timeouts(bound, Duration::from_secs(10));
             let mut holder = db.pool().begin().await.unwrap();
             sqlx::raw_sql("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")
                 .execute(&mut *holder)
@@ -2672,6 +3376,1365 @@ mod tests {
             let (status, _, body) = create(&state, KEY, "locked").await;
             assert_eq!(status, StatusCode::CREATED, "{body}");
             assert_eq!(rows(db.pool(), "locked").await, 1);
+            pool.close().await;
+            db.drop().await;
+        }
+
+        /// `ten_a`'s `trust_admin`: the requester of the approval tests.
+        const KEY_TRUST: &str = "key_adm_trust";
+        /// An instance `security_admin`: their approver.
+        const KEY_SEC: &str = "key_adm_sec";
+        /// The keyset version create of `ten_a`'s keyset `ks_1`.
+        const VERSIONS: &str = "/admin/v1/tenants/ten_a/keysets/ks_1/versions";
+
+        /// The approval tests' rows, besides [`seed`]'s (plain SQL, as
+        /// there): the policy row with the gate on, the tenant `ten_a` and
+        /// its keyset `ks_1`, and the operators of [`KEY_TRUST`] and
+        /// [`KEY_SEC`], each with its binding.
+        async fn seed_approval(pool: &PgPool) {
+            sqlx::raw_sql(
+                "INSERT INTO instance_security_policy \
+                   (instance_id, widening_second_approver, single_actor_mode) \
+                   VALUES ('019a9f3c-5b2e-7c41-9d8e-0123456789ab', true, false); \
+                 INSERT INTO tenant (id, name, secret_namespace, status) \
+                   VALUES ('ten_a', 'Tenant A', 'ns_a', 'enabled'); \
+                 INSERT INTO trust_keyset (id, tenant_id, name, status) \
+                   VALUES ('ks_1', 'ten_a', 'keyset-1', 'enabled'); \
+                 INSERT INTO admin_identity (id, status, created_at) VALUES \
+                   ('adm_trust', 'enabled', timestamptz 'epoch' + interval '1790000000 seconds'), \
+                   ('adm_sec', 'enabled', timestamptz 'epoch' + interval '1790000000 seconds'); \
+                 INSERT INTO admin_credential \
+                   (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) VALUES \
+                   ('crd_adm_trust', 'adm_trust', 'key_adm_trust', 'ed25519', \
+                    'deployment/operator-ca', 'enabled'), \
+                   ('crd_adm_sec', 'adm_sec', 'key_adm_sec', 'ed25519', \
+                    'deployment/operator-ca', 'enabled'); \
+                 INSERT INTO admin_role_binding (id, admin_id, role, tenant_id, status) VALUES \
+                   ('rb_adm_trust', 'adm_trust', 'trust_admin', 'ten_a', 'enabled'), \
+                   ('rb_adm_sec', 'adm_sec', 'security_admin', NULL, 'enabled');",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        /// A keyset version create's body: the RFC 7517 appendix A.1 P-256
+        /// key, enabled from a minute before [`AT`], acknowledged.
+        fn version_body() -> String {
+            serde_json::json!({
+                "public_jwks": {"keys": [{
+                    "kty": "EC", "kid": "k1", "crv": "P-256",
+                    "x": "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+                    "y": "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+                }]},
+                "effective_at": (AT - 60) * 1_000_000,
+                "expires_at": null,
+                "status": "enabled",
+                "provenance": {"supplied_by": "operator", "via": ["upload"]},
+                "acknowledge_widening": true,
+            })
+            .to_string()
+        }
+
+        /// A keyset version create by [`KEY_TRUST`] under the gate, pending
+        /// (202): its approve path and the approve's body.
+        async fn pending_create(state: &AdminState) -> (String, String) {
+            let (status, _, body) =
+                send(state, KEY_TRUST, Method::POST, VERSIONS, &version_body()).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            approval_of(&body)
+        }
+
+        /// The approve path and body of the pending operation of `body`, a
+        /// 202's.
+        fn approval_of(body: &serde_json::Value) -> (String, String) {
+            let operation = &body["operation"];
+            let approve = format!(
+                "/admin/v1/tenants/ten_a/operations/{}/approve",
+                operation["id"].as_str().unwrap()
+            );
+            let echo = serde_json::json!({
+                "request_digest": operation["request_digest"],
+                "expected_revision": operation["expected_revision"],
+            });
+            (approve, echo.to_string())
+        }
+
+        /// The reads a write runs before its transaction are bounded (the
+        /// S7 note, 2(c)): while a session holds a table they read in
+        /// `ACCESS EXCLUSIVE` mode (as a migration would; they wait for no
+        /// row lock), each answers 503 `auth_unavailable` with
+        /// `Retry-After: 1` by the `lock_timeout`, or by the
+        /// `statement_timeout` when that is the shorter, within
+        /// [200 ms, 2 s): `admin_credential` holds the credential check
+        /// ([`authenticate`]) of the approve and of a keyset version create;
+        /// `admin_role_binding` (the approver's lookup) and
+        /// `administrative_operation` (the operation's state) hold only the
+        /// approve's approval reads, after its credential check. Once the
+        /// lock is released, the approve applies and a create is pending
+        /// again. The session's own timeouts are set to none
+        /// ([`untimed_pool`]), so that a login role's or a database's
+        /// setting cannot answer first, and a read the bound misses waits
+        /// past the test's guard. The approve of an enabled version parses
+        /// the keyset's stored versions on the process-wide in-transaction
+        /// pool, so the test holds `trust::keyset`'s lock of those pools
+        /// throughout (its `STATICS` hazard), or a test of that module
+        /// holding every permit in the same process makes it
+        /// `ValidationBusy`.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_held_table_lock_bounds_the_reads_before_the_write() {
+            let (_statics, _) = crate::trust::keyset::stage_a_pool().await;
+            let db = Db::create().await;
+            seed_approval(db.pool()).await;
+            let bound = Duration::from_millis(200);
+            let ceiling = Duration::from_secs(2);
+            let long = Duration::from_secs(30);
+            let hang = Duration::from_secs(10);
+            let pool = untimed_pool(&db, 2).await;
+            // One generator for every state of the test: the approve's IDs
+            // follow the pending create's.
+            let base = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()));
+            let (approve, echo) = pending_create(&base).await;
+            let version = version_body();
+            let approving = (KEY_SEC, approve.as_str(), echo.as_str());
+            let creating = (KEY_TRUST, VERSIONS, version.as_str());
+            for (table, requests) in [
+                ("admin_credential", vec![approving, creating]),
+                ("admin_role_binding", vec![approving]),
+                ("administrative_operation", vec![approving]),
+            ] {
+                let mut holder = db.pool().begin().await.unwrap();
+                // The table's name is one of the three above.
+                sqlx::raw_sql(AssertSqlSafe(format!(
+                    "LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
+                )))
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+                for (lock, statement) in [(bound, long), (long, bound)] {
+                    let state = base.clone().with_write_timeouts(lock, statement);
+                    for &(key, path, body) in &requests {
+                        let start = std::time::Instant::now();
+                        let (status, retry, answer) =
+                            tokio::time::timeout(hang, send(&state, key, Method::POST, path, body))
+                                .await
+                                .expect("the read waits no longer than its bound");
+                        let elapsed = start.elapsed();
+                        let case = format!("{table} {path} {lock:?} {statement:?}");
+                        assert_eq!(
+                            (status, retry.as_deref()),
+                            (StatusCode::SERVICE_UNAVAILABLE, Some("1")),
+                            "{case} {answer}"
+                        );
+                        assert_eq!(answer, error("auth_unavailable"), "{case}");
+                        assert!(elapsed >= bound && elapsed < ceiling, "{case} {elapsed:?}");
+                    }
+                }
+                holder.rollback().await.unwrap();
+            }
+            let (status, retry, answer) = send(&base, KEY_SEC, Method::POST, &approve, &echo).await;
+            assert_eq!((status, retry), (StatusCode::OK, None), "{answer}");
+            assert_eq!(answer["result"], "applied");
+            let (status, _, answer) =
+                send(&base, KEY_TRUST, Method::POST, VERSIONS, &version).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+            pool.close().await;
+            db.drop().await;
+        }
+
+        /// `work` (a request, or a library call) on `pool`, a pool of one
+        /// connection, run while every permit of `stage_a` (Stage A's pool,
+        /// taken by the caller with `trust::keyset`'s `stage_a_pool`, whose
+        /// lock it holds) is held: once `work` is queued on Stage A's
+        /// semaphore (`trust::keyset`'s `STAGE_A_ACQUIRES` tells the test),
+        /// the pool's one connection is free, back at the session's own
+        /// settings (none, [`untimed_pool`], not a read transaction's
+        /// bounds), and no session of the database is in a transaction:
+        /// `work` holds no connection, snapshot or lock while it waits. Then
+        /// the permits are released, and `work`'s output is returned.
+        async fn while_stage_a_is_held<T: Send + 'static>(
+            stage_a: &'static tokio::sync::Semaphore,
+            pool: &PgPool,
+            work: impl Future<Output = T> + Send + 'static,
+        ) -> T {
+            use crate::trust::keyset::{STAGE_A_ACQUIRES, VALIDATION_WORKERS};
+
+            let hang = Duration::from_secs(10);
+            let workers = u32::try_from(VALIDATION_WORKERS).unwrap();
+            let held = tokio::time::timeout(hang, stage_a.acquire_many(workers))
+                .await
+                .expect("Stage A has fewer permits than its workers")
+                .unwrap();
+            let (acquires, mut acquiring) = tokio::sync::mpsc::unbounded_channel();
+            let working = tokio::spawn(STAGE_A_ACQUIRES.scope(acquires, work));
+            tokio::time::timeout(hang, acquiring.recv())
+                .await
+                .expect("the work never waited for Stage A")
+                .expect("the work ended without waiting for Stage A");
+            assert!(!working.is_finished(), "the work parsed without a permit");
+            let mut connection = tokio::time::timeout(Duration::from_secs(2), pool.acquire())
+                .await
+                .expect("the work holds the pool's one connection while it waits for Stage A")
+                .unwrap();
+            let (timeouts, in_transaction): (String, i64) = sqlx::query_as(
+                "SELECT current_setting('lock_timeout') || ' ' \
+                   || current_setting('statement_timeout'), \
+                   (SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND backend_type = 'client backend' \
+                       AND xact_start IS NOT NULL AND pid <> pg_backend_pid())",
+            )
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+            assert_eq!(timeouts, "0 0");
+            assert_eq!(in_transaction, 0, "a session is in a transaction");
+            drop(connection);
+            drop(held);
+            tokio::time::timeout(hang, working)
+                .await
+                .expect("the work hangs with Stage A's permits free")
+                .unwrap()
+        }
+
+        /// The reads before a write's transaction end before Stage A (the S7
+        /// note, 2(c)), as [`while_stage_a_is_held`] checks: a keyset
+        /// version create's credential check ([`authenticate`]) before its
+        /// upload is validated (pending, 202, under the gate); the library's
+        /// public `prepare_approval` of that pending create, on the
+        /// same one-connection pool, which releases its connection before
+        /// the plan's projection is parsed; and the approve's credential
+        /// check and approval reads before that parse (200). Afterwards the
+        /// session's settings are its own again. The test holds
+        /// `trust::keyset`'s lock of the process-wide pools throughout (its
+        /// `STATICS` hazard: the approve parses the stored versions on the
+        /// in-transaction pool).
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn the_reads_before_the_write_end_before_stage_a() {
+            use crate::jwk::DEFAULT_ALLOWED_ALGORITHMS;
+            use crate::operation::{ApprovalScope, Clock, OperationKind, prepare_approval};
+
+            let (_statics, stage_a) = crate::trust::keyset::stage_a_pool().await;
+            let db = Db::create().await;
+            seed_approval(db.pool()).await;
+            let pool = untimed_pool(&db, 1).await;
+            let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()));
+            let creating = {
+                let state = state.clone();
+                async move { send(&state, KEY_TRUST, Method::POST, VERSIONS, &version_body()).await }
+            };
+            let (status, retry, answer) = while_stage_a_is_held(stage_a, &pool, creating).await;
+            assert_eq!((status, retry), (StatusCode::ACCEPTED, None), "{answer}");
+            let operation_id = answer["operation"]["id"].as_str().unwrap().to_owned();
+            let (approve, echo) = approval_of(&answer);
+
+            let preparing = {
+                let pool = pool.clone();
+                async move {
+                    prepare_approval(
+                        &pool,
+                        KEY_SEC,
+                        ApprovalScope::Tenant("ten_a"),
+                        &operation_id,
+                        DEFAULT_ALLOWED_ALGORITHMS,
+                        Fixed.now(),
+                    )
+                    .await
+                }
+            };
+            let prepared = while_stage_a_is_held(stage_a, &pool, preparing)
+                .await
+                .unwrap();
+            assert_eq!(prepared.kind(), OperationKind::TrustKeysetVersionCreate);
+
+            let approving = {
+                let state = state.clone();
+                async move { send(&state, KEY_SEC, Method::POST, &approve, &echo).await }
+            };
+            let (status, retry, answer) = while_stage_a_is_held(stage_a, &pool, approving).await;
+            assert_eq!((status, retry), (StatusCode::OK, None), "{answer}");
+            assert_eq!(answer["result"], "applied");
+            assert_eq!(session_timeouts(&pool).await, "0 0");
+            pool.close().await;
+            db.drop().await;
+        }
+
+        /// The `trust_anchor_ref` of every credential [`seed`] and
+        /// [`seed_approval`] enroll.
+        const ANCHOR: &str = "deployment/operator-ca";
+
+        /// Reference sets that do not hold [`ANCHOR`]: none at all; the
+        /// reference with one byte changed (a letter's case, the last
+        /// letter, a trailing or leading space, a NUL); a prefix of it and a
+        /// reference it prefixes; several, none of them it.
+        const MISMATCHED: [&[&str]; 10] = [
+            &[],
+            &["deployment/operator-CA"],
+            &["Deployment/operator-ca"],
+            &["deployment/operator-cb"],
+            &["deployment/operator-ca "],
+            &[" deployment/operator-ca"],
+            &["deployment/operator-c\0"],
+            &["deployment/operator-c"],
+            &["deployment/operator-ca/next"],
+            &["deployment/other-ca", "deployment/operator-c", "deployment"],
+        ];
+
+        /// Reference sets that hold [`ANCHOR`], alone or among others.
+        const MATCHING: [&[&str]; 3] = [
+            &[ANCHOR],
+            &["deployment/other-ca", ANCHOR],
+            &[ANCHOR, "deployment/operator-CA", "deployment/operator-c"],
+        ];
+
+        /// The policy row at its defaults (every key allowed, the gate
+        /// off), for the anchored tests that do not run [`seed_approval`]:
+        /// the anchored check reads the credential's key against the row,
+        /// and a checked peer is 503 without one.
+        async fn seed_policy(pool: &PgPool) {
+            sqlx::raw_sql(
+                "INSERT INTO instance_security_policy (instance_id) \
+                   VALUES ('019a9f3c-5b2e-7c41-9d8e-0123456789ab')",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        /// The peer `identity` whose chain verified under `refs`, or, for
+        /// `None`, the fake acceptor's unchecked peer.
+        fn peer_of(identity: &str, refs: Option<&[&str]>) -> AdminPeer {
+            let request = Request::new(Body::empty());
+            let request = match refs {
+                None => with_admin_peer(request, identity),
+                Some(refs) => with_admin_peer_anchored(request, identity, refs),
+            };
+            request
+                .extensions()
+                .get::<AdminPeer>()
+                .cloned()
+                .expect("the fake acceptor sets the peer")
+        }
+
+        /// The anchored check of a write ([`run_write`], in the write's
+        /// transaction, before its credential check; the S7 note, item 7):
+        /// a peer whose credential's `trust_anchor_ref` is not byte for
+        /// byte one of the references its chain verified under
+        /// ([`MISMATCHED`]) is 401 `unauthenticated`, the bytes of no peer,
+        /// before any ID is generated or the call runs, and nothing is
+        /// written; a set that holds it ([`MATCHING`]) writes, as the
+        /// unchecked peer does. The reference compared is the credential's
+        /// own, the one the peer's identity names: a credential under
+        /// another reference passes with that one only, also when its
+        /// operator holds a second credential under the other (`adm_two`,
+        /// whose `key_two_a` is under [`ANCHOR`] and `key_two_b` under
+        /// `deployment/other-ca`). A peer with no credential row is 401
+        /// whatever its references, the same bytes. A malformed body is
+        /// 400 first, mismatched or not: the request's bytes are checked
+        /// before the store.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_mismatched_anchor_is_401_before_the_write() {
+            let db = Db::create().await;
+            seed_policy(db.pool()).await;
+            sqlx::raw_sql(
+                "INSERT INTO admin_identity (id, status, created_at) VALUES \
+                   ('adm_other', 'enabled', timestamptz 'epoch' + interval '1790000000 seconds'), \
+                   ('adm_two', 'enabled', timestamptz 'epoch' + interval '1790000000 seconds'); \
+                 INSERT INTO admin_credential \
+                   (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) VALUES \
+                   ('crd_adm_other', 'adm_other', 'key_adm_other', 'ed25519', \
+                    'deployment/other-ca', 'enabled'), \
+                   ('crd_two_a', 'adm_two', 'key_two_a', 'ed25519', \
+                    'deployment/operator-ca', 'enabled'), \
+                   ('crd_two_b', 'adm_two', 'key_two_b', 'ed25519', \
+                    'deployment/other-ca', 'enabled');",
+            )
+            .execute(db.pool())
+            .await
+            .unwrap();
+            let state = state_of(&db);
+            // The check comes before any ID: a generator that fails at once
+            // changes nothing.
+            let failing = state_of(&db).with_ids(Arc::new(Failing::after(0)));
+            let body = r#"{"name":"anchored","expected_revision":0}"#;
+            let refused = |identity: &'static str, refs: &'static [&'static str]| {
+                let (state, failing) = (state.clone(), failing.clone());
+                async move {
+                    for state in [&state, &failing] {
+                        let (status, retry, answer) =
+                            send_as(state, identity, Some(refs), Method::POST, PROBES, body).await;
+                        assert_eq!(
+                            (status, retry),
+                            (StatusCode::UNAUTHORIZED, None),
+                            "{identity} {refs:?}"
+                        );
+                        assert_eq!(answer, error("unauthenticated"), "{identity} {refs:?}");
+                    }
+                }
+            };
+            for refs in MISMATCHED {
+                refused(KEY, refs).await;
+            }
+            refused("key_adm_other", &[ANCHOR]).await;
+            refused("key_two_b", &[ANCHOR]).await;
+            refused("key_two_a", &["deployment/other-ca"]).await;
+            refused("key_unknown", &[ANCHOR]).await;
+            refused("key_unknown", &[]).await;
+            assert_eq!(rows(db.pool(), "anchored").await, 0);
+            // The body first: a malformed one is 400 from any peer.
+            for refs in [MISMATCHED[0], MISMATCHED[1], MATCHING[0]] {
+                let (status, _, answer) = send_as(
+                    &state,
+                    KEY,
+                    Some(refs),
+                    Method::POST,
+                    PROBES,
+                    r#"{"name":"anchored","expected_revision":0,"unknown":1}"#,
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{refs:?}");
+                assert_eq!(answer, error("invalid_request"), "{refs:?}");
+            }
+
+            let written = |identity: &'static str, refs: Option<&'static [&'static str]>| {
+                let state = state.clone();
+                async move {
+                    let (status, retry, answer) =
+                        send_as(&state, identity, refs, Method::POST, PROBES, body).await;
+                    assert_eq!(
+                        (status, retry),
+                        (StatusCode::CREATED, None),
+                        "{identity} {refs:?} {answer}"
+                    );
+                    assert_eq!(answer["object"]["by"], identity);
+                }
+            };
+            for refs in MATCHING {
+                written(KEY, Some(refs)).await;
+            }
+            written(KEY, None).await;
+            written("key_adm_other", Some(&["deployment/other-ca"])).await;
+            written("key_two_a", Some(&[ANCHOR])).await;
+            written("key_two_b", Some(&["deployment/other-ca"])).await;
+            assert_eq!(
+                rows(db.pool(), "anchored").await,
+                i64::try_from(MATCHING.len()).unwrap() + 4
+            );
+            db.drop().await;
+        }
+
+        /// A write's anchored check comes before its credential check, in
+        /// its transaction ([`run_write`], step 3): while another session
+        /// holds `admin_identity` in `ACCESS EXCLUSIVE` mode (which
+        /// `authenticate_operator` reads and the anchored check does not),
+        /// a peer whose chain verified under another reference is 401
+        /// `unauthenticated` at once, without `Retry-After` and well within
+        /// the `lock_timeout`, while a [`MATCHING`] peer waits for the lock
+        /// and gets 503 `auth_unavailable` with `Retry-After: 1` (so the
+        /// lock does hold the credential check). Had the anchor been checked
+        /// after the credential, the mismatched peer would get that 503
+        /// too. Nothing is written; once the lock is released, the
+        /// mismatched peer is 401 still and the matching one writes. The
+        /// session's own timeouts are none ([`untimed_pool`]).
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_mismatched_anchor_is_401_before_the_write_reads_the_credential() {
+            let db = Db::create().await;
+            seed_policy(db.pool()).await;
+            let bound = Duration::from_millis(200);
+            let pool = untimed_pool(&db, 2).await;
+            let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()))
+                .with_write_timeouts(bound, Duration::from_secs(30));
+            let body = r#"{"name":"ordered","expected_revision":0}"#;
+            let mismatched: &[&str] = &["deployment/other-ca"];
+            let mut holder = db.pool().begin().await.unwrap();
+            sqlx::raw_sql("LOCK TABLE admin_identity IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            let (status, retry, answer) = tokio::time::timeout(
+                Duration::from_secs(10),
+                send_as(&state, KEY, Some(mismatched), Method::POST, PROBES, body),
+            )
+            .await
+            .expect("the anchored check waits for no lock");
+            // The 401 alone shows no wait on the lock: a read blocked on it
+            // answers 503 after the bound, so no timing assertion is needed.
+            assert_eq!(
+                (status, retry),
+                (StatusCode::UNAUTHORIZED, None),
+                "{answer}"
+            );
+            assert_eq!(answer, error("unauthenticated"));
+            let start = std::time::Instant::now();
+            let (status, retry, answer) = tokio::time::timeout(
+                Duration::from_secs(10),
+                send_as(&state, KEY, Some(&[ANCHOR]), Method::POST, PROBES, body),
+            )
+            .await
+            .expect("the credential check waits no longer than the lock_timeout");
+            assert_eq!(
+                (status, retry.as_deref()),
+                (StatusCode::SERVICE_UNAVAILABLE, Some("1")),
+                "{answer}"
+            );
+            assert_eq!(answer, error("auth_unavailable"));
+            assert!(start.elapsed() >= bound, "{:?}", start.elapsed());
+            holder.rollback().await.unwrap();
+            assert_eq!(rows(db.pool(), "ordered").await, 0);
+            let (status, _, _) =
+                send_as(&state, KEY, Some(mismatched), Method::POST, PROBES, body).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let (status, _, answer) =
+                send_as(&state, KEY, Some(&[ANCHOR]), Method::POST, PROBES, body).await;
+            assert_eq!(status, StatusCode::CREATED, "{answer}");
+            assert_eq!(rows(db.pool(), "ordered").await, 1);
+            pool.close().await;
+            db.drop().await;
+        }
+
+        /// [`AdminPeer::check_anchor`] on its own: a checked peer passes only
+        /// with its credential's own reference; a peer with no credential
+        /// row is refused, never passed on to the caller's check; the
+        /// unchecked peer passes, with no statement (it passes on a closed
+        /// connection too). The credential's key is read against the
+        /// policy row in the same statement (slice 4 of the signature
+        /// algorithm policy): with no row, a checked peer whose reference
+        /// matches is 503 `auth_unavailable` (a mismatched or unknown one is
+        /// 401 still); with its key `blocked`, it is 401, the bytes of a
+        /// mismatch, while a credential on another key passes; with its
+        /// key `refused` or `flagged`, it passes (they refuse a new use
+        /// only). The unchecked peer passes whatever the row.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn the_anchored_check_refuses_a_missing_credential() {
+            let db = Db::create().await;
+            sqlx::raw_sql(
+                "INSERT INTO admin_credential \
+                   (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+                   VALUES ('crd_adm_p256', 'adm_probe', 'key_adm_p256', 'p256', \
+                   'deployment/operator-ca', 'enabled');",
+            )
+            .execute(db.pool())
+            .await
+            .unwrap();
+            let mut connection = db.pool().acquire().await.unwrap();
+            let unavailable = Err(AdminHttpError::retry(ErrorCode::AuthUnavailable));
+            for (identity, refs, expected) in [
+                (KEY, Some(&[ANCHOR][..]), unavailable),
+                ("key_adm_p256", Some(&[ANCHOR][..]), unavailable),
+                (
+                    KEY,
+                    Some(&["deployment/other-ca"][..]),
+                    Err(AdminHttpError::UNAUTHENTICATED),
+                ),
+                (
+                    "key_unknown",
+                    Some(&[ANCHOR][..]),
+                    Err(AdminHttpError::UNAUTHENTICATED),
+                ),
+                (KEY, None, Ok(())),
+            ] {
+                let peer = peer_of(identity, refs);
+                assert_eq!(
+                    peer.check_anchor(&mut connection).await,
+                    expected,
+                    "no row: {identity} {refs:?}"
+                );
+            }
+            seed_policy(db.pool()).await;
+            for (identity, refs, expected) in [
+                (KEY, Some(&[ANCHOR][..]), Ok(())),
+                (
+                    KEY,
+                    Some(&["deployment/other-ca"][..]),
+                    Err(AdminHttpError::UNAUTHENTICATED),
+                ),
+                (KEY, Some(&[][..]), Err(AdminHttpError::UNAUTHENTICATED)),
+                (
+                    "key_unknown",
+                    Some(&[ANCHOR][..]),
+                    Err(AdminHttpError::UNAUTHENTICATED),
+                ),
+                (
+                    "key_unknown",
+                    Some(&[][..]),
+                    Err(AdminHttpError::UNAUTHENTICATED),
+                ),
+                (
+                    "",
+                    Some(&[ANCHOR][..]),
+                    Err(AdminHttpError::UNAUTHENTICATED),
+                ),
+                (KEY, None, Ok(())),
+                ("key_unknown", None, Ok(())),
+            ] {
+                let peer = peer_of(identity, refs);
+                assert_eq!(
+                    peer.check_anchor(&mut connection).await,
+                    expected,
+                    "{identity} {refs:?}"
+                );
+            }
+            let blocked = Err(AdminHttpError::UNAUTHENTICATED);
+            for (policy, ed25519, p256) in [
+                ("ed25519=blocked", blocked, Ok(())),
+                ("p256=blocked", Ok(()), blocked),
+                ("ed25519=refused,p256=flagged", Ok(()), Ok(())),
+                ("ed25519=blocked,p256=blocked", blocked, blocked),
+            ] {
+                let text = crate::algorithm_policy::AlgorithmPolicy::parse_setting(policy)
+                    .unwrap()
+                    .canonical();
+                sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+                    .bind(&text)
+                    .execute(db.pool())
+                    .await
+                    .unwrap();
+                for (identity, refs, expected) in [
+                    (KEY, Some(&[ANCHOR][..]), ed25519),
+                    ("key_adm_p256", Some(&[ANCHOR][..]), p256),
+                    (KEY, Some(&[][..]), Err(AdminHttpError::UNAUTHENTICATED)),
+                    (
+                        "key_unknown",
+                        Some(&[ANCHOR][..]),
+                        Err(AdminHttpError::UNAUTHENTICATED),
+                    ),
+                    (KEY, None, Ok(())),
+                    ("key_adm_p256", None, Ok(())),
+                ] {
+                    let peer = peer_of(identity, refs);
+                    assert_eq!(
+                        peer.check_anchor(&mut connection).await,
+                        expected,
+                        "{policy}: {identity} {refs:?}"
+                    );
+                }
+            }
+            drop(connection);
+            db.drop().await;
+        }
+
+        /// The race a missing row would open (review of PR 360): a write's
+        /// transaction is `READ COMMITTED`, so each statement takes a new
+        /// snapshot. Another session inserts an operator and a credential
+        /// under `deployment/other-ca` and, holding `admin_identity` in
+        /// `ACCESS EXCLUSIVE` mode, keeps both uncommitted while a write
+        /// by that credential's identity, from a peer whose chain verified
+        /// under [`ANCHOR`] only, starts. The anchored check finds no row
+        /// and refuses it: 401, nothing written, also once the other session
+        /// commits. (Had the check passed the missing row on,
+        /// `authenticate_operator`, which reads `admin_identity`, would wait
+        /// for the lock, see the committed credential and authenticate it,
+        /// 201, its anchor never compared.) Then the same write is 401 by
+        /// its anchor and 201 under the credential's own reference.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_credential_committed_after_the_check_is_not_authenticated() {
+            let db = Db::create().await;
+            seed_policy(db.pool()).await;
+            let pool = untimed_pool(&db, 2).await;
+            let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()));
+            let body = r#"{"name":"raced","expected_revision":0}"#;
+            let mut racer = db.pool().begin().await.unwrap();
+            sqlx::raw_sql(
+                "LOCK TABLE admin_identity IN ACCESS EXCLUSIVE MODE; \
+                 INSERT INTO admin_identity (id, status, created_at) \
+                   VALUES ('adm_racer', 'enabled', timestamptz 'epoch' + interval '1790000000 seconds'); \
+                 INSERT INTO admin_credential \
+                   (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+                   VALUES ('crd_racer', 'adm_racer', 'key_racer', 'ed25519', \
+                   'deployment/other-ca', 'enabled');",
+            )
+            .execute(&mut *racer)
+            .await
+            .unwrap();
+            let request = {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    send_as(
+                        &state,
+                        "key_racer",
+                        Some(&[ANCHOR]),
+                        Method::POST,
+                        PROBES,
+                        body,
+                    )
+                    .await
+                })
+            };
+            // Until the write ends or waits for the lock (a session of the
+            // database waiting for a lock: only the write can be).
+            let observer = db.pool().clone();
+            let waiting = async {
+                loop {
+                    let waiters: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM pg_stat_activity \
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    )
+                    .fetch_one(&observer)
+                    .await
+                    .unwrap();
+                    if waiters > 0 || request.is_finished() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), waiting)
+                .await
+                .expect("the write neither ended nor waited for the lock");
+            // Let a write that waits reach its next statement's snapshot
+            // after the commit.
+            racer.commit().await.unwrap();
+            let (status, retry, answer) = tokio::time::timeout(Duration::from_secs(10), request)
+                .await
+                .expect("the write hangs")
+                .unwrap();
+            assert_eq!(
+                (status, retry),
+                (StatusCode::UNAUTHORIZED, None),
+                "{answer}"
+            );
+            assert_eq!(answer, error("unauthenticated"));
+            assert_eq!(rows(db.pool(), "raced").await, 0);
+
+            let (status, _, _) = send_as(
+                &state,
+                "key_racer",
+                Some(&[ANCHOR]),
+                Method::POST,
+                PROBES,
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let (status, _, answer) = send_as(
+                &state,
+                "key_racer",
+                Some(&["deployment/other-ca"]),
+                Method::POST,
+                PROBES,
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{answer}");
+            assert_eq!(rows(db.pool(), "raced").await, 1);
+            pool.close().await;
+            db.drop().await;
+        }
+
+        /// The anchored check runs inside the request's bounded transaction
+        /// (the S7 note, 2(c)): with a checked peer, whose check is the
+        /// first statement to read `admin_credential`, a session holding
+        /// that table in `ACCESS EXCLUSIVE` mode holds each entry no longer
+        /// than the `lock_timeout`, 503 `auth_unavailable` with
+        /// `Retry-After: 1` within [200 ms, 2 s): a write ([`run_write`]),
+        /// every read path, a keyset version create ([`authenticate`]),
+        /// and [`authenticate`] and the approval reads called on their own.
+        /// The session's own timeouts are none ([`untimed_pool`]), so a
+        /// check run outside the bounded transaction would wait past the
+        /// test's guard. Nothing is written; once the lock is released the
+        /// same requests answer as before. The test holds `trust::keyset`'s
+        /// lock of the process-wide pools (the pending create).
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_held_table_lock_bounds_the_anchored_check() {
+            use crate::admin_http::approvals::read_approval;
+            use crate::operation::ApprovalScope;
+
+            let (_statics, _) = crate::trust::keyset::stage_a_pool().await;
+            let db = Db::create().await;
+            seed_approval(db.pool()).await;
+            let bound = Duration::from_millis(200);
+            let ceiling = Duration::from_secs(2);
+            let hang = Duration::from_secs(10);
+            let pool = untimed_pool(&db, 2).await;
+            let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()));
+            let (approve, _) = pending_create(&state).await;
+            let operation_id = approve
+                .trim_start_matches("/admin/v1/tenants/ten_a/operations/")
+                .trim_end_matches("/approve")
+                .to_owned();
+            let state = state.with_write_timeouts(bound, Duration::from_secs(30));
+            let before = written(db.pool()).await;
+            let version = version_body();
+            let probe = r#"{"name":"locked","expected_revision":0}"#;
+            let mut requests = vec![
+                (KEY, Method::POST, PROBES.to_owned(), probe.to_owned()),
+                (
+                    KEY_TRUST,
+                    Method::POST,
+                    VERSIONS.to_owned(),
+                    version.clone(),
+                ),
+            ];
+            for path in crate::admin_http::tests::read_paths() {
+                requests.push((KEY_SEC, Method::GET, path, String::new()));
+            }
+            let mut holder = db.pool().begin().await.unwrap();
+            sqlx::raw_sql("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            let timed = |elapsed: Duration, case: &str| {
+                assert!(elapsed >= bound && elapsed < ceiling, "{case} {elapsed:?}");
+            };
+            for (key, method, path, body) in &requests {
+                let start = std::time::Instant::now();
+                let (status, retry, answer) = tokio::time::timeout(
+                    hang,
+                    send_as(&state, key, Some(&[ANCHOR]), method.clone(), path, body),
+                )
+                .await
+                .expect("the anchored check waits no longer than its bound");
+                assert_eq!(
+                    (status, retry.as_deref()),
+                    (StatusCode::SERVICE_UNAVAILABLE, Some("1")),
+                    "{path} {answer}"
+                );
+                assert_eq!(answer, error("auth_unavailable"), "{path}");
+                timed(start.elapsed(), path);
+            }
+            let peer = peer_of(KEY_SEC, Some(&[ANCHOR]));
+            let start = std::time::Instant::now();
+            let checked = tokio::time::timeout(hang, authenticate(&state, &peer))
+                .await
+                .expect("the credential check waits no longer than its bound");
+            assert_eq!(
+                checked.map_err(|err| (err.code(), err.retry_after())),
+                Err((ErrorCode::AuthUnavailable, Some(1)))
+            );
+            timed(start.elapsed(), "authenticate");
+            let start = std::time::Instant::now();
+            let read = tokio::time::timeout(
+                hang,
+                read_approval(&state, &peer, ApprovalScope::Tenant("ten_a"), &operation_id),
+            )
+            .await
+            .expect("the approval reads wait no longer than their bound");
+            assert_eq!(
+                read.map(drop)
+                    .map_err(|err| (err.code(), err.retry_after())),
+                Err((ErrorCode::AuthUnavailable, Some(1)))
+            );
+            timed(start.elapsed(), "read_approval");
+            holder.rollback().await.unwrap();
+            assert_eq!(written(db.pool()).await, before);
+            assert_eq!(rows(db.pool(), "locked").await, 0);
+            let (status, _, answer) =
+                send_as(&state, KEY, Some(&[ANCHOR]), Method::POST, PROBES, probe).await;
+            assert_eq!(status, StatusCode::CREATED, "{answer}");
+            assert_eq!(authenticate(&state, &peer).await, Ok(()));
+            pool.close().await;
+            db.drop().await;
+        }
+
+        /// The anchored check of every read (in its bounded read
+        /// transaction, `bounded_read`, which runs it before the caller
+        /// reads anything, so before the binding: [`read_as`] for the operator,
+        /// keyset version, trust source and policy reads,
+        /// `read_as_any_binding` for the instance-identity read, and the
+        /// operation reads before the library's authorization): on every
+        /// `GET` route of the router
+        /// (`crate::admin_http::tests::registered_read_paths`), a
+        /// [`MISMATCHED`] peer is 401 `unauthenticated` where the probe
+        /// operator's missing binding answers 403 to a [`MATCHING`] or an
+        /// unchecked one; and where a binding answers 200 (or the target
+        /// 404), a mismatched peer is that 401 all the same, the anchor
+        /// first.
+        ///
+        /// [`read_as`]: crate::admin_http::operations::read_as
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_mismatched_anchor_is_401_before_every_read() {
+            // The pending create validates its upload on Stage A.
+            let (_statics, _) = crate::trust::keyset::stage_a_pool().await;
+            let db = Db::create().await;
+            seed_approval(db.pool()).await;
+            let state = state_of(&db);
+            let (approve, _) = pending_create(&state).await;
+            let operation = approve.trim_end_matches("/approve").to_owned();
+            // Every `GET` route of the router, from its registration: each
+            // reaches the store only through `bounded_read`, which runs the
+            // anchored check (pinned in `service/tests/admin_http_private.rs`),
+            // and a read route added later is driven here.
+            let paths = crate::admin_http::tests::registered_read_paths();
+            let checked = |key: &'static str, path: String, expected: StatusCode| {
+                let state = state.clone();
+                async move {
+                    for refs in MISMATCHED {
+                        let (status, retry, answer) =
+                            send_as(&state, key, Some(refs), Method::GET, &path, "").await;
+                        assert_eq!(
+                            (status, retry),
+                            (StatusCode::UNAUTHORIZED, None),
+                            "{key} {path} {refs:?}"
+                        );
+                        assert_eq!(answer, error("unauthenticated"), "{key} {path} {refs:?}");
+                    }
+                    for refs in MATCHING.map(Some).into_iter().chain([None]) {
+                        let (status, _, answer) =
+                            send_as(&state, key, refs, Method::GET, &path, "").await;
+                        assert_eq!(status, expected, "{key} {path} {refs:?} {answer}");
+                    }
+                }
+            };
+            for path in paths {
+                checked(KEY, path, StatusCode::FORBIDDEN).await;
+            }
+            for (key, path, expected) in [
+                (
+                    KEY_SEC,
+                    "/admin/v1/instance-security-policy".to_owned(),
+                    StatusCode::OK,
+                ),
+                (
+                    KEY_SEC,
+                    "/admin/v1/instance-identity".to_owned(),
+                    StatusCode::OK,
+                ),
+                (
+                    KEY_TRUST,
+                    "/admin/v1/instance-identity".to_owned(),
+                    StatusCode::OK,
+                ),
+                (KEY_SEC, "/admin/v1/operators".to_owned(), StatusCode::OK),
+                (KEY_SEC, "/admin/v1/operations".to_owned(), StatusCode::OK),
+                (
+                    KEY_SEC,
+                    "/admin/v1/operations/op_1".to_owned(),
+                    StatusCode::NOT_FOUND,
+                ),
+                (
+                    KEY_SEC,
+                    "/admin/v1/tenants/ten_a/operations".to_owned(),
+                    StatusCode::OK,
+                ),
+                (KEY_SEC, operation.clone(), StatusCode::OK),
+                (KEY_TRUST, operation.clone(), StatusCode::OK),
+                (KEY_TRUST, VERSIONS.to_owned(), StatusCode::OK),
+                (
+                    KEY_TRUST,
+                    "/admin/v1/tenants/ten_a/trust-sources".to_owned(),
+                    StatusCode::OK,
+                ),
+            ] {
+                checked(key, path, expected).await;
+            }
+            db.drop().await;
+        }
+
+        /// Approval reads (`approvals::read_approval`, in the tenant scope
+        /// of [`seed_approval`]) that refuse a matching or unchecked peer on
+        /// their own, with that refusal: the probe operator, which holds no
+        /// binding, on the pending operation `operation_id`, and a tenant
+        /// approver on an operation that does not exist.
+        fn refused_reads(operation_id: &str) -> [(&'static str, &str, AdminHttpError); 2] {
+            [
+                (KEY, operation_id, AdminHttpError::FORBIDDEN),
+                (KEY_SEC, "op_unknown", AdminHttpError::NOT_FOUND),
+            ]
+        }
+
+        /// The rows a refused request must not write: keyset versions,
+        /// operations and audit events.
+        async fn written(pool: &PgPool) -> (i64, i64, i64) {
+            sqlx::query_as(
+                "SELECT (SELECT count(*) FROM trust_keyset_version), \
+                   (SELECT count(*) FROM administrative_operation), \
+                   (SELECT count(*) FROM audit_event)",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        }
+
+        /// The anchored check before a write's own transaction (the S7
+        /// note, item 7): [`authenticate`], the credential check of the
+        /// approve and of a keyset version create, and the approve's
+        /// approval reads (`approvals::read_approval`, at
+        /// `prepare_approval`'s entry), each called on its own, since the
+        /// approve runs both and either would refuse alone; and through the
+        /// router, the keyset version create (401 before its upload is
+        /// validated: a refused upload is 401 too, and the upload's 400 only
+        /// once the check passes), the approve, a reject and a cancel
+        /// (through [`run_write`]). A [`MISMATCHED`] peer is 401
+        /// `unauthenticated` everywhere, with no version, operation or audit
+        /// event written and the operation still pending, also where the
+        /// approval reads would refuse on their own ([`refused_reads`]: the
+        /// anchor before the approver's lookup and the operation's); a
+        /// [`MATCHING`] or an unchecked one passes (or gets the reads' own
+        /// refusal); the approve then applies, and a create is pending
+        /// again. The test holds `trust::keyset`'s lock of the
+        /// process-wide pools (its `STATICS` hazard).
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_mismatched_anchor_is_401_before_the_approval_and_the_upload() {
+            use crate::admin_http::approvals::read_approval;
+            use crate::operation::ApprovalScope;
+
+            let (_statics, _) = crate::trust::keyset::stage_a_pool().await;
+            let db = Db::create().await;
+            seed_approval(db.pool()).await;
+            let state = state_of(&db);
+            let (approve, echo) = pending_create(&state).await;
+            let operation_id = approve
+                .trim_start_matches("/admin/v1/tenants/ten_a/operations/")
+                .trim_end_matches("/approve")
+                .to_owned();
+            let reject = approve.replace("/approve", "/reject");
+            let cancel = approve.replace("/approve", "/cancel");
+            let version = version_body();
+            let mut no_keys: serde_json::Value = serde_json::from_str(&version).unwrap();
+            no_keys["public_jwks"] = serde_json::json!({"keys": []});
+            let no_keys = no_keys.to_string();
+            let scope = ApprovalScope::Tenant("ten_a");
+            let before = written(db.pool()).await;
+
+            for refs in MISMATCHED {
+                let requests = [
+                    (KEY_TRUST, VERSIONS, version.as_str()),
+                    (KEY_TRUST, VERSIONS, no_keys.as_str()),
+                    (KEY_SEC, approve.as_str(), echo.as_str()),
+                    (KEY_SEC, reject.as_str(), "{}"),
+                    (KEY_TRUST, cancel.as_str(), "{}"),
+                ];
+                for (key, path, body) in requests {
+                    let (status, retry, answer) =
+                        send_as(&state, key, Some(refs), Method::POST, path, body).await;
+                    assert_eq!(
+                        (status, retry),
+                        (StatusCode::UNAUTHORIZED, None),
+                        "{path} {refs:?} {answer}"
+                    );
+                    assert_eq!(answer, error("unauthenticated"), "{path} {refs:?}");
+                }
+                for key in [KEY_SEC, KEY_TRUST] {
+                    let peer = peer_of(key, Some(refs));
+                    assert_eq!(
+                        authenticate(&state, &peer).await,
+                        Err(AdminHttpError::UNAUTHENTICATED),
+                        "{key} {refs:?}"
+                    );
+                }
+                let peer = peer_of(KEY_SEC, Some(refs));
+                let read = read_approval(&state, &peer, scope, &operation_id).await;
+                assert_eq!(
+                    read.err(),
+                    Some(AdminHttpError::UNAUTHENTICATED),
+                    "{refs:?}"
+                );
+                // The anchor before any read: where the approval reads
+                // would refuse on their own (`refused_reads`), a mismatched
+                // peer is 401 all the same.
+                for (key, id, _) in refused_reads(&operation_id) {
+                    let read = read_approval(&state, &peer_of(key, Some(refs)), scope, id).await;
+                    assert_eq!(
+                        read.err(),
+                        Some(AdminHttpError::UNAUTHENTICATED),
+                        "{key} {id} {refs:?}"
+                    );
+                }
+            }
+            assert_eq!(written(db.pool()).await, before);
+
+            for refs in MATCHING.map(Some).into_iter().chain([None]) {
+                for key in [KEY_SEC, KEY_TRUST] {
+                    let peer = peer_of(key, refs);
+                    assert_eq!(authenticate(&state, &peer).await, Ok(()), "{refs:?}");
+                }
+                let peer = peer_of(KEY_SEC, refs);
+                let read = read_approval(&state, &peer, scope, &operation_id).await;
+                assert_eq!(read.err(), None, "{refs:?}");
+                for (key, id, refusal) in refused_reads(&operation_id) {
+                    let read = read_approval(&state, &peer_of(key, refs), scope, id).await;
+                    assert_eq!(read.err(), Some(refusal), "{key} {id} {refs:?}");
+                }
+                let (status, _, answer) =
+                    send_as(&state, KEY_TRUST, refs, Method::POST, VERSIONS, &no_keys).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{refs:?} {answer}");
+                assert_eq!(answer, error("invalid_request"));
+            }
+            assert_eq!(written(db.pool()).await, before);
+
+            let (status, _, answer) = send_as(
+                &state,
+                KEY_SEC,
+                Some(MATCHING[1]),
+                Method::POST,
+                &approve,
+                &echo,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(answer["result"], "applied");
+            let (status, _, answer) = send_as(
+                &state,
+                KEY_TRUST,
+                Some(MATCHING[2]),
+                Method::POST,
+                VERSIONS,
+                &version,
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+            db.drop().await;
+        }
+
+        /// The admin router of `state` served by the serve loop
+        /// (`admin_http::serve`) with `deadlines`, its stub acceptor
+        /// naming the peers `peers`.
+        async fn served(
+            state: &AdminState,
+            deadlines: crate::admin_http::serve::Deadlines,
+            peers: &[(&str, AdminPeer)],
+        ) -> crate::admin_http::serve::stub::Served {
+            crate::admin_http::serve::stub::Served::spawn(
+                admin_router(state.clone()),
+                deadlines,
+                crate::admin_http::serve::ServeLimits::default(),
+                peers
+                    .iter()
+                    .map(|(name, peer)| ((*name).to_owned(), peer.clone()))
+                    .collect(),
+            )
+            .await
+        }
+
+        /// Through the serve loop, over real sockets: two keep-alive
+        /// connections with different peers, requests interleaved, each
+        /// answer as their own connection's peer (the policy read 200 for
+        /// an instance `security_admin`, 403 for a tenant `trust_admin`,
+        /// whatever a header claims); a peer whose references do not hold
+        /// its credential's `trust_anchor_ref` is 401 where its binding
+        /// gives 200, and one whose references hold it 200.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn the_serve_loop_answers_each_connection_as_its_peer() {
+            use crate::admin_http::serve::{Deadlines, stub::Client};
+
+            let db = Db::create().await;
+            seed_approval(db.pool()).await;
+            let state = state_of(&db);
+            let served = served(
+                &state,
+                Deadlines::of_state(&state),
+                &[
+                    ("sec", peer_of(KEY_SEC, None)),
+                    ("trust", peer_of(KEY_TRUST, None)),
+                    (
+                        "mismatched",
+                        peer_of(KEY_SEC, Some(&["deployment/other-ca"])),
+                    ),
+                    (
+                        "anchored",
+                        peer_of(KEY_SEC, Some(&["deployment/other-ca", ANCHOR])),
+                    ),
+                ],
+            )
+            .await;
+            let policy = "/admin/v1/instance-security-policy";
+            let mut sec = Client::connect(served.addr, "sec").await;
+            let mut trust = Client::connect(served.addr, "trust").await;
+            for _ in 0..3 {
+                for (client, status, code, claimed) in [
+                    (&mut sec, 200, None, KEY_TRUST),
+                    (&mut trust, 403, Some("forbidden"), KEY_SEC),
+                ] {
+                    client
+                        .send_with("GET", policy, &[&format!("X-Client-Cert: {claimed}")], "")
+                        .await;
+                    let answer = client.answer().await;
+                    assert_eq!(answer.status, status, "{}", answer.body);
+                    let body: serde_json::Value = serde_json::from_str(&answer.body).unwrap();
+                    match code {
+                        Some(code) => assert_eq!(body, error(code)),
+                        None => assert_eq!(body["revision"], 1, "{body}"),
+                    }
+                    assert_eq!(answer.field("cache-control"), Some("no-store"));
+                }
+            }
+            let mut mismatched = Client::connect(served.addr, "mismatched").await;
+            let answer = mismatched.request("GET", policy, "").await;
+            assert_eq!(
+                (answer.status, answer.body.as_str()),
+                (401, "{\"error\":\"unauthenticated\"}")
+            );
+            let mut anchored = Client::connect(served.addr, "anchored").await;
+            assert_eq!(anchored.request("GET", policy, "").await.status, 200);
+            served.shutdown().await.unwrap();
+            db.drop().await;
+        }
+
+        /// `a_held_table_lock_bounds_every_read` through the serve loop,
+        /// with the deadlines of the state (far past the bounds): while a
+        /// session holds `admin_credential` in `ACCESS EXCLUSIVE` mode,
+        /// every read route answers 503 `auth_unavailable` with
+        /// `Retry-After: 1` by the read's own bound, within [200 ms, 2 s),
+        /// on one keep-alive connection; once the lock is released, 403.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_held_table_lock_bounds_every_read_through_the_serve_loop() {
+            use crate::admin_http::serve::{Deadlines, stub::Client};
+
+            let db = Db::create().await;
+            let bound = Duration::from_millis(200);
+            let ceiling = Duration::from_secs(2);
+            let long = Duration::from_secs(30);
+            let paths = crate::admin_http::tests::read_paths();
+            assert_eq!(paths.len(), 39, "a read route added: {paths:?}");
+            let pool = untimed_pool(&db, 2).await;
+            let mut holder = db.pool().begin().await.unwrap();
+            sqlx::raw_sql("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            for (lock, statement) in [(bound, long), (long, bound)] {
+                let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                    .with_ids(Arc::new(SequentialIds::new()))
+                    .with_write_timeouts(lock, statement);
+                let deadlines = Deadlines::of_state(&state);
+                let served = served(&state, deadlines, &[("probe", peer_of(KEY, None))]).await;
+                let mut client = Client::connect(served.addr, "probe").await;
+                for path in &paths {
+                    let start = std::time::Instant::now();
+                    let answer = client.request("GET", path, "").await;
+                    let elapsed = start.elapsed();
+                    assert_eq!(
+                        (answer.status, answer.field("retry-after")),
+                        (503, Some("1")),
+                        "{path} {lock:?} {statement:?}"
+                    );
+                    assert_eq!(answer.body, "{\"error\":\"auth_unavailable\"}");
+                    assert!(
+                        elapsed >= bound && elapsed < ceiling,
+                        "{path} {lock:?} {statement:?} {elapsed:?}"
+                    );
+                }
+                served.shutdown().await.unwrap();
+            }
+            holder.rollback().await.unwrap();
+            let state =
+                AdminState::new(pool.clone(), Arc::new(Fixed)).with_write_timeouts(bound, bound);
+            let served = served(
+                &state,
+                Deadlines::of_state(&state),
+                &[("probe", peer_of(KEY, None))],
+            )
+            .await;
+            let mut client = Client::connect(served.addr, "probe").await;
+            for path in &paths {
+                let answer = client.request("GET", path, "").await;
+                assert_eq!(
+                    (answer.status, answer.body.as_str()),
+                    (403, "{\"error\":\"forbidden\"}"),
+                    "{path}"
+                );
+            }
+            served.shutdown().await.unwrap();
+            pool.close().await;
+            db.drop().await;
+        }
+
+        /// The deadline D through the serve loop, with a held table lock
+        /// that the requests' bounds (30 s) do not cut: past its class's D
+        /// (a test's, shorter than the bounds), the policy read answers 503
+        /// `auth_unavailable` with `Retry-After: 1`; the policy toggle (a
+        /// write), a keyset version create and an approve answer it without
+        /// `Retry-After` (their outcome unknown); each at its own D, with
+        /// `no-store`. Nothing is written; once the lock is released, the
+        /// read answers 200.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn past_its_deadline_a_held_request_answers_by_its_class() {
+            use crate::admin_http::serve::{Deadlines, stub::Client};
+
+            let db = Db::create().await;
+            seed_approval(db.pool()).await;
+            let ms = Duration::from_millis;
+            let long = Duration::from_secs(30);
+            let pool = untimed_pool(&db, 4).await;
+            let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()))
+                .with_write_timeouts(long, long);
+            let deadlines = Deadlines::fixed([ms(400), ms(600), ms(800), ms(1_000)]);
+            let served = served(
+                &state,
+                deadlines,
+                &[
+                    ("sec", peer_of(KEY_SEC, None)),
+                    ("trust", peer_of(KEY_TRUST, None)),
+                ],
+            )
+            .await;
+            let before = written(db.pool()).await;
+            let mut holder = db.pool().begin().await.unwrap();
+            sqlx::raw_sql("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            let version = version_body();
+            let echo = format!(
+                r#"{{"request_digest":"{}","expected_revision":1}}"#,
+                "A".repeat(43)
+            );
+            for (name, method, path, body, deadline, retry) in [
+                (
+                    "sec",
+                    "GET",
+                    "/admin/v1/instance-security-policy",
+                    "",
+                    ms(400),
+                    Some("1"),
+                ),
+                (
+                    "sec",
+                    "PATCH",
+                    "/admin/v1/instance-security-policy",
+                    r#"{"widening_second_approver":true,"expected_revision":1}"#,
+                    ms(600),
+                    None,
+                ),
+                ("trust", "POST", VERSIONS, version.as_str(), ms(800), None),
+                (
+                    "sec",
+                    "POST",
+                    "/admin/v1/tenants/ten_a/operations/op_1/approve",
+                    echo.as_str(),
+                    ms(1_000),
+                    None,
+                ),
+            ] {
+                let mut client = Client::connect(served.addr, name).await;
+                let start = std::time::Instant::now();
+                let answer = client.request(method, path, body).await;
+                let elapsed = start.elapsed();
+                assert_eq!(answer.status, 503, "{method} {path} {}", answer.body);
+                assert_eq!(answer.body, "{\"error\":\"auth_unavailable\"}");
+                assert_eq!(answer.field("retry-after"), retry, "{method} {path}");
+                assert_eq!(answer.field("cache-control"), Some("no-store"));
+                assert!(
+                    elapsed >= deadline && elapsed < deadline + ms(1_500),
+                    "{method} {path} {elapsed:?}"
+                );
+            }
+            holder.rollback().await.unwrap();
+            assert_eq!(written(db.pool()).await, before);
+            let mut client = Client::connect(served.addr, "sec").await;
+            let answer = client
+                .request("GET", "/admin/v1/instance-security-policy", "")
+                .await;
+            assert_eq!(answer.status, 200, "{}", answer.body);
+            served.shutdown().await.unwrap();
+            pool.close().await;
             db.drop().await;
         }
     }

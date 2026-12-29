@@ -36,7 +36,8 @@ are recorded in the last section ("Decisions").
   (ADR-017 item 14, T40.10, A41) is Linux only in the first release too.
   "The first release" is read as in T13.11's release gate (tasks §8,
   "Release gates outside the matrix": the first release that is not an
-  alpha, itself inferred there), and alpha releases before it as Linux
+  alpha, ruled there by the owner, 2026-12-12, relayed by the lead), and
+  alpha releases before it as Linux
   only as well (inferred). See Decision for the lead D7.
 - **Where it is recorded:** once, in tasks §8, "Platforms of the first
   release"; every other place points there.
@@ -416,7 +417,10 @@ an inferred reading and awaits the user.
 - **D7. The readings.** Decided by the lead as inferred readings, awaiting
   the user: "the first release" as in T13.11 and alpha releases Linux only
   too; "altogether" covering the M4 native Rust client (ADR-017 item 14,
-  T40.10, A41). Kept labelled (inferred) in the text.
+  T40.10, A41). Kept labelled (inferred) in the text. T13.11's own
+  reading is since ruled: its "first release" is the first release that
+  is not an alpha (the owner, 2026-12-12, relayed by the lead); reading
+  the platforms' "first release" as T13.11's stays inferred.
 - **D8. The crate choice for T13.11.** No change from the deferral: the
   user already ruled one provider, `aws-lc-rs`, for TLS and for the
   recovery pair (the migration is planned in its own note).

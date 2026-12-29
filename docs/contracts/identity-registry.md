@@ -117,8 +117,19 @@ authoritative prefix table is `service/src/ids.rs`, not this one:
   human provider `credential_ref` MUST resolve only within the owning tenant's
   `secret_namespace`, so a reference cannot name a secret provisioned for
   another tenant. The audit sink configuration is instance deployment
-  configuration, not a tenant secret namespace (IR-053). (design §5.4; tasks
-  §3 "Egress and secret namespaces", T11.8, T23.2; lead decision, OQ-TM-13)
+  configuration, not a tenant secret namespace (IR-053). A newly generated
+  value is a DNS-1123 label (an existing value, of whatever form, is kept
+  by reads and updates): a lowercase prefix, `-`, and 26 lowercase Crockford
+  base32 characters of 128 random bits, so the value can name a Kubernetes
+  namespace or Secret prefix; it is opaque and never parsed. The prefix
+  is `tns` (lead, 2026-12-24, S10a-6): a new value is `tns-` and 26
+  lowercase Crockford base32 characters of 128 random bits, 30 characters
+  in all. `POST /admin/v1/tenants` generates it with the tenant's ID
+  (S10a-6), and no request names it; until S10a-6 no HTTP route created a
+  tenant (lead interim, 2026-11-24). (design §5.4; tasks
+  §3 "Egress and secret namespaces", T11.8, T23.2; lead decision, OQ-TM-13;
+  lead ruling, 2026-12-19, OQ-WR-2 of
+  `docs/proposals/workload-admin-routes.md`)
 
 ## 5. Principals
 
@@ -266,7 +277,18 @@ T00.8–T00.17 and Gate M0):
   and write nothing (the user, 2026-12-04). Active is what the lookup
   above accepts for an instance `security_admin` request: an enabled
   identity with an enabled, unrevoked credential and an enabled
-  `security_admin` binding with no tenant. The check locks the operator it
+  `security_admin` binding with no tenant, and a credential whose
+  `key_algorithm` the signature algorithm policy does not mark `blocked`
+  (an operator on a blocked key cannot sign in; the lead's ruling,
+  2026-12-28). The write reads the policy without a lock before its write
+  (a policy that cannot be read, or no policy row, refuses it with
+  `PolicyUnavailable`, 503 `auth_unavailable`). Online the requester is
+  itself a usable `security_admin` (the admin API refuses a blocked one,
+  401), so the rule always applies there. Only a write that finds no
+  usable `security_admin` before it, which an online request meets only
+  when a start blocks the requester's key between its sign-in and the
+  write's read of the policy, cannot remove the last one and is not
+  refused by this rule. The check locks the operator it
   finds `FOR SHARE` until the write's transaction ends, so two concurrent
   writes cannot each remove the other's requester (one of them then waits
   and is refused, or is aborted as a deadlock and retried). Break-glass
@@ -307,25 +329,34 @@ T00.8–T00.17 and Gate M0):
   closed; and a startup insert racing a bootstrap on an empty database is
   adopted by it, not a false closure.
 - **Recovery key at bootstrap.** The offline recovery public key enrolled
-  at bootstrap is the raw 32-byte Ed25519 key of IR-058, and the registry
-  refuses any other length before writing, and any key that does not decode
-  to a curve point, is not canonically encoded or is of small order (ADR-013
-  item 7; the user, 2026-11-24; the checks of every recovery-key enrollment
-  point). `bootstrap_instance` takes the operator credential's DER key and
-  derives `public_identity` from it itself (§7.3; tasks §13 "Canonical public
+  at bootstrap is of the algorithm the caller names, never inferred
+  (`docs/proposals/recovery-hybrid-key.md`, T13.11; amended in its PR 2):
+  `mldsa87+p384`, the hybrid pair's 2695-byte public encoding with its
+  checks (the proposal, section 2), or `ed25519`, the raw 32-byte key,
+  only in a build with the `ed25519-recovery` switch (on by default until
+  the release-time change). The registry refuses a key of another length
+  before writing, and an Ed25519 key that does not decode to a curve
+  point, is not canonically encoded or is of small order (ADR-013 item 7;
+  the user, 2026-11-24; the checks of every recovery-key enrollment
+  point). The key enters the recovery key history at epoch 1 with the
+  recovery state, in one transaction. `bootstrap_instance` takes the
+  operator credential's DER key and derives `public_identity` from it itself (§7.3; tasks §13 "Canonical public
   identity"), refusing any key that derivation refuses; the registry trusts
   the deployment-local bootstrap caller for the rest, while the recovery
   challenge canonicalization and signing are in `operator/src/recovery/`
   (`skyoauth-operator`); the signing is pinned by
-  `tests/conformance/fixtures/_recovery/signature.v1.json`, the identity
+  `tests/conformance/fixtures/_recovery/signature.v2.json`, the identity
   derivation by `tests/conformance/fixtures/_recovery/public_identity.v1.json`
   and the challenge by
-  `tests/conformance/fixtures/_recovery/challenge.v1.json` (T13.1, T13.10;
-  ADR-013 items 6 and 7). Besides the key, the registry checks only that
+  `tests/conformance/fixtures/_recovery/challenge.v2.json` (T13.1, T13.10,
+  T13.11; ADR-013 items 6 and 7). Besides the key, the registry checks only that
   `trust_anchor_ref`, naming the configured trust anchor of the mTLS chain,
   has the `0005` format (1 to 2048 bytes, no space or control character;
   the one check of every enrollment; the lead, 2026-12-04: a trust anchor
-  reference is validated for format only, never resolved), and that `now`
+  reference is validated for format only, never resolved; only the admin
+  listener's edge compares the stored string, byte for byte, with the
+  names of the configured references the peer's chain verified under,
+  public-api API-157), and that `now`
   is in the audit event's years `0000` to `9999` (IR-056), before writing.
   Bootstrap is closed exactly when the `RecoveryState` row exists; no
   configuration, environment or restart is an input, so none can reopen
@@ -393,7 +424,9 @@ change (ADRs ratified directionally, maintainer, 2026-11-24):
   is the same refusal, naming no reason. The registry verifies the recovery
   signature itself, inside `restore_operator` and before the consume (ADR-013
   item 7; user ruling, 2026-11-24). The response is only the operation's ID
-  and the 64-byte Ed25519 signature: the restoration reads the challenge row
+  and the signature, of the length of the stored key's algorithm (64 bytes
+  for `ed25519`, 4729 for `mldsa87+p384`; T13.11): the restoration reads
+  the challenge row
   under its locks, rebuilds the signed challenge from it, requires that it
   hashes to the row's stored request digest and challenge hash, and checks
   the signature over it against the current recovery public key, which it
@@ -421,9 +454,10 @@ change (ADRs ratified directionally, maintainer, 2026-11-24):
   bytes the recovery key signs and the signature are defined by
   `service/src/persistence/registry/recovery.rs` ("What is signed") and
   `operator/src/recovery/`, and pinned, on both sides, by
-  `tests/conformance/fixtures/_recovery/challenge.v1.json` and
-  `tests/conformance/fixtures/_recovery/signature.v1.json`; they are not
-  restated here (ADR-013 items 7 and 8; provisional lead pick, 2026-11-24, as
+  `tests/conformance/fixtures/_recovery/challenge.v2.json` and
+  `tests/conformance/fixtures/_recovery/signature.v2.json` (the format v2,
+  T13.11; the v1 files are kept as challenges and signatures both sides
+  refuse); they are not restated here (ADR-013 items 7 and 8; provisional lead pick, 2026-11-24, as
   `recovery.rs` records it).
 - **Restoration.** One transaction enrolls the replacement instance
   `security_admin` (identity, credential and role assignment, under IDs that
@@ -431,8 +465,13 @@ change (ADRs ratified directionally, maintainer, 2026-11-24):
   replaced operators' included, in one statement, and rotates the recovery
   key to a new one at the next epoch. It disables no identity and no role
   assignment and changes no workload registry row. It refuses a new key
-  equal to the current one; the table keeps no older key, so reusing an
-  older retired key is not refused (a follow-up). It appends two events
+  equal to the current one, and (T13.11) a replacement that is no longer
+  acceptable: an Ed25519 key replacing a pair (no downgrade), an Ed25519
+  key in a build without the `ed25519-recovery` switch, or a key, or a
+  half of a pair, already in `recovery_key_history`, which keeps every
+  key the instance has had, append-only, one row per epoch; the issue
+  refuses the same keys first. The rotation appends the new key to that
+  history in the same transaction. It appends two events
   last but the flagged-use event (lead ruling): `admin_identity.restore`
   with the new operator's ID as `object_id` and no revisions, then
   `recovery_state.rotate_key` with the `instance_id` as `object_id` and the
@@ -568,6 +607,61 @@ slice 1a)
     (`/admin/v1/operators`, `/admin/v1/operator-roles` and their credential
     and binding sub-paths, public-api section 7.1; the pending operations
     are approved, cancelled and rejected on `/admin/v1/operations/{operation}`).
+  - *Grant and binding writes* (D3, the user, 2026-11-27; R1): while the
+    setting is on, a principal binding create, a binding update that is
+    not disable-only (an enable included), a binding delete, a grant
+    create that is not a dormant impersonation grant, a grant update that
+    is not disable-only (an enable included), a grant delete, and adding
+    a binding or an audience to a grant are gated as widening writes; a
+    binding or grant disable, a list removal and a dormant impersonation
+    grant create never are. Each gated one is a tenant operation requested
+    by the tenant's `trust_admin`: a gated write that is not single-actor
+    is pending as `principal_binding_create`, `principal_binding_update`,
+    `principal_binding_delete`, `service_grant_create`,
+    `service_grant_update`, `service_grant_delete`,
+    `service_grant_binding_add` or `service_grant_audience_add` (S3c-3a,
+    S3c-3b), whose plan holds the stored objects it relies on, until a
+    distinct instance `security_admin` approves it at
+    `/admin/v1/tenants/{tenant}/operations/{operation}/approve` (IR-054).
+    The approval reads the tenant row `FOR SHARE` (a disabled one refuses
+    it and leaves it pending), then those objects again under their locks
+    (one moved since the request refuses it), then applies the plan
+    through the direct write's checks. With the setting off it applies
+    with outcome `success_widening`, and single-actor, only for a
+    `trust_admin` that also holds instance `security_admin`, with
+    `success_single_actor` (`service/src/admin/workload.rs`). The service
+    identity writes, an assignment create, enable or raise, the checker
+    and action writes, and a principal, tenant or resource server enable
+    are D3's open group: not gated, so
+    they apply at once while the setting is on; they need no second
+    approver (the owner, 2026-12-27; OQ-WR-10 of
+    `docs/proposals/workload-admin-routes.md`). The routes are served (S10a-8 for bindings, S10a-9 for grants;
+    public-api section 7.1 and API-163).
+  - *Keyset parent writes* (T11.9; the lead's rulings on A1 and A2): a
+    keyset create, enabled or disabled, and the re-enable of a disabled
+    keyset (renamed in the same write or not) are gated as widening
+    writes; a rename, a disable, a rename with a disable and an update
+    that changes nothing never are, and apply directly with outcome
+    `success`, without the acknowledgement and with no policy row. A gated
+    one is a tenant operation requested by the tenant's `trust_admin`: one
+    that is not single-actor is pending as `trust_keyset_create` (its plan
+    the new keyset's ID, name and status) or `trust_keyset_enable` (its
+    plan the keyset's ID, the requested name and the stored name it
+    replaces) until a distinct instance `security_admin` approves it at
+    `/admin/v1/tenants/{tenant}/operations/{operation}/approve` (IR-054),
+    which reads the tenant row `FOR SHARE` (a disabled one refuses it and
+    leaves it pending), then for a re-enable the keyset at the operation's
+    revision (one moved since refuses it). With the setting off it applies
+    with outcome `success_widening`, and single-actor with
+    `success_single_actor` (`service/src/trust/keyset_parent.rs`). In a
+    disabled tenant only a disable-only update (the status `disabled`, the
+    name the stored one) applies; a create, a re-enable and any other
+    update are refused, at the request and at the approve. Nothing reads
+    a keyset's status yet: a version or trust source write does not check
+    it, and the M2 verifier (T24.2) MUST treat a disabled parent's keys as
+    unusable (the lead's ruling). The routes are served
+    (`/admin/v1/tenants/{tenant}/keysets` and
+    `/admin/v1/tenants/{tenant}/keysets/{keyset}`; public-api section 7.1).
 - **IR-053** `single_actor_mode` (default false) is the explicit audited
   instance policy that lets one actor act where a distinct second approver is
   otherwise required: public-api API-142, API-148, API-155 and API-156,
@@ -581,12 +675,15 @@ slice 1a)
   (`SKYOAUTH_SIGNATURE_ALGORITHMS`, mirrored as `signature_algorithm_policy`;
   `docs/proposals/signature-algorithm-policy.md`) are instance deployment
   configuration, read-only online; an online operator
-  write MUST NOT change them. Each start logs one WARN per flagged key of
+  write MUST NOT change them. The signature algorithm policy does not
+  govern the recovery key, which stays exempt (the owner, 2026-12-12,
+  relayed by the lead). Each start logs one WARN per flagged key of
   the signature algorithm policy with the counts of enabled keyset
   versions, operator credentials and checkers on it, the last two read
-  from their stored `key_algorithm` (§5.2, §7.3); a count that fails is a
-  WARN, never a refusal, and in M1a the policy refuses nothing (slice 2 of
-  that proposal). `single_actor_mode` is set at install, and the
+  from their stored `key_algorithm` (§5.2, §7.3), and one WARN
+  `signature_algorithm.blocked` per blocked key with the same counts; a
+  count that fails is a WARN, never a refusal. The policy's refusals are
+  slices 2 and 4 of that proposal. `single_actor_mode` is set at install, and the
   row mirrors it. A change is deployment configuration, applied at restart
   and recorded in an audit event at startup; it is not an online write, and
   setting it is not a break-glass kind (OQ-IR-13, Decided: the interim
@@ -602,7 +699,8 @@ slice 1a)
   another (also through a restart with none), the new sink's stream MUST start
   with that event, and the events before it are not sent to the new sink;
   those the old sink had not received stay in the database chain (IR-055;
-  inferred). Only when the deployment supplies the previous sink's settings
+  inferred). With more than one such change after the acknowledged sequence,
+  the stream starts with the earliest (the lead, 2026-12-25). Only when the deployment supplies the previous sink's settings
   (`SKYOAUTH_AUDIT_SINK_PREVIOUS_*`) is the old sink drained, best-effort, so
   it may never receive that event. The forwarder sends periodic heartbeat
   frames carrying the chain's head sequence and hash, so that a receiver
@@ -718,7 +816,12 @@ slice 1a)
   existing events is unchanged. The break-glass recovery challenge is signed
   with Ed25519 (ADR-013 item 7), with the raw 32-byte public key in
   `recovery_state.recovery_public_key` (lead pick, 2026-11-21; provisional).
-  The registry stores and rotates that key and verifies the signature in
+  Amended by T13.11 (`docs/proposals/recovery-hybrid-key.md`, PR 2): the
+  key is of the algorithm `recovery_state.recovery_key_algorithm` names,
+  the hybrid pair `mldsa87+p384` (its 2695-byte public encoding), or
+  `ed25519` (the raw 32-byte key) only in a build with the
+  `ed25519-recovery` switch; every key the instance has had is kept in
+  `recovery_key_history`. The registry stores and rotates that key and verifies the signature in
   `restore_operator` (section 5.2); the offline signing is in the operator
   crate (`skyoauth-operator`).
 - **IR-059** `AuditEvent.action` is a dotted lowercase `<resource>.<verb>`
@@ -823,6 +926,13 @@ slice 1a)
 - **IR-070** A `ResourceServer` MUST be created only by instance
   `security_admin`, with one globally unique exact audience. (design §7.1;
   tasks T14.1)
+  An audience, registered on a `ResourceServer` or named in a trust source's
+  `audiences`, is 1 to 2048 bytes, each a printable ASCII character from
+  0x21 to 0x7E: the space is excluded, which is tighter than "printable
+  ASCII", as is every other control and non-ASCII character. Audiences are
+  compared byte for byte, with no case folding, trimming or normalization.
+  Any other value is refused with 400 `invalid_request`. (owner decision,
+  2026-12-27, OQ-IR-9; the space and the length bound by lead ruling)
 - **IR-071** Audience strings are not tenant-controlled. Tenants MUST NOT
   self-assign an existing audience or create a competing registration.
   (design §7.1; tasks A43)
@@ -886,7 +996,15 @@ digits of the SHA-256 of the key's exact DER `SubjectPublicKeyInfo`.
   add or bootstrap, a checker create, a checker key rotation or re-enable,
   and the issue and restore of a recovery challenge whose replacement key
   has it. Credentials and checkers already enrolled with it keep working,
-  and the handshake does not read the policy. A flagged algorithm is
+  and the handshake does not read the policy. A `blocked` algorithm
+  (slice 4) refuses new use as a refused one does, and an operator
+  credential already enrolled with it no longer authenticates an admin
+  request: every request is 401 `unauthenticated`, on an established
+  connection too (public-api API-157), and the approve of an operation
+  that credential requested is refused as a disabled requester's is (409
+  `conflict`). The handshake still does not read the policy (a handshake
+  alert is not built). A checker on a `blocked` algorithm is not refused
+  yet: checker authentication is not built (T11.7). A flagged algorithm is
   accepted with a `use_flagged_algorithm` event (IR-059) and a WARN line,
   except at bootstrap and at the issue of a recovery challenge, which, like
   a pending request, write the WARN line only (no credential exists yet). The policy only narrows: it never makes an identity
@@ -906,8 +1024,8 @@ digits of the SHA-256 of the key's exact DER `SubjectPublicKeyInfo`.
   string (S5); a restoration's replacement is enrolled with the identity of
   the signed plan, which `issue_recovery_challenge` derives from the DER key
   it takes and writes into the plan. `AdminPeer::from_peer_spki` is called
-  only by tests, since no acceptor builds the peer yet (S6 adds the
-  acceptor).
+  by the admin listener's rustls acceptor (S7b, into which S6 is folded),
+  on a client certificate whose chain verified.
 
 - **IR-090** A checker identity MUST be bound to one resource server and an
   explicit tenant set, registered by instance `security_admin`, and MUST NOT
@@ -1057,7 +1175,9 @@ Other allowlists in the registry, each with the rule its source states:
 - **IR-152** `EgressAllowlistEntry` records are instance-global and owned by
   instance `security_admin`; tenant operators only choose from them and read
   them through a read-only tenant view that lists every entry, an accepted
-  v0.1 property (public-api §7.1). `purpose` is `oidc_discovery`, `jwks` or
+  v0.1 property (public-api §7.1; served since T11.2, `GET
+  /admin/v1/tenants/{tenant}/egress-allowlist`, to the tenant's
+  `trust_admin` or `auditor`). `purpose` is `oidc_discovery`, `jwks` or
   `token_review`; `exact_destination` is an exact URL (scheme, host, port and
   path); (`purpose`, `exact_destination`) MUST be unique, and both are
   immutable: a PATCH changes only `status`, and entries are not deleted.
@@ -1084,6 +1204,23 @@ Other allowlists in the registry, each with the rule its source states:
   - Adding or re-enabling an entry is widening-class and needs an IR-054
     approval when `widening_second_approver` is on; disabling is not
     widening.
+  - *Gated operation kinds* (lead ruling on the owner's recommendations,
+    2026-12-13): while the setting is on, an entry create (enabled or
+    disabled) and an enable (a re-enable and an enable of an enabled entry
+    included) that are not single-actor are pending as the instance
+    operations (`tenant_id` null) `egress_allowlist_entry_create` and
+    `egress_allowlist_entry_enable`, requested by an instance
+    `security_admin` and applied only when a distinct instance
+    `security_admin` approves them (IR-054). A create's plan holds the
+    entry's ID, generated at the request, its `purpose`,
+    `exact_destination` and `status`; an enable's plan holds the entry's ID
+    and its stored `purpose`, `exact_destination` and `status` at the
+    expected revision; no plan holds a secret. The approval writes the plan
+    through the direct write's checks, reads no tenant, and refuses an
+    entry whose revision moved or a pair that exists at the approval (taken
+    since the request, or already present at the request, which a create
+    does not refuse), leaving the operation pending. A disable is never gated, and entries
+    have no delete. (`docs/proposals/egress-gated-operation-kinds.md`)
 
   (design §5.4, §7.2; tasks §3 "Egress and secret namespaces", T11.2, T11.8,
   T23.2; ADR-008 item 12; lead decision, OQ-TM-13; Decided (lead decision,
@@ -1195,10 +1332,16 @@ follow-up. All other items are not resolved by this contract.
 - **OQ-IR-8 — Action criticality and `stream_class`.** Lease ceilings depend on
   whether an action is "critical", "mutating" or "noncritical read-only", but
   the `ResourceAction` model has no explicit field for that classification,
-  and the values of `stream_class` are not defined.
-- **OQ-IR-9 — Audience string syntax.** Audiences are "globally unique exact"
-  strings; the example `control-plane-api` is not a URI. Allowed syntax and
-  comparison rules (case, normalization) are not stated.
+  and the values of `stream_class` are not defined. Open. Until it is
+  answered (lead decision, 2026-12-28), `max_session_lease_seconds` is 1 to 15
+  for every action, so the opt-in of IR-101 above 15 is not available, and
+  `ResourceAction` stores no `stream_class`. Reading recorded with it:
+  `max_stream_duration_seconds` is null or 1 to 3600, the one-hour context
+  deadline of design §6.1.1, and is null on an action that is not
+  `stream_capable` (IR-103).
+- **OQ-IR-9 — Audience string syntax.** Decided (owner decision,
+  2026-12-27): printable ASCII without the space, compared byte for byte
+  (IR-070). No URI form is required.
 - **OQ-IR-10 — `human_session` constraint source for streams.** Human
   constraints carry no dimensions, while actions may list
   `required_resource_dimensions`. Whether required dimensions apply to human

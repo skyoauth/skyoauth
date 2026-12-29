@@ -4,11 +4,9 @@
 //! objects instead of their generated IDs is rejected (tasks §8; T10.2,
 //! T10.5, T14.8, T21.1; identity-registry IR-020 to IR-024).
 //!
-//! **A49 partial: the generated-ID half of the M1a scope ("IDs, export,
-//! reapply") only; A49's M1a stage stays `planned`, with no stamp.** These
-//! tests are registered on A49's planned M1a stage, so they are no
-//! evidence for it: the reporter lists their results as not counted, and
-//! they are no claim. They run through the audited workload writes of
+//! **Evidence for A49's M1a stage ("IDs"), which is `implemented`; export
+//! and reapply are A49's M2 stage.**
+//! They run through the audited workload writes of
 //! `skyoauth_service::admin` (`create_tenant`, `create_workload_principal`,
 //! `update_principal`, `disable_principal`, `create_resource_server`,
 //! `create_audience_tenant_assignment`, `create_resource_server_checker`,
@@ -76,33 +74,33 @@
 //! - Export and reapply: determinism of the export, the authorized mapping
 //!   of an import manifest's references to generated IDs and same-instance
 //!   reconciliation (T10.5; T14.8, its import manifest). Neither is built,
-//!   so nothing here tests or assumes either; they stay on A49's planned M1a
-//!   stage.
+//!   so nothing here tests or assumes either; they are A49's M2 stage's.
 //! - The exchange rejecting names instead of generated IDs (T21.1's
-//!   generated selectors; A49's M2 stage, "exchange"). Not built.
+//!   generated selectors; A49's M2 stage, "exchange, export and reapply"). Not built.
 //! - Tenant-name uniqueness: whether two tenants may share a name is an open
 //!   owner question; the tenants here have different names, and no test
 //!   depends on the answer.
-//! - Service principals and grants: a service principal is created with its
-//!   service identity (slice S3b, not built), and grants likewise.
-//! - The production generator: `RandomIds` exists
-//!   (`skyoauth_service::ids`, "Generators") but has no production caller
-//!   yet, and these tests do not use it. They use `SequentialIds`, so
+//! - Service principals (with their service identities), bindings and
+//!   grants: in [`super::a49_services`] and [`super::a49_services_probe`].
+//! - The production generator: `RandomIds`
+//!   (`skyoauth_service::ids`, "Generators"), which the served admin router
+//!   uses, is not used by these tests. They use `SequentialIds`, so
 //!   distinct IDs here show that the write path takes every ID from the
 //!   generator and derives none from a label, not that the generator's
 //!   output is random or unguessable. The ID format and `RandomIds` are
 //!   the ID module's own unit tests' to check.
 //! - A refused duplicate uses up the ID it generated (`skyoauth_service::admin`,
 //!   "Errors and rollback"); no test asserts either way about that.
-//! - The request layer (slice S4): no endpoint calls these writes yet, so
-//!   the refusals here are typed errors, not wire responses. Only reads
-//!   have a route: A49's cross-tenant probe of the four operation reads
-//!   through the admin read router, with an already-verified peer (no mTLS
-//!   leg), is in [`super::a49_wire`].
+//! - The request layer (slice S4): the refusals here are the library's
+//!   typed errors, not wire responses. The admin router now serves these
+//!   writes (S10a); their cross-tenant probe over the wire, with an
+//!   already-verified peer (no mTLS leg), is in [`super::a49_workload_wire`],
+//!   [`super::a49_workload_refs`] and [`super::a49_workload_instance`], and
+//!   that of the operation, keyset and trust source routes and reads in
+//!   [`super::a49_wire`].
 
 use std::{
     collections::HashSet,
-    sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -113,7 +111,7 @@ use skyoauth_service::{
         self, ActionCreate, AdminRequest, AdminWriteError, AssignmentCreate, Audited,
         CheckerCreate, PrincipalCreate, ResourceServerCreate, TenantCreate,
     },
-    ids::{IdError, IdGenerator, IdKind, test_support::SequentialIds},
+    ids::{IdGenerator, IdKind, test_support::SequentialIds},
     persistence::{
         PgPool,
         registry::{
@@ -125,20 +123,23 @@ use skyoauth_service::{
 };
 use sqlx::{Postgres, Transaction};
 
+use super::logged_ids::LoggedIds;
+use super::wire_fixture::spki_der;
+
 /// The identical operator label: the name of a workload principal in each
 /// tenant.
-const LABEL: &str = "deploy-bot";
+pub(super) const LABEL: &str = "deploy-bot";
 /// The seed of the generator of every write here.
-const SEED: u64 = 49;
+pub(super) const SEED: u64 = 49;
 /// The key of the bootstrapped first operator, the instance
 /// `security_admin` that performs the instance writes.
-const SEC_KEY: &str = "spki-sha256:a49-first";
+pub(super) const SEC_KEY: &str = "spki-sha256:a49-first";
 /// The key of tenant A's `trust_admin`.
-const TRUST_A_KEY: &str = "spki-sha256:a49-trust-a";
+pub(super) const TRUST_A_KEY: &str = "spki-sha256:a49-trust-a";
 /// The key of tenant B's `trust_admin`.
-const TRUST_B_KEY: &str = "spki-sha256:a49-trust-b";
+pub(super) const TRUST_B_KEY: &str = "spki-sha256:a49-trust-b";
 /// No credential has it.
-const UNKNOWN_KEY: &str = "spki-sha256:a49-unknown";
+pub(super) const UNKNOWN_KEY: &str = "spki-sha256:a49-unknown";
 /// The expected `Debug` of a same-tenant duplicate name.
 const DUPLICATE: &str =
     "Registry(AlreadyExists { constraint: \"principal_tenant_id_kind_name_key\" })";
@@ -148,60 +149,18 @@ fn at(micros: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_micros(T0 + micros)
 }
 
-/// The generator of every write here: [`SequentialIds`] with [`SEED`],
-/// recording each ID it gives with its kind.
-struct LoggedIds {
-    inner: SequentialIds,
-    given: Mutex<Vec<(IdKind, String)>>,
-}
-
-impl LoggedIds {
-    fn new() -> Self {
-        Self {
-            inner: SequentialIds::with_seed(SEED),
-            given: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// Every ID given so far, in order, with its kind.
-    fn given(&self) -> Vec<(IdKind, String)> {
-        self.given.lock().unwrap().clone()
-    }
-
-    /// How many IDs of `kind` were given so far.
-    fn count(&self, kind: IdKind) -> usize {
-        self.given().iter().filter(|(k, _)| *k == kind).count()
-    }
-
-    /// Whether `id` is an ID this generator gave for `kind`, compared byte
-    /// for byte.
-    fn gave(&self, kind: IdKind, id: &str) -> bool {
-        self.given()
-            .iter()
-            .any(|(k, given)| *k == kind && given == id)
-    }
-}
-
-impl IdGenerator for LoggedIds {
-    fn new_id(&self, kind: IdKind) -> Result<String, IdError> {
-        let id = self.inner.new_id(kind)?;
-        self.given.lock().unwrap().push((kind, id.clone()));
-        Ok(id)
-    }
-}
-
 /// A bootstrapped instance, tenants A and B created through
 /// `admin::create_tenant`, and each tenant's `trust_admin`.
-struct Fixture {
+pub(super) struct Fixture {
     db: TestDb,
-    pool: PgPool,
-    ids: LoggedIds,
-    ten_a: Audited<Tenant>,
-    ten_b: Audited<Tenant>,
+    pub(super) pool: PgPool,
+    pub(super) ids: LoggedIds,
+    pub(super) ten_a: Audited<Tenant>,
+    pub(super) ten_b: Audited<Tenant>,
 }
 
 impl Fixture {
-    fn request<'a>(&'a self, key: &'a str) -> AdminRequest<'a> {
+    pub(super) fn request<'a>(&'a self, key: &'a str) -> AdminRequest<'a> {
         AdminRequest {
             public_identity: key,
             ids: &self.ids,
@@ -209,16 +168,16 @@ impl Fixture {
         }
     }
 
-    fn a(&self) -> &str {
+    pub(super) fn a(&self) -> &str {
         &self.ten_a.row.id
     }
 
-    fn b(&self) -> &str {
+    pub(super) fn b(&self) -> &str {
         &self.ten_b.row.id
     }
 
     /// A workload principal named `name` in `tenant`, created by `key`.
-    async fn create_principal(
+    pub(super) async fn create_principal(
         &self,
         key: &str,
         tenant: &str,
@@ -235,21 +194,20 @@ impl Fixture {
         .await
     }
 
-    async fn drop(self) {
+    pub(super) async fn drop(self) {
         self.db.drop([self.pool]).await;
     }
 }
 
 /// Runs `steps` in a transaction of its own and commits it, also after an
-/// error, so a refusal shows that the write's savepoint left nothing.
-async fn committed<T>(
+/// error, so a refusal shows that the write's savepoint left nothing, once
+/// the transaction is found usable (`demo::helpers::committed`, so a write
+/// that failed outside its savepoint fails the test).
+pub(super) async fn committed<T>(
     pool: &PgPool,
     steps: impl AsyncFnOnce(&mut Transaction<'_, Postgres>) -> Result<T, AdminWriteError>,
 ) -> Result<T, AdminWriteError> {
-    let mut transaction = pool.begin().await.unwrap();
-    let result = steps(&mut transaction).await;
-    transaction.commit().await.unwrap();
-    result
+    crate::demo::helpers::committed(pool, steps).await
 }
 
 /// One enabled operator `admin` with the credential `crd_<admin>` (`key`)
@@ -295,7 +253,7 @@ async fn operator(pool: &PgPool, admin: &str, key: &str, role: AdminRole, tenant
 /// `security_admin`); tenants "Tenant A" and "Tenant B" created through
 /// `admin::create_tenant` with the generator's IDs; and the `trust_admin`
 /// of each, [`TRUST_A_KEY`] and [`TRUST_B_KEY`], bound to those IDs.
-async fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     let db = TestDb::create().await;
     let pool = db.pool().await;
     let mut transaction = pool.begin().await.unwrap();
@@ -318,7 +276,7 @@ async fn fixture() -> Fixture {
     .await
     .unwrap();
     transaction.commit().await.unwrap();
-    let ids = LoggedIds::new();
+    let ids = LoggedIds::with_seed(SEED);
     let mut tenants = Vec::new();
     for (name, namespace) in [("Tenant A", "ns_a"), ("Tenant B", "ns_b")] {
         let request = AdminRequest {
@@ -355,7 +313,7 @@ async fn fixture() -> Fixture {
 /// registry API: the tenants, each tenant's principals, the resource
 /// servers, assignments, checkers and actions, and the audit chain's last
 /// sequence (so any appended event shows).
-async fn snapshot(pool: &PgPool) -> Vec<String> {
+pub(super) async fn snapshot(pool: &PgPool) -> Vec<String> {
     let all = || Page::first(MAX_PAGE_SIZE);
     let tenants = registry::list_tenants(pool, all()).await.unwrap();
     let mut rows = vec![format!("{tenants:?}")];
@@ -403,7 +361,10 @@ async fn principals(pool: &PgPool, tenant: &str) -> Vec<Principal> {
 }
 
 #[track_caller]
-fn refused<T: std::fmt::Debug>(result: Result<T, AdminWriteError>, expected: &str) -> String {
+pub(super) fn refused<T: std::fmt::Debug>(
+    result: Result<T, AdminWriteError>,
+    expected: &str,
+) -> String {
     match result {
         Ok(value) => panic!("expected {expected}, got Ok({value:?})"),
         Err(err) => {
@@ -414,25 +375,11 @@ fn refused<T: std::fmt::Debug>(result: Result<T, AdminWriteError>, expected: &st
 }
 
 #[track_caller]
-fn not_found<T: std::fmt::Debug>(result: Result<T, RegistryError>, what: &str) {
+pub(super) fn not_found<T: std::fmt::Debug>(result: Result<T, RegistryError>, what: &str) {
     assert!(
         matches!(result, Err(RegistryError::NotFound)),
         "{what}: {result:?}"
     );
-}
-
-/// The DER `SubjectPublicKeyInfo` of the Ed25519 key of `seed` (RFC 8410:
-/// the algorithm identifier with parameters absent, then the 32-byte key).
-fn ed25519_spki(seed: u8) -> Vec<u8> {
-    let mut der = vec![
-        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-    ];
-    der.extend_from_slice(
-        &SigningKey::from_bytes(&[seed; 32])
-            .verifying_key()
-            .to_bytes(),
-    );
-    der
 }
 
 /// The same label in two tenants: two principals with distinct generated
@@ -561,7 +508,7 @@ async fn a49_pos_every_created_object_takes_its_id_from_the_generator() {
     let checker = committed(&f.pool, async |tx| {
         let new = CheckerCreate {
             resource_server_id: server.row.id.clone(),
-            public_key_der: ed25519_spki(0x49),
+            public_key_der: spki_der(0x49),
             status: Status::Enabled,
         };
         admin::create_resource_server_checker(tx, &sec, &new).await
@@ -576,6 +523,9 @@ async fn a49_pos_every_created_object_takes_its_id_from_the_generator() {
             accepted_profiles: vec![Profile::Wif],
             required_resource_dimensions: vec!["project".into()],
             live_check_required: false,
+            stream_capable: false,
+            max_stream_duration_seconds: None,
+            max_session_lease_seconds: 15,
             status: Status::Enabled,
         };
         admin::create_resource_action(tx, &sec, &new).await

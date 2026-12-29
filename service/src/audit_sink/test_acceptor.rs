@@ -20,19 +20,20 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_rustls::rustls::{
-    self, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection,
+    self, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection,
     pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject},
     server::WebPkiClientVerifier,
     time_provider::TimeProvider,
 };
 
-/// The committed TLS fixture set.
-pub(super) struct Fixture {
+/// The committed TLS fixture set (the admin listener's configuration tests
+/// read it too).
+pub(crate) struct Fixture {
     json: serde_json::Value,
 }
 
 impl Fixture {
-    pub(super) fn load() -> Self {
+    pub(crate) fn load() -> Self {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../tests/conformance/fixtures/_tls/tls.test-key.json"
@@ -52,7 +53,7 @@ impl Fixture {
     }
 
     /// The PEM certificate of the entry `name`.
-    pub(super) fn certificate(&self, name: &str) -> String {
+    pub(crate) fn certificate(&self, name: &str) -> String {
         self.entry(name)["certificate"]
             .as_str()
             .expect("a certificate")
@@ -60,7 +61,7 @@ impl Fixture {
     }
 
     /// The PEM private key of the entry `name`.
-    pub(super) fn private_key(&self, name: &str) -> String {
+    pub(crate) fn private_key(&self, name: &str) -> String {
         self.entry(name)["private_key"]
             .as_str()
             .expect("a private key")
@@ -149,6 +150,8 @@ pub(super) struct Report {
     pub(super) client_fin: bool,
     /// The negotiated protocol version, once the handshake completed.
     pub(super) version: Option<ProtocolVersion>,
+    /// The negotiated key exchange group, once the handshake completed.
+    pub(super) kx_group: Option<NamedGroup>,
     /// The application data the client sent before its `close_notify`.
     pub(super) data: Vec<u8>,
 }
@@ -282,7 +285,7 @@ fn server_config(
     client_ca: Option<&str>,
     behaviour: Behaviour,
 ) -> Arc<ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let versions: &[&rustls::SupportedProtocolVersion] = match behaviour {
         Behaviour::CleanTls12 => &[&rustls::version::TLS12],
         _ => rustls::DEFAULT_VERSIONS,
@@ -341,6 +344,9 @@ async fn serve(
     report.handshake = true;
     report.client_certificate = conn.peer_certificates().is_some();
     report.version = conn.protocol_version();
+    report.kx_group = conn
+        .negotiated_key_exchange_group()
+        .map(|group| group.name());
     if wait_for_close_notify(&mut conn, &mut tcp, &mut report.data)
         .await
         .is_err()

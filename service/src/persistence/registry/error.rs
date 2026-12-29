@@ -26,10 +26,17 @@ const GUARD: &str = "SK001";
 /// tables `admin_identity`, `admin_credential` and `admin_role_binding` of
 /// `0005`, `egress_allowlist_entry`, which the egress writes of
 /// [`crate::admin::egress`] write, `instance_security_policy` and
-/// `recovery_state`, which bootstrap writes, and `administrative_operation`,
-/// which the recovery challenges write) and of the three list domains, as migrations `0002` to `0005`, `0007`,
-/// `0008` and `0009` name them, the constraint names that the `0010`
-/// assignment guards raise ([`ASSIGNMENT_ACTIVE`]), the two names the
+/// `recovery_state` and `recovery_key_history`, which bootstrap and the
+/// restore write, and `administrative_operation`,
+/// which the recovery challenges write), of the seven human-login tables of
+/// `0014`, the three browser-state tables of `0015` and the four
+/// native-state tables of `0016`, which [`crate::persistence::human`]
+/// writes and reads, and of the three list domains, as migrations `0002`
+/// to `0005`, `0007`, `0008`, `0009` and `0014` to `0016` name them, the
+/// constraint names that the `0010` assignment guards raise
+/// ([`ASSIGNMENT_ACTIVE`], and on the `0014` and `0016` tables
+/// [`HUMAN_ASSIGNMENT_ACTIVE`]), the name the `0014` active-provider guard
+/// raises (`human_provider_active_enabled`), the two names the
 /// `0011` egress guard trigger raises ([`EGRESS_ENTRY_ENABLED`]), and the
 /// four names the `0005` approval, audit and revocation guards raise
 /// ([`SAME_TENANT_OPERATION`] and [`DISTINCT_APPROVER`]), sorted
@@ -120,6 +127,22 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "administrative_operation_revokes_self_check",
     "administrative_operation_tenant_id_fkey",
     "administrative_operation_tenant_id_octet_length_check",
+    // The human-login anchors of `0014`, written by
+    // `crate::persistence::human`.
+    "application_origin_canonical_origin_https_check",
+    "application_origin_canonical_origin_key",
+    "application_origin_canonical_origin_octet_length_check",
+    "application_origin_created_at_range_check",
+    "application_origin_id_check",
+    "application_origin_id_octet_length_check",
+    "application_origin_pkey",
+    "application_origin_security_reason_check",
+    "application_origin_security_reason_status_check",
+    "application_origin_security_revision_check",
+    "application_origin_security_status_check",
+    "application_origin_tenant_id_fkey",
+    "application_origin_tenant_id_id_key",
+    "application_origin_tenant_id_octet_length_check",
     "audience_tenant_assignment_constraint_versions_check",
     "audience_tenant_assignment_id_check",
     "audience_tenant_assignment_id_octet_length_check",
@@ -154,6 +177,85 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "audit_event_tenant_id_fkey",
     "audit_event_tenant_id_octet_length_check",
     "audit_event_timestamp_range_check",
+    // The browser-flow bindings of `0015`, written by
+    // `crate::persistence::human`.
+    "browser_flow_binding_canonical_origin_https_check",
+    "browser_flow_binding_canonical_origin_octet_length_check",
+    "browser_flow_binding_consumed_at_range_check",
+    "browser_flow_binding_created_at_range_check",
+    "browser_flow_binding_expires_at_range_check",
+    "browser_flow_binding_flow_kind_check",
+    "browser_flow_binding_hash_key_version_check",
+    "browser_flow_binding_hash_key_version_octet_length_check",
+    "browser_flow_binding_id_hash_octet_length_check",
+    "browser_flow_binding_lifetime_check",
+    "browser_flow_binding_origin_id_fkey",
+    "browser_flow_binding_origin_id_octet_length_check",
+    "browser_flow_binding_origin_kind_check",
+    "browser_flow_binding_pkey",
+    "browser_flow_binding_tenant_flow_key",
+    "browser_flow_binding_tenant_id_fkey",
+    "browser_flow_binding_tenant_id_octet_length_check",
+    // The CLI refresh credentials and families of `0016`, written by
+    // `crate::persistence::human`.
+    "cli_refresh_credential_consumed_at_range_check",
+    "cli_refresh_credential_expires_at_range_check",
+    "cli_refresh_credential_family_generation_key",
+    "cli_refresh_credential_family_id_fkey",
+    "cli_refresh_credential_family_id_octet_length_check",
+    "cli_refresh_credential_family_key",
+    "cli_refresh_credential_generation_check",
+    "cli_refresh_credential_hash_key_version_check",
+    "cli_refresh_credential_hash_key_version_octet_length_check",
+    "cli_refresh_credential_id_check",
+    "cli_refresh_credential_id_octet_length_check",
+    "cli_refresh_credential_issued_at_range_check",
+    "cli_refresh_credential_lifetime_check",
+    "cli_refresh_credential_parent_check",
+    "cli_refresh_credential_parent_id_fkey",
+    "cli_refresh_credential_parent_id_octet_length_check",
+    "cli_refresh_credential_parent_key",
+    "cli_refresh_credential_pkey",
+    "cli_refresh_credential_retry_encryption_key_ref_check",
+    "cli_refresh_credential_retry_envelope_check",
+    "cli_refresh_credential_retry_id_hash_octet_length_check",
+    "cli_refresh_credential_retry_key_ref_no_space_check",
+    "cli_refresh_credential_retry_key_ref_octet_length_check",
+    "cli_refresh_credential_retry_payload_hash_octet_length_check",
+    "cli_refresh_credential_retry_policy_revision_check",
+    "cli_refresh_credential_retry_receipt_check",
+    "cli_refresh_credential_retry_response_octet_length_check",
+    "cli_refresh_credential_retry_successor_check",
+    "cli_refresh_credential_retry_until_range_check",
+    "cli_refresh_credential_retry_window_check",
+    "cli_refresh_credential_tenant_id_fkey",
+    "cli_refresh_credential_tenant_id_octet_length_check",
+    "cli_refresh_credential_token_hash_key",
+    "cli_refresh_credential_token_hash_octet_length_check",
+    "cli_refresh_family_absolute_expires_at_range_check",
+    "cli_refresh_family_absolute_lifetime_check",
+    // As `human_access_policy_assignment_active` below.
+    "cli_refresh_family_assignment_active",
+    "cli_refresh_family_authentication_client_audience_key",
+    "cli_refresh_family_authentication_fkey",
+    "cli_refresh_family_authentication_id_octet_length_check",
+    "cli_refresh_family_client_id_octet_length_check",
+    "cli_refresh_family_created_at_range_check",
+    "cli_refresh_family_current_generation_check",
+    "cli_refresh_family_id_check",
+    "cli_refresh_family_id_octet_length_check",
+    "cli_refresh_family_idle_deadline_check",
+    "cli_refresh_family_idle_expires_at_range_check",
+    "cli_refresh_family_idle_timeout_seconds_check",
+    "cli_refresh_family_last_issued_at_range_check",
+    "cli_refresh_family_pkey",
+    "cli_refresh_family_policy_fkey",
+    "cli_refresh_family_principal_id_octet_length_check",
+    "cli_refresh_family_revoked_at_range_check",
+    "cli_refresh_family_server_id_octet_length_check",
+    "cli_refresh_family_tenant_id_fkey",
+    "cli_refresh_family_tenant_id_id_key",
+    "cli_refresh_family_tenant_id_octet_length_check",
     "consumed_assertion_consumed_at_range_check",
     "consumed_assertion_digest_key_version_check",
     "consumed_assertion_digest_key_version_octet_length_check",
@@ -176,6 +278,93 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "egress_allowlist_entry_purpose_exact_destination_key",
     "egress_allowlist_entry_revision_check",
     "egress_allowlist_entry_status_check",
+    // The `0014` policies, authentications and providers.
+    // Not a catalog constraint: the name the `0014` assignment guard
+    // trigger of the same name raises ([`HUMAN_ASSIGNMENT_ACTIVE`]).
+    "human_access_policy_assignment_active",
+    "human_access_policy_assignment_fkey",
+    "human_access_policy_client_audience_key",
+    "human_access_policy_client_id_fkey",
+    "human_access_policy_client_id_octet_length_check",
+    "human_access_policy_consumer_check",
+    "human_access_policy_id_check",
+    // Added by `0016`: the target of an authorization code's policy reference.
+    "human_access_policy_id_client_audience_key",
+    "human_access_policy_id_octet_length_check",
+    "human_access_policy_max_ttl_check",
+    "human_access_policy_origin_audience_key",
+    "human_access_policy_origin_id_fkey",
+    "human_access_policy_origin_id_octet_length_check",
+    "human_access_policy_origin_max_ttl_check",
+    "human_access_policy_pkey",
+    "human_access_policy_refresh_absolute_limit_seconds_check",
+    "human_access_policy_refresh_idle_timeout_seconds_check",
+    "human_access_policy_refresh_idle_within_absolute_check",
+    "human_access_policy_refresh_native_only_check",
+    "human_access_policy_required_authentication_check",
+    "human_access_policy_revision_check",
+    "human_access_policy_server_id_octet_length_check",
+    "human_access_policy_status_check",
+    "human_access_policy_tenant_id_fkey",
+    "human_access_policy_tenant_id_id_key",
+    "human_access_policy_tenant_id_octet_length_check",
+    "human_authentication_auth_time_range_check",
+    "human_authentication_expires_at_range_check",
+    "human_authentication_id_check",
+    "human_authentication_id_octet_length_check",
+    "human_authentication_pkey",
+    "human_authentication_principal_id_fkey",
+    "human_authentication_principal_id_octet_length_check",
+    // Added by `0016`: the target of a refresh family's authentication
+    // reference.
+    "human_authentication_principal_key",
+    "human_authentication_principal_kind_check",
+    // Added by `0015`: the target of a session's authentication reference.
+    "human_authentication_principal_provider_key",
+    "human_authentication_provider_auth_epoch_check",
+    "human_authentication_provider_id_fkey",
+    "human_authentication_provider_id_octet_length_check",
+    "human_authentication_revoked_at_range_check",
+    "human_authentication_tenant_auth_generation_check",
+    "human_authentication_tenant_id_fkey",
+    "human_authentication_tenant_id_id_key",
+    "human_authentication_tenant_id_octet_length_check",
+    "human_authentication_validity_check",
+    "human_authentication_verified_auth_context_check",
+    // Raised by the `0014` active-provider guard, not a catalog
+    // constraint: disabling the tenant's active provider.
+    "human_provider_active_enabled",
+    "human_provider_app_callback_config_check",
+    "human_provider_auth_epoch_check",
+    "human_provider_client_auth_method_check",
+    "human_provider_client_auth_method_no_space_check",
+    "human_provider_client_auth_method_octet_length_check",
+    "human_provider_credential_ref_check",
+    "human_provider_credential_ref_no_space_check",
+    "human_provider_credential_ref_octet_length_check",
+    "human_provider_credential_revision_check",
+    "human_provider_id_check",
+    "human_provider_id_octet_length_check",
+    "human_provider_issuer_check",
+    "human_provider_issuer_no_space_check",
+    "human_provider_issuer_octet_length_check",
+    "human_provider_metadata_check",
+    "human_provider_name_check",
+    "human_provider_name_no_space_check",
+    "human_provider_name_octet_length_check",
+    "human_provider_native_callback_uri_check",
+    "human_provider_native_callback_uri_no_space_check",
+    "human_provider_native_callback_uri_octet_length_check",
+    "human_provider_pkey",
+    "human_provider_revision_check",
+    "human_provider_status_check",
+    "human_provider_tenant_id_fkey",
+    "human_provider_tenant_id_id_key",
+    "human_provider_tenant_id_name_key",
+    "human_provider_tenant_id_octet_length_check",
+    "human_provider_upstream_client_id_check",
+    "human_provider_upstream_client_id_no_space_check",
+    "human_provider_upstream_client_id_octet_length_check",
     // The policy row and the recovery state, written by bootstrap
     // (`bootstrap.rs`). Their single-row unique indexes are not
     // constraints; bootstrap maps a `23505` on them itself.
@@ -187,6 +376,154 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "instance_security_policy_pkey",
     "instance_security_policy_revision_check",
     "instance_security_policy_signature_algorithm_policy_check",
+    // The native authorization requests and codes of `0016`, written by
+    // `crate::persistence::human`.
+    // As `human_access_policy_assignment_active` above.
+    "oauth_authorization_code_assignment_active",
+    "oauth_authorization_code_auth_id_octet_length_check",
+    "oauth_authorization_code_client_id_octet_length_check",
+    "oauth_authorization_code_code_hash_octet_length_check",
+    "oauth_authorization_code_consumed_at_range_check",
+    "oauth_authorization_code_expires_at_range_check",
+    "oauth_authorization_code_hash_key_version_check",
+    "oauth_authorization_code_hash_key_version_octet_length_check",
+    "oauth_authorization_code_human_access_policy_revision_check",
+    "oauth_authorization_code_issued_at_range_check",
+    "oauth_authorization_code_lifetime_check",
+    "oauth_authorization_code_pkce_challenge_check",
+    "oauth_authorization_code_pkce_method_check",
+    "oauth_authorization_code_pkey",
+    "oauth_authorization_code_policy_fkey",
+    "oauth_authorization_code_policy_id_octet_length_check",
+    "oauth_authorization_code_principal_id_octet_length_check",
+    "oauth_authorization_code_redirect_uri_check",
+    "oauth_authorization_code_redirect_uri_loopback_check",
+    "oauth_authorization_code_redirect_uri_no_space_check",
+    "oauth_authorization_code_redirect_uri_octet_length_check",
+    "oauth_authorization_code_request_fkey",
+    "oauth_authorization_code_request_id_octet_length_check",
+    "oauth_authorization_code_request_key",
+    "oauth_authorization_code_server_id_octet_length_check",
+    "oauth_authorization_code_tenant_id_fkey",
+    "oauth_authorization_code_tenant_id_octet_length_check",
+    "oauth_authorization_request_approval_check",
+    "oauth_authorization_request_approved_at_range_check",
+    // As `human_access_policy_assignment_active` above.
+    "oauth_authorization_request_assignment_active",
+    "oauth_authorization_request_assignment_fkey",
+    "oauth_authorization_request_auth_id_octet_length_check",
+    "oauth_authorization_request_authentication_fkey",
+    "oauth_authorization_request_browser_flow_fkey",
+    "oauth_authorization_request_browser_flow_key",
+    "oauth_authorization_request_client_id_fkey",
+    "oauth_authorization_request_client_id_octet_length_check",
+    "oauth_authorization_request_client_state_key_ref_check",
+    "oauth_authorization_request_client_state_octet_length_check",
+    "oauth_authorization_request_code_key",
+    "oauth_authorization_request_confirmation_status_check",
+    "oauth_authorization_request_consumed_at_range_check",
+    "oauth_authorization_request_created_at_range_check",
+    "oauth_authorization_request_csrf_verifier_octet_length_check",
+    "oauth_authorization_request_expires_at_range_check",
+    "oauth_authorization_request_flow_hash_octet_length_check",
+    "oauth_authorization_request_flow_kind_check",
+    "oauth_authorization_request_hash_key_version_check",
+    "oauth_authorization_request_hash_key_version_octet_length_check",
+    "oauth_authorization_request_id_check",
+    "oauth_authorization_request_id_hash_key",
+    "oauth_authorization_request_id_hash_octet_length_check",
+    "oauth_authorization_request_id_octet_length_check",
+    "oauth_authorization_request_lifetime_check",
+    "oauth_authorization_request_pkce_challenge_check",
+    "oauth_authorization_request_pkce_method_check",
+    "oauth_authorization_request_pkey",
+    "oauth_authorization_request_principal_check",
+    "oauth_authorization_request_principal_id_octet_length_check",
+    "oauth_authorization_request_provider_auth_epoch_check",
+    "oauth_authorization_request_provider_id_fkey",
+    "oauth_authorization_request_provider_id_octet_length_check",
+    "oauth_authorization_request_redirect_uri_check",
+    "oauth_authorization_request_redirect_uri_loopback_check",
+    "oauth_authorization_request_redirect_uri_no_space_check",
+    "oauth_authorization_request_redirect_uri_octet_length_check",
+    "oauth_authorization_request_request_digest_octet_length_check",
+    "oauth_authorization_request_server_id_octet_length_check",
+    "oauth_authorization_request_state_key_ref_no_space_check",
+    "oauth_authorization_request_state_key_ref_octet_length_check",
+    "oauth_authorization_request_status_check",
+    "oauth_authorization_request_tenant_auth_generation_check",
+    "oauth_authorization_request_tenant_id_fkey",
+    "oauth_authorization_request_tenant_id_id_key",
+    "oauth_authorization_request_tenant_id_octet_length_check",
+    // The `0014` OAuth clients and their audiences.
+    "oauth_client_client_id_check",
+    "oauth_client_client_id_key",
+    "oauth_client_client_id_no_space_check",
+    "oauth_client_client_id_octet_length_check",
+    "oauth_client_display_name_check",
+    "oauth_client_display_name_no_control_check",
+    "oauth_client_display_name_octet_length_check",
+    "oauth_client_id_check",
+    "oauth_client_id_octet_length_check",
+    "oauth_client_name_check",
+    "oauth_client_name_no_space_check",
+    "oauth_client_name_octet_length_check",
+    "oauth_client_pkey",
+    "oauth_client_redirect_rules_check",
+    // As `human_access_policy_assignment_active` above.
+    "oauth_client_resource_server_assignment_active",
+    "oauth_client_resource_server_assignment_fkey",
+    "oauth_client_resource_server_client_id_fkey",
+    "oauth_client_resource_server_client_id_octet_length_check",
+    "oauth_client_resource_server_pkey",
+    "oauth_client_resource_server_server_id_octet_length_check",
+    "oauth_client_resource_server_tenant_id_octet_length_check",
+    "oauth_client_revision_check",
+    "oauth_client_status_check",
+    "oauth_client_tenant_id_fkey",
+    "oauth_client_tenant_id_id_key",
+    "oauth_client_tenant_id_name_key",
+    "oauth_client_tenant_id_octet_length_check",
+    // The OIDC transactions of `0015`.
+    "oidc_transaction_browser_flow_fkey",
+    "oidc_transaction_browser_flow_hash_octet_length_check",
+    "oidc_transaction_consumed_at_range_check",
+    "oidc_transaction_created_at_range_check",
+    "oidc_transaction_expected_callback_uri_check",
+    "oidc_transaction_expected_callback_uri_no_space_check",
+    "oidc_transaction_expected_callback_uri_octet_length_check",
+    "oidc_transaction_expected_issuer_check",
+    "oidc_transaction_expected_issuer_no_space_check",
+    "oidc_transaction_expected_issuer_octet_length_check",
+    "oidc_transaction_expires_at_range_check",
+    "oidc_transaction_flow_kind_check",
+    "oidc_transaction_hash_key_version_check",
+    "oidc_transaction_hash_key_version_octet_length_check",
+    "oidc_transaction_lifetime_check",
+    "oidc_transaction_native_request_id_check",
+    // Added by `0016`: the native transaction's request.
+    "oidc_transaction_native_request_id_fkey",
+    "oidc_transaction_native_request_id_octet_length_check",
+    "oidc_transaction_native_request_kind_check",
+    "oidc_transaction_nonce_hash_octet_length_check",
+    "oidc_transaction_origin_id_fkey",
+    "oidc_transaction_origin_id_octet_length_check",
+    "oidc_transaction_origin_kind_check",
+    "oidc_transaction_pkce_context_key_ref_check",
+    "oidc_transaction_pkce_context_key_ref_no_space_check",
+    "oidc_transaction_pkce_context_key_ref_octet_length_check",
+    "oidc_transaction_pkey",
+    "oidc_transaction_protected_pkce_context_octet_length_check",
+    "oidc_transaction_provider_auth_epoch_check",
+    "oidc_transaction_provider_id_fkey",
+    "oidc_transaction_provider_id_octet_length_check",
+    "oidc_transaction_state_hash_octet_length_check",
+    "oidc_transaction_tenant_auth_generation_check",
+    "oidc_transaction_tenant_id_fkey",
+    "oidc_transaction_tenant_id_octet_length_check",
+    "oidc_transaction_validated_return_path_check",
+    "oidc_transaction_validated_return_path_no_space_check",
+    "oidc_transaction_validated_return_path_octet_length_check",
     "principal_binding_claim_match_policy_check",
     "principal_binding_generic_production_predicates_check",
     "principal_binding_github_production_predicates_check",
@@ -225,28 +562,44 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "principal_tenant_id_id_kind_key",
     "principal_tenant_id_kind_name_key",
     "principal_tenant_id_octet_length_check",
+    // The recovery key history, written by bootstrap and the restore
+    // (`0005`). Its per-half unique indexes are not constraints.
+    "recovery_key_history_algorithm_check",
+    "recovery_key_history_epoch_check",
+    "recovery_key_history_epoch_identity_key",
+    "recovery_key_history_identity_key",
+    "recovery_key_history_identity_octet_length_check",
+    "recovery_key_history_key_length_check",
+    "recovery_key_history_pkey",
+    "recovery_state_algorithm_check",
+    "recovery_state_current_key_fkey",
     "recovery_state_instance_id_check",
     "recovery_state_instance_id_fkey",
     "recovery_state_instance_id_octet_length_check",
+    "recovery_state_key_identity_octet_length_check",
+    "recovery_state_key_length_check",
     "recovery_state_pkey",
     "recovery_state_recovery_key_epoch_check",
-    "recovery_state_recovery_public_key_octet_length_check",
     "recovery_state_revision_check",
     "resource_action_action_name_check",
     "resource_action_action_name_no_space_check",
     "resource_action_action_name_octet_length_check",
     "resource_action_id_check",
     "resource_action_id_octet_length_check",
+    "resource_action_max_session_lease_seconds_check",
+    "resource_action_max_stream_duration_seconds_check",
     "resource_action_pkey",
     "resource_action_resource_server_id_action_name_key",
     "resource_action_resource_server_id_fkey",
     "resource_action_resource_server_id_octet_length_check",
     "resource_action_revision_check",
     "resource_action_status_check",
+    "resource_action_stream_duration_capable_check",
     "resource_server_audience_check",
     "resource_server_audience_key",
     "resource_server_audience_no_space_check",
     "resource_server_audience_octet_length_check",
+    "resource_server_audience_printable_check",
     "resource_server_checker_id_check",
     "resource_server_checker_id_octet_length_check",
     "resource_server_checker_id_resource_server_id_key",
@@ -338,12 +691,51 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "service_identity_tenant_id_id_key",
     "service_identity_tenant_id_name_key",
     "service_identity_tenant_id_octet_length_check",
+    // The browser sessions of `0015`.
+    "session_absolute_expires_at_range_check",
+    "session_absolute_lifetime_check",
+    "session_created_at_range_check",
+    "session_csrf_verifier_octet_length_check",
+    "session_hash_key_version_check",
+    "session_hash_key_version_octet_length_check",
+    "session_human_authentication_id_fkey",
+    "session_human_authentication_id_octet_length_check",
+    "session_id_hash_key",
+    "session_id_hash_octet_length_check",
+    "session_idle_deadline_check",
+    "session_idle_expires_at_range_check",
+    "session_idle_timeout_seconds_check",
+    "session_internal_ref_check",
+    "session_internal_ref_octet_length_check",
+    "session_last_seen_at_range_check",
+    "session_last_seen_check",
+    "session_origin_id_fkey",
+    "session_origin_id_octet_length_check",
+    "session_pkey",
+    "session_principal_id_octet_length_check",
+    "session_provider_id_octet_length_check",
+    "session_revoked_at_range_check",
+    "session_tenant_id_fkey",
+    "session_tenant_id_internal_ref_key",
+    "session_tenant_id_octet_length_check",
+    "session_upstream_sid_check",
+    "session_upstream_sid_octet_length_check",
+    "session_upstream_sub_check",
+    "session_upstream_sub_octet_length_check",
     "skyoauth_profile_list_check",
     "skyoauth_scope_list_check",
     "skyoauth_string_list_check",
     "tenant_created_at_range_check",
     "tenant_id_check",
     "tenant_id_octet_length_check",
+    // The `0014` login state, read only by `crate::persistence::human`.
+    "tenant_login_state_active_provider_id_fkey",
+    "tenant_login_state_active_provider_id_octet_length_check",
+    "tenant_login_state_auth_generation_check",
+    "tenant_login_state_pkey",
+    "tenant_login_state_revision_check",
+    "tenant_login_state_tenant_id_fkey",
+    "tenant_login_state_tenant_id_octet_length_check",
     "tenant_name_check",
     "tenant_pkey",
     "tenant_revision_check",
@@ -385,6 +777,8 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "trust_source_algorithms_kind_check",
     "trust_source_assertion_profile_check",
     "trust_source_audiences_check",
+    "trust_source_audiences_octet_length_check",
+    "trust_source_audiences_printable_check",
     "trust_source_ca_bundle_ref_check",
     "trust_source_ca_bundle_ref_no_space_check",
     "trust_source_ca_bundle_ref_octet_length_check",
@@ -446,6 +840,22 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
 pub const ASSIGNMENT_ACTIVE: [&str; 2] = [
     "service_grant_resource_server_assignment_active",
     "service_identity_resource_server_assignment_active",
+];
+
+/// The constraint names that the `0010` guard function raises through the
+/// two triggers `0014` adds, when the audience tenant assignment of a new
+/// OAuth client audience row or human access policy is not enabled
+/// (IR-080), and through the three triggers `0016` adds, when that of a new
+/// native authorization request, authorization code or CLI refresh family
+/// is not. Kept apart from [`ASSIGNMENT_ACTIVE`], whose two names a
+/// security test pins; both are in [`KNOWN_CONSTRAINTS`] and map to
+/// [`InvariantKind::AssignmentActive`] too.
+pub const HUMAN_ASSIGNMENT_ACTIVE: [&str; 5] = [
+    "cli_refresh_family_assignment_active",
+    "human_access_policy_assignment_active",
+    "oauth_authorization_code_assignment_active",
+    "oauth_authorization_request_assignment_active",
+    "oauth_client_resource_server_assignment_active",
 ];
 
 /// The constraint names that the `0011` egress guard trigger of
@@ -626,11 +1036,13 @@ pub enum InvariantKind {
     Check,
     /// `23502`: a required column is `NULL`.
     NotNull,
-    /// `23514` from a `0010` guard trigger ([`ASSIGNMENT_ACTIVE`]): the
-    /// audience tenant assignment that a new audience row of a service
-    /// identity or a grant references exists but is not enabled (IR-080;
-    /// provisional lead pick, 2026-11-22). A missing assignment is
-    /// [`Self::ForeignKey`] instead.
+    /// `23514` from a `0010` guard trigger ([`ASSIGNMENT_ACTIVE`], and
+    /// [`HUMAN_ASSIGNMENT_ACTIVE`] for the two `0014` and the three `0016`
+    /// adds): the audience tenant assignment that a new audience row of a
+    /// service identity, a grant or an OAuth client, a new human access
+    /// policy, or a new native authorization request, authorization code or
+    /// CLI refresh family, references exists but is not enabled (IR-080; provisional lead pick,
+    /// 2026-11-22). A missing assignment is [`Self::ForeignKey`] instead.
     AssignmentActive,
     /// `23514` from the `0011` egress guard trigger of `trust_source`
     /// ([`EGRESS_ENTRY_ENABLED`]): a written destination (`discovery_url` or
@@ -701,12 +1113,30 @@ impl fmt::Display for UnreadableTimestamp {
 
 impl StdError for UnreadableTimestamp {}
 
+/// The unique indexes, not constraints, whose `23505` a registry write maps
+/// to [`RegistryError::AlreadyExists`] like a unique constraint's: the two
+/// per-half indexes of `recovery_key_history` (`0005`), which a restore's
+/// history insert meets when a concurrent writer enrolled a half first
+/// (`docs/proposals/recovery-hybrid-key.md`, section 7). Sorted byte-wise.
+const KNOWN_UNIQUE_INDEXES: &[&str] = &[
+    "recovery_key_history_mldsa87_half",
+    "recovery_key_history_p384_half",
+];
+
 /// The constraint name as listed in [`KNOWN_CONSTRAINTS`].
 fn known_constraint(name: &str) -> Option<&'static str> {
     KNOWN_CONSTRAINTS
         .binary_search(&name)
         .ok()
         .map(|index| KNOWN_CONSTRAINTS[index])
+}
+
+/// The unique index name as listed in [`KNOWN_UNIQUE_INDEXES`].
+fn known_unique_index(name: &str) -> Option<&'static str> {
+    KNOWN_UNIQUE_INDEXES
+        .binary_search(&name)
+        .ok()
+        .map(|index| KNOWN_UNIQUE_INDEXES[index])
 }
 
 /// Whether a database error aborted the transaction so that only a retry
@@ -723,7 +1153,7 @@ fn classify(error: &dyn DatabaseError) -> Option<RegistryError> {
     let named = || error.constraint().and_then(known_constraint);
     Some(match error.code()?.as_ref() {
         UNIQUE_VIOLATION => RegistryError::AlreadyExists {
-            constraint: named()?,
+            constraint: named().or_else(|| error.constraint().and_then(known_unique_index))?,
         },
         FOREIGN_KEY_VIOLATION => RegistryError::Invariant {
             kind: InvariantKind::ForeignKey,
@@ -732,7 +1162,9 @@ fn classify(error: &dyn DatabaseError) -> Option<RegistryError> {
         CHECK_VIOLATION => {
             let constraint = named()?;
             RegistryError::Invariant {
-                kind: if ASSIGNMENT_ACTIVE.contains(&constraint) {
+                kind: if ASSIGNMENT_ACTIVE.contains(&constraint)
+                    || HUMAN_ASSIGNMENT_ACTIVE.contains(&constraint)
+                {
                     InvariantKind::AssignmentActive
                 } else if EGRESS_ENTRY_ENABLED.contains(&constraint) {
                     InvariantKind::EgressEntryEnabled
@@ -1000,6 +1432,7 @@ mod tests {
         for name in [
             "resource_server_audience_octet_length_check",
             "resource_server_audience_no_space_check",
+            "resource_server_audience_printable_check",
             "skyoauth_scope_list_check",
         ] {
             let error = map(Some("23514"), Some(name));
@@ -1254,7 +1687,8 @@ mod tests {
     #[test]
     fn an_inactive_assignment_maps_to_its_own_invariant_kind() {
         assert!(ASSIGNMENT_ACTIVE.windows(2).all(|w| w[0] < w[1]));
-        for name in ASSIGNMENT_ACTIVE {
+        assert!(HUMAN_ASSIGNMENT_ACTIVE.windows(2).all(|w| w[0] < w[1]));
+        for name in ASSIGNMENT_ACTIVE.into_iter().chain(HUMAN_ASSIGNMENT_ACTIVE) {
             assert_eq!(known_constraint(name), Some(name));
             let error = map(Some("23514"), Some(name));
             match &error {
@@ -1283,6 +1717,8 @@ mod tests {
         for name in [
             "service_grant_resource_server_assignment_fkey",
             "service_identity_resource_server_assignment_fkey",
+            "oauth_client_resource_server_assignment_fkey",
+            "human_access_policy_assignment_fkey",
         ] {
             let error = map(Some("23503"), Some(name));
             assert!(

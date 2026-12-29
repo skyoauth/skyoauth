@@ -354,11 +354,7 @@ impl AuditEvent {
     /// years `0000` to `9999`. The audit sink's frames carry it as their
     /// syslog `TIMESTAMP` (`crate::audit_sink`).
     pub(crate) fn rfc3339_timestamp(&self) -> Result<String, RegistryError> {
-        let microseconds = microseconds_since_epoch(self.timestamp)?;
-        if !in_envelope_years(microseconds) {
-            return Err(encode_error(YEAR_OUT_OF_RANGE).into());
-        }
-        Ok(rfc3339_microseconds(microseconds))
+        rfc3339_utc(self.timestamp)
     }
 
     fn fields(&self) -> Fields<'_> {
@@ -476,6 +472,20 @@ pub(crate) fn push_string(out: &mut String, value: &str) {
         }
     }
     out.push('"');
+}
+
+/// `time` as the envelope writes a timestamp: RFC 3339 in UTC with six
+/// fractional digits and `Z`, truncated to the microsecond. An encode
+/// error for a time outside the years `0000` to `9999`. The audit sink's
+/// event frames carry it (through [`AuditEvent::rfc3339_timestamp`]) and
+/// so do its heartbeat frames, with the time they are sent
+/// (`crate::audit_sink`, D6d).
+pub(crate) fn rfc3339_utc(time: SystemTime) -> Result<String, RegistryError> {
+    let microseconds = microseconds_since_epoch(time)?;
+    if !in_envelope_years(microseconds) {
+        return Err(encode_error(YEAR_OUT_OF_RANGE).into());
+    }
+    Ok(rfc3339_microseconds(microseconds))
 }
 
 /// `microseconds` from the Unix epoch as RFC 3339 in UTC with six

@@ -7,7 +7,14 @@ use std::{net::SocketAddr, process::ExitCode, time::SystemTime};
 #[cfg(unix)]
 use std::{os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
 
+#[cfg(unix)]
 use skyoauth_service::{
+    admin_http::{AdminListener, AdminState, AdminTimeouts},
+    local_transport::{self, LocalListener, LocalTransport, SOCKET_PATH_VAR},
+    operation::SystemClock,
+};
+use skyoauth_service::{
+    algorithm_enforcement::{BLOCKED_ALERT, FLAGGED_ALERT},
     algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey},
     audit_sink::{self, MirroredDigest, SinkConfig, SinkTask},
     ids::RandomIds,
@@ -23,11 +30,6 @@ use skyoauth_service::{
         },
     },
     runtime::server_runtime,
-};
-#[cfg(unix)]
-use skyoauth_service::{
-    local_transport::{self, LocalListener, LocalTransport, SOCKET_PATH_VAR},
-    operation::SystemClock,
 };
 use tokio::{net::TcpListener, signal, sync::watch};
 use tracing_subscriber::EnvFilter;
@@ -88,7 +90,14 @@ const USAGE: &str = "usage: skyoauth-service [migrate]
                 path, default /run/skyoauth/local.sock, in a directory
                 the deployment creates, owned by the service's user or
                 root and writable by no group or other) and refuses to
-                start when it cannot
+                start when it cannot; with $SKYOAUTH_ADMIN_ADDR set, serves
+                the admin API over TLS with client certificates
+                ($SKYOAUTH_ADMIN_TLS_CERT_FILE,
+                $SKYOAUTH_ADMIN_TLS_KEY_FILE,
+                $SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE, all three required;
+                $SKYOAUTH_ADMIN_MAX_CONNECTIONS, default 64) and refuses
+                to start when that configuration is partial or invalid or
+                the address cannot be listened on
   migrate       apply pending database migrations, then exit: with
                 $SKYOAUTH_DATABASE_MIGRATE_URL, and then grant the runtime
                 role $SKYOAUTH_DATABASE_RUNTIME_ROLE its privileges; without
@@ -173,11 +182,13 @@ async fn run() -> ExitCode {
 /// acknowledgement the refusal prints (W1); with that variable set to
 /// another value, a WARN `signature_algorithm.widening_acknowledged` that
 /// does not show it says it did not match. A changed row is a WARN naming
-/// the columns, never a digest. With a key `flagged`, the server
-/// then counts the enabled keyset versions on each flagged key, bounded as
-/// the mirror, and logs one WARN `signature_algorithm.flagged` per flagged
-/// key before it serves; a count that fails or runs out of time is a WARN,
-/// never a refusal, and a stop signal during it exits 0 without serving.
+/// the columns, never a digest. With a key `flagged` or `blocked`, the
+/// server then counts the enabled keyset versions, operator credentials and
+/// checkers on each such key, bounded as the mirror, and logs one WARN
+/// `signature_algorithm.flagged` per flagged key and one WARN
+/// `signature_algorithm.blocked` per blocked key before it serves; a count
+/// that fails or runs out of time is a WARN, never a refusal, and a stop
+/// signal during it exits 0 without serving.
 /// A sink configuration with no sink variable is an INFO line. A partial or invalid one never stops the
 /// server (IR-053; A19): a [`SinkTask::config_error`] task forwards nothing and raises
 /// `audit_sink.config_invalid`, naming the variable, at once and every 60
@@ -194,6 +205,28 @@ async fn run() -> ExitCode {
 /// its connection to the pool's close. The socket's task ends early only
 /// by a panic: that is logged, stops the server as a signal would, and
 /// exits 1, since a server without its socket does not keep serving.
+///
+/// The admin listener ([`AdminListener`], `docs/proposals/s7-admin-listener.md`,
+/// 7.5 item 5) is read with the rest of the configuration, before the
+/// server connects: no `SKYOAUTH_ADMIN_*` variable set is one INFO line and
+/// no admin listener; a partial or invalid configuration (a file that
+/// cannot be read or parsed, a server key that does not match its
+/// certificate, request timeouts out of bounds among them) refuses the
+/// start naming the variable, never its value or a file's content, and so
+/// does a pool of fewer than 3 connections (naming
+/// `SKYOAUTH_DATABASE_MAX_CONNECTIONS`); a wildcard address is a WARN. It
+/// is bound right after the HTTP listener, checked against that
+/// listener's bound address (an HTTP port 0 as the port it was given), so
+/// an address in use or overlapping refuses the start before the mirror
+/// writes, and served after the socket, before HTTP. The stop signal stops
+/// it with the others: it stops accepting, answers the requests in flight
+/// within its drain's grace (10 s, at most its longest request deadline),
+/// aborts the rest, and the server joins its task before the pool closes.
+/// The join is needed: closing the pool waits only for connections checked
+/// out, and a request whose head or body is still arriving, or one between
+/// its phases, holds none, so without the join the process would exit
+/// under it. Its task ends early only by a panic, which stops the server
+/// as the socket's does (exit 1).
 ///
 /// The signal handlers are installed first, so a stop signal that arrives
 /// while the server connects, runs the checks (which can wait on a lock,
@@ -224,6 +257,7 @@ async fn serve() -> Result<(), String> {
         acknowledge_widening: persistence::acknowledge_algorithms_widening_from_env(),
     };
     let addr = listen_addr().await?;
+    let admin = admin_listener(config.max_connections()).await?;
     tracing::info!(database = ?config, "connecting");
     let refused = |err: persistence::StartError| format!("the server refuses to start: {err}");
     let runtime = tokio::select! {
@@ -287,8 +321,22 @@ async fn serve() -> Result<(), String> {
             ));
         }
     };
+    // Checked against the HTTP listener's bound address, then bound: before
+    // the mirror, so an address in use writes nothing.
+    let admin = match admin {
+        None => None,
+        Some((admin, timeouts)) => match admin.bind(&[&listener]).await {
+            Ok(bound) => Some((bound, timeouts)),
+            Err(err) => {
+                // Removes the socket before the pool closes.
+                drop((local, listener));
+                pool.close().await;
+                return Err(format!("the server refuses to start: {err}"));
+            }
+        },
+    };
     // Dropped together on every refusal below, which removes the socket.
-    let listeners = (local, listener);
+    let listeners = (local, listener, admin);
     // Read once: the mirror and the sink task see the same configuration.
     let sink_config = SinkConfig::from_env();
     let deployment = Deployment {
@@ -342,7 +390,7 @@ async fn serve() -> Result<(), String> {
             return Ok(());
         }
     };
-    let (local, listener) = listeners;
+    let (local, listener, admin) = listeners;
     log_mirror(&outcome, &deployment, &algorithms.policy);
     log_algorithm_policy(&outcome, &algorithms.policy);
     // Logs only (U6): a count that fails or runs out of time is a WARN,
@@ -351,9 +399,19 @@ async fn serve() -> Result<(), String> {
         .policy
         .keys_in(AlgorithmState::Flagged)
         .is_empty()
+        || !algorithms
+            .policy
+            .keys_in(AlgorithmState::Blocked)
+            .is_empty()
     {
         // Each count is bounded on its own, so one that runs out of time
-        // leaves the other its full bound.
+        // leaves the others their full bound.
+        let blocked: Vec<&'static str> = algorithms
+            .policy
+            .keys_in(AlgorithmState::Blocked)
+            .into_iter()
+            .map(PolicyKey::name)
+            .collect();
         let counted = tokio::select! {
             counted = async {
                 let versions = tokio::time::timeout(
@@ -368,17 +426,35 @@ async fn serve() -> Result<(), String> {
                 )
                 .await
                 .ok();
-                (versions, identities)
+                // After the mirror's commit: the row's blocked keys are these.
+                let lockout = if blocked.is_empty() {
+                    None
+                } else {
+                    Some(
+                        tokio::time::timeout(
+                            bound.saturating_mul(2),
+                            registry::security_admin_lockout(&pool, bound, &blocked),
+                        )
+                        .await
+                        .ok(),
+                    )
+                };
+                (versions, identities, lockout)
             } => Some(counted),
             () = &mut shutdown => None,
         };
         match counted {
-            Some((versions, identities)) => {
+            Some((versions, identities, lockout)) => {
                 log_flagged_counts(&algorithms.policy, versions, identities);
+                if let Some(lockout) = lockout {
+                    log_security_admin_lockout(&algorithms.policy, lockout);
+                }
             }
             None => {
-                tracing::info!("stop signal received while counting the flagged keys; not serving");
-                drop((local, listener));
+                tracing::info!(
+                    "stop signal received while counting the flagged and blocked keys; not serving"
+                );
+                drop((local, listener, admin));
                 pool.close().await;
                 return Ok(());
             }
@@ -403,7 +479,8 @@ async fn serve() -> Result<(), String> {
     };
     let sink_task = match sink_config {
         Ok(None) => {
-            tracing::info!(
+            tracing::warn!(
+                alert = "audit_sink.not_configured",
                 "no audit sink is configured ({} is not set); audit events are not forwarded",
                 audit_sink::ENDPOINT_VAR
             );
@@ -413,7 +490,23 @@ async fn serve() -> Result<(), String> {
         // variable, and forwards nothing; the server serves.
         Err(err) => Some(SinkTask::config_error(err, stopped(&stop))),
         Ok(Some(sink)) => {
-            match SinkTask::spawn(pool.clone(), sink, mirrored_digest, stopped(&stop)) {
+            // D6d: the previous sink, drained in a handover. Never a
+            // refusal: an invalid one is alerted and not drained.
+            let previous = SinkConfig::previous_from_env().unwrap_or_else(|err| {
+                tracing::error!(
+                    alert = "audit_sink.previous_config_invalid",
+                    variable = err.variable(),
+                    "audit sink: {err}; nothing is drained to the previous sink"
+                );
+                None
+            });
+            match SinkTask::spawn(
+                pool.clone(),
+                sink,
+                previous,
+                mirrored_digest,
+                stopped(&stop),
+            ) {
                 Ok(task) => {
                     tracing::info!("audit sink configured; validating it in the background");
                     Some(task)
@@ -428,9 +521,13 @@ async fn serve() -> Result<(), String> {
             }
         }
     };
-    // The socket first, then HTTP: nothing is served before the checks,
-    // the mirror and the sink task's start.
+    // The socket first, then the admin listener, then HTTP: nothing is
+    // served before the checks, the mirror and the sink task's start.
     let mut local_task = tokio::spawn(local.serve(stopped(&stop)));
+    let mut admin_task = admin.map(|(admin, timeouts)| {
+        let state = AdminState::new(pool.clone(), Arc::new(SystemClock)).with_timeouts(timeouts);
+        tokio::spawn(admin.serve(state, stopped(&stop)))
+    });
     // The pool stays open while serving; the app takes no state yet.
     let http = listen(listener, stopped(&stop));
     tokio::pin!(http);
@@ -438,11 +535,12 @@ async fn serve() -> Result<(), String> {
         result = &mut http => Ended::Http(result),
         () = &mut shutdown => Ended::Signal,
         joined = &mut local_task => Ended::Local(joined),
+        joined = early_end(&mut admin_task) => Ended::Admin(joined),
     };
     drop(stop);
-    let (result, local_joined) = match ended {
-        Ended::Http(result) => (result.map_err(|err| err.to_string()), false),
-        Ended::Signal => (http.await.map_err(|err| err.to_string()), false),
+    let (result, local_joined, admin_joined) = match ended {
+        Ended::Http(result) => (result.map_err(|err| err.to_string()), false, false),
+        Ended::Signal => (http.await.map_err(|err| err.to_string()), false, false),
         Ended::Local(joined) => {
             let panicked = joined.as_ref().is_err_and(tokio::task::JoinError::is_panic);
             tracing::error!(
@@ -454,14 +552,39 @@ async fn serve() -> Result<(), String> {
             (
                 Err("the server stopped: the deployment-local socket stopped serving".to_owned()),
                 true,
+                false,
+            )
+        }
+        Ended::Admin(joined) => {
+            let panicked = joined.as_ref().is_err_and(tokio::task::JoinError::is_panic);
+            tracing::error!(
+                panicked,
+                "the admin listener stopped serving before the stop signal; stopping the server"
+            );
+            let _ = http.await;
+            (
+                Err("the server stopped: the admin listener stopped serving".to_owned()),
+                false,
+                true,
             )
         }
     };
-    // The socket's open requests and the sink task, at once, before the
-    // pool closes: no request of the socket loses its connection to it.
+    // The socket's open requests, the admin listener's drain and the sink
+    // task, at once, before the pool closes: no request of the socket or
+    // the admin listener loses its connection to it. The admin task's join
+    // also keeps the process alive for a request holding no pool connection
+    // (its head or body still arriving), which the pool's close does not
+    // wait for.
     let local_done = async {
         if !local_joined {
             let _ = (&mut local_task).await;
+        }
+    };
+    let admin_done = async {
+        if let Some(task) = admin_task.as_mut()
+            && !admin_joined
+        {
+            let _ = task.await;
         }
     };
     let sink_done = async {
@@ -469,10 +592,65 @@ async fn serve() -> Result<(), String> {
             task.wait().await;
         }
     };
-    tokio::join!(local_done, sink_done);
+    tokio::join!(local_done, admin_done, sink_done);
     pool.close().await;
     result
 }
+
+/// The end of the admin listener's task, if there is one; never, if there
+/// is none.
+#[cfg(unix)]
+async fn early_end(
+    task: &mut Option<tokio::task::JoinHandle<()>>,
+) -> Result<(), tokio::task::JoinError> {
+    match task {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The admin listener of the `SKYOAUTH_ADMIN_*` variables and the request
+/// timeouts of its state (`SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS`,
+/// `SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS`), or `None` when no admin listener
+/// variable is set (one INFO line). Read off the runtime's workers: the
+/// address is resolved and the files are read. A refusal names the
+/// variable, never its value or a file's content; a configured listener
+/// with a pool of fewer than [`ADMIN_MIN_POOL_SIZE`] connections
+/// (`max_connections`) is refused naming `SKYOAUTH_DATABASE_MAX_CONNECTIONS`.
+#[cfg(unix)]
+async fn admin_listener(
+    max_connections: u32,
+) -> Result<Option<(AdminListener, AdminTimeouts)>, String> {
+    let refused = |err: &dyn std::fmt::Display| format!("the server refuses to start: {err}");
+    let listener =
+        tokio::task::spawn_blocking(|| AdminListener::from_lookup(|var| std::env::var_os(var)))
+            .await
+            .map_err(|err| refused(&err))?
+            .map_err(|err| refused(&err))?;
+    let Some(listener) = listener else {
+        return Ok(None);
+    };
+    let timeouts =
+        AdminTimeouts::from_lookup(|var| std::env::var_os(var)).map_err(|err| refused(&err))?;
+    if max_connections < ADMIN_MIN_POOL_SIZE {
+        return Err(refused(&format_args!(
+            "the admin listener needs {} of at least {ADMIN_MIN_POOL_SIZE}: its requests in \
+             flight take the pool's connections less 2, so a smaller pool would leave the \
+             deployment-local socket and the audit sink one connection or none",
+            persistence::MAX_CONNECTIONS_VAR
+        )));
+    }
+    Ok(Some((listener, timeouts)))
+}
+
+/// The smallest pool (`SKYOAUTH_DATABASE_MAX_CONNECTIONS`) the server
+/// serves the admin listener with: its in-flight cap is the pool's size
+/// less 2 (`docs/proposals/s7-admin-listener.md`, 7.5 item 11; the lead's
+/// default of 2026-12-17, for the owner to confirm), and a pool of 1 or 2
+/// would leave the deployment-local socket's recovery path and the audit
+/// sink one connection or none.
+#[cfg(unix)]
+const ADMIN_MIN_POOL_SIZE: u32 = 3;
 
 /// What ended serving first.
 #[cfg(unix)]
@@ -484,6 +662,8 @@ enum Ended {
     /// The deployment-local socket's task, which ends early only by a
     /// panic.
     Local(Result<(), tokio::task::JoinError>),
+    /// The admin listener's task, which ends early only by a panic.
+    Admin(Result<(), tokio::task::JoinError>),
 }
 
 /// Without Unix sockets there is no deployment-local transport, and the
@@ -645,23 +825,47 @@ fn log_unmatched_acknowledgement(err: &MirrorError, algorithms: &ConfiguredAlgor
 }
 
 /// One WARN per flagged key with the number of enabled keyset versions,
-/// operator credentials and checkers on it, and one more for stored
-/// keysets that could not be read. `None` is a count that ran out of time.
-/// A count that failed is a WARN of its own, before the per-key lines,
-/// which then leave its numbers out; when both failed there are none.
+/// operator credentials and checkers on it, one WARN
+/// `signature_algorithm.blocked` per blocked key with the same counts, and
+/// one more per state for stored keysets that could not be read. `None` is
+/// a count that ran out of time. A count that failed is a WARN of its own
+/// per state, under that state's alert, before the per-key lines, which
+/// then leave its numbers out. When both failed, each blocked key's WARN
+/// still comes, without numbers (what a block refuses does not depend on
+/// them), and the flagged keys' do not.
 fn log_flagged_counts(
     policy: &AlgorithmPolicy,
     versions: Option<Result<PolicyKeyCounts, RegistryError>>,
     identities: Option<Result<IdentityKeyCounts, RegistryError>>,
 ) {
-    let versions = counted_or_warn(versions, "keyset versions");
-    let identities = counted_or_warn(identities, "operator credentials and checkers");
+    let flagged = policy.keys_in(AlgorithmState::Flagged);
+    let blocked = policy.keys_in(AlgorithmState::Blocked);
+    let states = counted_states(policy);
+    let versions = counted_or_warn(versions, "keyset versions", &states);
+    let identities = counted_or_warn(identities, "operator credentials and checkers", &states);
+    for key in blocked {
+        tracing::warn!(
+            alert = BLOCKED_ALERT,
+            surface = "start",
+            key = %key,
+            keyset_versions = versions.as_ref().map(|counts| counts.versions_on(key)),
+            admin_credentials = identities
+                .as_ref()
+                .map(|counts| counts.admin_credentials_on(key)),
+            checkers = identities.as_ref().map(|counts| counts.checkers_on(key)),
+            "{SIGNATURE_ALGORITHMS_VAR} blocks {key}: a new use is refused, and every admin \
+             request of an operator credential on it is refused (401), and a WARN \
+             {LOCKOUT_ALERT} follows if no security_admin is left; checkers and keyset \
+             versions on it are not refused for their existing use (their verification is not \
+             built)"
+        );
+    }
     if versions.is_none() && identities.is_none() {
         return;
     }
-    for key in policy.keys_in(AlgorithmState::Flagged) {
+    for key in flagged {
         tracing::warn!(
-            alert = "signature_algorithm.flagged",
+            alert = FLAGGED_ALERT,
             surface = "start",
             key = %key,
             keyset_versions = versions.as_ref().map(|counts| counts.versions_on(key)),
@@ -676,34 +880,142 @@ fn log_flagged_counts(
     if let Some(counts) = &versions
         && counts.unreadable > 0
     {
-        tracing::warn!(
-            alert = "signature_algorithm.flagged",
-            surface = "start",
-            unreadable_keyset_versions = counts.unreadable,
-            "some enabled keyset versions could not be read to count their keys"
-        );
+        for state in &states {
+            tracing::warn!(
+                alert = state.alert,
+                surface = "start",
+                unreadable_keyset_versions = counts.unreadable,
+                "some enabled keyset versions could not be read to count their keys"
+            );
+        }
     }
 }
 
-/// The counts of one of the start's flagged-key counts, or `None` after
-/// its WARN: `what` (the objects counted) could not be counted, or were
-/// not counted in time (`counted` is `None`).
-fn counted_or_warn<T>(counted: Option<Result<T, RegistryError>>, what: &str) -> Option<T> {
-    match counted {
-        Some(Ok(counts)) => Some(counts),
+/// The alert of the start's lockout WARN.
+const LOCKOUT_ALERT: &str = "signature_algorithm.security_admin_lockout";
+
+/// The WARN `signature_algorithm.security_admin_lockout` of a start with a
+/// blocked key, after the mirror committed it: when bootstrap is closed and
+/// no instance `security_admin` is left who can sign in (an active one with
+/// an enabled credential on a key that is not blocked, as the narrowing
+/// writes' last-admin guard counts), it names the lockout and the ways
+/// out: a recovery restore always, a start that moves a key out of
+/// `blocked` only while an active `security_admin` still has an enabled
+/// credential on it (with none active at all, a restore is the only way
+/// out). `lockout` is [`registry::security_admin_lockout`]'s answer, `None`
+/// when it ran out of time. A check that failed or ran out of time is a
+/// WARN of the same alert, never a refusal; no line when a usable
+/// `security_admin` is left or bootstrap is still open.
+fn log_security_admin_lockout(
+    policy: &AlgorithmPolicy,
+    lockout: Option<Result<bool, RegistryError>>,
+) {
+    match lockout {
+        Some(Ok(false)) => {}
+        Some(Ok(true)) => {
+            let blocked = policy
+                .keys_in(AlgorithmState::Blocked)
+                .into_iter()
+                .map(PolicyKey::name)
+                .collect::<Vec<_>>()
+                .join(",");
+            tracing::warn!(
+                alert = LOCKOUT_ALERT,
+                surface = "start",
+                blocked_keys = %blocked,
+                "{SIGNATURE_ALGORITHMS_VAR} leaves no active security_admin with an enabled \
+                 credential on a key that is not blocked: no security_admin can sign in to the \
+                 admin API. A recovery restore with a replacement key on an allowed algorithm \
+                 ends this. A start whose {SIGNATURE_ALGORITHMS_VAR} moves a key out of blocked, \
+                 with the {ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR} that start prints, ends it only \
+                 if an active security_admin still has an enabled credential on that key; with \
+                 none, the restore is the only way out"
+            );
+        }
         Some(Err(err)) => {
             tracing::warn!(
-                alert = "signature_algorithm.flagged",
-                "the {what} on flagged keys could not be counted: {err}"
+                alert = LOCKOUT_ALERT,
+                surface = "start",
+                "whether a security_admin can still sign in under the blocked keys could not be \
+                 checked: {err}"
             );
-            None
         }
         None => {
             tracing::warn!(
-                alert = "signature_algorithm.flagged",
-                "the {what} on flagged keys were not counted within twice {}",
+                alert = LOCKOUT_ALERT,
+                surface = "start",
+                "whether a security_admin can still sign in under the blocked keys was not \
+                 checked within twice {}",
                 persistence::ACQUIRE_TIMEOUT_VAR
             );
+        }
+    }
+}
+
+/// A state the start counts objects on: the alert of its lines and the
+/// words of a count's WARN when it fails.
+#[derive(Debug, Clone, Copy)]
+struct CountedState {
+    alert: &'static str,
+    words: &'static str,
+}
+
+/// The flagged keys' lines.
+const FLAGGED_COUNT: CountedState = CountedState {
+    alert: FLAGGED_ALERT,
+    words: "flagged keys",
+};
+
+/// The blocked keys' lines.
+const BLOCKED_COUNT: CountedState = CountedState {
+    alert: BLOCKED_ALERT,
+    words: "blocked keys",
+};
+
+/// The states of `policy` that hold a key, flagged first: each count's
+/// failure and the unreadable keysets are one WARN per state, under its own
+/// alert, so a policy with both a flagged and a blocked key tells both.
+fn counted_states(policy: &AlgorithmPolicy) -> Vec<CountedState> {
+    [
+        (AlgorithmState::Flagged, FLAGGED_COUNT),
+        (AlgorithmState::Blocked, BLOCKED_COUNT),
+    ]
+    .into_iter()
+    .filter(|(state, _)| !policy.keys_in(*state).is_empty())
+    .map(|(_, counted)| counted)
+    .collect()
+}
+
+/// The counts of one of the start's counts of objects on flagged or blocked
+/// keys, or `None` after its WARN, one per state of `states`: `what` (the
+/// objects counted) could not be counted, or were not counted in time
+/// (`counted` is `None`).
+fn counted_or_warn<T>(
+    counted: Option<Result<T, RegistryError>>,
+    what: &str,
+    states: &[CountedState],
+) -> Option<T> {
+    match counted {
+        Some(Ok(counts)) => Some(counts),
+        Some(Err(err)) => {
+            for state in states {
+                tracing::warn!(
+                    alert = state.alert,
+                    "the {what} on {} could not be counted: {err}",
+                    state.words
+                );
+            }
+            None
+        }
+        None => {
+            for state in states {
+                tracing::warn!(
+                    alert = state.alert,
+                    "the {what} on {} were not counted within twice {}",
+                    state.words,
+                    persistence::ACQUIRE_TIMEOUT_VAR
+                );
+            }
             None
         }
     }

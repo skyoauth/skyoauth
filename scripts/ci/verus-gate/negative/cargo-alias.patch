@@ -1,0 +1,14 @@
+Negative test of the Verus proof gate: a cargo alias that stands in for cargo-verus.
+A shim run by it could print any verification result.
+expect: verus-gate: cargo alias not reviewed in .cargo/config.toml: verus
+
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index 9b2d323..5826408 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -1,4 +1,5 @@
+ [alias]
++verus = "run --manifest-path tools/verus-shim/Cargo.toml --"
+ # Line coverage gate: `cargo coverage` fails if line coverage is below the
+ # threshold. CI runs the same alias. Requires `cargo-llvm-cov` and the
+ # `llvm-tools-preview` rustup component. `main.rs` is the process entry

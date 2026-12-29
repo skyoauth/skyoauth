@@ -12,9 +12,9 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, Verifying
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use skyoauth_operator::recovery::{
-    CHALLENGE_PREFIX, Challenge, Expectations, RecoveryPublicKey, RecoverySigner, Refusal,
-    SIGNATURE_LENGTH, SignError, SignerError, SigningRequest, SoftwareSigner, VerifyError,
-    check_challenge, parse_challenge, sign_challenge, verify_response,
+    CHALLENGE_PREFIX_V1 as CHALLENGE_PREFIX, Challenge, Expectations, RecoveryPublicKey,
+    RecoverySigner, Refusal, SIGNATURE_LENGTH, SignError, SignerError, SigningRequest,
+    SoftwareSigner, VerifyError, check_challenge, parse_challenge, sign_challenge, verify_response,
 };
 
 use crate::support::{list, recovery_fixture, text, unhex};
@@ -45,6 +45,8 @@ fn class(result: Result<(), VerifyError>) -> &'static str {
         Ok(()) => "valid",
         Err(VerifyError::Length) => "length",
         Err(VerifyError::NotVerified) => "not_verified",
+        // Only `verify_response_v2` gives it.
+        Err(VerifyError::OtherKey) => "other_key",
     }
 }
 
@@ -167,7 +169,7 @@ pub fn run_signature_cases(fixture: &Value) -> Vec<String> {
     let challenge_case = text(fixture, "challenge_case");
     let challenge = challenge(challenge_case);
     let key = signer(text(fixture, "signer")).public_key();
-    let lax = VerifyingKey::from_bytes(key.as_bytes()).unwrap();
+    let lax = VerifyingKey::from_bytes(key.as_bytes().try_into().unwrap()).unwrap();
     let mut names = Vec::new();
     for case in list(fixture, "cases") {
         let name = text(case, "case");
@@ -441,9 +443,12 @@ fn sign_challenge_refuses_a_signature_that_does_not_verify() {
     );
 }
 
-/// A signer that does not sign is `Signer`, with its error as the source.
+/// A signer that does not sign is `Signer`, with its error as the source,
+/// after the one call: nothing else is asked to sign in its place (A64's
+/// "unsupported adapter fails explicitly", for the hardware-signer
+/// interface).
 #[test]
-fn sign_challenge_passes_on_a_signer_failure() {
+fn a64_neg_a_signer_that_fails_is_refused_with_no_fallback() {
     let challenge = challenge("op_1");
     let new_key = op_1_new_key();
     let verified = check_challenge(&challenge, &confirmed(&new_key)).unwrap();

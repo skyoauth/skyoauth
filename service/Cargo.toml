@@ -9,6 +9,15 @@ publish = false
 
 [dependencies]
 axum = "0.8.9"
+# The admin listener's serve loop (`admin_http::serve`, S7a-4 of
+# `docs/proposals/s7-admin-listener.md`; direct edges approved by the lead,
+# 2026-12-12, items 3 and 5): `hyper`'s HTTP/1.1 server connection, for its
+# `header_read_timeout` and `graceful_shutdown`, and `hyper-util`'s tokio
+# I/O adapter, timer and tower service adapter. No HTTP/2, no
+# `server-auto`. Both are locked already through `axum`, whose own features
+# enable these, so the lockfile gains edges only.
+hyper = { version = "1.12.0", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["service", "tokio"] }
 serde = { version = "1.0.229", features = ["derive"] }
 # The registry's jsonb list columns (`persistence::registry`).
 # `float_roundtrip`: a float parses back to the same `f64` it was printed
@@ -24,14 +33,36 @@ getrandom = { version = "0.4.3", default-features = false }
 # Ed25519 verification of the recovery response (`verify_strict`),
 # `persistence::registry::recovery`.
 ed25519-dalek = { version = "3.0.0", default-features = false }
+# The hybrid recovery pair, ML-DSA-87 and ECDSA P-384
+# (docs/proposals/recovery-hybrid-key.md, T13.11 PR 1a; the direct
+# dependency approved by the lead, 2026-12-19): the pair's key parse, its
+# verifier and the SHA-384 of its identity,
+# `persistence::registry::recovery_pair`. The version `rustls` already
+# locks, exactly; without the default features (`ring-io` and
+# `ring-sig-verify` would bring `untrusted` 0.7.1). No new locked package:
+# the lock file gains dependency edges only.
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 # Exact pin: persistence::migrate calls the `#[doc(hidden)]` `Migrator::run_direct`.
 # `json` decodes and binds the registry's jsonb columns.
-sqlx = { version = "=0.9.1", default-features = false, features = ["json", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls"] }
-# In-process rustls only, the `ring` provider, TLS 1.2 and 1.3
+# `tls-rustls-aws-lc-rs`, never `tls-rustls`: that alias means the `ring`
+# provider, which sqlx prefers whenever both are on
+# (docs/proposals/aws-lc-rs-migration-plan.md, 3(d)).
+sqlx = { version = "=0.9.1", default-features = false, features = ["json", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }
+# In-process rustls only, the `aws-lc-rs` provider, TLS 1.2 and 1.3
 # (docs/skyoauth-tasks.md "TLS dependency"). The audit sink's client uses it
 # (`audit_sink`, D6); the admin listener's acceptor (D5) is wired at S7.
 # `skyoauth-operator` must not depend on it (ADR-013 item 6).
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+# The rustls that sqlx and tokio-rustls use, named only for its
+# `prefer-post-quantum` feature: sqlx builds the database client from
+# `aws_lc_rs::default_provider()` and takes no provider from this crate, so
+# this feature is what makes it offer the hybrid post-quantum group
+# X25519MLKEM768 first (pinned by a `persistence::config` test and by
+# `tests/tls_entry.rs`). It flips `DEFAULT_KX_GROUPS` for every
+# `default_provider()` caller in the process: the audit sink pins its order
+# in code today; the admin listener's pin is S7b-3's work (it parses
+# configuration only so far).
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 # `time`: the bounded wait of the in-transaction parse permit (`trust::keyset`)
 # and the audit sink's deadlines. `io-util`: the audit sink's reads and its
 # `close_notify` (`audit_sink`).
@@ -80,7 +111,25 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # (`LATEST_CHANGE_ALGORITHMS`, the mirror's lookup of the latest
 # `change_algorithms` event, and `COUNT_KEYSET_VERSIONS_PAGE`, one page of
 # the startup count of enabled keyset versions),
-# to those tests and to the scenario tests of `skyoauth-scenarios`, and
+# to those tests and to the scenario tests of `skyoauth-scenarios`,
+# `persistence::human::test_support`, which exposes the human-login writers
+# of `0014` that nothing in the crate calls yet (`create_application_origin`,
+# `update_application_origin_security`, `create_oauth_client`,
+# `update_oauth_client_status`, `create_human_access_policy`,
+# `update_human_access_policy_status`, `create_human_provider`,
+# `update_human_provider_status`, `create_human_authentication`,
+# `revoke_human_authentication`) and the browser-state writers of `0015`
+# (`create_browser_flow_binding`, `consume_browser_flow_binding`,
+# `create_oidc_transaction`, `consume_oidc_transaction`, `create_session`,
+# `touch_session`, `revoke_session`,
+# `revoke_sessions_by_upstream_subject`) and the native-state writers of
+# `0016` (`create_authorization_request`,
+# `authenticate_authorization_request`, `approve_authorization_request`,
+# `deny_authorization_request`, `consume_authorization_request`,
+# `consume_authorization_code`, `create_cli_refresh_family`,
+# `rotate_cli_refresh_credential`, `revoke_cli_refresh_family`,
+# `narrow_cli_refresh_families`,
+# `purge_expired_refresh_retry_envelopes`), and
 # `ids::test_support`, the deterministic ID generator `SequentialIds`. It
 # also compiles `persistence::registry::mirror::sync`, which mirrors the
 # default signature algorithm policy (the server calls
@@ -93,6 +142,20 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # "Registry hardening PR as implemented" and "Registry writers follow-up
 # as implemented"). Only a `[dev-dependencies]` entry may name it.
 test-support = []
+# `ed25519-recovery`: the Ed25519 recovery path (docs/proposals/
+# recovery-hybrid-key.md, section 6, "The Ed25519 switch"): the enrollment
+# of an `ed25519` recovery key at bootstrap and as a replacement, the issue
+# of a challenge an Ed25519 key signs, and the verification of an Ed25519
+# response. Without it every Ed25519 recovery key is refused, and only
+# `mldsa87+p384` is enrolled and verified. The Ed25519 point check of mTLS
+# credential keys is outside it. On by default in the cutover, so untagged
+# builds keep today's behaviour; the release-time change turns the default
+# off before the first tag. The switch-off tests run in a build of their
+# own: `cargo test -p skyoauth-service --no-default-features --features
+# test-support --test ed25519_recovery_off` (the self dev-dependency below
+# does not turn the defaults back on).
+default = ["ed25519-recovery"]
+ed25519-recovery = []
 
 [dev-dependencies]
 # This package itself with `test-support`, so its integration tests and
@@ -102,9 +165,18 @@ test-support = []
 # database tests enrolls its operator through
 # `persistence::registry::test_support`). Cargo applies a dev-dependency's
 # features only to builds that need dev-dependencies, so `cargo build` and
-# `cargo run` leave it off.
-skyoauth-service = { path = ".", features = ["test-support"] }
+# `cargo run` leave it off. Without the default features, so that a
+# `--no-default-features` test build keeps `ed25519-recovery` off (the
+# switch-off build, above); an ordinary test build has them from the
+# package itself.
+skyoauth-service = { path = ".", default-features = false, features = ["test-support"] }
+# The verified decisions, which only `tests/core_differential.rs` calls: no
+# production code uses them yet (AIP-0001 step 2).
+skyoauth-core = { path = "../core" }
 http-body-util = "0.1.5"
-# `time` for timeouts that turn a hung database test into a failure.
-tokio = { version = "1.54.1", features = ["time"] }
+# `time` for timeouts that turn a hung database test into a failure;
+# `test-util` for the paused clock of the admin serve loop's backoff tests
+# (`tokio::time::pause`). A dev-dependency's features reach test builds
+# only, so the library and the binary keep a real clock.
+tokio = { version = "1.54.1", features = ["test-util", "time"] }
 tower = { version = "0.5.3", features = ["util"] }

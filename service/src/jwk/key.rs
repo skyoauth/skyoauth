@@ -374,16 +374,17 @@ impl PublicJwk {
     /// The signature algorithm policy's verdict on a new use of this
     /// parsed key (`docs/proposals/signature-algorithm-policy.md`, section
     /// 5): the state of its policy key ([`PublicKey::policy_key`]),
-    /// `allowed` or `flagged`, or the refusal of a `refused` one, named as
-    /// the parse names a key outside the allowed set: an `EC` or `OKP` key
-    /// is [`JwkError::AlgorithmNotAllowed`] with its `alg`, or
+    /// `allowed` or `flagged`, or the refusal of a `refused` or `blocked`
+    /// one (the two refuse alike), named as the parse names a key outside
+    /// the allowed set: an `EC` or `OKP` key is
+    /// [`JwkError::AlgorithmNotAllowed`] with its `alg`, or
     /// [`JwkError::NoAllowedAlgorithm`] without one; an RSA key is
     /// [`JwkError::AlgorithmNotAllowed`] when the policy refuses both RSA
     /// sizes (its `alg` names both) and [`JwkError::RsaSizeRefused`] when
     /// it refuses its own size only.
     pub fn policy_verdict(&self, policy: &AlgorithmPolicy) -> Result<AlgorithmState, JwkError> {
         let state = policy.state(self.key.policy_key());
-        if state != AlgorithmState::Refused {
+        if !state.refuses_new_use() {
             return Ok(state);
         }
         Err(match (&self.key, self.alg) {
@@ -392,7 +393,7 @@ impl PublicJwk {
                     .algorithm
                     .policy_keys()
                     .iter()
-                    .all(|key| policy.state(*key) == AlgorithmState::Refused);
+                    .all(|key| policy.state(*key).refuses_new_use());
                 if both_refused {
                     JwkError::AlgorithmNotAllowed(self.algorithm)
                 } else {

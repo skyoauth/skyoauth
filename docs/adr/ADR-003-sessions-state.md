@@ -222,6 +222,15 @@ New questions raised by this ADR:
   7; T30.6). Whether a verified logout token that carries `sub` but no `sid`
   revokes every session of that subject for the provider, or is rejected, is not
   stated. Open; to be decided before M1b/M3 (lead decision, 2026-11-19).
+- **OQ-ADR003-3 — Encryption key for recoverable secrets.** Some one-time state
+  must be recovered, not only compared, so it cannot be a keyed hash: the
+  upstream PKCE context of an `OIDCTransaction`, and the protected client state
+  of a native authorization request (tasks §3 "One-time state"; T10.3: "protect
+  CSRF/PKCE"). Which key encrypts these, and where that key is configured, is
+  not decided. The refresh-retry envelope already has its own separate key
+  (design §5.2.2; `retry_encryption_key_ref`), and that key is not this one.
+  Open; to be decided before the M3 handlers that write this state. The `0014`
+  tables (B1 PR 1) hold no such secret.
 
 ## Tests
 

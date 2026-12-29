@@ -208,9 +208,18 @@ CREATE TABLE trust_source (
     -- positive).
     review_timeout_ms              integer     CHECK (review_timeout_ms > 0),
     -- Exact proof audiences (IR-014; identity-registry section 10); an
-    -- allowlist names at least one (inferred).
+    -- allowlist names at least one (inferred). Each is as
+    -- resource_server.audience is (OQ-IR-9): 1 to 2048 bytes of 0x21 to
+    -- 0x7E. A regular expression repeats at most 255 times, so the bound is
+    -- "no 16 runs of 128 and one more".
     audiences                      skyoauth_string_list NOT NULL
-        CHECK (jsonb_array_length(audiences) > 0),
+        CHECK (jsonb_array_length(audiences) > 0)
+        CONSTRAINT trust_source_audiences_octet_length_check
+        CHECK (NOT jsonb_path_exists(audiences,
+            'strict $[*] ? (@ like_regex "^(.{128}){16}." flag "s")', '{}', true))
+        CONSTRAINT trust_source_audiences_printable_check
+        CHECK (NOT jsonb_path_exists(audiences,
+            'strict $[*] ? (!(@ like_regex "^[!-~]+$"))', '{}', true)),
     -- The algorithm allowlist (design section 5.4): non-empty names, at
     -- least one (inferred); the service also refuses a name it adds outside
     -- its known set, which is provisional (OQ-TP-3).

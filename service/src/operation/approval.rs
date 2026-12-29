@@ -6,8 +6,8 @@ use std::{fmt, time::SystemTime};
 
 use serde_json::Value;
 use sqlx::{
-    PgExecutor, PgPool, Postgres, Row, Transaction, postgres::PgRow, postgres::types::PgInterval,
-    types::Json,
+    PgConnection, PgExecutor, PgPool, Postgres, Row, Transaction, postgres::PgRow,
+    postgres::types::PgInterval, types::Json,
 };
 
 use super::{
@@ -15,35 +15,62 @@ use super::{
     NotApprovableReason, OUTCOME_APPLIED, OUTCOME_CANCELLED, OUTCOME_REJECTED, OUTCOME_SUCCESS,
     OperationKind, PLAN_REQUESTER_CREDENTIAL_ID, RequestDigest, Requester, RevokeIds,
     UnstampedEvent,
+    binding_plan::{
+        CreateBindingPlan, DeleteBindingPlan, UpdateBindingPlan,
+        changed_members as binding_changed_members, prior_members as binding_prior_members,
+        trust_source_object,
+    },
     digest::{from_microseconds, microseconds_since_epoch},
-    keyset_plan::{CreatePlan, EnablePlan},
+    egress_plan::EgressEntryPlan,
+    grant_plan::{
+        AudienceAddPlan, BindingAddPlan, CreateGrantPlan, DeleteGrantPlan, UpdateGrantPlan,
+        assignment_object, binding_object, grant_object, principal_object, prior_members,
+        resource_server_object,
+    },
+    keyset_plan::{CreateKeysetPlan, CreatePlan, EnableKeysetPlan, EnablePlan},
     operator_plan::{BindingPlan, CredentialAddPlan, EnrollPlan},
     source_plan::{CreateSourcePlan, UpdateSourcePlan, changed_members},
     toggle::{TogglePlan, apply_policy_toggle, lock_policy_at},
 };
 use crate::admin::AdminWriteError;
+use crate::admin::egress::{
+    apply_entry_create, apply_entry_status, is_valid_destination, lock_egress_entry,
+};
 use crate::admin::operator::{
     apply_binding_create, apply_binding_enable, apply_credential_add, apply_enroll,
     check_binding_create, check_binding_tenant, check_credential_add, check_policy,
     lock_role_binding,
 };
-use crate::algorithm_enforcement::{KEYSET_VERSION_FLAGGED, TRUST_SOURCE_FLAGGED};
+use crate::admin::workload::{
+    BindingLock, GrantLock, GrantNames, apply_grant_audience_add, apply_grant_binding_add,
+    apply_grant_create, apply_grant_delete, apply_grant_update, apply_principal_binding_create,
+    apply_principal_binding_delete, apply_principal_binding_update, check_binding_deletable,
+    check_binding_references, check_deletable, check_grant_references, check_tenant,
+    check_unreferenced, grant_changes, lock_added_assignment, lock_added_binding, lock_binding,
+    lock_grant,
+};
+use crate::algorithm_enforcement::{
+    APPROVAL_REQUESTER_SURFACE, CredentialKey, KEYSET_VERSION_FLAGGED, TRUST_SOURCE_FLAGGED,
+    warn_blocked,
+};
 use crate::jwk::{Algorithm, ValidatedKeyset};
 use crate::persistence::registry::{
     AdminRole, AdminRoleBinding, AdministrativeOperation, ApprovalAuthority, AuditActor,
-    AuthorizedOperator, JsonObject, NewAdministrativeOperation, NewAuditEvent, OperatorRequest,
-    OperatorScope, RegistryError, append_audit_event, authorize_approval_locked,
-    authorize_operator, authorize_operator_locked, consume_administrative_operation,
-    floor_to_microsecond, insert_administrative_operation, lock_administrative_operation,
-    revoke_administrative_operation,
+    AuthorizedOperator, GrantMode, JsonObject, NewAdministrativeOperation, NewAuditEvent,
+    NewEgressAllowlistEntry, NewTrustKeyset, OperatorRequest, OperatorScope, RegistryError, Status,
+    TrustKeysetChanges, append_audit_event, authorize_approval_locked, authorize_operator,
+    authorize_operator_locked, consume_administrative_operation, create_trust_keyset,
+    credential_key_policy, floor_to_microsecond, insert_administrative_operation,
+    lock_administrative_operation, revoke_administrative_operation, update_trust_keyset,
 };
 use crate::trust::{
-    NewKeysetVersion,
+    KeysetWriteError, NewKeysetVersion,
     keyset::{
         CREATE_SURFACE as KEYSET_CREATE_SURFACE, apply_create_version, apply_enable_version,
         check_key_policy, check_provenance, read_version_identity, require_enabled_tenant,
         warn_flagged_keys,
     },
+    keyset_parent::{created_event, lock_keyset_row, updated_event},
     source::{
         UpdateClass, apply_create_source, apply_locked_update, lock_source, proof_bounds_equal,
         require_enabled_tenant as require_enabled_source_tenant, update_class,
@@ -91,6 +118,18 @@ enum Payload {
     OperatorCredentialAdd(CredentialAddPlan),
     OperatorRoleBindingCreate(BindingPlan),
     OperatorRoleBindingEnable(BindingPlan),
+    EgressAllowlistEntryCreate(EgressEntryPlan),
+    EgressAllowlistEntryEnable(EgressEntryPlan),
+    ServiceGrantCreate(CreateGrantPlan),
+    ServiceGrantUpdate(UpdateGrantPlan),
+    ServiceGrantDelete(DeleteGrantPlan),
+    ServiceGrantBindingAdd(BindingAddPlan),
+    ServiceGrantAudienceAdd(AudienceAddPlan),
+    PrincipalBindingCreate(CreateBindingPlan),
+    PrincipalBindingUpdate(UpdateBindingPlan),
+    PrincipalBindingDelete(DeleteBindingPlan),
+    TrustKeysetCreate(CreateKeysetPlan),
+    TrustKeysetEnable(EnableKeysetPlan),
 }
 
 impl Payload {
@@ -122,6 +161,42 @@ impl Payload {
             OperationKind::OperatorRoleBindingEnable => {
                 BindingPlan::from_plan(plan).map(Self::OperatorRoleBindingEnable)
             }
+            OperationKind::EgressAllowlistEntryCreate => {
+                EgressEntryPlan::from_plan(plan).map(Self::EgressAllowlistEntryCreate)
+            }
+            OperationKind::EgressAllowlistEntryEnable => {
+                EgressEntryPlan::from_plan(plan).map(Self::EgressAllowlistEntryEnable)
+            }
+            OperationKind::ServiceGrantCreate => {
+                CreateGrantPlan::from_plan(plan).map(Self::ServiceGrantCreate)
+            }
+            OperationKind::ServiceGrantUpdate => {
+                UpdateGrantPlan::from_plan(plan).map(Self::ServiceGrantUpdate)
+            }
+            OperationKind::ServiceGrantDelete => {
+                DeleteGrantPlan::from_plan(plan).map(Self::ServiceGrantDelete)
+            }
+            OperationKind::ServiceGrantBindingAdd => {
+                BindingAddPlan::from_plan(plan).map(Self::ServiceGrantBindingAdd)
+            }
+            OperationKind::ServiceGrantAudienceAdd => {
+                AudienceAddPlan::from_plan(plan).map(Self::ServiceGrantAudienceAdd)
+            }
+            OperationKind::PrincipalBindingCreate => {
+                CreateBindingPlan::from_plan(plan).map(Self::PrincipalBindingCreate)
+            }
+            OperationKind::PrincipalBindingUpdate => {
+                UpdateBindingPlan::from_plan(plan).map(Self::PrincipalBindingUpdate)
+            }
+            OperationKind::PrincipalBindingDelete => {
+                DeleteBindingPlan::from_plan(plan).map(Self::PrincipalBindingDelete)
+            }
+            OperationKind::TrustKeysetCreate => {
+                CreateKeysetPlan::from_plan(plan).map(Self::TrustKeysetCreate)
+            }
+            OperationKind::TrustKeysetEnable => {
+                EnableKeysetPlan::from_plan(plan).map(Self::TrustKeysetEnable)
+            }
         }
     }
 
@@ -136,6 +211,18 @@ impl Payload {
             Self::OperatorCredentialAdd(_) => OperationKind::OperatorCredentialAdd,
             Self::OperatorRoleBindingCreate(_) => OperationKind::OperatorRoleBindingCreate,
             Self::OperatorRoleBindingEnable(_) => OperationKind::OperatorRoleBindingEnable,
+            Self::EgressAllowlistEntryCreate(_) => OperationKind::EgressAllowlistEntryCreate,
+            Self::EgressAllowlistEntryEnable(_) => OperationKind::EgressAllowlistEntryEnable,
+            Self::ServiceGrantCreate(_) => OperationKind::ServiceGrantCreate,
+            Self::ServiceGrantUpdate(_) => OperationKind::ServiceGrantUpdate,
+            Self::ServiceGrantDelete(_) => OperationKind::ServiceGrantDelete,
+            Self::ServiceGrantBindingAdd(_) => OperationKind::ServiceGrantBindingAdd,
+            Self::ServiceGrantAudienceAdd(_) => OperationKind::ServiceGrantAudienceAdd,
+            Self::PrincipalBindingCreate(_) => OperationKind::PrincipalBindingCreate,
+            Self::PrincipalBindingUpdate(_) => OperationKind::PrincipalBindingUpdate,
+            Self::PrincipalBindingDelete(_) => OperationKind::PrincipalBindingDelete,
+            Self::TrustKeysetCreate(_) => OperationKind::TrustKeysetCreate,
+            Self::TrustKeysetEnable(_) => OperationKind::TrustKeysetEnable,
         }
     }
 }
@@ -349,6 +436,14 @@ fn check_open(locked: &AdministrativeOperation) -> Result<(), ApprovalError> {
 /// fingerprint with the plan's ([`ApprovalError::PlanIntegrity`]); whether
 /// the projection is byte for byte the plan's is the approve's check, under
 /// the lock (D24). Takes no lock and writes nothing.
+///
+/// The reads (the crate-private `read_approval_in`) run on one connection
+/// of `pool`, each statement on its own (autocommit), and the connection
+/// goes back to the pool before the plan is parsed
+/// (`ApprovalRead::prepare`), so it is not held while the parse waits for a
+/// Stage A worker. The admin router runs the same two steps itself, the
+/// reads in a bounded read transaction that it ends before the parse (the
+/// S7 note, 2(c)).
 pub async fn prepare_approval(
     pool: &PgPool,
     approver_public_identity: &str,
@@ -357,13 +452,64 @@ pub async fn prepare_approval(
     allowed: &[Algorithm],
     now: SystemTime,
 ) -> Result<PreparedApproval, ApprovalError> {
-    let approver = authorize_operator(pool, &approver_request(approver_public_identity))
-        .await?
-        .ok_or(ApprovalError::Unauthorized)?;
+    let mut connection = pool.acquire().await?;
+    let read = read_approval_in(
+        &mut connection,
+        approver_public_identity,
+        scope,
+        operation_id,
+        now,
+    )
+    .await?;
+    drop(connection);
+    read.prepare(allowed).await
+}
+
+/// What [`read_approval_in`] read of an operation the approver may
+/// approve: its ID, kind, stored digest and plan, not yet checked or
+/// parsed. `Debug` prints the kind only.
+#[must_use = "an approval's reads are used only once the plan is prepared"]
+pub(crate) struct ApprovalRead {
+    operation_id: String,
+    kind: OperationKind,
+    request_digest: Vec<u8>,
+    plan: JsonObject,
+}
+
+impl fmt::Debug for ApprovalRead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovalRead")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The reads of [`prepare_approval`], in its order and with its errors, on
+/// `connection`, which it neither begins nor ends a transaction on: the
+/// approver's lookup, the operation's state at `now` and its checks, then
+/// the digest and the plan. Takes no lock and writes nothing. The caller
+/// releases the connection, or ends its transaction, before
+/// [`ApprovalRead::prepare`], which reads nothing (the admin router's
+/// approve: a bounded `REPEATABLE READ`, `READ ONLY` transaction, ended
+/// before the parse, so no connection, snapshot or lock is held while the
+/// parse waits for a Stage A worker).
+pub(crate) async fn read_approval_in(
+    connection: &mut PgConnection,
+    approver_public_identity: &str,
+    scope: ApprovalScope<'_>,
+    operation_id: &str,
+    now: SystemTime,
+) -> Result<ApprovalRead, ApprovalError> {
+    let approver = authorize_operator(
+        &mut *connection,
+        &approver_request(approver_public_identity),
+    )
+    .await?
+    .ok_or(ApprovalError::Unauthorized)?;
     let row = sqlx::query(READ_STATE)
         .bind(operation_id)
         .bind(since_epoch(now)?)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *connection)
         .await?
         .ok_or(ApprovalError::NotFound)?;
     let header = Header::from_row(&row)?;
@@ -379,26 +525,56 @@ pub async fn prepare_approval(
     if !row.try_get::<bool, _>("open")? {
         return Err(ApprovalError::NotApprovable(NotApprovableReason::Expired));
     }
-    let (request_digest, plan) = read_plan(pool, operation_id).await?;
-    let request_digest = stored_digest(&request_digest)?;
-    let payload = Payload::parse(kind, &plan).ok_or(ApprovalError::PlanIntegrity)?;
-    let keys = match &payload {
-        Payload::TrustKeysetVersionCreate(plan) => Some(prepare_keys(plan, allowed).await?),
-        Payload::TrustKeysetVersionEnable(_)
-        | Payload::TrustSourceCreate(_)
-        | Payload::TrustSourceUpdate(_)
-        | Payload::InstanceSecurityPolicyUpdate(_)
-        | Payload::OperatorEnroll(_)
-        | Payload::OperatorCredentialAdd(_)
-        | Payload::OperatorRoleBindingCreate(_)
-        | Payload::OperatorRoleBindingEnable(_) => None,
-    };
-    Ok(PreparedApproval {
+    let (request_digest, plan) = read_plan(&mut *connection, operation_id).await?;
+    Ok(ApprovalRead {
         operation_id: operation_id.into(),
+        kind,
         request_digest,
-        payload,
-        keys,
+        plan,
     })
+}
+
+impl ApprovalRead {
+    /// The rest of [`prepare_approval`], after its reads, with no
+    /// connection: the stored digest and the plan checked and parsed and,
+    /// for a keyset create, its projection parsed on the Stage A pool
+    /// against `allowed`, the caller's current set.
+    pub(crate) async fn prepare(
+        self,
+        allowed: &[Algorithm],
+    ) -> Result<PreparedApproval, ApprovalError> {
+        let request_digest = stored_digest(&self.request_digest)?;
+        let payload = Payload::parse(self.kind, &self.plan).ok_or(ApprovalError::PlanIntegrity)?;
+        let keys = match &payload {
+            Payload::TrustKeysetVersionCreate(plan) => Some(prepare_keys(plan, allowed).await?),
+            Payload::TrustKeysetVersionEnable(_)
+            | Payload::TrustSourceCreate(_)
+            | Payload::TrustSourceUpdate(_)
+            | Payload::InstanceSecurityPolicyUpdate(_)
+            | Payload::OperatorEnroll(_)
+            | Payload::OperatorCredentialAdd(_)
+            | Payload::OperatorRoleBindingCreate(_)
+            | Payload::OperatorRoleBindingEnable(_)
+            | Payload::EgressAllowlistEntryCreate(_)
+            | Payload::EgressAllowlistEntryEnable(_)
+            | Payload::ServiceGrantCreate(_)
+            | Payload::ServiceGrantUpdate(_)
+            | Payload::ServiceGrantDelete(_)
+            | Payload::ServiceGrantBindingAdd(_)
+            | Payload::ServiceGrantAudienceAdd(_)
+            | Payload::PrincipalBindingCreate(_)
+            | Payload::PrincipalBindingUpdate(_)
+            | Payload::PrincipalBindingDelete(_)
+            | Payload::TrustKeysetCreate(_)
+            | Payload::TrustKeysetEnable(_) => None,
+        };
+        Ok(PreparedApproval {
+            operation_id: self.operation_id,
+            request_digest,
+            payload,
+            keys,
+        })
+    }
 }
 
 /// A keyset create's projection parsed in full on the Stage A pool, against
@@ -557,6 +733,20 @@ async fn approve_steps(
             return Err(ApprovalError::RequesterNotAuthorized);
         }
     };
+    // Step 3, the requester's key (signature algorithm policy, slice 4): a
+    // requester whose credential is on a blocked key is refused as one
+    // whose credential is disabled. A policy that cannot be read is no
+    // policy: refused once step 4's checks have run, so a mismatched echo
+    // is still `EchoMismatch` whatever the policy row holds.
+    let requester_policy_unavailable =
+        match credential_key_policy(&mut **transaction, &requester.credential_id).await? {
+            CredentialKey::Usable => false,
+            CredentialKey::Blocked(key) => {
+                warn_blocked(APPROVAL_REQUESTER_SURFACE, &requester.credential_id, key);
+                return Err(ApprovalError::RequesterNotAuthorized);
+            }
+            CredentialKey::Unavailable => true,
+        };
     // Step 3, a binding enable only: the binding it updates FOR NO KEY
     // UPDATE, before the operation row, in the `0005` order of the tables
     // (`admin_role_binding` before `administrative_operation`). The ID is
@@ -594,6 +784,10 @@ async fn approve_steps(
         && prepared.keys.as_ref().map(ValidatedKeyset::public_json) != Some(&plan.public_jwks)
     {
         return Err(ApprovalError::PlanIntegrity);
+    }
+    // Step 3's unreadable policy, after the operation's checks.
+    if requester_policy_unavailable {
+        return Err(ApprovalError::PolicyUnavailable);
     }
     // Step 5: the kind's post-authorization step, through the registry
     // write.
@@ -656,12 +850,79 @@ async fn approve_steps(
                 apply_operator_enable(transaction, &locked, &requester, &plan, stored).await?;
             (applied, event, None)
         }
+        Payload::EgressAllowlistEntryCreate(plan) => {
+            let (applied, event) = apply_egress_create(transaction, &requester, &plan).await?;
+            (applied, event, None)
+        }
+        Payload::EgressAllowlistEntryEnable(plan) => {
+            let (applied, event) =
+                apply_egress_enable(transaction, &locked, &requester, &plan).await?;
+            (applied, event, None)
+        }
+        Payload::ServiceGrantCreate(plan) => {
+            let (applied, event) =
+                approve_grant_create(transaction, &locked, &requester, &plan).await?;
+            (applied, event, None)
+        }
+        Payload::ServiceGrantUpdate(plan) => {
+            let (applied, event) =
+                approve_grant_update(transaction, &locked, &requester, &plan).await?;
+            (applied, event, None)
+        }
+        Payload::ServiceGrantDelete(plan) => {
+            let (applied, event) =
+                approve_grant_delete(transaction, &locked, &requester, &plan).await?;
+            (applied, event, None)
+        }
+        Payload::ServiceGrantBindingAdd(plan) => {
+            let (applied, event) =
+                approve_grant_binding_add(transaction, &locked, &requester, &plan).await?;
+            (applied, event, None)
+        }
+        Payload::ServiceGrantAudienceAdd(plan) => {
+            let (applied, event) =
+                approve_grant_audience_add(transaction, &locked, &requester, &plan).await?;
+            (applied, event, None)
+        }
+        Payload::PrincipalBindingCreate(plan) => {
+            let (applied, event) =
+                approve_binding_create(transaction, &locked, &requester, &plan).await?;
+            (applied, event, None)
+        }
+        Payload::PrincipalBindingUpdate(plan) => {
+            let (applied, event) =
+                approve_binding_update(transaction, &locked, &requester, &plan).await?;
+            (applied, event, None)
+        }
+        Payload::PrincipalBindingDelete(plan) => {
+            let (applied, event) =
+                approve_binding_delete(transaction, &locked, &requester, &plan).await?;
+            (applied, event, None)
+        }
+        Payload::TrustKeysetCreate(plan) => {
+            let (applied, event) =
+                approve_keyset_create(transaction, &locked, &requester, &plan).await?;
+            (applied, event, None)
+        }
+        Payload::TrustKeysetEnable(plan) => {
+            let (applied, event) =
+                approve_keyset_enable(transaction, &locked, &requester, &plan).await?;
+            (applied, event, None)
+        }
     };
     // Step 6: the one clock sample (D28).
     let now = floor_to_microsecond(clock.now());
     if now >= expires_at {
         return Err(ApprovalError::NotApprovable(NotApprovableReason::Expired));
     }
+    // The operation's next revision, after the expiry as the core's
+    // `RevisionOverflow` and before the first append: an operation at
+    // `i64::MAX` has none, a data-integrity error (no write leaves one
+    // there), and the savepoint rollback undoes the write.
+    let new_revision = locked
+        .revision
+        .checked_add(1)
+        .ok_or(ApprovalError::PlanIntegrity)?;
     // Step 7: the audit head last.
     append_audit_event(
         transaction,
@@ -673,7 +934,7 @@ async fn approve_steps(
             action: APPROVE_ACTION.into(),
             object_id: locked.id.clone(),
             previous_revision: Some(locked.revision),
-            new_revision: Some(locked.revision + 1),
+            new_revision: Some(new_revision),
             outcome: OUTCOME_SUCCESS.into(),
         },
     )
@@ -846,6 +1107,92 @@ async fn apply_source_create(
     Ok((Applied::Source(row), event, flagged_use))
 }
 
+/// Step 5 of a keyset create's approve (`trust_keyset_create`): the
+/// operation's tenant row `FOR SHARE`, a tenant disabled since the request
+/// being [`KeysetWriteError::TenantDisabled`] (as for a keyset version
+/// create), then the insert of the plan's keyset in the operation's tenant
+/// at revision 1 and its `trust_keyset.create` event, the requester its
+/// actor (D26). An ID or a name taken since the request, or at it, which the
+/// request does not read, is [`KeysetWriteError::Registry`]
+/// ([`RegistryError::AlreadyExists`]), 409 `not_approvable`. No policy row
+/// is read: the plan holds no key.
+async fn approve_keyset_create(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &CreateKeysetPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let tenant_id = locked
+        .tenant_id
+        .as_deref()
+        .ok_or(ApprovalError::PlanIntegrity)?;
+    require_enabled_tenant(transaction, tenant_id).await?;
+    let new = NewTrustKeyset {
+        id: plan.keyset_id.clone(),
+        tenant_id: tenant_id.to_owned(),
+        name: plan.name.clone(),
+        status: plan.status,
+    };
+    let row = create_trust_keyset(&mut **transaction, &new)
+        .await
+        .map_err(KeysetWriteError::from)?;
+    let event = created_event(requester, &row);
+    Ok((Applied::Keyset(row), event))
+}
+
+/// Step 5 of a keyset re-enable's approve (`trust_keyset_enable`): the
+/// operation's tenant row `FOR SHARE`, a tenant disabled since the request
+/// being [`KeysetWriteError::TenantDisabled`], then the keyset row
+/// `FOR NO KEY UPDATE` at the operation's `expected_revision` (another
+/// revision is [`RegistryError::StaleRevision`], 409 `not_approvable`, as
+/// for every keyset kind), which must still be disabled and named the
+/// plan's `prior_name` (inferred: the request found it so at that
+/// revision, so another status or name at it is a data-integrity error,
+/// [`ApprovalError::PlanIntegrity`], as a grant's or a binding's `prior`
+/// that is not the stored row's), then the
+/// compare-and-set to the plan's name and `enabled` and its event, as the
+/// request's would have been (`trust_keyset.enable`, or
+/// `trust_keyset.update` with a new name), the requester its actor (D26). A
+/// name another keyset of the tenant took since the request is
+/// [`RegistryError::AlreadyExists`], 409 `not_approvable`.
+async fn approve_keyset_enable(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &EnableKeysetPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let tenant_id = locked
+        .tenant_id
+        .as_deref()
+        .ok_or(ApprovalError::PlanIntegrity)?;
+    require_enabled_tenant(transaction, tenant_id).await?;
+    let stored = lock_keyset_row(
+        transaction,
+        tenant_id,
+        &plan.keyset_id,
+        locked.expected_revision,
+    )
+    .await?;
+    if stored.status != Status::Disabled || stored.name != plan.prior_name {
+        return Err(ApprovalError::PlanIntegrity);
+    }
+    let changes = TrustKeysetChanges {
+        name: plan.name.clone(),
+        status: Status::Enabled,
+    };
+    let row = update_trust_keyset(
+        &mut **transaction,
+        tenant_id,
+        &stored.id,
+        stored.revision,
+        &changes,
+    )
+    .await
+    .map_err(KeysetWriteError::from)?;
+    let event = updated_event(requester, &stored, &row);
+    Ok((Applied::Keyset(row), event))
+}
+
 /// Step 5's result: the row an approval wrote, the write's event and,
 /// when it now uses a flagged key, its `<entity>.use_flagged_algorithm`
 /// event (`docs/proposals/signature-algorithm-policy.md`, section 4), all
@@ -989,6 +1336,526 @@ async fn apply_operator_enable(
     Ok((Applied::OperatorRoleBinding(row), event))
 }
 
+/// Step 5 of an `egress_allowlist_entry_create`'s approve
+/// (`docs/proposals/egress-gated-operation-kinds.md`, section 6): no tenant
+/// row and no policy row; the destination rule again (a plan written
+/// outside the service fails it, and so does one requested before a
+/// stricter rule shipped), then the insert of the plan's entry,
+/// where a pair or an ID already taken is `AlreadyExists`. A refusal is the
+/// direct write's error in [`ApprovalError::Egress`].
+async fn apply_egress_create(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester: &Requester,
+    plan: &EgressEntryPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    if !is_valid_destination(&plan.entry.exact_destination) {
+        return Err(ApprovalError::Egress(AdminWriteError::InvalidDestination));
+    }
+    let new = NewEgressAllowlistEntry {
+        id: plan.entry_id.clone(),
+        purpose: plan.entry.purpose,
+        exact_destination: plan.entry.exact_destination.clone(),
+        status: plan.entry.status,
+    };
+    let (row, event) = apply_entry_create(transaction, requester, &new)
+        .await
+        .map_err(ApprovalError::Egress)?;
+    Ok((Applied::EgressAllowlistEntry(row), event))
+}
+
+/// Step 5 of an `egress_allowlist_entry_enable`'s approve: the entry row
+/// `FOR NO KEY UPDATE`, after the operation row; a missing entry is
+/// [`RegistryError::NotFound`] and another revision than the operation's
+/// `expected_revision` [`RegistryError::StaleRevision`] (the stale-plan
+/// refusals, in [`ApprovalError::Egress`]); then its `purpose`,
+/// `exact_destination` and `status` must be the plan's (inferred: the first
+/// two are immutable and the revision pins the third, so another value is
+/// [`ApprovalError::PlanIntegrity`]); then the locked row's destination
+/// against the rule ([`AdminWriteError::InvalidStoredDestination`]), before
+/// any write; then the enable's steps, the compare-and-set to `enabled`
+/// (D26), whose own destination check then finds the same row.
+async fn apply_egress_enable(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &EgressEntryPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let stored = lock_egress_entry(transaction, &plan.entry_id)
+        .await
+        .map_err(ApprovalError::Egress)?
+        .ok_or(ApprovalError::Egress(AdminWriteError::Registry(
+            RegistryError::NotFound,
+        )))?;
+    if stored.revision != locked.expected_revision {
+        return Err(ApprovalError::Egress(AdminWriteError::Registry(
+            RegistryError::StaleRevision,
+        )));
+    }
+    if stored.purpose != plan.entry.purpose
+        || stored.exact_destination != plan.entry.exact_destination
+        || stored.status != plan.entry.status
+    {
+        return Err(ApprovalError::PlanIntegrity);
+    }
+    // The locked row's destination, before the compare-and-set, so no error
+    // of the update can stand in for this refusal (section 6's order).
+    if !is_valid_destination(&stored.exact_destination) {
+        return Err(ApprovalError::Egress(
+            AdminWriteError::InvalidStoredDestination,
+        ));
+    }
+    let target = (plan.entry_id.as_str(), locked.expected_revision);
+    let (row, event) = apply_entry_status(transaction, requester, target, Status::Enabled)
+        .await
+        .map_err(ApprovalError::Egress)?;
+    Ok((Applied::EgressAllowlistEntry(row), event))
+}
+
+/// The stored objects a grant or binding plan carries, `planned`, against
+/// the same objects read again under their locks at the approve, `read`
+/// (each `None` when it has no rendering, which a row the registry reads
+/// never lacks): first every revision, so that any object moved since the
+/// request is [`RegistryError::StaleRevision`] (the stale-plan refusal, 409
+/// `not_approvable`, in the kind's variant `refused`,
+/// [`ApprovalError::Grant`] or [`ApprovalError::Binding`]) whatever another
+/// object holds, an object gone or another one in its place included; then
+/// every content, where an object at its planned revision with other
+/// content is [`ApprovalError::PlanIntegrity`] (a revision has one content,
+/// so only a plan written outside the service differs).
+fn check_stored_objects(
+    read: &[Option<JsonObject>],
+    planned: &[&JsonObject],
+    refused: fn(AdminWriteError) -> ApprovalError,
+) -> Result<(), ApprovalError> {
+    let key = |object: &JsonObject| (object.get("id").cloned(), object.get("revision").cloned());
+    let moved = read.len() != planned.len()
+        || read
+            .iter()
+            .zip(planned)
+            .any(|(read, planned)| read.as_ref().map(key) != Some(key(planned)));
+    if moved {
+        return Err(refused(AdminWriteError::Registry(
+            RegistryError::StaleRevision,
+        )));
+    }
+    let unequal = read
+        .iter()
+        .zip(planned)
+        .any(|(read, planned)| read.as_ref() != Some(*planned));
+    if unequal {
+        return Err(ApprovalError::PlanIntegrity);
+    }
+    Ok(())
+}
+
+/// Step 5 of a `service_grant_create`'s approve
+/// (`docs/proposals/workload-admin-routes.md`, "The pending path"): the
+/// operation's tenant row `FOR SHARE`, a tenant disabled since the request
+/// being [`AdminWriteError::TenantDisabled`] (the operation stays pending);
+/// then the request's reads again, from the plan, every stored object the
+/// plan carries now under its lock ([`check_grant_references`] with
+/// `approve`: the assignments, the service principal, the bindings and the
+/// resource servers `FOR SHARE`, in the `0005` order), a reference the
+/// stored state now refuses being the direct write's error; then those
+/// objects against the plan's ([`check_stored_objects`]); then the insert
+/// of the plan's grant, whose unique keys and checks the database
+/// evaluates. A refusal of the write is in [`ApprovalError::Grant`].
+async fn approve_grant_create(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &CreateGrantPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let tenant_id = locked
+        .tenant_id
+        .as_deref()
+        .ok_or(ApprovalError::PlanIntegrity)?;
+    let new = plan.to_new(tenant_id).ok_or(ApprovalError::PlanIntegrity)?;
+    check_tenant(transaction, tenant_id, false)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    let names = GrantNames {
+        tenant_id,
+        actor_principal_id: &plan.actor_principal_id,
+        target_service_id: plan.target_service_id.as_deref(),
+        allowed_binding_ids: &plan.allowed_binding_ids,
+        resource_server_ids: &plan.resource_server_ids,
+    };
+    let references = check_grant_references(transaction, &names, true)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    let mut read: Vec<Option<JsonObject>> = Vec::new();
+    let mut planned: Vec<&JsonObject> = Vec::new();
+    read.extend(
+        references
+            .bindings
+            .iter()
+            .map(|row| Some(binding_object(row))),
+    );
+    planned.extend(&plan.bindings);
+    read.extend(
+        references
+            .resource_servers
+            .iter()
+            .map(|row| Some(resource_server_object(row))),
+    );
+    planned.extend(&plan.resource_servers);
+    read.extend(references.service_principal.as_ref().map(principal_object));
+    planned.extend(&plan.service_principal);
+    check_stored_objects(&read, &planned, ApprovalError::Grant)?;
+    let (row, event) = apply_grant_create(transaction, requester, &new)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    Ok((Applied::ServiceGrant(row), event))
+}
+
+/// Step 5 of a `service_grant_update`'s approve: the operation's tenant row
+/// `FOR SHARE` ([`AdminWriteError::TenantDisabled`] for a tenant disabled
+/// since the request; a pending update is never disable-only); then the
+/// grant `FOR NO KEY UPDATE` ([`lock_grant`], the compare-and-set's mode), a
+/// missing grant being [`RegistryError::NotFound`] and another revision than
+/// the operation's `expected_revision` [`RegistryError::StaleRevision`] (the
+/// stale-plan refusals); then the write's own checks on the locked row: an
+/// impersonation grant is the registry's [`RegistryError::Guard`], and the
+/// members the plan's changes change, by the request's comparison
+/// ([`grant_changes`]), and their stored values must be the plan's
+/// `changed` and `prior` ([`ApprovalError::PlanIntegrity`] otherwise: the
+/// revision pins them); then the compare-and-set at `expected_revision`.
+async fn approve_grant_update(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &UpdateGrantPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let tenant_id = locked
+        .tenant_id
+        .as_deref()
+        .ok_or(ApprovalError::PlanIntegrity)?;
+    let changes = plan.to_changes().ok_or(ApprovalError::PlanIntegrity)?;
+    check_tenant(transaction, tenant_id, false)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    let target = (tenant_id, plan.grant_id.as_str(), locked.expected_revision);
+    let before = lock_grant(transaction, target, GrantLock::NoKeyUpdate)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    if before.mode == GrantMode::Impersonation {
+        return Err(ApprovalError::Grant(AdminWriteError::Registry(
+            RegistryError::Guard,
+        )));
+    }
+    let (changed, _) = grant_changes(transaction, target, &before, &changes)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    if changed != plan.changed || prior_members(&before, &changed).as_ref() != Some(&plan.prior) {
+        return Err(ApprovalError::PlanIntegrity);
+    }
+    let (row, event) = apply_grant_update(
+        transaction,
+        requester,
+        (&before, locked.expected_revision),
+        &changes,
+        &changed,
+    )
+    .await
+    .map_err(ApprovalError::Grant)?;
+    Ok((Applied::ServiceGrant(row), event))
+}
+
+/// Step 5 of a `service_grant_delete`'s approve: the operation's tenant row
+/// `FOR SHARE` ([`AdminWriteError::TenantDisabled`]); then the grant
+/// `FOR UPDATE` ([`lock_grant`], the delete's mode), read strictly
+/// (`NotFound` and `StaleRevision` as for an update); then the locked grant
+/// against the plan's ([`ApprovalError::PlanIntegrity`] when it differs at
+/// the same revision); then the delete's guards on the locked row
+/// ([`check_deletable`]: a grant enabled since the request is the
+/// registry's [`RegistryError::Guard`], 409 `not_approvable`; its enable
+/// moved the revision too, so the stale refusal comes first); then the
+/// delete. The applied object is the grant as it was.
+async fn approve_grant_delete(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &DeleteGrantPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let tenant_id = locked
+        .tenant_id
+        .as_deref()
+        .ok_or(ApprovalError::PlanIntegrity)?;
+    check_tenant(transaction, tenant_id, false)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    let target = (tenant_id, plan.grant_id.as_str(), locked.expected_revision);
+    let before = lock_grant(transaction, target, GrantLock::Update)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    if grant_object(&before).as_ref() != Some(&plan.grant) {
+        return Err(ApprovalError::PlanIntegrity);
+    }
+    check_deletable(&before).map_err(ApprovalError::Grant)?;
+    let event = apply_grant_delete(transaction, requester, &before, locked.expected_revision)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    Ok((Applied::ServiceGrant(before), event))
+}
+
+/// Step 5 of a `service_grant_binding_add`'s approve
+/// (`docs/proposals/workload-admin-routes.md`, "The pending path"): the
+/// operation's tenant row `FOR SHARE` ([`AdminWriteError::TenantDisabled`]
+/// for a tenant disabled since the request); then the binding `FOR SHARE`
+/// ([`lock_added_binding`], the request's lock; `principal_binding` before
+/// `service_grant`, the `0005` order) against the plan's
+/// ([`check_stored_objects`]): a binding at another revision, or none of
+/// that ID in the tenant any more (the binding delete refuses a binding an
+/// open `service_grant_binding_add` names, so only a database changed
+/// outside the service lacks it), is
+/// [`RegistryError::StaleRevision`], one at the plan's revision with other
+/// content [`ApprovalError::PlanIntegrity`]; then the grant
+/// `FOR NO KEY UPDATE` at the operation's `expected_revision`
+/// ([`lock_grant`], the compare-and-set's mode), a missing grant being
+/// [`RegistryError::NotFound`] and another revision
+/// [`RegistryError::StaleRevision`], read strictly, which must be the
+/// plan's grant ([`ApprovalError::PlanIntegrity`] otherwise: the revision
+/// pins it); then the list statement at `expected_revision`
+/// ([`apply_grant_binding_add`]). The binding and the grant being the
+/// plan's, the statement's unique key, foreign key and `0009` guard refuse
+/// only a plan the service did not write (the binding listed, another
+/// actor's, or an impersonation grant). A refusal is in
+/// [`ApprovalError::Grant`].
+async fn approve_grant_binding_add(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &BindingAddPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let tenant_id = locked
+        .tenant_id
+        .as_deref()
+        .ok_or(ApprovalError::PlanIntegrity)?;
+    check_tenant(transaction, tenant_id, false)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    let binding = lock_added_binding(transaction, tenant_id, &plan.binding_id)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    let read = [binding.as_ref().map(binding_object)];
+    check_stored_objects(&read, &[&plan.binding], ApprovalError::Grant)?;
+    let target = (tenant_id, plan.grant_id.as_str(), locked.expected_revision);
+    let before = lock_grant(transaction, target, GrantLock::NoKeyUpdate)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    if grant_object(&before).as_ref() != Some(&plan.grant) {
+        return Err(ApprovalError::PlanIntegrity);
+    }
+    let (row, event) = apply_grant_binding_add(
+        transaction,
+        requester,
+        (&before, locked.expected_revision),
+        &plan.binding_id,
+    )
+    .await
+    .map_err(ApprovalError::Grant)?;
+    Ok((Applied::ServiceGrant(row), event))
+}
+
+/// Step 5 of a `service_grant_audience_add`'s approve, as
+/// [`approve_grant_binding_add`]'s with the assignment in the binding's
+/// place: the operation's tenant row `FOR SHARE`
+/// ([`AdminWriteError::TenantDisabled`]); then the assignment of the plan's
+/// resource server to the tenant `FOR SHARE` ([`lock_added_assignment`],
+/// the mode of the `0010` guard; `audience_tenant_assignment` before
+/// `service_grant`) against the plan's ([`check_stored_objects`]): an
+/// assignment at another revision (disabled since the request, say), or
+/// none any more (the `0006` triggers refuse an assignment's delete, so
+/// only a database changed outside the service lacks it), is
+/// [`RegistryError::StaleRevision`], one at the plan's
+/// revision with other content [`ApprovalError::PlanIntegrity`]; then the
+/// grant `FOR NO KEY UPDATE` at `expected_revision` ([`lock_grant`]:
+/// `NotFound`, `StaleRevision`), which must be the plan's
+/// ([`ApprovalError::PlanIntegrity`] otherwise); then the list statement
+/// ([`apply_grant_audience_add`]), whose unique key, foreign key and
+/// `0010` and `0009` guards refuse only a plan the service did not write.
+/// A refusal is in [`ApprovalError::Grant`].
+async fn approve_grant_audience_add(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &AudienceAddPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let tenant_id = locked
+        .tenant_id
+        .as_deref()
+        .ok_or(ApprovalError::PlanIntegrity)?;
+    check_tenant(transaction, tenant_id, false)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    let assignment = lock_added_assignment(transaction, tenant_id, &plan.resource_server_id)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    let read = [assignment.as_ref().map(assignment_object)];
+    check_stored_objects(&read, &[&plan.assignment], ApprovalError::Grant)?;
+    let target = (tenant_id, plan.grant_id.as_str(), locked.expected_revision);
+    let before = lock_grant(transaction, target, GrantLock::NoKeyUpdate)
+        .await
+        .map_err(ApprovalError::Grant)?;
+    if grant_object(&before).as_ref() != Some(&plan.grant) {
+        return Err(ApprovalError::PlanIntegrity);
+    }
+    let (row, event) = apply_grant_audience_add(
+        transaction,
+        requester,
+        (&before, locked.expected_revision),
+        &plan.resource_server_id,
+    )
+    .await
+    .map_err(ApprovalError::Grant)?;
+    Ok((Applied::ServiceGrant(row), event))
+}
+
+/// Step 5 of a `principal_binding_create`'s approve
+/// (`docs/proposals/workload-admin-routes.md`, "The pending path"): the
+/// operation's tenant row `FOR SHARE`, a tenant disabled since the request
+/// being [`AdminWriteError::TenantDisabled`] (the operation stays pending);
+/// then the stored objects the plan carries, under their locks, in the
+/// `0005` order ([`check_binding_references`] with `approve`: the workload
+/// principal, then the trust source, each `FOR SHARE`), one gone or no
+/// longer a workload principal being the insert's foreign-key refusal;
+/// then those objects against the plan's ([`check_stored_objects`]); then
+/// the insert of the plan's binding, whose predicate check, unique name and
+/// constraints refuse what the stored state now refuses. A refusal of the
+/// write is in [`ApprovalError::Binding`].
+async fn approve_binding_create(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &CreateBindingPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let tenant_id = locked
+        .tenant_id
+        .as_deref()
+        .ok_or(ApprovalError::PlanIntegrity)?;
+    check_tenant(transaction, tenant_id, false)
+        .await
+        .map_err(ApprovalError::Binding)?;
+    let names = (
+        tenant_id,
+        plan.trust_source_id.as_str(),
+        plan.workload_principal_id.as_str(),
+    );
+    let (principal, source) = check_binding_references(transaction, names, true)
+        .await
+        .map_err(ApprovalError::Binding)?;
+    let read = [
+        principal_object(&principal),
+        Some(trust_source_object(&source)),
+    ];
+    let planned = [&plan.workload_principal, &plan.trust_source];
+    check_stored_objects(&read, &planned, ApprovalError::Binding)?;
+    let (row, event) =
+        apply_principal_binding_create(transaction, requester, &plan.to_new(tenant_id))
+            .await
+            .map_err(ApprovalError::Binding)?;
+    Ok((Applied::PrincipalBinding(row), event))
+}
+
+/// Step 5 of a `principal_binding_update`'s approve: the operation's tenant
+/// row `FOR SHARE` ([`AdminWriteError::TenantDisabled`] for a tenant
+/// disabled since the request; a pending update is never disable-only);
+/// then the binding `FOR NO KEY UPDATE` ([`lock_binding`], the
+/// compare-and-set's mode) at the operation's `expected_revision`, a
+/// missing binding being [`RegistryError::NotFound`] and another revision
+/// [`RegistryError::StaleRevision`] (the stale-plan refusals); then the
+/// members the plan's changes change on the locked row, and their stored
+/// values, must be the plan's `changed` and `prior`
+/// ([`ApprovalError::PlanIntegrity`] otherwise: the revision pins them);
+/// then the compare-and-set, whose predicate check and unique name refuse
+/// what the stored state now refuses.
+async fn approve_binding_update(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &UpdateBindingPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let tenant_id = locked
+        .tenant_id
+        .as_deref()
+        .ok_or(ApprovalError::PlanIntegrity)?;
+    let changes = plan.to_changes();
+    check_tenant(transaction, tenant_id, false)
+        .await
+        .map_err(ApprovalError::Binding)?;
+    let target = (
+        tenant_id,
+        plan.binding_id.as_str(),
+        locked.expected_revision,
+    );
+    let before = lock_binding(transaction, target, BindingLock::NoKeyUpdate)
+        .await
+        .map_err(ApprovalError::Binding)?;
+    let changed = binding_changed_members(&before, &changes);
+    if changed != plan.changed || binding_prior_members(&before, &changed) != plan.prior {
+        return Err(ApprovalError::PlanIntegrity);
+    }
+    let (row, event) = apply_principal_binding_update(
+        transaction,
+        requester,
+        (&before, locked.expected_revision),
+        &changes,
+    )
+    .await
+    .map_err(ApprovalError::Binding)?;
+    Ok((Applied::PrincipalBinding(row), event))
+}
+
+/// Step 5 of a `principal_binding_delete`'s approve: the operation's tenant
+/// row `FOR SHARE` ([`AdminWriteError::TenantDisabled`]); then the binding
+/// `FOR UPDATE` ([`lock_binding`], the delete's mode) at the operation's
+/// `expected_revision` (`NotFound` and `StaleRevision` as for an update),
+/// before its references are read; then the locked binding against the
+/// plan's ([`ApprovalError::PlanIntegrity`] when it differs at the same
+/// revision); then the delete's guard ([`check_binding_deletable`]: a
+/// binding enabled since is `Guard`, though its enable moved the revision,
+/// so `StaleRevision` comes first); then its references again
+/// ([`check_unreferenced`]), in a statement after the lock, so a reference
+/// that appeared since the request (a pending grant create naming it, a
+/// grant's binding row) is `Guard`, 409 `not_approvable`, and the operation
+/// stays pending; then the delete. The applied object is the binding as it
+/// was.
+async fn approve_binding_delete(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &DeleteBindingPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let tenant_id = locked
+        .tenant_id
+        .as_deref()
+        .ok_or(ApprovalError::PlanIntegrity)?;
+    check_tenant(transaction, tenant_id, false)
+        .await
+        .map_err(ApprovalError::Binding)?;
+    let target = (
+        tenant_id,
+        plan.binding_id.as_str(),
+        locked.expected_revision,
+    );
+    let before = lock_binding(transaction, target, BindingLock::Update)
+        .await
+        .map_err(ApprovalError::Binding)?;
+    if binding_object(&before) != plan.binding {
+        return Err(ApprovalError::PlanIntegrity);
+    }
+    check_binding_deletable(&before).map_err(ApprovalError::Binding)?;
+    check_unreferenced(transaction, tenant_id, &plan.binding_id)
+        .await
+        .map_err(ApprovalError::Binding)?;
+    let event =
+        apply_principal_binding_delete(transaction, requester, &before, locked.expected_revision)
+            .await
+            .map_err(ApprovalError::Binding)?;
+    Ok((Applied::PrincipalBinding(before), event))
+}
+
 /// A cancel or a reject.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Revocation {
@@ -1108,6 +1975,13 @@ async fn revoke_steps(
         .await?
         .ok_or(ApprovalError::NotFound)?;
     check_open(&locked)?;
+    // The operation's next revision, before the first append: an operation
+    // at `i64::MAX` has none, a data-integrity error (no write leaves one
+    // there), and nothing is written.
+    let new_revision = locked
+        .revision
+        .checked_add(1)
+        .ok_or(ApprovalError::PlanIntegrity)?;
     let (kind, action, outcome) = match revoke.revocation {
         Revocation::Cancel => (CANCEL_KIND, CANCEL_ACTION, OUTCOME_CANCELLED),
         Revocation::Reject => (REJECT_KIND, REJECT_ACTION, OUTCOME_REJECTED),
@@ -1123,7 +1997,7 @@ async fn revoke_steps(
             action: action.into(),
             object_id: locked.id.clone(),
             previous_revision: Some(locked.revision),
-            new_revision: Some(locked.revision + 1),
+            new_revision: Some(new_revision),
             outcome: OUTCOME_SUCCESS.into(),
         },
     )
@@ -1156,6 +2030,71 @@ async fn revoke_steps(
     Ok(())
 }
 
+/// What the core pilot ([`super::pilot`], test builds only) shares with the
+/// approve of a grant create: the statements and checks of its steps 2 and
+/// 4 that read the operation, and the parts of a [`PreparedApproval`] it
+/// compares. Each forwards to the private item it names, unchanged.
+#[cfg(test)]
+pub(super) mod pilot_shared {
+    use super::{
+        ApprovalError, ApprovalScope, AuthorizedOperator, CreateGrantPlan, JsonObject,
+        OperationKind, OperatorRequest, Payload, PgExecutor, PreparedApproval, RequestDigest,
+        SystemTime,
+    };
+    use crate::persistence::registry::AdministrativeOperation;
+
+    /// The `kind` of an approval's operation row.
+    pub(in crate::operation) const APPROVE_KIND: &str = super::APPROVE_KIND;
+    /// The action of an approval's event.
+    pub(in crate::operation) const APPROVE_ACTION: &str = super::APPROVE_ACTION;
+
+    /// The operation's header, read without a lock, and the approver's
+    /// checks of step 2 on it (scope, self-approval, kind): the tenant, the
+    /// requester and the kind.
+    pub(in crate::operation) async fn checked_header<'e>(
+        executor: impl PgExecutor<'e>,
+        id: &str,
+        scope: ApprovalScope<'_>,
+        approver: &AuthorizedOperator,
+    ) -> Result<(Option<String>, String, OperationKind), ApprovalError> {
+        let header = super::read_header(executor, id).await?;
+        let (kind, _, _) = header.check_approver(scope, approver)?;
+        Ok((header.tenant_id, header.actor_id, kind))
+    }
+
+    /// Step 2's read of the plan once the approver is authorized.
+    pub(in crate::operation) async fn read_plan<'e>(
+        executor: impl PgExecutor<'e>,
+        id: &str,
+    ) -> Result<(Vec<u8>, JsonObject), ApprovalError> {
+        super::read_plan(executor, id).await
+    }
+
+    /// The approver's request: instance `security_admin`.
+    pub(in crate::operation) fn approver_request(public_identity: &str) -> OperatorRequest<'_> {
+        super::approver_request(public_identity)
+    }
+
+    /// The digest recomputed from the stored row.
+    pub(in crate::operation) fn recompute(
+        row: &AdministrativeOperation,
+        expires_at: SystemTime,
+    ) -> Result<RequestDigest, ApprovalError> {
+        super::recompute(row, expires_at)
+    }
+
+    /// The digest and the grant create plan the preparation read, or `None`
+    /// for another kind.
+    pub(in crate::operation) fn grant_create(
+        prepared: &PreparedApproval,
+    ) -> Option<(&RequestDigest, &CreateGrantPlan)> {
+        match &prepared.payload {
+            Payload::ServiceGrantCreate(plan) => Some((&prepared.request_digest, plan)),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1166,7 +2105,7 @@ mod tests {
     use crate::jwk::{DEFAULT_ALLOWED_ALGORITHMS, validate_keyset};
     use crate::operation::keyset_plan::CreateRequest;
     use crate::persistence::registry::Status;
-    use crate::trust::keyset::{VALIDATION_WORKERS, stage_a_pool};
+    use crate::trust::keyset::{STAGE_A_ACQUIRES, VALIDATION_WORKERS, stage_a_pool};
 
     /// A bound on every wait of the Stage A test, so a hang fails instead
     /// (as `trust::keyset`'s tests' bound of the same name).
@@ -1203,7 +2142,11 @@ mod tests {
     /// shares Stage A's pool with the uploads (the S7 design note, sections
     /// 2(a) and 4(a)): with Stage A's permits all held, neither it nor an
     /// upload's [`validate_upload`] finishes; once one permit is released,
-    /// both finish (on that one permit: the other is still held). Under
+    /// both finish (on that one permit: the other is still held). The test
+    /// releases the permit only once each of the two is queued on Stage A's
+    /// semaphore, its acquisition pending ([`STAGE_A_ACQUIRES`]), not after
+    /// a sleep; an acquisition that did not block sends nothing, and the
+    /// test fails within [`HANG`]. Under
     /// `cargo test`, other lib tests may run uploads on Stage A meanwhile,
     /// so the permit counts are not checked.
     #[tokio::test(flavor = "multi_thread")]
@@ -1216,11 +2159,22 @@ mod tests {
             .unwrap();
         let plan = keyset_create_plan();
         let fingerprint = plan.fingerprint.clone();
-        let approval =
-            tokio::spawn(async move { prepare_keys(&plan, DEFAULT_ALLOWED_ALGORITHMS).await });
-        let upload = tokio::spawn(validate_upload(p256(), DEFAULT_ALLOWED_ALGORITHMS));
-        // A margin far past one parse of one key, in a debug build.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (acquires, mut acquiring) = tokio::sync::mpsc::unbounded_channel();
+        let approval = tokio::spawn(STAGE_A_ACQUIRES.scope(acquires.clone(), async move {
+            prepare_keys(&plan, DEFAULT_ALLOWED_ALGORITHMS).await
+        }));
+        let upload = tokio::spawn(STAGE_A_ACQUIRES.scope(
+            acquires,
+            validate_upload(p256(), DEFAULT_ALLOWED_ALGORITHMS),
+        ));
+        // One signal from each: both are queued on Stage A, whose permits
+        // are all held.
+        for _ in 0..2 {
+            tokio::time::timeout(HANG, acquiring.recv())
+                .await
+                .expect("the approval's parse or the upload never blocked on Stage A")
+                .expect("the tasks ended without both blocking on Stage A");
+        }
         assert!(
             !approval.is_finished(),
             "the approval's parse ran without a Stage A permit"

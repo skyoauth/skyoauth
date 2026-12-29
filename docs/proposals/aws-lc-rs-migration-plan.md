@@ -1,11 +1,31 @@
 # Proposal (plan): one crypto provider, aws-lc-rs
 
-Status: plan for the lead, 2026-12-11. Docs only: no code, no manifest,
+Status: plan for the lead, 2026-12-11; updated 2026-12-12 for the
+owner's ruling on randomized signing (accepted) and the audit sink's
+key-exchange order; updated 2026-12-13: **PR 1 is merged** (#356,
+`8a26088`), and its key-exchange lines (section 4, PR 1; section 5)
+now state the order each TLS client offers as merged. PR 1 also added
+to CI the `ring` build-graph guard that D4 proposes (a step in the
+`rust` job) and `AWS_LC_SYS_USE_SYSTEM: "0"` (D6, CI only). Of the
+checks of section 3, **completed with PR 1**: 3(i), the MSRV check
+(the `msrv` job, `cargo check` on 1.98.1, passed on PR #356's head
+`0beba6e`, merged as `8a26088`), and the native aarch64 build of 3(c)
+(the `rust` job's aarch64 leg passed on the same head); and of 3(j), the RustSec reading for the
+pinned versions (as reported on #356: the five `aws-lc-sys` advisories,
+RUSTSEC-2026-0044 to RUSTSEC-2026-0048, patched before 0.47.0, none for
+the other new crates). **Outstanding**, tracked in
+[tasks §13](../skyoauth-tasks.md#13-m1a-lead-decisions-2026-11-24),
+"TLS provider follow-ups after #356": 3(g), the licence review and a
+cargo-deny or cargo-audit gate; 3(h), build time and binary size; 3(j),
+the publisher and repository tag of the six new crates. Everything else
+(the S9a line, PR 3, PR 4, the open decisions) is unchanged and still
+open. Docs only: no code, no manifest,
 no lock file, no `deny.toml`, no CI, no test and no contract change.
 Nothing in it is approved: no code or dependency change starts until the
 lead approves this plan, and the dependency change itself is its own PR
-with a review and a check by the owner (ruling 3). Line numbers refer to
-`main` at `5b13da9`. Labels, as in
+with a review and a check by the owner (ruling 3). (Written before the
+approval: the owner approved the plan on 2026-12-12, tasks §13 "TLS
+dependency".) Line numbers refer to `main` at `5b13da9`. Labels, as in
 [the crypto-agility spike](crypto-agility.md): **(pick)** a choice made
 here that no source fixes; **(inferred)** a reading of the sources
 that no text states; **(to verify)** a claim not checked in this
@@ -230,9 +250,10 @@ there, then `cargo tree --offline`; the repository was not modified.
   its sources. The recovery note picked deterministic signing to keep the
   operator crate's "no I/O, clock or random source"
   (`operator/src/recovery/mod.rs`:70). That pick cannot hold with this
-  API as read; the recovery note's revision must say so. Not decided:
-  see the open question in
-  [Decisions needed](#open-question-randomized-signing-of-the-recovery-pair).
+  API as read; the recovery note's revision says so. **Decided** (the
+  owner, 2026-12-12, relayed by the lead): randomized signing with the
+  OS random source is accepted for the recovery pair's signer; see
+  [Decisions needed](#randomized-signing-of-the-recovery-pair-decided-2026-12-12).
 - Still to verify: the stability promise in the crate's own words
   (semver policy, CHANGELOG), the version PR 3 pins once resolved
   online, known-answer tests against the FIPS 204 vectors, and whether a
@@ -451,6 +472,10 @@ the dependency's, as `ring`'s are today.
 
 ### PR 1: the TLS provider switch only
 
+**Merged** (#356, `8a26088`, 2026-12-13). The bullets below are the
+plan as written, except the audit sink's configuration and key-exchange
+lines, which state what PR 1 did.
+
 - **Before it:** the lead approves this plan, the exact manifest lines
   below, and D5 and D6; then the owner checks the dependency PR
   (ruling 3), and it is shown to the user before merge (D1). The tasks
@@ -464,11 +489,15 @@ the dependency's, as `ring`'s are today.
     the hyphenated alias, as `tokio-rustls` and `rustls` both define
     it), and its comment (:30-33): "the `aws-lc-rs` provider".
   - `service/Cargo.toml`:29: `tls-rustls` → `tls-rustls-aws-lc-rs`.
-  - `service/src/audit_sink/config.rs`:96-97 (doc) and :333-335:
-    `rustls::crypto::aws_lc_rs::default_provider()` and the `expect`
-    text; `test_acceptor.rs`:285; `service/tests/serve_audit_sink.rs`
-    :111. The explicit `builder_with_provider` stays (pick): no
-    process-wide default provider is installed.
+  - `service/src/audit_sink/config.rs`:96-97 (doc) and :333-335,
+    `test_acceptor.rs`:285, `service/tests/serve_audit_sink.rs`:111: the
+    `aws-lc-rs` provider. As merged, the audit sink's client does not
+    take `rustls::crypto::aws_lc_rs::default_provider()` as it is: its
+    `tls_provider()` (`service/src/audit_sink/config.rs`, at `8a26088`
+    :629-636) starts from it and moves `kx_group::X25519MLKEM768` to the
+    front of `kx_groups`, without the `prefer-post-quantum` feature. The
+    explicit `builder_with_provider` stays (:334): no process-wide
+    default provider is installed.
   - `Cargo.lock`: the six packages and edges of 3(e), nothing else.
   - If the S9a code has landed before PR 1, its `operator/Cargo.toml`
     line and pin test change here too (section 5); otherwise S9a lands
@@ -483,10 +512,30 @@ the dependency's, as `ring`'s are today.
   - The sink's certificate: **ECDSA P-521** signatures are verified
     (`mod.rs`:167-169, :191-205), so a P-521 sink certificate, which
     fails today (`README.md`:476-480), validates.
-  - **Key exchange:** the default groups are X25519, SECP256R1,
-    SECP384R1 and then X25519MLKEM768 without `prefer-post-quantum`
-    (`mod.rs`:254-262), against `ring`'s X25519, SECP256R1, SECP384R1.
-    The hybrid post-quantum group is offered, last.
+  - **Key exchange:** the provider's default groups are X25519,
+    SECP256R1, SECP384R1 and then X25519MLKEM768 without
+    `prefer-post-quantum` (`mod.rs`:254-262), against `ring`'s X25519,
+    SECP256R1, SECP384R1. As merged (#356), per TLS client:
+    - the **audit sink's client** offers X25519MLKEM768 **first**, then
+      X25519, SECP256R1, SECP384R1: its explicit `tls_provider()` reorders
+      the default groups (above; pinned by
+      `the_client_offers_the_hybrid_post_quantum_group_first` in
+      `config.rs`, and `a_tls_1_3_sink_negotiates_the_hybrid_post_quantum_group`
+      in `validate.rs` shows a TLS 1.3 handshake with a `rustls` sink
+      negotiating it; TLS 1.2 uses the classical groups only);
+    - the **database client** offered it **last** at `8a26088`, the
+      provider's own order; since the O13 PR (#383) it offers it first,
+      then X25519, through a direct `rustls` line with
+      `prefer-post-quantum` (the owner's default, 2026-12-13). `sqlx` builds its `rustls` configuration itself, from
+      `rustls::crypto::aws_lc_rs::default_provider()` (`sqlx-core` 0.9.1
+      `src/net/tls/tls_rustls.rs`:118-128), and no crate in the build
+      enabled `rustls`'s `prefer-post-quantum` at that commit. Offering it
+      first there needs a direct `rustls` line with `prefer-post-quantum`
+      in `service/Cargo.toml`, which this plan did not list (tasks §13,
+      "Database TLS offers X25519MLKEM768 first");
+    - the **operator's** TLS client does not exist yet: `operator/` has
+      no `rustls` edge at `8a26088`, so PR 1 changed nothing there; its
+      order is S9a's (section 5).
   - RSA client key sizes: `aws-lc-rs` knows RSA keys up to 8192 bits
     (`rsa/key.rs`:44-78); whether the README's "2048 to 4096 bits" still
     holds for the client key: **to verify** with a 8192-bit test key.
@@ -558,15 +607,35 @@ point cases of `jwk/point.rs`).
 - **Tests:** known answers for ML-DSA-87 (FIPS 204 vectors, which ones
   to verify) and ECDSA P-384; a hybrid with either half flipped, cut,
   swapped or zeroed refused as one `BadSignature`; wrong lengths; points
-  off the curve; the migration journey from an Ed25519 key; A32 and A64
-  (the test session's).
-- **Risks:** randomized ML-DSA and ECDSA signing (3(a), 3(b)) against the
-  operator's "no random source" property; ML-DSA API movement between
+  off the curve; the migration journey from an Ed25519 key (an operator
+  restoration on a database upgraded from a tagged release by a forward
+  migration: the owner, 2026-12-12, relayed by the lead, and the owner's
+  standing rule that upgrades are supported only across tagged public
+  releases; an untagged alpha database is recreated, with no guarantee;
+  the recovery note's sections 5 and 8); A32 and A64 (the test
+  session's).
+- **Risks:** randomized ML-DSA and ECDSA signing (3(a), 3(b)), accepted
+  (the owner, 2026-12-12, relayed by the lead): the operator's "no random
+  source" property gains its exception for the recovery signer in this
+  PR, and the pair's fixtures are verify-only; ML-DSA API movement between
   versions (pin exactly); the seed form of a P-384 key; FIPS
   expectations (D7); the policy interplay (section 6).
-- **Rollback:** revert before any instance enrolls a hybrid key; after
-  that, a revert strands enrolled keys, so the rollback is a forward fix
-  (inferred; the recovery note's migration section must say how).
+- **Rollback:** a binary-only rollback (the previous binary on the same
+  database) is possible only until the release's forward migration (the
+  `recovery_state.recovery_key_algorithm` column, the recovery note's
+  section 5) is applied, **not** until the first hybrid key is enrolled.
+  Once a tagged installation has applied it, the previous binary's
+  start check refuses the database even while its recovery key is still
+  Ed25519: `check_schema` reports an applied migration the binary does
+  not embed as `SchemaProblem::Unknown`
+  (`service/src/persistence/start_checks.rs`:141-189, :174), and the
+  server does not start. From that point the rollback is a restore of
+  the database from a backup taken before the migration, with the
+  previous binary (the old-backup residual of TM-15 then applies), or a
+  forward fix. Once a hybrid key is enrolled, a restore from such a
+  backup also brings back the retired Ed25519 key, so a forward fix is
+  the rollback (inferred; the recovery note's section 8 says the same).
+  Before the migration is applied, reverting the code is enough.
 - **Reviews:** the lead, the owner's check, the user (ADR-013 item 7,
   ruling-level format changes), the test session (fixtures, A32, A64).
   May be split into a library PR and a CLI PR (pick).
@@ -613,11 +682,39 @@ point cases of `jwk/point.rs`).
   `cargo tree -e features`), so the manifest comment's "Without `alloc`"
   must still be amended with the edge, as the proposal said for `ring`.
 - **TLS configuration:** `rustls::crypto::aws_lc_rs::default_provider()`
-  in place of the `ring` one; TLS 1.3 and 1.2, the `--ca` trust only,
-  `Resumption::disabled()`, no early data, ALPN `http/1.1`: unchanged.
-  The client now also offers X25519MLKEM768 (last) and verifies P-521
-  server signatures (section 4); the S7 listener's choices decide what is
-  used.
+  in place of the `ring` one; the protocol versions stay TLS 1.3 and 1.2
+  for the clients that have them. **The remote operator client's step
+  is TLS 1.3 only** (ruled, lead, 2026-12-12: it talks only to the admin
+  listener, which is TLS 1.3 only; [the client note](operator-cli-remote.md),
+  "TLS configuration"; its S9a acceptance test refuses a TLS 1.2-only
+  server), so its provider step sets the protocol versions to TLS 1.3
+  alone. This plan compares the clients on the protocol versions only:
+  every client keeps its other existing connection settings (trust roots,
+  resumption, early data, ALPN: the syslog sink's defaults, PostgreSQL's
+  `webpki-roots`), and the remote operator client's own (the `--ca` trust
+  only, `Resumption::disabled()`, no early data, ALPN `http/1.1`) are
+  S9a's, in the client note.
+  With this line (no `prefer-post-quantum`) and the provider's default
+  groups, the client's order depends on the build, as for any
+  `default_provider()` caller: a build of the operator alone keeps the
+  provider's order, X25519MLKEM768 last (the database client's order
+  from PR 1 until the O13 PR, #383); a `--workspace` build gets
+  `prefer-post-quantum` from the service's direct `rustls` line through
+  feature unification, and offers it first, then X25519 (the database
+  client's order since #383; [the client note](operator-cli-remote.md),
+  "Features"). The audit sink's order does not depend on the build: its
+  `tls_provider()` puts the hybrid group first (section 4). Either way
+  the client verifies P-521 server signatures. The S7 listener decides
+  which groups and signatures are available, but not which of the
+  client's groups wins: a `rustls` server takes the first group in the
+  client's order that it supports (read in `rustls` 0.23.46
+  `server/hs.rs`), so a client offering the hybrid group last (the
+  operator-only build) negotiates X25519 with a listener that enables both
+  ([the S7 note](s7-admin-listener.md), 7.1 item 3 and question 16,
+  O13). The S9a
+  code has not landed (no `rustls` edge in `operator/` at `8a26088`),
+  so this order is the plan's, not a merged fact; the operator client's
+  order is S9a's.
 - **Key loading step 4:** `rustls::crypto::aws_lc_rs::sign::any_eddsa_type`,
   else `any_ecdsa_type` (both exist with the same signatures, `sign.rs`
   :51, :87). `any_ecdsa_type` also loads **P-521** keys (:69-71), so the
@@ -671,9 +768,10 @@ point cases of `jwk/point.rs`).
   deprecation notes (3(a)); still young. Pin exactly; review every bump.
 - **Randomized signing** of ML-DSA and ECDSA (3(a), 3(b)): the recovery
   note's deterministic pick and the operator's "no random source" no
-  longer hold with the API as read. **Open question, not decided**: the
-  lead is putting it to the owner; options and a recommendation in
-  [Decisions needed](#open-question-randomized-signing-of-the-recovery-pair).
+  longer hold with the API as read. **Decided** (the owner, 2026-12-12,
+  relayed by the lead): accepted, with the OS random source, for the
+  recovery pair's signer; the options as weighed are in
+  [Decisions needed](#randomized-signing-of-the-recovery-pair-decided-2026-12-12).
 - **The policy vocabulary and the recovery key.** The policy keys
   include `p384` (`service/src/algorithm_policy.rs`:78-99); the recovery
   key is exempt (U1, :385-391), and its WARN says it "stays Ed25519".
@@ -830,15 +928,19 @@ recommendation this plan made.
    code. Recommendation (as made): the same, because S9a then never ships
    `ring` and its pin test is written once, with the `aws-lc-rs` line.
 
-### Open question: randomized signing of the recovery pair
+### Randomized signing of the recovery pair (decided 2026-12-12)
 
-**Not decided; the lead is putting it to the owner.** `aws-lc-rs` 1.19.0
-signed the same message twice with different ML-DSA-87 signatures and
-different ECDSA P-384 signatures (3(a), 3(b)); no deterministic call was
-found in its sources. The options:
+**Decided** (the owner, 2026-12-12, relayed by the lead): option (i),
+randomized signing with the OS random source, is accepted for the
+recovery pair's signer, as recommended below; verification stays
+deterministic. Recorded in
+[the recovery-key signature format note](recovery-key-signature-format.md#randomized-signing-decided-2026-12-12).
+`aws-lc-rs` 1.19.0 signed the same message twice with different
+ML-DSA-87 signatures and different ECDSA P-384 signatures (3(a), 3(b));
+no deterministic call was found in its sources. The options as weighed:
 
-- **(i) Accept randomized or hedged signing with the OS RNG** for both
-  halves (AWS-LC draws its randomness itself; that it seeds from the OS
+- **(i) Accept randomized or hedged signing with the OS RNG** (chosen)
+  for both halves (AWS-LC draws its randomness itself; that it seeds from the OS
   is to verify). What it changes: the operator crate's rule "no I/O,
   clock or random source" (`operator/src/recovery/mod.rs`:70) gains an
   exception for the recovery signer, and its manifest comment that
@@ -849,21 +951,22 @@ found in its sources. The options:
   sign-then-verify, not equality, and the FIPS 204 signing known answers
   need the deterministic mode the crate does not expose (to verify);
   the recovery note's pick of deterministic signing (its section 3) is
-  reversed in its revision. Signing on the same input never repeats a
+  reversed (done in its 2026-12-12 revision). Signing on the same input never repeats a
   signature, which the service does not rely on (inferred: it verifies,
   never compares signatures).
-- **(ii) A deterministic variant**, if the crate exposes one: none found
+- **(ii) A deterministic variant** (not chosen), if the crate exposes one: none found
   in 1.19.0's safe API for ML-DSA or ECDSA (no RFC 6979 call); a newer
   release, or the `unstable` feature, may add one (**to verify** in the
   version PR 3 pins). It would keep the operator's rule, byte-exact
   fixtures and the recovery note's pick.
-- **(iii) Other:** for example, a second crate for a deterministic half
+- **(iii) Other** (not chosen): for example, a second crate for a deterministic half
   (contradicts ruling 1's one provider), or deriving the ECDSA nonce in
   our own code (needs primitives the crate does not offer, and
   hand-written signing code; not advisable).
 
-Recommendation (not decided): **(i)**, hedged signing with the OS RNG,
-unless (ii) is found in the pinned version before PR 3. Reason: ruling 1
+Recommendation (as made; the owner's ruling took (i)): **(i)**, hedged
+signing with the OS RNG, unless (ii) is found in the pinned version
+before PR 3. Reason: ruling 1
 puts both halves on `aws-lc-rs`, whose API as read is randomized; FIPS
 204 treats the hedged variant as the default and the deterministic one
 as optional (to verify), and hedged signing is less exposed to fault
@@ -916,7 +1019,8 @@ For the owner or the user (through the lead):
 9. The dependency PRs (PR 1, PR 3): the owner's check that ruling 3
    requires, and the user shown PR 1 before merge (D1).
 10. ADR-013 item 7 and the recovery format (the recovery note's
-    revision), and the open question on randomized signing above.
+    revision). Randomized signing (above) and the v2 format are decided
+    (the owner, 2026-12-12, relayed by the lead).
 11. If D8 sends it back: the scope of the 2026-11-22 elliptic-curve
     ruling.
 12. Licensing of the shipped binaries with AWS-LC's notices (3(g)), if

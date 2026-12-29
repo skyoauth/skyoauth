@@ -20,10 +20,18 @@
 //!   length."
 //! - IR-057: the `instance_id` is a lowercase hyphenated UUIDv7, so it is not
 //!   an [`IdKind`] here.
+//! - IR-034: a tenant's `secret_namespace` is "a server-generated opaque
+//!   value"; a newly generated one is a DNS-1123 label of a lowercase
+//!   prefix, `-` and 26 lowercase Crockford base32 characters of 128
+//!   random bits (lead ruling, 2026-12-19, OQ-WR-2 of
+//!   `docs/proposals/workload-admin-routes.md`), the prefix `tns` (lead,
+//!   S10a-6). It is generated as the kind
+//!   [`IdKind::TenantSecretNamespace`] (see "Secret namespaces" below).
 //!
 //! # Format
 //!
-//! An ID is the kind's prefix ([`IdKind::prefix`]), one `_`, and a
+//! An ID is the kind's prefix ([`IdKind::prefix`]), its separator
+//! ([`IdKind::separator`]: `_`, but `-` for a secret namespace), and a
 //! [`ID_BODY_LEN`]-character body: the 128 random bits of 16 bytes, read
 //! big-endian as one unsigned 128-bit number, written in Crockford's base32
 //! alphabet [`ALPHABET`] (`0123456789abcdefghjkmnpqrstvwxyz`, without `i`,
@@ -36,7 +44,9 @@
 //!   `^[a-z]{3,4}_[0-9a-hjkmnp-tv-z]{26}$`, at most 31 bytes, well inside the
 //!   255-byte bound every ID column has (migrations README, "What 0004
 //!   adds"). Since IDs compare byte for byte, an upper-case spelling is
-//!   another ID, not an alias (lead decision, 2026-11-24).
+//!   another ID, not an alias (lead decision, 2026-11-24). A secret
+//!   namespace is the one exception to the separator (see "Secret
+//!   namespaces").
 //! - The prefix is cosmetic: it helps a human reading a log or an export
 //!   tell a tenant from a grant (IR-023), and nothing parses it
 //!   (lead decision, 2026-11-24). The prefixes of the design's
@@ -49,6 +59,22 @@
 //!   `recovery_key:`, and every ID is longer than `deployment_operator`. A
 //!   test checks both for every kind.
 //!
+//! # Secret namespaces
+//!
+//! A tenant's `secret_namespace` (IR-034) is no table's `id`, but it is
+//! generated as one: [`IdKind::TenantSecretNamespace`], drawn from the same
+//! [`IdGenerator`] (so from the same source, the operating system's CSPRNG
+//! in production) and encoded by the same [`encode_id`], with the prefix
+//! `tns` and the separator `-`: `tns-` and the 26-character body, 30
+//! characters matching `^tns-[0-7][0-9a-hjkmnp-tv-z]{25}$`. That is a
+//! DNS-1123 label (at most 63 characters of `[a-z0-9-]`, beginning and
+//! ending with a letter or a digit), so the value can name a Kubernetes
+//! namespace or a Secret's prefix, which an ID's `_` cannot (OQ-WR-2). It
+//! carries the 128 random bits of an ID. As an ID, it is opaque and never
+//! parsed; the column keeps it unique (`0002`), and an existing value of
+//! another form is kept as stored. Tests check the form for every byte
+//! pattern and for the production generator.
+//!
 //! # Generators
 //!
 //! [`IdGenerator`] is the interface a write path takes. **Its one
@@ -59,8 +85,9 @@
 //! bootstrap and recovery (`crate::local_transport`, "Served by
 //! `serve()`"). Otherwise the registry writers still take caller-supplied
 //! IDs (migrations README, "Rust registry surface"), and the audited
-//! workload and egress allowlist writes of [`crate::admin`], which take a
-//! `&dyn IdGenerator` for every ID they create, have no endpoint yet.
+//! writes of [`crate::admin`] take a `&dyn IdGenerator` for every ID they
+//! create (and for a tenant's secret namespace), which the admin router's
+//! production state makes a [`RandomIds`] ([`crate::admin_http`]).
 //!
 //! The production generator is [`RandomIds`]: each ID's 16 bytes come from
 //! the operating system's CSPRNG through `getrandom::fill` (`getrandom`
@@ -95,13 +122,15 @@ pub const ID_BODY_LEN: usize = 26;
 /// identity, whose ID is its service principal's (`0004`); the rows keyed
 /// by other IDs (the list rows, `recovery_state`, `audit_chain_head`) or by
 /// a presented value (`consumed_assertion`, keyed by the assertion's `jti`).
-/// Other server-generated opaque values, such as `Tenant.secret_namespace`
-/// (IR-034), and the objects of later slices (OAuth clients, human
-/// providers) are not kinds yet: a kind is added when its writer lands,
-/// with its own ruling on the character set, since such a value may have to
-/// fit another syntax than an ID's (lead decision, 2026-11-24). One
-/// opaque value that is no table's `id` is a kind:
-/// [`IdKind::TrustSourceCluster`], a trust source's `cluster_id`.
+/// Other server-generated opaque values and the objects of later slices
+/// (OAuth clients, human providers) are not kinds yet: a kind is added when
+/// its writer lands, with its own ruling on the character set, since such
+/// a value may have to fit another syntax than an ID's (lead decision,
+/// 2026-11-24). Two opaque values that are no table's `id` are kinds:
+/// [`IdKind::TrustSourceCluster`], a trust source's `cluster_id`, and
+/// [`IdKind::TenantSecretNamespace`], a tenant's `secret_namespace`, the
+/// one kind of another syntax (see "Secret namespaces" in the module
+/// documentation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IdKind {
     /// `tenant.id`.
@@ -152,11 +181,16 @@ pub enum IdKind {
     AdminRoleBinding,
     /// `administrative_operation.id`.
     AdministrativeOperation,
+    /// `tenant.secret_namespace` (IR-034): not an ID but a DNS-1123 label,
+    /// `tns-` and the 26-character body ([`IdKind::separator`]; lead
+    /// ruling, 2026-12-19, OQ-WR-2), generated for each tenant create and
+    /// never taken from a request.
+    TenantSecretNamespace,
 }
 
 impl IdKind {
     /// Every kind, in declaration order.
-    pub const ALL: [IdKind; 20] = [
+    pub const ALL: [IdKind; 21] = [
         IdKind::Tenant,
         IdKind::HumanPrincipal,
         IdKind::WorkloadPrincipal,
@@ -177,6 +211,7 @@ impl IdKind {
         IdKind::AdminCredential,
         IdKind::AdminRoleBinding,
         IdKind::AdministrativeOperation,
+        IdKind::TenantSecretNamespace,
     ];
 
     /// The cosmetic prefix of this kind's IDs: three or four lowercase ASCII
@@ -206,6 +241,19 @@ impl IdKind {
             IdKind::AdminCredential => "cred",
             IdKind::AdminRoleBinding => "role",
             IdKind::AdministrativeOperation => "oper",
+            // Named by the lead with S10a-6 (OQ-WR-2).
+            IdKind::TenantSecretNamespace => "tns",
+        }
+    }
+
+    /// The character between this kind's prefix and the body: `_` for an
+    /// ID, `-` for a [`IdKind::TenantSecretNamespace`], so that the value
+    /// is a DNS-1123 label (OQ-WR-2). Neither is in [`ALPHABET`] or a
+    /// prefix.
+    pub const fn separator(self) -> char {
+        match self {
+            IdKind::TenantSecretNamespace => '-',
+            _ => '_',
         }
     }
 }
@@ -253,16 +301,17 @@ impl fmt::Display for IdError {
 
 impl std::error::Error for IdError {}
 
-/// The ID of `kind` whose body encodes `random`: [`IdKind::prefix`], `_`
-/// and the 26 lowercase Crockford base32 digits of the 16 bytes read as a
-/// big-endian 128-bit number (see "Format" in the module documentation).
-/// Pure and total: the generators call it with 16 bytes from their source.
+/// The ID of `kind` whose body encodes `random`: [`IdKind::prefix`],
+/// [`IdKind::separator`] (`_`, or `-` for a secret namespace) and the 26
+/// lowercase Crockford base32 digits of the 16 bytes read as a big-endian
+/// 128-bit number (see "Format" in the module documentation). Pure and
+/// total: the generators call it with 16 bytes from their source.
 pub fn encode_id(kind: IdKind, random: &[u8; 16]) -> String {
     let value = u128::from_be_bytes(*random);
     let prefix = kind.prefix();
     let mut id = String::with_capacity(prefix.len() + 1 + ID_BODY_LEN);
     id.push_str(prefix);
-    id.push('_');
+    id.push(kind.separator());
     // Digit `i` holds bits `125 - 5 * i` to `129 - 5 * i`; the first digit's
     // two top bits are beyond bit 127, so zero.
     for digit in 0..ID_BODY_LEN {
@@ -458,6 +507,9 @@ mod tests {
         ];
         for (bytes, expected) in cases {
             assert_eq!(encode_id(IdKind::Tenant, &bytes), expected);
+            // A secret namespace is the same body under `tns-`.
+            let namespace = encode_id(IdKind::TenantSecretNamespace, &bytes);
+            assert_eq!(namespace, expected.replacen("ten_", "tns-", 1));
         }
         // The digit values 6 to 31, then 0 to 7 three times and 0, 1: so
         // every alphabet position is pinned.
@@ -503,15 +555,22 @@ mod tests {
         }
     }
 
-    /// Length, character set, case and prefix for every kind and pattern.
+    /// Length, character set, case, prefix and separator for every kind and
+    /// pattern: `_` for every kind but the secret namespace's `-`.
     #[test]
-    fn every_id_is_prefix_underscore_and_26_lowercase_digits() {
+    fn every_id_is_prefix_separator_and_26_lowercase_digits() {
         for kind in IdKind::ALL {
+            let separator = match kind {
+                IdKind::TenantSecretNamespace => '-',
+                _ => '_',
+            };
+            assert_eq!(kind.separator(), separator, "{kind:?}");
+            assert!(!ALPHABET.contains(&(separator as u8)), "{kind:?}");
             for bytes in patterns() {
                 let id = encode_id(kind, &bytes);
                 let (prefix, body) = id.split_at(kind.prefix().len());
                 assert_eq!(prefix, kind.prefix(), "{id}");
-                let body = body.strip_prefix('_').expect(&id);
+                let body = body.strip_prefix(separator).expect(&id);
                 assert_eq!(body.len(), ID_BODY_LEN, "{id}");
                 assert!(body.bytes().all(is_body_char), "{id}");
                 assert!(matches!(body.as_bytes()[0], b'0'..=b'7'), "{id}");
@@ -519,6 +578,56 @@ mod tests {
                 assert!(id.len() <= 31 && id.is_ascii(), "{id}");
             }
         }
+    }
+
+    /// Whether `value` is a DNS-1123 label (RFC 1123 as Kubernetes reads
+    /// it): 1 to 63 characters of `[a-z0-9-]`, beginning and ending with a
+    /// letter or a digit.
+    fn is_dns_1123_label(value: &str) -> bool {
+        let bytes = value.as_bytes();
+        let alphanumeric = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        (1..=63).contains(&bytes.len())
+            && bytes.iter().all(|b| alphanumeric(b) || *b == b'-')
+            && bytes.first().is_some_and(alphanumeric)
+            && bytes.last().is_some_and(alphanumeric)
+    }
+
+    /// The form of a secret namespace (IR-034, OQ-WR-2): `tns`, `-`, and 26
+    /// lowercase Crockford characters, the first of `0` to `7` (128 bits),
+    /// 30 characters in all, a DNS-1123 label; an ID's `_` would not be one.
+    /// The checker itself refuses what is not a label.
+    #[test]
+    fn a_secret_namespace_is_a_dns_1123_label_of_128_bits() {
+        assert_eq!(IdKind::TenantSecretNamespace.prefix(), "tns");
+        for bytes in patterns() {
+            let namespace = encode_id(IdKind::TenantSecretNamespace, &bytes);
+            assert_secret_namespace(&namespace);
+            assert!(!is_dns_1123_label(&encode_id(IdKind::Tenant, &bytes)));
+        }
+        for refused in [
+            "",
+            "-tns",
+            "tns-",
+            "Tns-0",
+            "tns_0",
+            "tns.0",
+            &"a".repeat(64),
+        ] {
+            assert!(!is_dns_1123_label(refused), "{refused}");
+        }
+        assert!(is_dns_1123_label(&"a".repeat(63)));
+    }
+
+    /// Asserts that `namespace` has a generated secret namespace's form.
+    #[track_caller]
+    fn assert_secret_namespace(namespace: &str) {
+        assert_eq!(namespace.len(), 30, "{namespace}");
+        assert!(is_dns_1123_label(namespace), "{namespace}");
+        let body = namespace.strip_prefix("tns-").expect(namespace);
+        assert_eq!(body.len(), ID_BODY_LEN, "{namespace}");
+        assert!(body.bytes().all(is_body_char), "{namespace}");
+        assert!(matches!(body.as_bytes()[0], b'0'..=b'7'), "{namespace}");
+        assert!(!is_reserved_actor_id(namespace), "{namespace}");
     }
 
     /// Different bytes give different IDs, and the encoding is the same for
@@ -645,13 +754,21 @@ mod tests {
                 ids.new_id(IdKind::AdministrativeOperation).unwrap(),
                 "oper_00041061050r3gg28a1c60t3gf"
             );
+            assert_eq!(
+                ids.new_id(IdKind::TenantSecretNamespace).unwrap(),
+                "tns-00041061050r3gg28a1c60t3gf"
+            );
             for kind in IdKind::ALL {
                 assert_eq!(
                     ids.new_id(kind).unwrap(),
-                    format!("{}_00041061050r3gg28a1c60t3gf", kind.prefix())
+                    format!(
+                        "{}{}00041061050r3gg28a1c60t3gf",
+                        kind.prefix(),
+                        kind.separator()
+                    )
                 );
             }
-            assert_eq!(calls(), vec![16; 2 + IdKind::ALL.len()]);
+            assert_eq!(calls(), vec![16; 3 + IdKind::ALL.len()]);
         }
 
         /// One call to the source per ID, with a 16-byte buffer, and fresh
@@ -702,8 +819,11 @@ mod tests {
                     let id = ids.new_id(kind).unwrap();
                     let body = id
                         .strip_prefix(kind.prefix())
-                        .and_then(|rest| rest.strip_prefix('_'))
+                        .and_then(|rest| rest.strip_prefix(kind.separator()))
                         .expect(&id);
+                    if kind == IdKind::TenantSecretNamespace {
+                        super::assert_secret_namespace(&id);
+                    }
                     assert!((3..=4).contains(&kind.prefix().len()), "{id}");
                     assert!(
                         kind.prefix().bytes().all(|b| b.is_ascii_lowercase()),
@@ -722,9 +842,11 @@ mod tests {
                 }
             }
             assert_eq!(seen.len(), 20 * IdKind::ALL.len());
-            // 50,000 bits: half are ones, give or take far fewer than the
-            // 2,500 (22 standard deviations) the bounds allow.
-            assert_eq!(bits, 20 * 20 * 125);
+            // 52,500 bits (20 of each of the 21 kinds): half are ones, give
+            // or take far fewer than the 2,625 (22 standard deviations) the
+            // bounds allow.
+            assert_eq!(bits, 20 * 21 * 125);
+            assert_eq!(IdKind::ALL.len(), 21);
             assert!(
                 (bits * 45 / 100..=bits * 55 / 100).contains(&ones),
                 "{ones} of {bits} bits are ones"
@@ -785,6 +907,11 @@ mod tests {
             assert_eq!(
                 ids.new_id(IdKind::Tenant).unwrap(),
                 "ten_00000000000000000000000002"
+            );
+            // A secret namespace counts on its own, under `tns-`.
+            assert_eq!(
+                ids.new_id(IdKind::TenantSecretNamespace).unwrap(),
+                "tns-00000000000000000000000001"
             );
             let seeded = SequentialIds::with_seed(1);
             // The seed is the high 64 bits: 2^64 + 1.

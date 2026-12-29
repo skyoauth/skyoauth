@@ -3,18 +3,25 @@
 //! [`crate::admin_http`], "Approve, cancel and reject").
 //!
 //! The approve is exactly: the peer and the request's bytes
-//! ([`AdminWrite`], [`parameter`]), the credential ([`authenticate`], on the
-//! pool), [`prepare_approval`] outside any transaction, then [`run_write`]:
+//! ([`AdminWrite`], [`parameter`]), the credential ([`authenticate`], in a
+//! bounded read transaction of its own, the anchored check first), the
+//! approval's reads ([`read_approval`]: `prepare_approval`'s reads, in
+//! another bounded read transaction, the anchored check at their entry,
+//! ended before the plan is parsed), the parse
+//! ([`ApprovalRead::prepare`], a keyset create's projection on the Stage A
+//! pool, with no transaction open), then [`run_write`]:
 //! `BEGIN ISOLATION LEVEL READ COMMITTED`, the transaction's `lock_timeout`
 //! and `statement_timeout` (the state's bounds, for that transaction
-//! only), the credential again, four IDs (the approve's operation, its
-//! event, the applied write's event and the signature algorithm policy's
-//! flagged-use event, written only for a flagged key),
+//! only), the anchor and the credential again, four IDs (the approve's
+//! operation, its event, the applied write's event and the signature
+//! algorithm policy's flagged-use event, written only for a flagged key),
 //! [`approve_operation_with_flagged_event`] and nothing else, `COMMIT`.
-//! [`authenticate`] and [`prepare_approval`] are lock-free reads outside
-//! the transaction, which those timeouts do not bound. No prepared approval is
-//! kept or reused across requests; `approve_operation` rechecks everything
-//! under its locks and is the authority (the policy proposal's hook H2).
+//! The two read transactions before it take no row lock and run with the
+//! same bounds (the S7 note, 2(c)): a wait past either, behind a table
+//! lock, is 503 `auth_unavailable` with `Retry-After: 1`. No prepared
+//! approval is kept or reused across requests; `approve_operation`
+//! rechecks everything under its locks and is the authority (the policy
+//! proposal's hook H2).
 
 use axum::{
     Json,
@@ -26,14 +33,17 @@ use serde::{
 };
 
 use super::objects::AppliedObject;
-use super::write::{AdminWrite, authenticate, failed, no_nul, parameter, run_write};
+use super::operations::{bounded_read, end_read};
+use super::write::{
+    AdminWrite, authenticate, failed, no_acknowledgement, no_nul, parameter, run_write,
+};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::IdKind;
 use crate::jwk::base64url;
 use crate::operation::{
-    ApprovalEcho, ApprovalError, ApprovalIds, ApprovalScope, OUTCOME_CANCELLED, OUTCOME_REJECTED,
-    RequestDigest, RevokeIds, approve_operation_with_flagged_event, cancel_operation,
-    prepare_approval, reject_operation,
+    ApprovalEcho, ApprovalError, ApprovalIds, ApprovalRead, ApprovalScope, OUTCOME_CANCELLED,
+    OUTCOME_REJECTED, RequestDigest, RevokeIds, approve_operation_with_flagged_event,
+    cancel_operation, read_approval_in, reject_operation,
 };
 
 /// The body of an approve: the pending operation's `request_digest`
@@ -65,6 +75,8 @@ fn digest<'de, D: Deserializer<'de>>(deserializer: D) -> Result<RequestDigest, D
 #[serde(deny_unknown_fields)]
 pub(super) struct EmptyBody {}
 
+no_acknowledgement!(ApproveBody, EmptyBody);
+
 /// An approve's 200: `{"result":"applied","operation_id":"<the approved
 /// operation>","object":{...}}`, the object the approval applied.
 #[derive(Debug, Serialize)]
@@ -74,6 +86,23 @@ pub(super) enum ApprovedBody {
         operation_id: String,
         object: AppliedObject,
     },
+}
+
+/// The bytes of an approve's 200 for the operation `operation_id` that
+/// applied `applied`, serialized as [`approve`] answers them (`None` where
+/// the route answers an error), for the core pilot
+/// (`crate::operation::pilot`, test builds only), which compares its
+/// result with the served one.
+#[cfg(test)]
+pub(crate) fn approved_body_bytes(
+    operation_id: &str,
+    applied: crate::operation::Applied,
+) -> Option<Vec<u8>> {
+    let body = ApprovedBody::Applied {
+        operation_id: operation_id.into(),
+        object: AppliedObject::try_from(applied).ok()?,
+    };
+    serde_json::to_vec(&body).ok()
 }
 
 /// A cancel's or a reject's 200: `{"id":"<the operation>","outcome":
@@ -109,6 +138,46 @@ fn scope_of(tenant_id: Option<&str>) -> ApprovalScope<'_> {
     }
 }
 
+/// The approval's reads ([`read_approval_in`], `prepare_approval`'s reads
+/// with its errors) in one bounded read transaction ([`bounded_read`]:
+/// `REPEATABLE READ`, `READ ONLY`, the state's timeouts set first), ended
+/// before this returns, so the caller parses the plan with no transaction
+/// open (the S7 note, 2(c)). At their entry, the anchored check
+/// ([`AdminPeer::check_anchor`], run by [`bounded_read`]): a peer whose credential's
+/// `trust_anchor_ref` is not one of its references is 401
+/// `unauthenticated` before the approver's lookup. A wait past either
+/// bound, behind a table lock (the reads take no row lock), is 503
+/// `auth_unavailable` with `Retry-After: 1`: nothing was written.
+pub(super) async fn read_approval(
+    state: &AdminState,
+    peer: &AdminPeer,
+    scope: ApprovalScope<'_>,
+    operation_id: &str,
+) -> Result<ApprovalRead, AdminHttpError> {
+    // `prepare_approval`'s entry: the anchor (in `bounded_read`) before the
+    // approver's lookup.
+    let mut transaction = bounded_read(state, peer).await?;
+    let read = read_approval_in(
+        &mut transaction,
+        peer.public_identity(),
+        scope,
+        operation_id,
+        state.clock.now(),
+    )
+    .await;
+    match read {
+        Ok(read) => {
+            end_read(transaction).await?;
+            Ok(read)
+        }
+        Err(err) => {
+            // Rolled back as the transaction drops: it wrote nothing.
+            drop(transaction);
+            Err(failed(&err))
+        }
+    }
+}
+
 async fn approve(
     state: &AdminState,
     peer: &AdminPeer,
@@ -116,16 +185,13 @@ async fn approve(
     body: ApproveBody,
 ) -> Result<Json<ApprovedBody>, AdminHttpError> {
     authenticate(state, peer).await?;
-    let prepared = prepare_approval(
-        &state.pool,
-        peer.public_identity(),
-        scope_of(tenant_id.as_deref()),
-        &operation_id,
-        state.allowed,
-        state.clock.now(),
-    )
-    .await
-    .map_err(|err| failed(&err))?;
+    let read = read_approval(state, peer, scope_of(tenant_id.as_deref()), &operation_id).await?;
+    // The read transaction has ended: the parse (a keyset create's on the
+    // Stage A pool) holds no connection, snapshot or lock.
+    let prepared = read
+        .prepare(state.allowed)
+        .await
+        .map_err(|err| failed(&err))?;
     let echo = ApprovalEcho {
         request_digest: body.request_digest,
         expected_revision: body.expected_revision,
@@ -224,7 +290,7 @@ pub(super) async fn approve_instance(
     path: Result<Path<String>, PathRejection>,
     write: AdminWrite<ApproveBody>,
 ) -> Result<Json<ApprovedBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    let AdminWrite { peer, body, .. } = write;
     approve(&state, &peer, instance_path(path)?, body).await
 }
 
@@ -234,7 +300,7 @@ pub(super) async fn approve_tenant(
     path: Result<Path<(String, String)>, PathRejection>,
     write: AdminWrite<ApproveBody>,
 ) -> Result<Json<ApprovedBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    let AdminWrite { peer, body, .. } = write;
     approve(&state, &peer, tenant_path(path)?, body).await
 }
 
@@ -247,6 +313,7 @@ pub(super) async fn cancel_instance(
     let AdminWrite {
         peer,
         body: EmptyBody {},
+        ..
     } = write;
     revoke(&state, &peer, instance_path(path)?, Revocation::Cancel).await
 }
@@ -260,6 +327,7 @@ pub(super) async fn cancel_tenant(
     let AdminWrite {
         peer,
         body: EmptyBody {},
+        ..
     } = write;
     revoke(&state, &peer, tenant_path(path)?, Revocation::Cancel).await
 }
@@ -273,6 +341,7 @@ pub(super) async fn reject_instance(
     let AdminWrite {
         peer,
         body: EmptyBody {},
+        ..
     } = write;
     revoke(&state, &peer, instance_path(path)?, Revocation::Reject).await
 }
@@ -286,6 +355,7 @@ pub(super) async fn reject_tenant(
     let AdminWrite {
         peer,
         body: EmptyBody {},
+        ..
     } = write;
     revoke(&state, &peer, tenant_path(path)?, Revocation::Reject).await
 }
@@ -302,13 +372,16 @@ mod tests {
 
     use super::*;
     use crate::admin_http::objects::PolicyObject;
+    use crate::admin_http::write::AcknowledgeWidening;
     use crate::persistence::registry::InstanceSecurityPolicy;
 
     /// 32 zero bytes in unpadded base64url.
     const ZERO_DIGEST: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
     /// `body` as the request layer reads a write body (with a peer).
-    async fn parse<T: DeserializeOwned + Send>(body: &str) -> Result<T, AdminHttpError> {
+    async fn parse<T: DeserializeOwned + AcknowledgeWidening + Send>(
+        body: &str,
+    ) -> Result<T, AdminHttpError> {
         let mut request = Request::builder()
             .method("POST")
             .uri("/")
@@ -316,12 +389,15 @@ mod tests {
             .body(Body::from(body.to_owned()))
             .unwrap();
         request.extensions_mut().insert(
-            AdminPeer::from_peer_spki(&[
-                0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x51, 0xf4,
-                0x58, 0x9a, 0x4c, 0xc7, 0x8f, 0xa1, 0xb0, 0xb8, 0xb6, 0x2c, 0x23, 0xeb, 0x53, 0x90,
-                0x68, 0x97, 0x4c, 0x29, 0xee, 0x0c, 0x6a, 0x22, 0x94, 0x40, 0x51, 0x8d, 0x91, 0x63,
-                0xf0, 0xe4,
-            ])
+            AdminPeer::from_peer_spki(
+                &[
+                    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x51,
+                    0xf4, 0x58, 0x9a, 0x4c, 0xc7, 0x8f, 0xa1, 0xb0, 0xb8, 0xb6, 0x2c, 0x23, 0xeb,
+                    0x53, 0x90, 0x68, 0x97, 0x4c, 0x29, 0xee, 0x0c, 0x6a, 0x22, 0x94, 0x40, 0x51,
+                    0x8d, 0x91, 0x63, 0xf0, 0xe4,
+                ],
+                [],
+            )
             .unwrap(),
         );
         Ok(AdminWrite::<T>::from_request(request, &()).await?.body)

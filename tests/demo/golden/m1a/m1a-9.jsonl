@@ -1,6 +1,6 @@
 {"step":0,"type":"chapter","text":"M1a-9: single_use refused for a TokenReview source"}
 {"step":1,"type":"caption","text":"A TokenReview source is reusable by design: single_use is refused on every write path"}
-{"step":2,"type":"note","text":"Captioned library calls: no admin endpoint writes a trust source yet (T13.8)"}
+{"step":2,"type":"note","text":"Captioned library calls: the trust source is written through the library, not over HTTP"}
 {"step":3,"type":"caption","text":"Setup: a tenant, the bootstrapped instance, its egress allowlist and a trust_admin"}
 {"step":4,"type":"command","text":"registry::test_support::create_tenant(name: \"example\")"}
 {"step":5,"type":"output","text":"tenant: ten_00000000000000000000000001\nstatus: enabled"}

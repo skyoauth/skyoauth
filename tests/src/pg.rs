@@ -6,8 +6,9 @@
 //! (`CREATEROLE`): those that call [`TestDb::create_login_role`] (A24, A25
 //! and the harness's teardown and runtime role tests),
 //! [`TestDb::runtime_role`] or [`TestDb::runtime_pool`] (the harness's
-//! runtime role tests, and the A48 tests that run the startup policy
-//! mirror as the runtime role). Without `CREATEROLE` such a test panics at its
+//! runtime role tests, the A48 tests that run the startup policy mirror
+//! as the runtime role, `security::a48_grants_tls` and `demo::m1a_1`,
+//! `demo::m1a_2`, `demo::m1a_4` and `demo::m1a_6`). Without `CREATEROLE` such a test panics at its
 //! first `CREATE ROLE` with a message that names the missing attribute; the
 //! other tests need none. CI connects as a superuser (the `POSTGRES_USER`
 //! of the PostgreSQL image). A role that is not one also needs membership in
@@ -27,10 +28,13 @@
 //! vacuously (layout §1.2, "Loud failure"), and scenario tests are never
 //! `#[ignore]`d.
 //!
-//! No test of this package sets `session_replication_role`, so a role that
-//! is not a superuser needs no `GRANT SET ON PARAMETER
-//! session_replication_role TO <role>` here; the replica-role tests of
-//! `service/tests` need it, and fail with SQLSTATE 42501 without it
+//! Two tests of this package set `session_replication_role`
+//! (`security::a53`, `a53_neg_the_database_refuses_to_store_an_active_record`,
+//! and `security::a53_migration`,
+//! `a53_pos_dormant_record_unchanged_across_a_forward_migration`), so a role
+//! that is not a superuser needs `GRANT SET ON PARAMETER
+//! session_replication_role TO <role>`, as the replica-role tests of
+//! `service/tests` do; without it they fail with SQLSTATE 42501
 //! (README.md).
 //!
 //! Timing. Retrying a refused `DROP DATABASE` has no event to wait on, so
@@ -90,6 +94,7 @@ use std::{
 use skyoauth_service::persistence::{self, DatabaseConfig, MIGRATOR, PgPool};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, postgres::PgConnectOptions};
 use tokio::time::Instant;
+use url::Url;
 
 /// The variable that names the PostgreSQL server of the `pg` environment.
 pub const IT_DATABASE_URL_VAR: &str = "SKYOAUTH_IT_DATABASE_URL";
@@ -110,6 +115,47 @@ pub const INSUFFICIENT_PRIVILEGE: &str = "42501";
 /// test processes (an arbitrary constant; "skyoauth" in ASCII, truncated).
 const TEMPLATE_LOCK_KEY: i64 = 0x736b_796f_6175_7468;
 
+/// `admin_url` naming `database` and authenticating as `login` with
+/// `password`, for a server binary run against a test's own database. sqlx
+/// applies a `dbname`, `user` or `password` query pair after the path and
+/// the user information, so every such pair is removed, matched as sqlx
+/// matches it (on its decoded key, case-sensitively); the other pairs are
+/// kept as written, in their order. The login goes in the user information,
+/// or, for a URL without a host (`postgres:///db?host=/socket/dir`), which
+/// cannot carry any, in `user` and `password` pairs appended to the query.
+/// The service's `url_with_database` and `url_with_login` test helpers do
+/// the same, each for its half.
+///
+/// # Panics
+///
+/// When `admin_url` does not parse as a URL.
+pub fn login_url(admin_url: &str, database: &str, login: &str, password: &str) -> String {
+    let mut url = Url::parse(admin_url)
+        .unwrap_or_else(|err| panic!("{IT_DATABASE_URL_VAR} is not a URL: {err}"));
+    url.set_path(&format!("/{database}"));
+    if let Some(query) = url.query() {
+        // Split as `form_urlencoded::parse`, which sqlx uses, splits.
+        let kept = query
+            .split('&')
+            .filter(|pair| {
+                !url::form_urlencoded::parse(pair.as_bytes())
+                    .any(|(key, _)| matches!(&*key, "dbname" | "user" | "password"))
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        url.set_query((!kept.is_empty()).then_some(kept.as_str()));
+    }
+    if url.set_username(login).is_ok() {
+        url.set_password(Some(password))
+            .expect("a URL that takes a username takes a password");
+    } else {
+        url.query_pairs_mut()
+            .append_pair("user", login)
+            .append_pair("password", password);
+    }
+    url.into()
+}
+
 /// A fresh database, copied from the migrated template, for one test.
 pub struct TestDb {
     admin_url: String,
@@ -125,6 +171,32 @@ pub struct TestDb {
 }
 
 impl TestDb {
+    /// A fresh database with no migration applied, UTF8 as the template's,
+    /// for a test that migrates it itself. [`TestDb::template`] is
+    /// `template0`.
+    ///
+    /// # Panics
+    ///
+    /// As [`TestDb::create`].
+    pub async fn create_unmigrated() -> Self {
+        let (admin_url, name) = new_database();
+        let mut admin = PgConnection::connect(&admin_url).await.unwrap();
+        execute(
+            &mut admin,
+            format!("CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8'"),
+        )
+        .await;
+        let _ = admin.close().await;
+        Self {
+            config: config_for(&admin_url, &name, 4),
+            admin_url,
+            name,
+            template: "template0".into(),
+            roles: Vec::new(),
+            dropped: false,
+        }
+    }
+
     /// Creates a database with every migration applied.
     ///
     /// # Panics
@@ -132,26 +204,7 @@ impl TestDb {
     /// When `SKYOAUTH_IT_DATABASE_URL` is unset or empty, or the server
     /// refuses the template build or the copy.
     pub async fn create() -> Self {
-        let admin_url = std::env::var(IT_DATABASE_URL_VAR)
-            .ok()
-            .filter(|url| !url.is_empty())
-            .unwrap_or_else(|| {
-                panic!(
-                    "{IT_DATABASE_URL_VAR} must be set to run the `pg` scenario tests \
-                     (a postgres:// URL for a role with CREATEDB, and CREATEROLE for the tests that create roles)"
-                )
-            });
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-        // Digits and underscores only, so it needs no quoting below.
-        let name = format!(
-            "skyoauth_scn_{}_{}_{nanos}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
+        let (admin_url, name) = new_database();
         let mut admin = PgConnection::connect(&admin_url).await.unwrap();
         let role: String = sqlx::query_scalar("SELECT current_user::text")
             .fetch_one(&mut admin)
@@ -246,6 +299,29 @@ impl TestDb {
         // follows the login's INHERIT attribute, which it has by default.
         self.create_login_role(&[group.as_str()], max_connections)
             .await
+    }
+
+    /// The `postgres://` URL of this database for a new login of the
+    /// runtime role ([`TestDb::runtime_pool`]), for a test that gives the
+    /// server binary its `SKYOAUTH_DATABASE_URL`. The login is dropped
+    /// after the database.
+    ///
+    /// # Panics
+    ///
+    /// As [`TestDb::runtime_pool`], and when
+    /// `SKYOAUTH_IT_DATABASE_URL` is not a URL.
+    pub async fn runtime_login_url(&mut self) -> String {
+        let (login, pool) = self.runtime_pool(1).await;
+        // Hex digits only; the pool's own password is not readable.
+        let password = format!("{:016x}", RandomState::new().hash_one(&login));
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "ALTER ROLE {login} PASSWORD '{password}'"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        login_url(&self.admin_url, &self.name, &login, &password)
     }
 
     /// A new pool for this test's database.
@@ -356,6 +432,31 @@ impl Drop for TestDb {
         });
         let _ = cleanup.join();
     }
+}
+
+/// The admin URL and the name of a new database of one test.
+fn new_database() -> (String, String) {
+    let admin_url = std::env::var(IT_DATABASE_URL_VAR)
+        .ok()
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| {
+            panic!(
+                "{IT_DATABASE_URL_VAR} must be set to run the `pg` scenario tests \
+                 (a postgres:// URL for a role with CREATEDB, and CREATEROLE for the tests that create roles)"
+            )
+        });
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    // Digits and underscores only, so it needs no quoting below.
+    let name = format!(
+        "skyoauth_scn_{}_{}_{nanos}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    (admin_url, name)
 }
 
 /// The template's name for `role`: `skyoauth_scn_tpl_<migrations>_<role>`,

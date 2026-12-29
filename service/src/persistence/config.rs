@@ -882,8 +882,10 @@ mod tests {
         assert_eq!(policy.state(PolicyKey::P256), AlgorithmState::Flagged);
         assert_eq!(policy.state(PolicyKey::Rsa2048), AlgorithmState::Refused);
         assert_eq!(policy.state(PolicyKey::Rsa), AlgorithmState::Allowed);
+        let policy = read(Some("p256=blocked")).unwrap();
+        assert_eq!(policy.state(PolicyKey::P256), AlgorithmState::Blocked);
         for (value, reason) in [
-            ("p256=blocked", PolicyTextError::UnknownState),
+            ("p256=block", PolicyTextError::UnknownState),
             ("value-7c2d=refused", PolicyTextError::Syntax),
             ("es256=refused", PolicyTextError::UnknownKey),
             ("p256=flagged,p256=refused", PolicyTextError::RepeatedKey),
@@ -897,12 +899,19 @@ mod tests {
             assert!(!text.contains("7c2d"), "{text}");
         }
         assert_eq!(
-            read(Some("p256=blocked")).unwrap_err().to_string(),
+            read(Some("p256=block")).unwrap_err().to_string(),
             "SKYOAUTH_SIGNATURE_ALGORITHMS names an unknown state; the states are allowed, \
-             flagged and refused"
+             flagged, refused and blocked"
         );
         for (value, reason) in [
             ("ed25519=refused,p256=refused", NothingUsable::Identities),
+            ("ed25519=blocked,p256=refused", NothingUsable::Identities),
+            ("ed25519=blocked,p256=blocked", NothingUsable::Identities),
+            (
+                "ed25519=blocked,p256=blocked,p384=refused,p521=blocked,rsa=refused,\
+                 rsa2048=blocked",
+                NothingUsable::Everything,
+            ),
             (
                 "ed25519=refused,p256=refused,p384=refused,p521=refused,rsa=refused,\
                  rsa2048=refused",
@@ -917,8 +926,10 @@ mod tests {
                 "{err}"
             );
         }
-        // Refusing ed25519 alone is usable: the recovery key is exempt.
+        // Refusing or blocking ed25519 alone is usable: the recovery key is
+        // exempt.
         assert!(read(Some("ed25519=refused")).is_ok());
+        assert!(read(Some("ed25519=blocked")).is_ok());
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt as _;
@@ -1109,6 +1120,31 @@ mod tests {
         }
         let local = ssl_mode("postgres://u@localhost/skyoauth?sslmode=require");
         assert!(matches!(local, PgSslMode::Require));
+    }
+
+    /// sqlx builds the database TLS client from
+    /// `rustls::crypto::aws_lc_rs::default_provider()` and cannot be handed
+    /// a provider, so its key exchange order is `rustls`'s default one,
+    /// which offers the hybrid post-quantum group X25519MLKEM768 first only
+    /// with `rustls`'s `prefer-post-quantum` feature (`service/Cargo.toml`).
+    /// This pins that feature: without it the hybrid group comes last.
+    #[test]
+    fn the_database_tls_client_offers_the_hybrid_group_first() {
+        use tokio_rustls::rustls::{NamedGroup, crypto::aws_lc_rs};
+        let defaults: Vec<NamedGroup> = aws_lc_rs::DEFAULT_KX_GROUPS
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        let provider: Vec<NamedGroup> = aws_lc_rs::default_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            defaults[..2],
+            [NamedGroup::X25519MLKEM768, NamedGroup::X25519]
+        );
+        assert_eq!(provider, defaults);
     }
 
     fn sets(url: &str) -> bool {

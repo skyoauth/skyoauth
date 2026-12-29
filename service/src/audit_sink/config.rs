@@ -12,6 +12,7 @@ use std::{
 use sha2::{Digest as _, Sha256};
 use tokio_rustls::rustls::{
     self, ClientConfig, RootCertStore,
+    crypto::{CryptoProvider, aws_lc_rs},
     pki_types::{
         CertificateDer, DnsName, PrivateKeyDer, ServerName,
         pem::{PemObject, SectionKind},
@@ -41,12 +42,80 @@ pub const CLIENT_CERT_FILE_VAR: &str = "SKYOAUTH_AUDIT_SINK_CLIENT_CERT_FILE";
 /// [`CLIENT_CERT_FILE_VAR`] or not at all.
 pub const CLIENT_KEY_FILE_VAR: &str = "SKYOAUTH_AUDIT_SINK_CLIENT_KEY_FILE";
 
+/// [`ENDPOINT_VAR`] of the previous sink, which the handover drains (D6d).
+pub const PREVIOUS_ENDPOINT_VAR: &str = "SKYOAUTH_AUDIT_SINK_PREVIOUS_ENDPOINT";
+/// [`CA_FILE_VAR`] of the previous sink.
+pub const PREVIOUS_CA_FILE_VAR: &str = "SKYOAUTH_AUDIT_SINK_PREVIOUS_CA_FILE";
+/// [`SERVER_NAME_VAR`] of the previous sink.
+pub const PREVIOUS_SERVER_NAME_VAR: &str = "SKYOAUTH_AUDIT_SINK_PREVIOUS_SERVER_NAME";
+/// [`CLIENT_CERT_FILE_VAR`] of the previous sink.
+pub const PREVIOUS_CLIENT_CERT_FILE_VAR: &str = "SKYOAUTH_AUDIT_SINK_PREVIOUS_CLIENT_CERT_FILE";
+/// [`CLIENT_KEY_FILE_VAR`] of the previous sink.
+pub const PREVIOUS_CLIENT_KEY_FILE_VAR: &str = "SKYOAUTH_AUDIT_SINK_PREVIOUS_CLIENT_KEY_FILE";
+
+/// Each variable of the sink and its previous sink's counterpart.
+const PREVIOUS_VARS: [(&str, &str); 5] = [
+    (ENDPOINT_VAR, PREVIOUS_ENDPOINT_VAR),
+    (CA_FILE_VAR, PREVIOUS_CA_FILE_VAR),
+    (SERVER_NAME_VAR, PREVIOUS_SERVER_NAME_VAR),
+    (CLIENT_CERT_FILE_VAR, PREVIOUS_CLIENT_CERT_FILE_VAR),
+    (CLIENT_KEY_FILE_VAR, PREVIOUS_CLIENT_KEY_FILE_VAR),
+];
+
+/// The previous sink's counterpart of the sink variable `var`.
+fn previous_var(var: &str) -> Option<&'static str> {
+    PREVIOUS_VARS
+        .iter()
+        .find(|(current, _)| *current == var)
+        .map(|(_, previous)| *previous)
+}
+
+/// A partial or invalid configuration of the previous sink
+/// (`SKYOAUTH_AUDIT_SINK_PREVIOUS_*`): the [`SinkConfigError`] the same
+/// variables of the sink would give, naming the previous sink's variable,
+/// never its value. It never stops the service or the handover: the
+/// previous sink is then not drained (D6d).
+#[derive(Clone, PartialEq, Eq)]
+pub struct PreviousConfigError(SinkConfigError);
+
+impl PreviousConfigError {
+    /// The previous sink's variable the error is about, for an alert's
+    /// `variable` field: the name, never its value.
+    pub fn variable(&self) -> &'static str {
+        let var = self.0.variable();
+        previous_var(var).unwrap_or(var)
+    }
+}
+
+impl fmt::Display for PreviousConfigError {
+    /// The sink's message, every variable named as the previous sink's.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            &self
+                .0
+                .to_string()
+                .replace("SKYOAUTH_AUDIT_SINK_", "SKYOAUTH_AUDIT_SINK_PREVIOUS_"),
+        )
+    }
+}
+
+impl fmt::Debug for PreviousConfigError {
+    /// The variable only, as the previous sink's.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PreviousConfigError")
+            .field(&self.variable())
+            .finish()
+    }
+}
+
+impl std::error::Error for PreviousConfigError {}
+
 /// The domain separator of [`SinkConfig::digest`], followed by one 0x00
 /// byte.
 const DIGEST_DOMAIN: &[u8] = b"skyoauth.audit-sink.v1";
 
 /// The largest file the audit sink variables may name, 1 MiB.
-const MAX_FILE_SIZE: u64 = 1024 * 1024;
+pub(crate) const MAX_FILE_SIZE: u64 = 1024 * 1024;
 
 /// The labels a certificate file's PEM sections may carry.
 const CERTIFICATE_LABELS: &[&str] = &["CERTIFICATE"];
@@ -94,7 +163,8 @@ impl Name {
 /// reads the CA file and the optional client certificate and key files once
 /// and builds the TLS client configuration: the CA file's certificates are
 /// the only trust anchors, with `rustls`'s default protocol versions (TLS
-/// 1.2 and 1.3) and the `ring` provider.
+/// 1.2 and 1.3) and the `aws-lc-rs` provider, which offers the hybrid
+/// post-quantum key exchange X25519MLKEM768 first (`tls_provider`).
 ///
 /// `Debug` shows the number of CA certificates and whether a client
 /// certificate is configured, never the endpoint, a name, a path or key
@@ -261,6 +331,32 @@ impl SinkConfig {
         Self::from_lookup_with_files(lookup, read_regular_file)
     }
 
+    /// The previous sink's configuration, from the process environment:
+    /// [`SinkConfig::previous_from_lookup`].
+    pub fn previous_from_env() -> Result<Option<Self>, PreviousConfigError> {
+        Self::previous_from_lookup(|var| std::env::var_os(var))
+    }
+
+    /// The previous sink's configuration (D6d), read through `lookup` from
+    /// `SKYOAUTH_AUDIT_SINK_PREVIOUS_*`, the same five variables with that
+    /// prefix, by the same rules as [`SinkConfig::from_lookup`]: `Ok(None)`
+    /// when none is set, an error naming the previous sink's variable for
+    /// a partial or invalid one.
+    pub fn previous_from_lookup(
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Option<Self>, PreviousConfigError> {
+        Self::previous_from_lookup_with_files(lookup, read_regular_file)
+    }
+
+    /// [`SinkConfig::previous_from_lookup`] with the file reader passed in.
+    pub(super) fn previous_from_lookup_with_files(
+        lookup: impl Fn(&str) -> Option<OsString>,
+        read: impl Fn(&Path) -> Option<Vec<u8>>,
+    ) -> Result<Option<Self>, PreviousConfigError> {
+        Self::from_lookup_with_files(|var| previous_var(var).and_then(&lookup), read)
+            .map_err(PreviousConfigError)
+    }
+
     /// [`SinkConfig::from_lookup`] with the file reader passed in; `None`
     /// from `read` means the file cannot be read. A reader returns at most
     /// one byte more than [`MAX_FILE_SIZE`]; more is refused as too large.
@@ -329,11 +425,10 @@ impl SinkConfig {
         ca_sha256.sort();
         ca_sha256.dedup();
 
-        let builder =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("the ring provider supports the default protocol versions")
-                .with_root_certificates(roots);
+        let builder = ClientConfig::builder_with_provider(Arc::new(tls_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("the aws-lc-rs provider supports the default protocol versions")
+            .with_root_certificates(roots);
 
         let (client_config, client_cert_sha256) = match client_files {
             None => (builder.with_no_client_auth(), None),
@@ -519,7 +614,7 @@ fn parse_name(name: &str) -> Option<Name> {
 /// read or is not a regular file (opening a FIFO blocks until a writer
 /// comes, and a device need not end). A symbolic link to a regular file is
 /// read.
-fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
@@ -548,44 +643,94 @@ fn only_labels(pem: &[u8], labels: &[&str]) -> bool {
     })
 }
 
+/// Why [`pem_certificates`] refused a PEM file; each caller names its own
+/// variable or reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PemCertificatesError {
+    /// Not valid PEM, or a section that is not `CERTIFICATE`.
+    InvalidPem,
+    /// No section at all.
+    NoCertificate,
+}
+
 /// The certificates of a PEM file that holds only `CERTIFICATE` sections,
-/// at least one.
-fn certificates(
-    var: &'static str,
+/// at least one. Shared by the audit sink's CA and client certificate
+/// files and by the admin listener's certificate and trust anchor bundle
+/// files (`admin_http/config/listener.rs`).
+pub(crate) fn pem_certificates(
     pem: &[u8],
-) -> Result<Vec<CertificateDer<'static>>, SinkConfigError> {
+) -> Result<Vec<CertificateDer<'static>>, PemCertificatesError> {
     if !only_labels(pem, CERTIFICATE_LABELS) {
-        return Err(SinkConfigError::InvalidPem(var));
+        return Err(PemCertificatesError::InvalidPem);
     }
     let mut certificates = Vec::new();
     for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(pem) {
         match section {
             Ok((SectionKind::Certificate, der)) => certificates.push(CertificateDer::from(der)),
-            _ => return Err(SinkConfigError::InvalidPem(var)),
+            _ => return Err(PemCertificatesError::InvalidPem),
         }
     }
     match certificates.is_empty() {
-        true => Err(SinkConfigError::NoCertificate(var)),
+        true => Err(PemCertificatesError::NoCertificate),
         false => Ok(certificates),
     }
 }
 
 /// The private key of a PEM file that holds exactly one section, a
-/// PKCS#8, SEC 1 or PKCS#1 private key.
-fn private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, SinkConfigError> {
-    let invalid = SinkConfigError::InvalidPem(CLIENT_KEY_FILE_VAR);
+/// PKCS#8, SEC 1 or PKCS#1 private key; `None` for anything else. Shared
+/// by the audit sink's client key file and the admin listener's key file.
+pub(crate) fn pem_private_key(pem: &[u8]) -> Option<PrivateKeyDer<'static>> {
     if !only_labels(pem, KEY_LABELS) {
-        return Err(invalid);
+        return None;
     }
     let mut sections = <(SectionKind, Vec<u8>)>::pem_slice_iter(pem);
-    let (kind, der) = match sections.next() {
-        Some(Ok(section)) => section,
-        _ => return Err(invalid),
-    };
+    let (kind, der) = sections.next()?.ok()?;
     if sections.next().is_some() {
-        return Err(invalid);
+        return None;
     }
-    PrivateKeyDer::from_pem(kind, der).ok_or(invalid)
+    PrivateKeyDer::from_pem(kind, der)
+}
+
+/// [`pem_certificates`] with the errors naming `var`.
+fn certificates(
+    var: &'static str,
+    pem: &[u8],
+) -> Result<Vec<CertificateDer<'static>>, SinkConfigError> {
+    pem_certificates(pem).map_err(|error| match error {
+        PemCertificatesError::InvalidPem => SinkConfigError::InvalidPem(var),
+        PemCertificatesError::NoCertificate => SinkConfigError::NoCertificate(var),
+    })
+}
+
+/// [`pem_private_key`] with its refusal naming [`CLIENT_KEY_FILE_VAR`].
+fn private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, SinkConfigError> {
+    pem_private_key(pem).ok_or(SinkConfigError::InvalidPem(CLIENT_KEY_FILE_VAR))
+}
+
+/// The audit sink client's TLS provider: `rustls`'s `aws-lc-rs` provider
+/// with its default cipher suites, signature verification and key
+/// exchange groups, the hybrid post-quantum group X25519MLKEM768 moved to
+/// the front (docs/proposals/aws-lc-rs-migration-plan.md, PR 1). Without
+/// `rustls`'s `prefer-post-quantum` feature the provider's own order offers
+/// it last; this crate turns that feature on for the database client
+/// (`service/Cargo.toml`), but this order is set here and does not depend
+/// on it. First, the client sends its key
+/// share with one for X25519, so a sink with X25519 but without the hybrid
+/// group completes a fresh handshake without a retry when it selects
+/// X25519 (a sink that prefers P-256 can still ask for a P-256 share and
+/// cost a retry; `rustls` also remembers the group a server negotiated and
+/// may reuse it on a reconnect, so a reconnect to another backend under the
+/// same name may need one). TLS 1.2 never uses it.
+/// Passed to the configuration explicitly: no process-wide default
+/// provider is installed.
+fn tls_provider() -> CryptoProvider {
+    let preferred = aws_lc_rs::kx_group::X25519MLKEM768;
+    let mut provider = aws_lc_rs::default_provider();
+    provider
+        .kx_groups
+        .retain(|group| group.name() != preferred.name());
+    provider.kx_groups.insert(0, preferred);
+    provider
 }
 
 /// The lowercase hex SHA-256 of `der`.
@@ -666,6 +811,28 @@ mod tests {
         assert_eq!(config.port(), 6514);
         assert!(config.host() == &Name::Dns("sink.example".into()));
         assert!(config.client_cert_sha256.is_none());
+    }
+
+    #[test]
+    fn the_client_offers_the_hybrid_post_quantum_group_first() {
+        use rustls::NamedGroup;
+        let config = with_endpoint(ENDPOINT).unwrap().unwrap();
+        let groups: Vec<NamedGroup> = config
+            .client_config()
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ]
+        );
     }
 
     #[test]
@@ -872,6 +1039,7 @@ mod tests {
             ("client_p256", fixture.private_key("client_p256_sec1")),
             ("client_ed25519", fixture.private_key("client_ed25519")),
             ("client_p384", fixture.private_key("client_p384")),
+            ("client_p521", fixture.private_key("client_p521")),
             ("client_rsa2048", fixture.private_key("client_rsa2048")),
             (
                 "client_rsa2048",
@@ -892,6 +1060,121 @@ mod tests {
                 "{cert}"
             );
         }
+    }
+
+    /// The committed ML-DSA keys are PKCS#8 version 0 in the seed form (the
+    /// `[0]` seed of 32 octets, no public key, 54 bytes of DER, RFC 9881):
+    /// `aws-lc-rs` loads each into a signing key of the matching scheme and
+    /// no other. The sink's own use of such a key is the next test.
+    #[test]
+    fn an_ml_dsa_seed_form_key_loads_into_a_signing_key_of_its_scheme() {
+        use tokio_rustls::rustls::{
+            SignatureScheme, crypto::aws_lc_rs::default_provider, pki_types::pem::PemObject,
+            sign::CertifiedKey,
+        };
+        let fixture = Fixture::load();
+        for (name, scheme) in [
+            ("client_mldsa44", SignatureScheme::ML_DSA_44),
+            ("client_mldsa65", SignatureScheme::ML_DSA_65),
+            ("client_mldsa87", SignatureScheme::ML_DSA_87),
+            ("server_localhost_mldsa65", SignatureScheme::ML_DSA_65),
+        ] {
+            let pem = fixture.private_key(name);
+            let der = pem_private_key(pem.as_bytes()).expect(name);
+            assert_eq!(der.secret_der().len(), 54, "{name}: the seed form");
+            let key = default_provider()
+                .key_provider
+                .load_private_key(der)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(key.choose_scheme(&[scheme]).is_some(), "{name}: {scheme:?}");
+            // The key belongs to its own certificate (the server key too,
+            // which the sink's leaf match does not reach).
+            let leaf =
+                CertificateDer::from_pem_slice(fixture.certificate(name).as_bytes()).expect(name);
+            CertifiedKey::new(vec![leaf], key.clone())
+                .keys_match()
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            for other in [
+                SignatureScheme::ED25519,
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+            ] {
+                assert!(key.choose_scheme(&[other]).is_none(), "{name}: {other:?}");
+            }
+        }
+    }
+
+    /// Today the audit sink takes an ML-DSA client key (the three client
+    /// leaves; `server_localhost_mldsa65` is a server key, issued by
+    /// `server_ca`, and is not a client chain): the tasks row "Audit sink:
+    /// refuse or pin ML-DSA client keys" decides whether it should. This
+    /// pins what is true now: if the sink starts refusing the key, this
+    /// fails and the row is the place to decide.
+    #[test]
+    fn the_sink_takes_an_ml_dsa_client_key_today() {
+        let fixture = Fixture::load();
+        let ca = fixture.certificate("server_ca");
+        for name in ["client_mldsa44", "client_mldsa65", "client_mldsa87"] {
+            let chain = fixture.certificate(name) + &fixture.certificate("client_ca");
+            let config = with_files(
+                Some(ca.as_bytes()),
+                Some(chain.as_bytes()),
+                Some(fixture.private_key(name).as_bytes()),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                config.client_cert_sha256.as_ref().unwrap().len(),
+                2,
+                "{name}"
+            );
+        }
+    }
+
+    /// A positive control for the ML-DSA refusals: the committed chain of
+    /// `client_ed25519_mldsa_ca` (an Ed25519 leaf signed by the ML-DSA-65
+    /// CA `client_ca_mldsa65`) verifies at the fixture clock with the
+    /// default provider's verifier, so a refusal elsewhere (the admin
+    /// listener's narrowed provider) cannot come from a damaged signature
+    /// in the fixture.
+    #[test]
+    fn the_ml_dsa_ca_signature_verifies_with_the_default_provider() {
+        use std::sync::Arc;
+        use tokio_rustls::rustls::{
+            RootCertStore,
+            crypto::aws_lc_rs::default_provider,
+            pki_types::{CertificateDer, pem::PemObject},
+            server::WebPkiClientVerifier,
+        };
+        let fixture = Fixture::load();
+        let der = |name: &str| {
+            CertificateDer::from_pem_slice(fixture.certificate(name).as_bytes()).unwrap()
+        };
+        let mut roots = RootCertStore::empty();
+        roots.add(der("client_ca_mldsa65")).unwrap();
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(default_provider()),
+        )
+        .build()
+        .unwrap();
+        let now = fixture.clock().current_time().expect("the fixture time");
+        verifier
+            .verify_client_cert(&der("client_ed25519_mldsa_ca"), &[], now)
+            .expect("the ML-DSA-65 CA signature verifies");
+        // And not under the unrelated CA: the control can fail.
+        let mut other = RootCertStore::empty();
+        other.add(der("client_ca")).unwrap();
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(other),
+            Arc::new(default_provider()),
+        )
+        .build()
+        .unwrap();
+        assert!(
+            verifier
+                .verify_client_cert(&der("client_ed25519_mldsa_ca"), &[], now)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1302,24 +1585,72 @@ mod tests {
         let fixture = Fixture::load();
         let directory = scratch_directory("size");
         let ca = fixture.certificate("server_ca");
-        // The CA padded with blank lines to `size` bytes.
-        let padded = |size: u64| {
-            let mut pem = ca.clone().into_bytes();
-            pem.resize(usize::try_from(size).unwrap(), b'\n');
-            pem
-        };
         let at_limit = directory.join("at-limit.pem");
-        std::fs::write(&at_limit, padded(MAX_FILE_SIZE)).unwrap();
+        std::fs::write(&at_limit, padded(&ca, ONE_MIB)).unwrap();
         let config = from_file_system(&at_limit).unwrap().unwrap();
         assert_eq!(config.ca_sha256.len(), 1);
         let over = directory.join("over.pem");
-        std::fs::write(&over, padded(MAX_FILE_SIZE + 1)).unwrap();
+        std::fs::write(&over, padded(&ca, ONE_MIB + 1)).unwrap();
         let error = from_file_system(&over).unwrap_err();
         assert_eq!(error, SinkConfigError::TooLarge(CA_FILE_VAR));
         let message = error.to_string();
         assert!(message.starts_with("the file named by SKYOAUTH_AUDIT_SINK_CA_FILE"));
         assert!(!message.contains(directory.to_str().unwrap()), "{message}");
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The documented bound of a file the sink reads, 1 MiB, written out
+    /// here and not taken from [`MAX_FILE_SIZE`], so that a change of that
+    /// constant fails the boundary tests (the contract is
+    /// `docs/proposals/audit-sink-forwarder.md`).
+    const ONE_MIB: u64 = 1_048_576;
+
+    /// `pem` padded with blank lines to `size` bytes: the same PEM, so a
+    /// file of [`ONE_MIB`] bytes passes the size check and is read.
+    fn padded(pem: &str, size: u64) -> Vec<u8> {
+        let mut bytes = pem.as_bytes().to_vec();
+        bytes.resize(usize::try_from(size).unwrap(), b'\n');
+        bytes
+    }
+
+    /// The mutual TLS configuration with the file of `var` (the client
+    /// certificate or key file, at `path`) padded to 1 MiB is read whole,
+    /// and to one byte more is refused as too large, naming `var` and not
+    /// the path.
+    fn refuses_a_client_file_over_1_mib(var: &'static str, path: &str) {
+        let fixture = Fixture::load();
+        let ca = fixture.certificate("server_ca");
+        let cert = fixture.certificate("client_p256");
+        let key = fixture.private_key("client_p256");
+        let with_size = |size: u64| {
+            let (cert, key) = match var {
+                CLIENT_CERT_FILE_VAR => (padded(&cert, size), key.clone().into_bytes()),
+                CLIENT_KEY_FILE_VAR => (cert.clone().into_bytes(), padded(&key, size)),
+                _ => unreachable!("{var} is not a client file variable"),
+            };
+            with_files(Some(ca.as_bytes()), Some(&cert), Some(&key))
+        };
+        let config = with_size(ONE_MIB).unwrap().unwrap();
+        assert_eq!(config.client_cert_sha256.as_ref().unwrap().len(), 1);
+        let error = with_size(ONE_MIB + 1).unwrap_err();
+        assert_eq!(error, SinkConfigError::TooLarge(var));
+        assert_eq!(error.variable(), var);
+        let message = error.to_string();
+        assert_eq!(
+            message,
+            format!("the file named by {var} is larger than 1 MiB")
+        );
+        assert!(!message.contains(path), "{message}");
+    }
+
+    #[test]
+    fn a_client_certificate_file_larger_than_1_mib_is_refused() {
+        refuses_a_client_file_over_1_mib(CLIENT_CERT_FILE_VAR, CERT_PATH);
+    }
+
+    #[test]
+    fn a_client_key_file_larger_than_1_mib_is_refused() {
+        refuses_a_client_file_over_1_mib(CLIENT_KEY_FILE_VAR, KEY_PATH);
     }
 
     /// Reads a configuration from `vars`, raw OS strings, with the files of
@@ -1448,13 +1779,13 @@ mod tests {
         let config = with_endpoint(ENDPOINT).unwrap().unwrap();
         assert_eq!(
             config.canonical_json(),
-            "{\"ca_sha256\":[\"14a7198864e29e13810d5ab91fb5aaffe4432ee4755529d6330542e71b43d67d\"],\
+            "{\"ca_sha256\":[\"28b3af5a5545eb43635f600ea71b1503886f99d9681c9f3f504e5134f194edc9\"],\
              \"client_cert_sha256\":null,\"endpoint\":\"sink.example:6514\",\
              \"server_name\":\"sink.example\"}"
         );
         assert_eq!(
             hex(&config.digest()),
-            "d20ac87482188d5ef815cf2f8f24c67867f0c3bcfbad67c868428553adce462c"
+            "e422faa0299d035f32b8ccdf8b499e01a05de2b2d467beaa6d6916111f8b0b85"
         );
 
         // Two CAs out of order with a duplicate, a two-certificate client
@@ -1483,7 +1814,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             hex(&config.digest()),
-            "db0c9dde54575b79b67dc9d9e0a3409f2ec0c4577ef578d07a82724e065d5594"
+            "88fc68ed14de28bb906747d1997595f5aac3812138dac5edb71a4c2064de5f66"
         );
     }
 
@@ -1609,7 +1940,7 @@ mod tests {
         let fixture = Fixture::load();
         let config = read(
             &[
-                (ENDPOINT_VAR, "sentinel-host.example:6514"),
+                (ENDPOINT_VAR, "sentinel-host.example:6599"),
                 (CA_FILE_VAR, CA_PATH),
                 (SERVER_NAME_VAR, "sentinel-name.example"),
                 (CLIENT_CERT_FILE_VAR, CERT_PATH),
@@ -1624,8 +1955,162 @@ mod tests {
             debug,
             "SinkConfig { ca_certificates: 1, client_auth: true, .. }"
         );
-        for marker in ["sentinel", "6514", "path-marker", "/etc"] {
+        for marker in ["sentinel", "6599", "path-marker", "/etc"] {
             assert!(!debug.contains(marker), "{debug}");
         }
+    }
+
+    // The previous sink (D6d).
+
+    /// Reads the previous sink's configuration from `vars`.
+    fn read_previous(
+        vars: &[(&str, &str)],
+        files: &HashMap<&str, Vec<u8>>,
+    ) -> Result<Option<SinkConfig>, PreviousConfigError> {
+        SinkConfig::previous_from_lookup_with_files(
+            |var| {
+                vars.iter()
+                    .find(|(name, _)| *name == var)
+                    .map(|(_, value)| OsString::from(value))
+            },
+            |path| files.get(path.to_str().unwrap()).cloned(),
+        )
+    }
+
+    /// The previous sink's variables are the sink's five with the
+    /// `PREVIOUS_` prefix, read by the same rules: the same values give the
+    /// same digest, the sink's own variables are not read, and none set is
+    /// no previous sink.
+    #[test]
+    fn the_previous_sink_is_read_from_its_own_variables_by_the_same_rules() {
+        let fixture = Fixture::load();
+        let files = files(&fixture);
+        let current = [
+            (ENDPOINT_VAR, "sink.example:6514"),
+            (CA_FILE_VAR, CA_PATH),
+            (SERVER_NAME_VAR, "name.example"),
+            (CLIENT_CERT_FILE_VAR, CERT_PATH),
+            (CLIENT_KEY_FILE_VAR, KEY_PATH),
+        ];
+        let previous: Vec<(&str, &str)> = current
+            .iter()
+            .map(|(var, value)| (previous_var(var).unwrap(), *value))
+            .collect();
+        assert_eq!(
+            previous.iter().map(|(var, _)| *var).collect::<Vec<_>>(),
+            [
+                "SKYOAUTH_AUDIT_SINK_PREVIOUS_ENDPOINT",
+                "SKYOAUTH_AUDIT_SINK_PREVIOUS_CA_FILE",
+                "SKYOAUTH_AUDIT_SINK_PREVIOUS_SERVER_NAME",
+                "SKYOAUTH_AUDIT_SINK_PREVIOUS_CLIENT_CERT_FILE",
+                "SKYOAUTH_AUDIT_SINK_PREVIOUS_CLIENT_KEY_FILE",
+            ]
+        );
+        let sink = read(&current, &files).unwrap().unwrap();
+        let old = read_previous(&previous, &files).unwrap().unwrap();
+        assert_eq!(old.digest(), sink.digest());
+        assert!(old.client_cert_sha256.is_some());
+        // The sink's own variables are not the previous sink's, and the
+        // previous sink's are not the sink's.
+        assert!(read_previous(&current, &files).unwrap().is_none());
+        assert!(read(&previous, &files).unwrap().is_none());
+        assert!(read_previous(&[], &files).unwrap().is_none());
+        let empty: Vec<(&str, &str)> = previous.iter().map(|(var, _)| (*var, "")).collect();
+        assert!(read_previous(&empty, &files).unwrap().is_none());
+        // Another endpoint, another digest.
+        let other = read_previous(
+            &[
+                (PREVIOUS_ENDPOINT_VAR, "sink.example:6515"),
+                (PREVIOUS_CA_FILE_VAR, CA_PATH),
+            ],
+            &files,
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(other.digest(), sink.digest());
+    }
+
+    /// A partial or invalid previous configuration is the sink's error,
+    /// naming the previous sink's variable in its text, its `variable` and
+    /// its `Debug`, never a value or the sink's own variable.
+    #[test]
+    fn a_previous_configuration_error_names_the_previous_variable_and_no_value() {
+        let fixture = Fixture::load();
+        let files = files(&fixture);
+        let cases: [(Vec<(&str, &str)>, &str); 6] = [
+            (
+                vec![(PREVIOUS_ENDPOINT_VAR, "sentinel-host.example:6599")],
+                PREVIOUS_CA_FILE_VAR,
+            ),
+            (
+                vec![(PREVIOUS_SERVER_NAME_VAR, "sentinel-name.example")],
+                PREVIOUS_ENDPOINT_VAR,
+            ),
+            (
+                vec![
+                    (PREVIOUS_ENDPOINT_VAR, "sentinel-host.example:99999"),
+                    (PREVIOUS_CA_FILE_VAR, CA_PATH),
+                ],
+                PREVIOUS_ENDPOINT_VAR,
+            ),
+            (
+                vec![
+                    (PREVIOUS_ENDPOINT_VAR, "sentinel-host.example:6599"),
+                    (PREVIOUS_CA_FILE_VAR, "/etc/sink/missing-path-marker.pem"),
+                ],
+                PREVIOUS_CA_FILE_VAR,
+            ),
+            (
+                vec![
+                    (PREVIOUS_ENDPOINT_VAR, "sentinel-host.example:6599"),
+                    (PREVIOUS_CA_FILE_VAR, CA_PATH),
+                    (PREVIOUS_CLIENT_CERT_FILE_VAR, CERT_PATH),
+                ],
+                PREVIOUS_CLIENT_KEY_FILE_VAR,
+            ),
+            (
+                vec![
+                    (PREVIOUS_ENDPOINT_VAR, "sentinel-host.example:6599"),
+                    (PREVIOUS_CA_FILE_VAR, CA_PATH),
+                    (PREVIOUS_CLIENT_CERT_FILE_VAR, CERT_PATH),
+                    (PREVIOUS_CLIENT_KEY_FILE_VAR, CA_PATH),
+                ],
+                PREVIOUS_CLIENT_KEY_FILE_VAR,
+            ),
+        ];
+        for (vars, named) in cases {
+            let error = read_previous(&vars, &files).unwrap_err();
+            let (text, debug) = (error.to_string(), format!("{error:?}"));
+            assert_eq!(error.variable(), named, "{text}");
+            assert!(text.contains(named), "{text}");
+            assert_eq!(debug, format!("PreviousConfigError({named:?})"));
+            // (The endpoint error's fixed text shows the example
+            // `[::1]:6514`; the port given is 6599.)
+            for marker in ["sentinel", "6599", "99999", "path-marker", "/etc"] {
+                assert!(!text.contains(marker) && !debug.contains(marker), "{text}");
+            }
+            // Every variable it names is the previous sink's.
+            for (current, _) in PREVIOUS_VARS {
+                assert!(
+                    !text
+                        .replace("SKYOAUTH_AUDIT_SINK_PREVIOUS_", "")
+                        .contains(current),
+                    "{text}"
+                );
+            }
+        }
+        // Each error's variable maps to its previous counterpart.
+        let mismatch = PreviousConfigError(SinkConfigError::ClientKeyMismatch);
+        assert_eq!(mismatch.variable(), PREVIOUS_CLIENT_KEY_FILE_VAR);
+        assert!(
+            mismatch
+                .to_string()
+                .contains(&format!("named by {PREVIOUS_CLIENT_CERT_FILE_VAR}")),
+            "{mismatch}"
+        );
+        assert_eq!(
+            PreviousConfigError(SinkConfigError::InvalidServerName).variable(),
+            PREVIOUS_SERVER_NAME_VAR
+        );
     }
 }

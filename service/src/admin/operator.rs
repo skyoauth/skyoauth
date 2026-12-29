@@ -124,7 +124,28 @@
 //! accepts for an instance `security_admin` request: an enabled identity,
 //! one of its credentials enabled and unrevoked, and its enabled
 //! `security_admin` binding with no tenant (the crate-private
-//! `registry::lock_active_security_admin`). The check runs after the write, in its
+//! `registry::lock_active_security_admin`), and only a credential whose key
+//! algorithm the signature algorithm policy does not mark `blocked`, since
+//! an operator on a blocked key cannot sign in (slice 4; the lead's ruling,
+//! 2026-12-28): a write that would leave only operators on blocked keys is
+//! refused too. Before the write, the write reads the policy row without a
+//! lock (a policy that cannot be read, or no row, is
+//! [`AdminWriteError::PolicyUnavailable`] before the write) and whether a
+//! usable `security_admin` exists. When none does (every one is on a
+//! blocked key already, as a policy blocked at start can leave it), the
+//! write cannot remove the last one and the check passes, so an unrelated
+//! write, or one that narrows an operator already unusable, is not
+//! refused. Online the requester is itself a usable one (the anchored
+//! check refuses a blocked key), so only a library caller, or a request
+//! whose own key a start blocks between its sign-in and this read, meets
+//! that pass. The policy row is not locked: only the startup mirror writes
+//! its algorithm policy, and a mirror that blocks a key between this read
+//! and the commit leaves the state a mirror alone may leave (blocking the
+//! only `security_admin`'s key is allowed; a restore with an allowed key
+//! is the way out, and so is a start that moves the key out of `blocked`
+//! while an active `security_admin` is left on it, which this pass may
+//! remove, leaving the restore alone). The check runs after the write, in
+//! its
 //! savepoint, and locks the operator it finds `FOR SHARE` until the
 //! transaction ends, so two concurrent writes cannot each remove what the
 //! other counted on (see the registry's "Active instance `security_admin`";
@@ -250,7 +271,9 @@
 //! rows `FOR SHARE` (the `0005` order); for a gated write the policy row
 //! `FOR SHARE` (an enrollment or a rotation reads its signature algorithm
 //! policy from the row it holds); for a tenant binding create or enable the
-//! tenant row `FOR SHARE`; the write, whose creates and binding update take the
+//! tenant row `FOR SHARE`; for a narrowing write the policy row's
+//! algorithm policy and the usable `security_admin` count, both without a
+//! lock; the write, whose creates and binding update take the
 //! `recovery_state` row `FOR SHARE` (the registry's "Writes and a
 //! restoration") and whose updates lock their row; for a narrowing write
 //! the active `security_admin` it finds, `FOR SHARE`; then the audit head,
@@ -292,8 +315,12 @@ use std::{fmt, time::SystemTime};
 use sqlx::{Postgres, Transaction};
 
 use super::workload::{check_tenant, security_admin};
-use super::{AdminRequest, AdminWriteError, Audited, check_identity_algorithm, widening_mode};
+use super::{
+    AdminRequest, AdminWriteError, Audited, append_applied_event, check_identity_algorithm,
+    widening_mode,
+};
 use crate::algorithm_enforcement::{ADMIN_CREDENTIAL_FLAGGED, warn_flagged};
+use crate::algorithm_policy::{AlgorithmState, PolicyKey};
 use crate::identity::canonical_public_identity_with_algorithm;
 use crate::ids::IdKind;
 use crate::operation::operator_plan::{BindingPlan, CredentialAddPlan, EnrollPlan};
@@ -303,9 +330,8 @@ use crate::operation::{
 };
 use crate::persistence::registry::{
     self, AdminCredential, AdminIdentity, AdminRole, AdminRoleBinding, AdminRoleBindingChanges,
-    AuditActor, AuditEvent, InvariantKind, JsonObject, KeyAlgorithm, NewAdminCredentialKey,
-    NewAdminIdentity, NewAdminRoleBinding, RegistryError, Status, append_audit_event,
-    is_valid_trust_anchor_ref,
+    AuditActor, InvariantKind, JsonObject, KeyAlgorithm, NewAdminCredentialKey, NewAdminIdentity,
+    NewAdminRoleBinding, RegistryError, Status, is_valid_trust_anchor_ref,
 };
 use crate::trust::write::{Mode, in_savepoint};
 
@@ -388,29 +414,19 @@ fn operator_event(
     }
 }
 
-/// The last step of a write applied at once: its event with a generated
-/// ID, at the request's `now`, with `outcome` (`success`, or for a gated
-/// write the gate's outcome).
-async fn append_operator_event(
-    transaction: &mut Transaction<'_, Postgres>,
-    request: &AdminRequest<'_>,
-    event: UnstampedEvent,
-    outcome: &str,
-) -> Result<AuditEvent, AdminWriteError> {
-    let id = request.ids.new_id(IdKind::AuditEvent)?;
-    Ok(append_audit_event(transaction, &event.stamp(&id, request.now, outcome)).await?)
-}
-
 /// The pending branch of a gated write (S5c; the proposal's request step
 /// 8): an instance operation (R9; no `tenant_id`, a tenant binding's
 /// included, whose tenant is in the plan), with its ID and its
 /// `administrative_operation.create` event's from the generator, in that
-/// order, after the IDs the plan holds.
-async fn request_pending(
+/// order, after the IDs the plan holds. The egress create and enable
+/// ([`super::egress`]) call it too: their operations are instance ones.
+/// So do the grant kinds of [`super::workload`], whose operations are their
+/// tenant's (`tenant_id`); every other caller passes `None`.
+pub(super) async fn request_pending(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     requester: &Requester,
-    kind: OperationKind,
+    (kind, tenant_id): (OperationKind, Option<&str>),
     expected_revision: i64,
     plan: JsonObject,
 ) -> Result<PendingOperation, AdminWriteError> {
@@ -425,7 +441,7 @@ async fn request_pending(
     };
     let pending = PendingRequest {
         kind,
-        tenant_id: None,
+        tenant_id,
         expected_revision,
         plan,
     };
@@ -512,7 +528,7 @@ async fn append_flagged_use(
     flagged: Option<UnstampedEvent>,
 ) -> Result<(), AdminWriteError> {
     if let Some(event) = flagged {
-        append_operator_event(transaction, request, event, OUTCOME_SUCCESS).await?;
+        append_applied_event(transaction, request, event, OUTCOME_SUCCESS).await?;
     }
     Ok(())
 }
@@ -526,14 +542,58 @@ fn warn_flagged_pending(credential_id: &str, (algorithm, flagged): KeyPolicy) {
     }
 }
 
-/// After a narrowing write: an active instance `security_admin` is left,
-/// locked until the transaction ends, the requester's credential looked at
-/// first; otherwise [`AdminWriteError::LastSecurityAdmin`].
+/// What a narrowing write reads before its write for the last-admin check
+/// ([`last_admin_check`], then [`require_security_admin_left`]).
+struct LastAdminCheck {
+    /// The names of the signature algorithm policy's `blocked` keys.
+    blocked: Vec<&'static str>,
+    /// Whether a usable instance `security_admin` existed before the write.
+    usable_before: bool,
+}
+
+/// Before a narrowing write: the signature algorithm policy's `blocked`
+/// keys, read without a lock (a policy that cannot be read is
+/// [`AdminWriteError::PolicyUnavailable`], no policy at all), and whether a
+/// usable instance `security_admin` exists, one whose credential's key is
+/// not blocked (see the module docs, "The last instance
+/// `security_admin`").
+async fn last_admin_check(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<LastAdminCheck, AdminWriteError> {
+    let policy = registry::get_available_signature_algorithm_policy(&mut **transaction)
+        .await?
+        .ok_or(AdminWriteError::PolicyUnavailable)?;
+    let blocked: Vec<&'static str> = policy
+        .keys_in(AlgorithmState::Blocked)
+        .into_iter()
+        .map(PolicyKey::name)
+        .collect();
+    let usable_before =
+        registry::usable_security_admin_exists(&mut **transaction, &blocked).await?;
+    Ok(LastAdminCheck {
+        blocked,
+        usable_before,
+    })
+}
+
+/// After a narrowing write: if a usable instance `security_admin` existed
+/// before it, one is left, locked until the transaction ends, the
+/// requester's credential looked at first; otherwise
+/// [`AdminWriteError::LastSecurityAdmin`]. A write when none was usable
+/// before removes no usable one and passes.
 async fn require_security_admin_left(
     transaction: &mut Transaction<'_, Postgres>,
     requester: &Requester,
+    check: &LastAdminCheck,
 ) -> Result<(), AdminWriteError> {
-    if registry::lock_active_security_admin(transaction, &requester.credential_id).await? {
+    if !check.usable_before
+        || registry::lock_active_security_admin(
+            transaction,
+            &requester.credential_id,
+            &check.blocked,
+        )
+        .await?
+    {
         Ok(())
     } else {
         Err(AdminWriteError::LastSecurityAdmin)
@@ -761,7 +821,8 @@ pub async fn enroll_operator(
                 let kind = OperationKind::OperatorEnroll;
                 let plan = plan.to_plan();
                 let pending =
-                    request_pending(transaction, request, &requester, kind, 0, plan).await?;
+                    request_pending(transaction, request, &requester, (kind, None), 0, plan)
+                        .await?;
                 return Ok(Gated::Pending(pending));
             }
         };
@@ -769,9 +830,9 @@ pub async fn enroll_operator(
         let (identity, credential, [identity_event, credential_event], flagged) =
             apply_enroll(transaction, &requester, ids, (key, key_policy), request.now).await?;
         let identity_event =
-            append_operator_event(transaction, request, identity_event, outcome).await?;
+            append_applied_event(transaction, request, identity_event, outcome).await?;
         let credential_event =
-            append_operator_event(transaction, request, credential_event, outcome).await?;
+            append_applied_event(transaction, request, credential_event, outcome).await?;
         append_flagged_use(transaction, request, flagged).await?;
         Ok(Gated::Applied(Enrolled {
             identity: Audited {
@@ -823,14 +884,15 @@ pub async fn add_operator_credential(
                 let kind = OperationKind::OperatorCredentialAdd;
                 let plan = plan.to_plan();
                 let pending =
-                    request_pending(transaction, request, &requester, kind, 0, plan).await?;
+                    request_pending(transaction, request, &requester, (kind, None), 0, plan)
+                        .await?;
                 return Ok(Gated::Pending(pending));
             }
         };
         let ids = (admin_id, credential_id.as_str());
         let (row, event, flagged) =
             apply_credential_add(transaction, &requester, ids, (key, key_policy)).await?;
-        let event = append_operator_event(transaction, request, event, outcome).await?;
+        let event = append_applied_event(transaction, request, event, outcome).await?;
         append_flagged_use(transaction, request, flagged).await?;
         Ok(Gated::Applied(Audited { row, event }))
     })
@@ -852,10 +914,11 @@ pub async fn disable_operator(
 ) -> Result<Audited<AdminIdentity>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        let check = last_admin_check(transaction).await?;
         let row = registry::disable_enabled_admin_identity(&mut **transaction, admin_id).await?;
-        require_security_admin_left(transaction, &requester).await?;
+        require_security_admin_left(transaction, &requester, &check).await?;
         let event = operator_event(&requester, IDENTITY_DISABLE, &row.id, None, None);
-        let event = append_operator_event(transaction, request, event, OUTCOME_SUCCESS).await?;
+        let event = append_applied_event(transaction, request, event, OUTCOME_SUCCESS).await?;
         Ok(Audited { row, event })
     })
     .await
@@ -876,15 +939,16 @@ pub async fn revoke_operator_credential(
 ) -> Result<Audited<AdminCredential>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        let check = last_admin_check(transaction).await?;
         let row = registry::revoke_unrevoked_admin_credential(
             &mut **transaction,
             credential_id,
             request.now,
         )
         .await?;
-        require_security_admin_left(transaction, &requester).await?;
+        require_security_admin_left(transaction, &requester, &check).await?;
         let event = operator_event(&requester, CREDENTIAL_DISABLE, &row.id, None, None);
-        let event = append_operator_event(transaction, request, event, OUTCOME_SUCCESS).await?;
+        let event = append_applied_event(transaction, request, event, OUTCOME_SUCCESS).await?;
         Ok(Audited { row, event })
     })
     .await
@@ -925,13 +989,14 @@ pub async fn create_role_binding(
                 let kind = OperationKind::OperatorRoleBindingCreate;
                 let plan = plan.to_plan();
                 let pending =
-                    request_pending(transaction, request, &requester, kind, 0, plan).await?;
+                    request_pending(transaction, request, &requester, (kind, None), 0, plan)
+                        .await?;
                 return Ok(Gated::Pending(pending));
             }
         };
         let id = request.ids.new_id(IdKind::AdminRoleBinding)?;
         let (row, event) = apply_binding_create(transaction, &requester, &id, new).await?;
-        let event = append_operator_event(transaction, request, event, outcome).await?;
+        let event = append_applied_event(transaction, request, event, outcome).await?;
         Ok(Gated::Applied(Audited { row, event }))
     })
     .await
@@ -985,7 +1050,7 @@ pub async fn enable_role_binding(
                     transaction,
                     request,
                     &requester,
-                    kind,
+                    (kind, None),
                     expected_revision,
                     plan,
                 )
@@ -995,7 +1060,7 @@ pub async fn enable_role_binding(
         };
         let (row, event) =
             apply_binding_enable(transaction, &requester, id, expected_revision).await?;
-        let event = append_operator_event(transaction, request, event, outcome).await?;
+        let event = append_applied_event(transaction, request, event, outcome).await?;
         Ok(Gated::Applied(Audited { row, event }))
     })
     .await
@@ -1019,6 +1084,7 @@ pub async fn disable_role_binding(
 ) -> Result<Audited<AdminRoleBinding>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        let check = last_admin_check(transaction).await?;
         let changes = AdminRoleBindingChanges {
             status: Status::Disabled,
         };
@@ -1029,7 +1095,7 @@ pub async fn disable_role_binding(
             &changes,
         )
         .await?;
-        require_security_admin_left(transaction, &requester).await?;
+        require_security_admin_left(transaction, &requester, &check).await?;
         let event = operator_event(
             &requester,
             BINDING_DISABLE,
@@ -1037,7 +1103,7 @@ pub async fn disable_role_binding(
             Some(expected_revision),
             Some(row.revision),
         );
-        let event = append_operator_event(transaction, request, event, OUTCOME_SUCCESS).await?;
+        let event = append_applied_event(transaction, request, event, OUTCOME_SUCCESS).await?;
         Ok(Audited { row, event })
     })
     .await

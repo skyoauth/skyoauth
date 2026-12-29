@@ -38,7 +38,7 @@ with the pinned `search_path` of the guard functions".
   has `/healthz` only (`service/src/lib.rs:31-32`); the root `README.md`
   says "The server does not need a database yet". `AdminState` holds a pool
   (`service/src/admin_http/mod.rs:264-271`), but nothing serves the admin
-  router before the rustls acceptor (S6). So "one URL serves both" is true
+  router before the rustls acceptor (S6, since folded into S7b, which built it). So "one URL serves both" is true
   of the deployment contract, not yet of a running server, and the split
   can land before the first slice that gives `serve()` a pool.
 - **No grants.** No migration of `0001` to `0012` issues a `GRANT` or a
@@ -262,11 +262,11 @@ or `REFERENCES` (foreign key checks run as the table owner, README
 | `audience_tenant_assignment`       | yes    | `allowed_profiles`, `allowed_scopes`, `constraint_versions`, `status`                                                               | no     | `admin::workload` (`audience.rs:129`, `:195-197`; `admin/workload.rs:327`); locked by the `0010` guard (F1)                        |
 | `resource_server_checker`          | yes    | `public_mtls_identity`, `key_algorithm`, `status`                                                                                   | no     | `admin::workload` (`audience.rs:217`, `:268-270`, `:299`, `:333`)                                                                  |
 | `resource_server_checker_tenant`   | yes    | none                                                                                                                                | yes    | `admin::workload` (`audience.rs:303`, `:339`)                                                                                      |
-| `resource_action`                  | yes    | `required_scopes`, `accepted_profiles`, `required_resource_dimensions`, `live_check_required`, `status`                             | no     | `admin::workload` (`audience.rs:361`, `:417-420`)                                                                                  |
+| `resource_action`                  | yes    | `required_scopes`, `accepted_profiles`, `required_resource_dimensions`, `live_check_required`, `stream_capable`, `max_stream_duration_seconds`, `max_session_lease_seconds`, `status`                             | no     | `admin::workload` (`audience.rs:361`, `:417-420`)                                                                                  |
 | `trust_keyset`                     | yes    | `name`, `status`                                                                                                                    | no     | tests only (`trust.rs:48`, `:105`); locked `FOR NO KEY UPDATE` by `trust::keyset` (`keyset.rs:479`)                                |
 | `trust_keyset_version`             | yes    | `status`                                                                                                                            | no     | `trust::keyset` only (`trust.rs:154`, `:316-318`)                                                                                  |
 | `trust_source`                     | yes    | the 15 mutable columns of `trust.rs:443-449`, `name` to `status`                                                                    | no     | `trust::source` only (`trust.rs:356`, `:443-449`; lock `source.rs:463`)                                                            |
-| `principal_binding`                | yes    | `name`, `profile`, `claim_match_policy`, `status`                                                                                   | no     | tests only (`grant.rs:172`, `:243-245`); no hard delete in code (F6)                                                               |
+| `principal_binding`                | yes    | `name`, `profile`, `claim_match_policy`, `status`                                                                                   | yes    | `admin::workload` (S3c-1: create, update, disable and delete; the `0006` guard allows a delete of a disabled binding only, and the writer refuses a referenced one) |
 | `service_identity`                 | yes    | `name`, `max_scopes`, `max_resource_constraints`, `status`                                                                          | no     | `admin::workload` (S3b: `create_service_principal`, `update_service_identity`, `disable_service_identity`; `grant.rs:282`, `:353-355`; list bumps `:76-125`)|
 | `service_identity_resource_server` | yes    | none                                                                                                                                | yes    | `admin::workload` (S3b: `create_service_principal`, `add_`/`remove_service_identity_resource_server`; `grant.rs:286`, `list_add!`/`list_remove!`)|
 | `service_grant`                    | yes    | `name`, `scopes`, `default_scopes`, `resource_constraints`, `max_ttl`, `valid_until`, `status`, `activation_state`                  | yes    | `admin::workload` (S3b: create, update, disable and delete; the `0006` guard allows a delete of a disabled, non-impersonation grant only); the `0004` check locks it, the `0009` guard reads `id`, `mode`, `xmin`                    |
@@ -275,9 +275,25 @@ or `REFERENCES` (foreign key checks run as the table owner, README
 | `admin_identity`                   | yes    | `status`                                                                                                                            | no     | bootstrap, recovery (`operator.rs:633`); `disable_admin_identity` (`:670`)                                                         |
 | `admin_credential`                 | yes    | `status`, `revoked_at`                                                                                                              | no     | bootstrap, recovery (`operator.rs:691`, `recovery.rs:613`); `revoke_admin_credential` (`operator.rs:735`)                          |
 | `admin_role_binding`               | yes    | `status`                                                                                                                            | no     | bootstrap (`operator.rs:761`); update tests only (`:602`, `:802`); locked `FOR SHARE` (`operation.rs:401`)                         |
-| `recovery_state`                   | yes    | `recovery_public_key`, `recovery_key_epoch`                                                                                         | no     | bootstrap (`bootstrap.rs:271`), restore (`recovery.rs:619`)                                                                        |
+| `recovery_state`                   | yes    | `recovery_key_algorithm`, `recovery_public_key`, `recovery_key_epoch` (the algorithm added by T13.11 PR 2)                          | no     | bootstrap (`bootstrap.rs:271`), restore (`recovery.rs:619`)                                                                        |
+| `recovery_key_history`             | yes    | none (T13.11 PR 2; append-only)                                                                                                     | no     | bootstrap (epoch 1) and restore (each rotation), in the transaction that writes `recovery_state`; read by the issue and the restore |
 | `administrative_operation`         | yes    | `consumed_at`, `revoked_at`, `revocation_operation_id`, `outcome`                                                                   | no     | `registry::operation` (`operation.rs:301`, `:362`, `:366`), recovery (`recovery.rs:570`, `:580`, `:626`)                           |
 | `consumed_assertion`               | yes    | **none**                                                                                                                            | no     | `registry::assertion` only (`assertion.rs:147`, `:223`), no conflict target, so `INSERT` alone (README :1034-1039); no `SELECT`    |
+| `issuer_key_version`               | no     | none                                                                                                                                | no     | none yet (added by `0013`; the `/admin/v1/issuer-keys` routes bring their grants)                                                  |
+| `application_origin`               | yes    | `security_status`, `security_reason`, `security_revision`                                                                           | no     | tests only (`persistence::human`, added by `0014`)                                                                                 |
+| `oauth_client`                     | yes    | `status`                                                                                                                            | no     | tests only (`persistence::human`)                                                                                                  |
+| `oauth_client_resource_server`     | yes    | none                                                                                                                                | no     | tests only (`persistence::human`: `create_oauth_client`)                                                                           |
+| `human_access_policy`              | yes    | `status`                                                                                                                            | no     | tests only (`persistence::human`)                                                                                                  |
+| `human_provider`                   | yes    | `status`                                                                                                                            | no     | tests only (`persistence::human`)                                                                                                  |
+| `tenant_login_state`               | **no** | **none**                                                                                                                            | no     | none yet (the provider transition, T13.9, brings its grants); read by the live authentication read                                 |
+| `human_authentication`             | yes    | `revoked_at`                                                                                                                        | no     | tests only (`persistence::human`)                                                                                                  |
+| `browser_flow_binding`             | yes    | `consumed_at`                                                                                                                       | no     | tests only (`persistence::human`, added by `0015`)                                                                                 |
+| `oidc_transaction`                 | yes    | `consumed_at`                                                                                                                       | no     | tests only (`persistence::human`)                                                                                                  |
+| `session`                          | yes    | `last_seen_at`, `idle_expires_at`, `revoked_at`                                                                                     | no     | tests only (`persistence::human`)                                                                                                  |
+| `oauth_authorization_request`      | yes    | `browser_flow_hash`, `principal_id`, `human_authentication_id`, `confirmation_status`, `approved_at`, `consumed_at`                 | no     | tests only (`persistence::human`, added by `0016`)                                                                                 |
+| `oauth_authorization_code`         | yes    | `consumed_at`                                                                                                                       | no     | tests only (`persistence::human`)                                                                                                  |
+| `cli_refresh_family`               | yes    | `absolute_expires_at`, `idle_timeout_seconds`, `idle_expires_at`, `current_generation`, `last_issued_at`, `revoked_at`              | no     | tests only (`persistence::human`); locked `FOR UPDATE` by the rotation                                                             |
+| `cli_refresh_credential`           | yes    | `consumed_at`, the five `retry_` receipt columns, `encrypted_retry_response`, `retry_encryption_key_ref`                            | no     | tests only (`persistence::human`); locked `FOR UPDATE` by the rotation                                                             |
 
 **Must not hold.** `UPDATE`, `DELETE` or `TRUNCATE` on `audit_event`;
 `INSERT`, `DELETE` or `TRUNCATE` on `audit_chain_head` and on
@@ -286,7 +302,7 @@ or `REFERENCES` (foreign key checks run as the table owner, README
 `0006` guards keep undeletable (every table above marked "no" except
 `_sqlx_migrations`, `consumed_assertion` and `principal_binding`, whose
 `0006` guards allow a delete under a condition; `service_grant` is granted
-`DELETE` since S3b; F6); `UPDATE` on any column the `0002` to `0004` immutability guards
+`DELETE` since S3b and `principal_binding` since S3c-1; F6); `UPDATE` on any column the `0002` to `0004` immutability guards
 protect, except the lock-only grant of F5. The guards refuse most of these
 anyway (`SK001`); the privileges make the refusal a `42501` that does not
 depend on the triggers being enabled.
@@ -353,7 +369,7 @@ depend on the triggers being enabled.
   `principal_binding` and `service_grant`, whose `0006` guards allow it for
   a disabled row (never for an impersonation grant) under ADR-008 item 3.
   Each is added to the grants file by the PR that adds its writer:
-  `service_grant` by S3b, `principal_binding` still waits.
+  `service_grant` by S3b, `principal_binding` by S3c-1.
 - **R9 (lead pick): grant the registry surface, tests-only writers
   included.** Least privilege would leave out the binding, service
   identity, grant and keyset writers that no production code calls yet.
@@ -664,7 +680,7 @@ unit test, in `runtime_privileges.rs`'s `#[cfg(test)]` module).
   and `admin_role_binding.role`, among other tables).
   `the_grants_file_updates_exactly_the_columns_of_section_4` (a unit test
   in `runtime_privileges.rs`, no database) holds section 4's `UPDATE`
-  columns for all 29 tables, written out in the test, and compares each
+  columns for all 31 tables, written out in the test, and compares each
   entry with them; widening an entry now takes a second edit. The two
   gains above and a column on an `UPDATE`-less table fail it.
 - *Mutants*, each applied alone to the grants file and run against the
@@ -1113,8 +1129,20 @@ Not part of the role split; recorded here at the lead's request. The
 requirement comes from the test session; which of its two forms S6 takes
 is not picked here.
 
+**Since then** (a pointer, not a rewrite): S6 is folded into S7b (ruled by
+the lead, 2026-12-12; [the S7 note](s7-admin-listener.md), 2(g)7 and 7.4).
+The anchor duty below is done at the HTTP edge by S7a-3's third part:
+`AdminPeer` carries the trust anchor references the client's chain
+verified under, and `AdminPeer::check_anchor` requires the credential's
+`trust_anchor_ref` to be one of them before the operator is authenticated
+or authorized (the S7 note, 2(e), items 7 and 12). The chain verification
+against the configured CA bundles and the check of the presented key at
+the handshake (item 1) are S7b's, planned and not built (S7b-3):
+`from_peer_spki` still has no caller outside the tests. The text below
+describes `main` at `1c467e9`, the code references included.
+
 D5 rules that "the certificate chain anchor must equal the credential's
-`trust_anchor_ref`" (tasks :1021). Nothing enforces it yet:
+`trust_anchor_ref`" (tasks §13, "D5 admin transport"). Nothing enforces it yet:
 
 - `AdminPeer` (`service/src/admin_http/peer.rs:31-33`) holds only
   `public_identity`; its one production constructor,
@@ -1135,7 +1163,10 @@ an anchor field that the lookups compare with `c.trust_anchor_ref`.
 - **Lead picks for the split:** S5 owns enrolment and the credential state
   (`public_identity`, `trust_anchor_ref`, status); S6 owns the handshake and
   the chain verification against the trust anchor; S7 owns the
-  canonicalization of the presented key (tasks :1024).
+  canonicalization of the presented key (tasks §13, "Canonical public
+  identity"). Folded since (see above): S7a-3 did the anchor comparison at
+  the edge; the chain verification and the canonicalization at the
+  handshake are S7b's (the S7 note, 2(e) item 1), planned.
 
 ## Risks and open items
 

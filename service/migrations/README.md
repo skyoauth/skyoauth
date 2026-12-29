@@ -175,13 +175,13 @@ requires revision 1 on insert and exactly +1 on every update. The
   `instance_security_policy` gains `signature_algorithm_policy text
   COLLATE "C" NOT NULL`, the policy `SKYOAUTH_SIGNATURE_ALGORITHMS`
   configures, as canonical text: every key once, byte-wise sorted, each
-  `allowed`, `flagged` or `refused`
+  `allowed`, `flagged`, `refused` or `blocked` (below)
   (`ed25519=…,p256=…,p384=…,p521=…,rsa=…,rsa2048=…`). Its `DEFAULT` is
   every key `allowed`, so a row inserted without it (bootstrap's) holds
   the default; its unnamed `CHECK`
   (`instance_security_policy_signature_algorithm_policy_check`, a regular
-  expression anchored at both ends) refuses any other text, `blocked`, a
-  missing or repeated key, another order or case, white space and a
+  expression anchored at both ends) refuses any other text, another state,
+  a missing or repeated key, another order or case, white space and a
   trailing newline included (`23514`). The column is mirrored: it is the
   fourth argument of `skyoauth_check_policy_revision(…)`, so the
   startup mirror writes it at the same revision and an `UPDATE` of it
@@ -189,6 +189,25 @@ requires revision 1 on insert and exactly +1 on every update. The
   it (`runtime_privileges.sql`). The amendment changes the checksum of
   `0002` again: a database created from the earlier text is recreated,
   not migrated.
+
+- **`blocked` state** (amended in place on 2026-12-12 under the pre-beta
+  exception, "Conventions"; slice 4 of
+  `docs/proposals/signature-algorithm-policy.md`, promoted to release
+  scope by the owner, 2026-12-12; option E1 of
+  `docs/proposals/crypto-agility.md`). The `CHECK` above admits `blocked`
+  as a fourth state of every key, so enforcing it later needs a restart,
+  not a migration. Only the `CHECK`'s state alternatives change; the
+  `DEFAULT` (every key `allowed`, also the state of a key added later),
+  the constraint's name and the mirror trigger are unchanged. The
+  amendment changes the checksum of `0002` again: a database created from
+  the earlier text is recreated, not migrated. Slice 4 enforces it with
+  no migration: the service parses `blocked`
+  (`AlgorithmState::from_name` in `service/src/algorithm_policy.rs`), and
+  the admin request's anchored check reads `admin_credential.key_algorithm`
+  with this column in one statement, refusing a credential whose key is
+  `blocked`. The comment in `0002` that says no service text parses it
+  predates slice 4 and is left as it is, since editing it would change the
+  checksum again.
 
 - **Instance event index** (amended in place on 2026-12-10 under the
   pre-beta exception, "Conventions"; W1 of
@@ -365,9 +384,12 @@ The database does not enforce these rules; the service must:
   transaction that waits for the head deadlocks, and one of them fails with
   `40P01`. The insert's foreign-key check would be such a wait if the
   tenant row were not locked before the head. Never lock the event's
-  tenant row `FOR UPDATE`; lock it `FOR NO KEY UPDATE`, as step 1 of "What
-  0005 adds" locks every row an operation references, since the
-  foreign-key checks after the head lock take `FOR KEY SHARE`. A writer
+  tenant row `FOR UPDATE`; lock it `FOR SHARE`, as the tenant step below
+  and the gated tenant writes do ("The order of the gated tenant writes",
+  under "What 0005 adds"), or `FOR NO KEY UPDATE`, as step 1 of "What
+  0005 adds" locks every other row an operation references, since the
+  foreign-key checks after the head lock take `FOR KEY SHARE`, which
+  conflicts with neither. A writer
   that did lock it `FOR UPDATE` before appending still keeps the
   tenant-then-head order, but one that locks the head first and then a
   tenant row does not. Since `0010` an insert of a service identity's or a
@@ -387,10 +409,14 @@ The database does not enforce these rules; the service must:
   the write succeeds, and released with the write's savepoint when it
   fails; a tenant status write (`FOR NO KEY UPDATE` with its `UPDATE`)
   waits for it, and it for the status write, and neither holds the head
-  while it waits. A gated version of such a write would follow steps 1 to
-  3 of "What 0005 adds" instead, which put `tenant` after the domain
-  tables; `crate::admin` ("Not gated: the D3 seams") notes the
-  reconciliation it then needs. A write
+  while it waits. A gated version of such a write (a grant write, the
+  binding writes and their pending operations) keeps this step in this
+  place and mode, the tenant row `FOR SHARE` once, after the operator rows
+  (and the operation row and the policy row) and before every `0002` to
+  `0004` domain row, and never later in a stronger mode: the amended
+  exception to step 1 of "What 0005 adds", whose whole order is "The
+  order of the gated tenant writes" there (S3c-0 of
+  `docs/proposals/workload-admin-routes.md`). A write
   that creates an `administrative_operation` is the exception to "domain rows first": it
   follows steps 1 to 3 of "What 0005 adds", and its event precedes the
   operation, since `audit_id` is an immediate (not deferrable) foreign key.
@@ -414,7 +440,8 @@ function: every table reuses `skyoauth_reject_immutable_change(…)` from
 no revision, also `skyoauth_check_revision()`; all their triggers are
 `ENABLE ALWAYS`. `status` is `enabled` or `disabled` (inferred; the sources
 speak of disabling and re-enabling, and of an "active" assignment, read as
-`enabled`). Every column is `NOT NULL`.
+`enabled`). Every column is `NOT NULL` but
+`resource_action.max_stream_duration_seconds`.
 
 - **Keys.** `resource_server.audience` is globally unique and exact
   (IR-070) and compared byte-wise. `(resource_server_id, action_name)` is
@@ -432,9 +459,13 @@ speak of disabling and re-enabling, and of an "active" assignment, read as
   (`[[:space:][:cntrl:]]`, as for egress destinations). The
   database does not reject whitespace in `public_mtls_identity`: when `0003`
   was written its form was not specified and could have been a subject DN.
-  The form the service stores (next bullet) has neither. The audience syntax stays open (OQ-IR-9), and Unicode normalization
-  (NFC or NFD) of these values is a service rule: the database compares
-  bytes, so two spellings of one name are two keys.
+  The form the service stores (next bullet) has neither. An audience holds
+  printable ASCII without the space, 0x21 to 0x7E (OQ-IR-9, owner decision
+  2026-12-27); `trust_source.audiences` holds the same, each 1 to 2048 bytes
+  (`0004`). Unicode normalization (NFC or NFD) of action names is a service
+  rule: the database compares bytes, so two spellings of one name are two
+  keys. The `0003` and `0004` audience checks were added in place (pre-beta):
+  a database that applied the earlier files is recreated.
 - **`public_mtls_identity` form.** The service stores `spki-sha256:` and 64
   lowercase hexadecimal digits, which it computes from the checker key's DER
   SubjectPublicKeyInfo with `crate::identity::canonical_public_identity`
@@ -533,6 +564,7 @@ speak of disabling and re-enabling, and of an "active" assignment, read as
   | `resource_server_id_octet_length_check`                           | `id` at most 255 bytes                      |
   | `resource_server_audience_no_space_check`                         | `audience` has no whitespace or controls    |
   | `resource_server_audience_octet_length_check`                     | `audience` at most 2048 bytes               |
+  | `resource_server_audience_printable_check`                        | `audience` holds 0x21 to 0x7E only          |
   | `audience_tenant_assignment_id_octet_length_check`                | `id` at most 255 bytes                      |
   | `audience_tenant_assignment_server_id_octet_length_check`         | `resource_server_id` at most 255 bytes      |
   | `audience_tenant_assignment_tenant_id_octet_length_check`         | `tenant_id` at most 255 bytes               |
@@ -546,6 +578,9 @@ speak of disabling and re-enabling, and of an "active" assignment, read as
   | `resource_action_resource_server_id_octet_length_check`           | `resource_server_id` at most 255 bytes      |
   | `resource_action_action_name_no_space_check`                      | `action_name` has no whitespace or controls |
   | `resource_action_action_name_octet_length_check`                  | `action_name` at most 2048 bytes            |
+  | `resource_action_max_stream_duration_seconds_check`               | `max_stream_duration_seconds` 1 to 3600     |
+  | `resource_action_max_session_lease_seconds_check`                 | `max_session_lease_seconds` 1 to 15         |
+  | `resource_action_stream_duration_capable_check`                   | a duration only when `stream_capable`       |
 
   The other checks on the five tables keep the names PostgreSQL generates
   (the list domains carry their own checks, which are not table
@@ -584,16 +619,19 @@ speak of disabling and re-enabling, and of an "active" assignment, read as
   `required_resource_dimensions`) requires nothing; an empty ceiling
   (`scopes`, `allowed_profiles`, `allowed_scopes`, `accepted_profiles`)
   allows nothing, so it fails closed.
-- **M1a fields only.** `resource_action` has no stream fields
-  (`stream_capable`, `max_stream_duration_seconds`, `stream_class`,
-  `max_session_lease_seconds`); T14.4 adds them in M1b.
-  `live_check_required` has no default (inferred): the service states it.
+- **Stream settings** (T14.4; amended in place under the pre-beta
+  exception). `stream_capable` (default false), `max_stream_duration_seconds`
+  (null, or 1 to 3600, and null unless `stream_capable`) and
+  `max_session_lease_seconds` (default 15, 1 to 15). The upper lease bound is
+  below IR-101's 300 and there is no `stream_class` column, both until
+  identity-registry OQ-IR-8 is answered. `live_check_required` has no default
+  (inferred): the service states it.
 
 The database does not enforce these rules; the service must:
 
-- validate the audience syntax (OQ-IR-9), normalize the Unicode form of
-  audiences and action names, canonicalize `public_mtls_identity` before it
-  is stored, and parse, pin and match the checker's mTLS certificate;
+- normalize the Unicode form of action names, canonicalize
+  `public_mtls_identity` before it is stored, and parse, pin and match the
+  checker's mTLS certificate;
 - check scope vocabulary: that assignment and action scopes lie within the
   resource server's scopes, and that profiles and constraint versions do
   too, where a source requires it (IR-062, IR-110, IR-141);
@@ -614,7 +652,6 @@ The database does not enforce these rules; the service must:
   references stay a service rule until their tables exist;
 - let only instance `security_admin` write these tables (API-147); who may
   assign an audience is authorization, not schema;
-- reject out-of-range or contradictory action rules (IR-103);
 - disable instead of deleting (`0006` rejects a `DELETE` of the four
   revisioned tables; checker tenant rows stay deletable), check the expected
   revision of every write and write the audit event in the same
@@ -663,7 +700,11 @@ not part of it.
   `ca_bundle_ref`, `ca_fingerprint`, `reviewer_credential_ref` and the
   version `fingerprint` are compared or resolved exactly. They get the
   egress destination rules of `0002`: non-empty, no whitespace or control
-  character, at most 2048 bytes (inferred; none of them is indexed).
+  character, at most 2048 bytes (inferred; none of them is indexed). Each
+  member of `trust_source.audiences` is non-empty, at most 2048 bytes
+  (`trust_source_audiences_octet_length_check`) and of 0x21 to 0x7E only
+  (`trust_source_audiences_printable_check`), as
+  `resource_server.audience` is (OQ-IR-9).
   `cluster_id` is an opaque server-generated ID owned by its source
   (OQ-ADR011-1), so it is bounded as an ID and unique across sources
   (inferred).
@@ -999,6 +1040,18 @@ columns are named in their table's immutability trigger
 "Keys and bounds" and "Named checks" below. A database created from an
 earlier `0005` is recreated.
 
+Since its amendment in place on 2026-12-27 (pre-beta exception,
+"Conventions"; T13.11, `docs/proposals/recovery-hybrid-key.md` section 5,
+"Database"), `0005` also adds `recovery_key_history`, one insert-only row
+per recovery key the instance ever enrolled, and `recovery_state` has
+`recovery_key_algorithm` (`ed25519` or `mldsa87+p384`), a generated
+`recovery_key_identity` and a deferred foreign key to the history row of
+its epoch; see "Recovery key history" below. `0006` gains the history's
+truncate guard in the same change. **Development databases created from
+an earlier `0005` or `0006` are recreated**: sqlx refuses them on the
+changed checksum, and no forward migration converts them (no release is
+tagged yet).
+
 - **Authority.** Operators, their credentials and the recovery state are
   instance authority: instance security_admin enrolls operators and scoped
   roles and manages recovery policy (design §7.2), and operators are not
@@ -1040,7 +1093,8 @@ earlier `0005` is recreated.
   to the credential it enrolls; it is `NULL` on every other kind, and a
   restore refuses a challenge without it (`not_restorable`). The digests
   `request_digest`, `challenge_hash` and `replay_key_digest` are `bytea` of
-  32 to 64 bytes, and the recovery public key is 1 to 8192 bytes. Every ID,
+  32 to 64 bytes, and the recovery public key is 32 bytes (`ed25519`) or
+  2695 bytes (`mldsa87+p384`), by its algorithm. Every ID,
   key, reference and enumeration is `COLLATE "C"`; only `outcome` keeps the
   database collation, as `audit_event.outcome` does.
 - **`0002` key bounds.** `0005` makes `audit_event` and
@@ -1092,8 +1146,29 @@ earlier `0005` is recreated.
   bootstrap fails with `23505` (T13.6). Its `instance_id` references the
   `instance_security_policy` row. `bootstrap_closed` goes from `false` to
   `true` only (T13.4). `recovery_key_epoch` never decreases, and it
-  increases exactly when `recovery_public_key` changes (OQ-TM-8). The step
-  size is free.
+  increases exactly when `recovery_public_key` changes (OQ-TM-8), and
+  `recovery_key_algorithm` changes only with the key. The step size is
+  free in this table; the history below makes each step one.
+- **Recovery key history** (T13.11). `recovery_key_history` holds one row
+  per enrolled key: `epoch` (the primary key), `recovery_key_algorithm`,
+  `recovery_public_key` and the generated `recovery_key_identity`
+  (`recovery-sha384:` and the hex SHA-384 of
+  `skyoauth.recovery_key_identity.v1\n`, the algorithm, a newline and the
+  key; the proposal's section 3), unique. Two partial unique indexes,
+  `recovery_key_history_mldsa87_half` and `recovery_key_history_p384_half`,
+  refuse either half of a pair enrolled again in another pair. No row is
+  updated or deleted (`recovery_key_history_append_only`, on
+  `skyoauth_reject_mutation()`), and `0006` refuses a truncate. A new row's
+  epoch is the highest plus one (`recovery_key_history_order`). At commit,
+  the highest history epoch is `recovery_state.recovery_key_epoch`, and the
+  history is empty without a state row (the deferred constraint triggers
+  `recovery_key_history_current` and `recovery_state_history_current`), and
+  the state's `(recovery_key_epoch, recovery_key_identity)` is a history
+  row (`recovery_state_current_key_fkey`, deferred). Bootstrap inserts the
+  state row first and then the history row of epoch 1; a rotation updates
+  the state and then inserts the new epoch's row. A key is current at the
+  state's epoch and retired below it; a retired key, or a half of one,
+  fails the history's unique constraints when enrolled again.
 - **Administrative operations** (tasks §3; ADR-008 item 12; IR-054;
   public-api OQ-API-13). The request digest, plan, kind and actor are
   immutable, as are the ID, tenant, expected revision, challenge, expiry,
@@ -1176,6 +1251,10 @@ earlier `0005` is recreated.
   | `recovery_state_set_once`                          | `UPDATE`           | `skyoauth_reject_change_once_set(…)`     |
   | `recovery_state_key_rotation`                      | `UPDATE`           | `skyoauth_check_recovery_key_rotation()` |
   | `recovery_state_revision`                          | `INSERT`, `UPDATE` | `skyoauth_check_revision()`              |
+  | `recovery_state_history_current` (deferred)        | `INSERT`, `UPDATE` | `skyoauth_check_recovery_key_history_current()` |
+  | `recovery_key_history_append_only`                 | `UPDATE`, `DELETE` | `skyoauth_reject_mutation()`             |
+  | `recovery_key_history_order`                       | `INSERT`           | `skyoauth_check_recovery_key_history_order()` |
+  | `recovery_key_history_current` (deferred)          | `INSERT`           | `skyoauth_check_recovery_key_history_current()` |
   | `administrative_operation_immutable`               | `UPDATE`           | `skyoauth_reject_immutable_change(…)`    |
   | `administrative_operation_set_once`                | `UPDATE`           | `skyoauth_reject_change_once_set(…)`     |
   | `administrative_operation_no_consume_after_revoke` | `UPDATE`           | `skyoauth_reject_consume_after_revoke()` |
@@ -1183,7 +1262,10 @@ earlier `0005` is recreated.
   | `consumed_assertion_no_update`                     | `UPDATE`           | `skyoauth_reject_mutation()`             |
 
 - **References.** Every foreign key takes no action on delete or update, is
-  not deferrable and is named:
+  named, and is not deferrable except `recovery_state_current_key_fkey`
+  (deferred to the commit, so the state row is written before its history
+  row; served by the unique index `recovery_state_current_key` on its
+  columns):
 
   | Constraint                                              | Columns                                            |
   | ------------------------------------------------------- | -------------------------------------------------- |
@@ -1191,6 +1273,7 @@ earlier `0005` is recreated.
   | `admin_role_binding_admin_id_fkey`                      | `admin_id` → `admin_identity`                      |
   | `admin_role_binding_tenant_id_fkey`                     | `tenant_id` → `tenant`                             |
   | `recovery_state_instance_id_fkey`                       | `instance_id` → `instance_security_policy`         |
+  | `recovery_state_current_key_fkey`                       | `(recovery_key_epoch, recovery_key_identity)` → `recovery_key_history` |
   | `administrative_operation_tenant_id_fkey`               | `tenant_id` → `tenant`                             |
   | `administrative_operation_revocation_operation_id_fkey` | `revocation_operation_id` → the revoking operation |
   | `administrative_operation_approves_operation_id_fkey`   | `approves_operation_id` → the approved operation   |
@@ -1202,14 +1285,20 @@ earlier `0005` is recreated.
   the 63-byte identifier limit: `administrative_operation_revocation_id_octet_length_check`
   (`revocation_operation_id`) and
   `administrative_operation_approves_id_octet_length_check`
-  (`approves_operation_id`). The others:
+  (`approves_operation_id`), and the two bounds of the generated recovery
+  identity abbreviate it: `recovery_key_history_identity_octet_length_check`
+  and `recovery_state_key_identity_octet_length_check` (255 bytes; the
+  identity is always 112). The others:
 
   | Constraint                                              | Rule                                                                                             |
   | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
   | `admin_credential_trust_anchor_ref_no_space_check`      | `trust_anchor_ref` has no whitespace or controls                                                 |
   | `admin_credential_revoked_disabled_check`               | a revoked credential is `disabled`                                                               |
   | `admin_role_binding_scope_check`                        | `tenant_id` is `NULL` for `security_admin`, set for the three tenant roles, either for `auditor` |
-  | `recovery_state_recovery_public_key_octet_length_check` | the key is 1 to 8192 bytes                                                                       |
+  | `recovery_state_algorithm_check`                        | the algorithm is `ed25519` or `mldsa87+p384`                                                     |
+  | `recovery_state_key_length_check`                       | the key is 32 bytes for `ed25519`, 2695 for `mldsa87+p384`                                       |
+  | `recovery_key_history_algorithm_check`                  | as `recovery_state_algorithm_check`                                                              |
+  | `recovery_key_history_key_length_check`                 | as `recovery_state_key_length_check`                                                             |
   | `administrative_operation_kind_no_space_check`          | `kind` has no whitespace or controls                                                             |
   | `administrative_operation_approve_kind_check`           | an `approve` names the operation it approves                                                     |
   | `administrative_operation_approves_self_check`          | no operation approves itself                                                                     |
@@ -1377,8 +1466,11 @@ Choices marked "(inferred)" in `0005`, which no source dictates:
   so an operator has at most one instance `auditor` binding;
 - `recovery_state.instance_id` references the policy row;
   `bootstrap_closed` has no default and may be inserted `true`; the recovery
-  key is 1 to 8192 bytes, the epoch is at least 1, and the epoch changes exactly
-  when the key does, by any increase;
+  key is 32 or 2695 bytes by its algorithm, the epoch is at least 1, and the
+  epoch changes exactly when the key does, by any increase; at commit the
+  key is the history row of its epoch, the highest;
+- a recovery key, or a half of a pair, is enrolled at most once in the
+  instance's history;
 - digests are 32 to 64 bytes;
 - `kind` is an open, bounded name; `expected_revision` is 0 for a create;
   `immutable_plan` is a JSON object (`'{}'` accepted); `outcome` is
@@ -1443,11 +1535,11 @@ The database does not enforce these rules; the service must:
 - cap the challenge lifetime at 15 minutes (LT-107): the table has no
   creation time to measure it from. The registry's
   `issue_recovery_challenge` does (see "Rust registry surface");
-- refuse a retired recovery key; the table keeps only the current one. The
-  registry's restoration consumes only a challenge bound to the current
-  epoch and refuses a new key equal to the current one; it does not
-  refuse a new key equal to an older retired key, which the table no
-  longer holds (a follow-up, below);
+- answer a retired recovery key with its own error: the history's unique
+  constraints refuse it, and the registry checks the history first
+  (`ChallengeError::RecoveryKeyRetired`, `RestoreError::RecoveryKeyRefused`);
+  the registry's restoration consumes only a challenge bound to the current
+  epoch;
 - record a consumed proof only for a `single_use` source, and set
   `retain_until` to at least the proof's `exp` plus skew (lifetimes §9);
 - prune `consumed_assertion` with a job that runs the `DELETE` after
@@ -1504,7 +1596,14 @@ The database does not enforce these rules; the service must:
      statement,
      `SELECT … FROM <table> WHERE … ORDER BY <primary key> COLLATE "C" FOR NO KEY UPDATE`
      (a `bytea` key column takes no `COLLATE`; it already compares
-     bytewise);
+     bytewise). The gated tenant writes are an amended, documented
+     exception, in three places ("The order of the gated tenant writes",
+     below): they lock the `instance_security_policy` row `FOR SHARE`
+     first, before the domain rows that sort before it by name; then the
+     `tenant` row `FOR SHARE`, once, never upgraded, before every `0002` to
+     `0004` domain row, not in its place by name and not
+     `FOR NO KEY UPDATE`; and a trust source write locks its egress entries
+     after its source row;
   2. then lock the audit head, insert the audit event and insert the
      operation. The insert's guards read the event it names and any
      operation it approves without a lock (see "Approval, audit and
@@ -1556,6 +1655,246 @@ The database does not enforce these rules; the service must:
   is applied at once creates no operation either, and a pending gated
   request writes no source row; both orders are in "Trust source writes"
   under "Rust registry surface".
+
+  **The order of the gated tenant writes** (S3c-0 of
+  `docs/proposals/workload-admin-routes.md`; the lead, 2026-12-19: an
+  amended, documented exception to step 1, not a silent one). A gated
+  write in a tenant (the kinds `trust_source_create`,
+  `trust_source_update`, `trust_keyset_version_create`,
+  `trust_keyset_version_enable`, and `operator_role_binding_create` and
+  `operator_role_binding_enable` of a tenant binding;
+  `service_grant_create`, `service_grant_update`, `service_grant_delete`,
+  `service_grant_binding_add` and `service_grant_audience_add` (S3c-3a);
+  `principal_binding_create`,
+  `principal_binding_update` and `principal_binding_delete` (S3c-3b); the
+  grant and binding writes of `crate::admin`, and the operation kinds the
+  later S3c slices add) takes its locks in this order, at its request,
+  applied at
+  once or pending, and at its approve; the narrowing writes of the same
+  objects (a disable, a list removal) take the same order. A step a write
+  does not need is skipped, and the tenant row is never locked again in a
+  stronger mode (another row may be, as a trust source's, from
+  `FOR NO KEY UPDATE` to `FOR UPDATE` at its compare-and-set, item 5). A
+  cancel or a reject takes items 1 and 2 and then the audit part of item 7
+  (the event's tenant row `FOR KEY SHARE`, which the append takes because
+  they pass the operation's tenant ID, when it has one: the operator role
+  bindings that target a tenant carry none, `tenant_id` `None`, and take
+  no event tenant row; then the audit head), and no
+  other tenant row; an instance kind (the toggle, the egress and the instance
+  operator kinds) takes no tenant row.
+
+  1. the operator rows `FOR SHARE`, in the `0005` order (`admin_identity`,
+     `admin_credential`, `admin_role_binding`, each by ID): the
+     requester's, with its instance `security_admin` binding, if any, in
+     the same statement; at an approve, both operators' rows, then, for a
+     role binding enable, its target `admin_role_binding` row
+     `FOR NO KEY UPDATE`;
+  2. at an approve, the operation row (`administrative_operation`)
+     `FOR NO KEY UPDATE`;
+  3. the `instance_security_policy` row `FOR SHARE`: at a request that
+     takes the gate's policy step (a widening write, and every trust source
+     update, a disable-only one included), and at an approve that reads the
+     signature algorithm policy (a keyset or source kind; a grant or
+     binding kind's approve reads none). Read again later
+     in the same mode, it adds no lock. It is taken before every `0002` to
+     `0004` domain row, so out of its place by name (it sorts after
+     `audience_tenant_assignment` and `egress_allowlist_entry`): the first
+     of the three exceptions, inferred free of deadlock, since no writer of
+     the policy row (the toggle, the startup mirror, the bootstrap) locks a
+     `tenant` row or a `0002` to `0004` domain row;
+  4. the `tenant` row `FOR SHARE`, once and never upgraded (the second
+     exception: before every domain row, not in its place by name and not
+     in step 1's mode), which also refuses a missing
+     tenant: at every request of these writes, a disable-only one included
+     (which a disabled tenant never refuses), and at every approve but that
+     of a disable-only trust source update plan; a cancel or a reject reads
+     none (tasks, "Tenant status at the approve"), nor do the keyset
+     version disable and a role binding disable. Never again in a stronger
+     mode: the foreign-key checks of the inserts (a domain row's, the
+     event's, the operation's) and the audit append take `FOR KEY SHARE`,
+     which `FOR SHARE` covers.
+     `FOR SHARE` rather than step 1's `FOR NO KEY UPDATE`: neither
+     conflicts with `FOR KEY SHARE`, and two gated writes in one tenant
+     hold it together, also while a tenant status write waits for one of
+     them (PostgreSQL grants a lock compatible with the holders' without
+     queueing it behind a waiting `UPDATE`). A tenant status write (its
+     `UPDATE`, `FOR NO KEY UPDATE`) waits for them, or they for it, before
+     they hold any domain row; a write that then reads the tenant disabled
+     is refused (409 `tenant_disabled`), unless it narrows;
+  5. the `0002` to `0004` domain rows in step 1's order (tables by name,
+     ascending bytewise; rows by primary key, one statement per table where
+     possible), each in its mode:
+     - `audience_tenant_assignment` `FOR SHARE` (the mode of the `0010`
+       guard): the assignments a pending grant create with audiences or an
+       audience add checks, at its request and at its approve. The mode is
+       the order's intent, not a guard: the approve reads the assignments
+       again and the insert's own `0010` guard takes them `FOR SHARE` again
+       in its list row's statement, so a weaker mode here would change when
+       an assignment disable waits, not what is written; no test pins this
+       mode;
+     - `principal` `FOR SHARE`: at the approve of a `service_grant_create`
+       with a target, the target's service principal, a stored object the
+       plan carries (its request reads it without a lock; the actor is
+       read without a lock at both); at the approve of a
+       `principal_binding_create`, its workload principal, a stored object
+       the plan carries (its request reads it without a lock);
+     - `principal_binding` `FOR SHARE`: the bindings a pending grant create
+       or binding add names, at its request and at its approve, so that a
+       binding delete waits for it or it for the delete; `FOR UPDATE`: a
+       binding delete's target, in a statement of its own at the expected
+       revision and before the references are counted, for a delete applied
+       at once and for an approve alike (so that a pending grant cannot add
+       a reference between the count and the `DELETE`; `lock_unreferenced_binding`,
+       "The binding delete" in the proposal), then the `DELETE`; an update's
+       target, by its compare-and-set (`FOR UPDATE`: its `SET` names the
+       unique key's `name`); at the approve of a
+       `principal_binding_update`, the target `FOR NO KEY UPDATE` at the
+       expected revision before the plan's `changed` and `prior` are
+       compared, then its compare-and-set; at the approve of a
+       `principal_binding_delete`, the target `FOR UPDATE` at the expected
+       revision before the plan's binding is compared and before the
+       references are counted again, then the `DELETE`. A pending binding
+       update or delete request locks no binding row (it reads the stored
+       row and, for a delete, the references without a lock);
+     - `resource_server` `FOR SHARE`: at the approve of a
+       `service_grant_create`, the resource servers of its audiences, stored
+       objects the plan carries (its request reads them without a lock);
+     - `service_grant`: the target of an update or a list-set write, by
+       its compare-and-set; a delete's target `FOR UPDATE` at the expected
+       revision, then its `service_grant_binding` and
+       `service_grant_resource_server` rows, in the same statement; at the
+       approve of a `service_grant_update`, the target `FOR NO KEY UPDATE`
+       at the expected revision before the plan's `changed` and `prior` are
+       compared, then its compare-and-set; at the approve of a
+       `service_grant_delete`, the target `FOR UPDATE` at the expected
+       revision before the plan's grant is compared, then the delete; at
+       the approve of a `service_grant_binding_add` or
+       `service_grant_audience_add`, after its binding or assignment above,
+       the target `FOR NO KEY UPDATE` at the expected revision before the
+       plan's grant is compared, then its list statement's compare-and-set.
+       These approve modes are the order's intent (each the mode its write
+       takes next), not a guard: the compare-and-set or the delete at the
+       expected revision refuses a grant moved after the read whatever the
+       mode, so the outcome is the same under a weaker one, and the tests
+       pin only that the grant row follows the tenant row. A pending
+       update, delete or list addition request locks no grant row (it
+       reads the stored row without a lock);
+     - `trust_keyset` `FOR NO KEY UPDATE` (a keyset kind), then the
+       `trust_keyset_version` row by an enable's compare-and-set;
+     - `trust_source` `FOR NO KEY UPDATE` (a source update; `FOR UPDATE`
+       from its compare-and-set on, but for the short disable), then the
+       `egress_allowlist_entry` rows `FOR SHARE`, discovery before
+       TokenReview: the third exception to the order by name (after the
+       policy row of item 3 and the tenant row of item 4), since an update
+       reads the stored row before it knows which entry to lock ("Trust
+       source writes" under "Rust registry surface"); `trust_source`
+       `FOR SHARE`: at the approve of a `principal_binding_create`, its
+       trust source, a stored object the plan carries (its request reads it
+       without a lock).
+
+     Another row of these tables that a later slice locks (the stored
+     objects an approve compares with its plan: tasks, "Workload routes:
+     per-PR checklist", item 2) takes its place in this order by its
+     table's name. A row the write only references is locked by its
+     insert's foreign-key check, `FOR KEY SHARE`, in statement order (a
+     grant's actor, target, bindings and resource servers; a binding's
+     source and principal; a source's keyset), which conflicts only with
+     `FOR UPDATE`; the `0010` guard's `FOR SHARE` on an audience's
+     assignment comes at the end of its list row's statement ("What 0010
+     adds", "Lock order"). A read without a lock (an update's stored row
+     at its request, the references a binding delete counts) takes no
+     place here;
+  6. for an operator kind of a tenant binding, the registry write's own
+     `0005` rows, after the tenant row (`crate::admin::operator`, the
+     registry's `create_admin_role_binding` and `update_admin_role_binding`):
+     a create, applied, takes `recovery_state` `FOR SHARE` in its insert's
+     statement, before the insert; an enable, applied (at once or at the
+     approve), updates its target `admin_role_binding` row (`FOR NO KEY
+     UPDATE`) and then takes `recovery_state` `FOR SHARE` in the same
+     statement's `RETURNING` (`UPDATE_BINDING`), the binding before the
+     recovery state as in the `0005` order. At the approve of an enable the
+     target binding is already held from item 1, so its `UPDATE` adds no
+     lock. A pending request takes neither row. An exception of another
+     kind than items 3 to 5, to step 1's `0005` tables first (inferred free
+     of deadlock: the only write that locks the tenant row in a mode that
+     conflicts with `FOR SHARE`, a tenant status write, holds nothing but
+     its own instance operator rows, `FOR SHARE`, while it waits, and a
+     restoration, which updates `recovery_state`, takes no tenant row).
+     A role binding disable, which takes no tenant row, runs the same
+     statement (the binding, then `recovery_state` `FOR SHARE`) and then
+     locks `FOR SHARE`, by ID, the identity, credential and binding of an
+     active instance `security_admin` (`lock_active_security_admin`, from
+     `require_security_admin_left`), after the rows above, as an identity
+     disable and a credential revoke do;
+  7. the event's tenant row `FOR KEY SHARE`, only when the event carries a
+     `tenant_id` (an operator role binding's event, targeting a tenant or
+     not, has `tenant_id` `None` and takes none), and then the audit head
+     (`audit_chain_head` `FOR UPDATE`), the events, and, for a pending
+     request or an approve, the operation insert and an approve's update
+     of the consumed operation (step 3). An approve samples the clock
+     before the head (D28).
+
+  What the tests pin is that the tenant lock is taken `FOR SHARE` once and
+  never upgraded, before the domain rows; two tests in
+  `service/tests/schema_operator.rs`, with the tests above, run items 4
+  and 5 on two connections, step by step.
+  `an_upgraded_tenant_lock_deadlocks_and_one_share_lock_does_not` shows
+  why: a writer in step 1's order and mode (two bindings, then the tenant
+  `FOR NO KEY UPDATE`) against a binding delete that holds the tenant
+  `FOR SHARE` and then locks its binding `FOR UPDATE` ends in exactly one
+  `40P01`, and so do two writers that each take the tenant `FOR SHARE` and
+  then upgrade it; the same interleaving in this order (the tenant
+  `FOR SHARE`, then the bindings `FOR SHARE`, then only `FOR KEY SHARE`
+  on the tenant) ends with both committed.
+  `gated_tenant_writes_wait_for_each_other_instead_of_deadlocking` runs a
+  writer in this order against a binding delete and against a tenant
+  status `UPDATE`, each in both orders: the later one waits, then
+  proceeds, or is refused (the writer finds the deleted binding gone, or
+  reads the tenant disabled), and no `40P01` occurs; a writer that waits
+  for a status write holds no binding yet; two writers hold both locks
+  together, also while a tenant status write waits. Through the real
+  request and approve, `service/tests/grant_approval.rs` runs the same
+  interleavings on two connections:
+  `a_pending_create_and_a_binding_delete_wait_instead_of_deadlocking` (a
+  pending grant create's request and a binding delete, in both orders: the
+  delete finds the operation that names the binding, or the request finds
+  the binding gone) and `an_approve_takes_the_tenant_row_before_its_domain_rows`
+  (a held approve of a create holds its binding and resource server and,
+  for a delegation, its target's service principal `FOR SHARE`, and makes
+  a binding delete and a tenant status write wait, and each then proceeds
+  or is refused; an approve of each
+  grant kind waits for an uncommitted tenant disable holding no domain
+  row, then is refused), and
+  `a_direct_grant_write_takes_the_tenant_row_before_its_domain_rows` (a
+  grant create, update and delete applied at once wait for an
+  uncommitted tenant disable holding no domain row); no `40P01` occurs.
+  `service/tests/binding_approval.rs` does the same for the binding kinds:
+  `an_approve_takes_the_tenant_row_before_its_domain_rows` (a held approve
+  of a binding delete makes a grant create naming the binding and a
+  tenant status write wait, and each then proceeds or is refused; a held
+  approve of a create holds its workload principal and trust source
+  `FOR SHARE`, one of an update its binding; a held grant create request
+  naming the binding makes a delete's approve wait, which then finds the
+  reference; an approve of each binding kind waits for an uncommitted
+  tenant disable holding no domain row, then is refused), and
+  `a_binding_write_takes_the_tenant_row_before_its_domain_rows` (a
+  binding create, update and delete, applied at once and pending, wait for
+  an uncommitted tenant disable holding no domain row).
+  `service/tests/grant_list_set_approval.rs` does the same for the grant
+  list additions:
+  `a_pending_binding_addition_and_a_binding_delete_wait_instead_of_deadlocking`
+  (a pending binding addition's request and a binding delete, in both
+  orders: the delete finds the operation that names the binding, or the
+  request finds the binding gone),
+  `an_approve_of_a_list_addition_takes_the_tenant_row_before_its_domain_rows`
+  (a held approve of a binding addition holds the tenant and its binding
+  `FOR SHARE` and makes a binding delete and a tenant status write wait,
+  and each then proceeds or is refused; one of an audience addition holds
+  its assignment `FOR SHARE`; an approve of each kind waits for an
+  uncommitted tenant disable holding no domain row, then is refused), and
+  `a_list_addition_request_takes_the_tenant_row_before_its_domain_rows`
+  (a binding and an audience addition, pending and applied at once, wait
+  for an uncommitted tenant disable holding no domain row).
 
 - `0005` makes two `0002` tables foreign-key targets, so a bare `TRUNCATE`
   of them now fails with `0A000` (a table referenced in a foreign key) before
@@ -2780,7 +3119,11 @@ proposal's picks are listed there under "D6b as implemented".
   sequence the sink confirmed), `acked_hash` (the IR-056 hash of the event
   at `acked_sequence`, 32 bytes, `NULL` exactly when `acked_sequence` is
   0), `config_digest` (the sink configuration digest the cursor was last
-  advanced under, 32 bytes, `NULL` before the first advance),
+  advanced under, 32 bytes, `NULL` before the first advance; since D6d
+  the forwarder's first lease acquire writes it, so it is `NULL` until a
+  forwarder first takes the lease, and the migration's own comments,
+  which say "until the first advance", are left as they are: a migration
+  is not edited once applied),
   `lease_owner` (`text COLLATE "C"`, non-empty, inferred),
   `lease_expires_at` and `updated_at` (`timestamptz`, `updated_at` not
   null). Two checks the proposal does not list: a lease has an owner and an
@@ -2809,7 +3152,9 @@ proposal's picks are listed there under "D6b as implemented".
   - to a lower value while `config_digest` stays the same (`IS NOT
     DISTINCT FROM`): the one decrease allowed is the reset that comes with a
     new sink configuration (the handover of "Changing the sink", D6d,
-    ruled 2026-12-04, option (ii); its cursor step is D6d's choice).
+    ruled 2026-12-04, option (ii); its cursor step is D6d's choice). D6d's
+    reset never uses it: it moves the cursor up to the sink-changed
+    event's predecessor, which lies above the cursor.
 
   An update that leaves `acked_sequence` as it is (a lease acquire,
   renewal or release) is not checked and reads no table (inferred). It
@@ -2857,6 +3202,369 @@ proposal's picks are listed there under "D6b as implemented".
   monotonic trigger and of the delete and truncate guards. The conformance
   tests of crash and resend, two forwarders and a digest mismatch belong to
   the test session.
+
+## What 0013 adds
+
+`issuer_key_version`, the public access-token signer's public-key metadata
+(tasks section 3, `IssuerKeyVersion`; ADR-002 item 3). M1a has the table
+only: the signer, the JWKS and the `/admin/v1/issuer-keys` routes that
+write it are later work, and the runtime role holds `SELECT` alone. The row
+holds public material and a reference to the signing key, never private key
+bytes.
+
+- **Fixed at insert** (`_immutable`): `kid`, `algorithm`, `public_key`,
+  `signing_key_reference`, `published_at`, `activate_after`, `valid_until`.
+  Only `signing_state`, `status` and `revision` change.
+- **Revision** (`_revision`): 1 at insert, then exactly one more on each
+  `UPDATE`.
+- **Never removed** (`_no_delete`, `_no_truncate`): a key is disabled or
+  retired, so its `kid` is not used again.
+- **Checks:** `activate_after` is not before `published_at`; `valid_until`,
+  when set, is after `activate_after`; `signing_state` is `active`,
+  `standby` or `retired`; `status` is `enabled` or `disabled`;
+  `public_key` is 1 to 8192 bytes; `kid` is at most 255 bytes, as the
+  other key columns are bounded.
+- **Left to the writing service:** which algorithm names are accepted, the
+  encoding of `public_key`, the minimum delay between `published_at` and
+  `activate_after`, how many keys may be `active`, the allowed transitions
+  of `signing_state` and `status`, and the audit events. The table does not
+  constrain those transitions yet (a `retired` row can be set `active`
+  again): decide them with the writer (M2).
+
+## What 0014 adds
+
+The human-login anchors of tasks section 3 (B1 PR 1): `application_origin`,
+`oauth_client` with its audience list `oauth_client_resource_server`,
+`human_access_policy`, `human_provider`, `tenant_login_state` and
+`human_authentication`. The tables and their repositories
+(`persistence::human`) only: no route, handler or command writes them yet.
+The provider transition (T13.9), the sole writer of the login-state pointer,
+the provider `auth_epoch` and the tenant `auth_generation`, is later work,
+so the runtime role holds `SELECT` alone on `tenant_login_state`.
+`ApplicationOriginVersion`, the session, flow, code and refresh tables and
+their keyed-hash columns come in later PRs; none of these tables holds a
+secret.
+
+| Table | Columns |
+| --- | --- |
+| `application_origin` | `id`, `tenant_id`, `canonical_origin` (globally unique), `security_status`, `security_reason`, `security_revision`, `created_at` |
+| `oauth_client` | `id`, `tenant_id`, `client_id` (globally unique), `name` (unique per tenant), `display_name`, `redirect_rules`, `allowed_scopes`, `status`, `revision` |
+| `oauth_client_resource_server` | `oauth_client_id`, `tenant_id`, `resource_server_id` |
+| `human_access_policy` | `id`, `tenant_id`, `resource_server_id`, `oauth_client_id` or `application_origin_id`, `allowed_scopes`, `max_ttl`, `required_authentication`, `refresh_absolute_limit_seconds`, `refresh_idle_timeout_seconds`, `status`, `revision` |
+| `human_provider` | `id`, `tenant_id`, `name` (unique per tenant), `issuer`, `upstream_client_id`, `client_auth_method`, `credential_ref`, `credential_revision`, `metadata`, `app_callback_config`, `native_callback_uri`, `auth_epoch`, `status`, `revision` |
+| `tenant_login_state` | `tenant_id` (primary key), `active_provider_id`, `auth_generation`, `enrollment_hold`, `revision` |
+| `human_authentication` | `id`, `tenant_id`, `principal_id`, `provider_id`, `provider_auth_epoch`, `tenant_auth_generation`, `auth_time`, `verified_auth_context`, `expires_at`, `revoked_at`, `principal_kind` (always `human`) |
+
+- **Same tenant** (IR-031): every reference is a composite foreign key with
+  the tenant. An audience goes through the tenant's
+  `audience_tenant_assignment`, as the `0004` lists do, and the `0010` guard
+  (`oauth_client_resource_server_assignment_active`,
+  `human_access_policy_assignment_active`; `HUMAN_ASSIGNMENT_ACTIVE` in the
+  registry) refuses one whose assignment is not enabled (IR-080). An
+  authentication's principal is a `human` principal of its tenant, through
+  `principal (tenant_id, id, kind)`. Nothing cascades (design section 7).
+- **Fixed at insert** (`_immutable`): every ID and `tenant_id`; an origin's
+  `canonical_origin` and `created_at`; a client's `client_id`; a policy's
+  consumer and audience (inferred: they are its identity); every column of
+  an audience row; every column of an authentication but `revoked_at`,
+  which is set once (`human_authentication_revoked_once`).
+- **Counters only increase** (`_monotonic`, on the new function
+  `skyoauth_reject_decrease()`): a provider's `auth_epoch` and
+  `credential_revision`, a tenant's `auth_generation` (ADR-003 items 14 and
+  15). Nothing here advances them.
+- **Revision** (`_revision`): 1 at insert, then exactly one more on each
+  `UPDATE`, on `oauth_client`, `human_access_policy`, `human_provider` and
+  `tenant_login_state`. An origin's compare-and-set counter is its
+  `security_revision` (`application_origin_security_revision`, on the new
+  function `skyoauth_check_origin_security()`): a new origin starts
+  disabled with reason `not_enrolled` at 1, and every `UPDATE` advances it
+  by exactly one (design section 4.2). An origin that left `not_enrolled`
+  never returns to it, so it cannot be enabled a second time without a
+  named re-enable target (T14.5).
+- **The active provider stays enabled** (`human_provider_active_enabled`,
+  23514 with that name): an ordinary write cannot disable the provider
+  `tenant_login_state` points at (design section 7.3; ADR-021 item 2). The
+  guard takes no lock on the login state; the T13.9 writer must take a
+  `FOR SHARE` lock on the provider it activates and check that it is
+  enabled, which serializes it with a concurrent disable. Both
+  transactions must run at `READ COMMITTED`, the default: a `REPEATABLE
+  READ` or `SERIALIZABLE` snapshot could miss the committed transition.
+- **Never removed** (`_no_delete`, `_no_truncate`): soft status,
+  revocation or the pointer instead. The audience list
+  `oauth_client_resource_server` has no `DELETE` guard, as the other list
+  tables have none; the runtime role holds no `DELETE` on it.
+- **Checks:** `canonical_origin` is `https://`, a host (a lower-case ASCII
+  name or a bracketed IPv6 literal) and an optional port, at most 2048
+  bytes;
+  `security_reason` is `not_enrolled` or `incident` exactly while the
+  origin is disabled; a policy has exactly one consumer; `max_ttl` is 1 to
+  300 seconds, and at most 30 for an origin's policy (token-profiles
+  section 7); the refresh limits are set only for a client's policy, the
+  absolute one 1 to 604800 seconds (7 days), the idle one 1 to 86400
+  (24 hours), and the effective idle limit is at most the effective
+  absolute one, a limit left empty standing for its default (12 hours
+  absolute, 1 hour idle; LT-006);
+  `human_authentication.expires_at` is after `auth_time`; JSON columns are
+  arrays (`redirect_rules`) or objects; IDs, names and references are
+  bounded and free of white space as in `0002` to `0013`; every
+  `timestamptz` column has its `_range_check`.
+- **Runtime grants:** `SELECT` and `INSERT` on every table but
+  `tenant_login_state` (`SELECT` only); `UPDATE` only of the columns a
+  repository writes (`security_status`, `security_reason`,
+  `security_revision`; `status` and `revision`; `revoked_at`); no `DELETE`.
+- **Left to the writing service (open):** the accepted
+  `client_auth_method` values; the form of `native_callback_uri`; the
+  shape of a redirect rule and the loopback checks; the members of
+  `required_authentication`, `metadata`, `app_callback_config` and
+  `verified_auth_context`;
+  whether a policy's audience must be one of its client's; which origin
+  security transitions are allowed; which provider columns an ordinary
+  write may change, and whether a disabled provider may be activated
+  (T13.9); the browser `HumanAuthentication` lifetime (OQ-LT-2).
+
+## What 0015 adds
+
+The browser login and session state of tasks section 3 (B1 PR 2):
+`browser_flow_binding`, `oidc_transaction` and `session`, with their
+repositories (`persistence::human`). No route, handler or command writes
+them yet. A `UNIQUE (tenant_id, id, principal_id, provider_id)` on
+`human_authentication` (`human_authentication_principal_provider_key`) is
+the target of the session's authentication reference.
+
+| Table | Columns |
+| --- | --- |
+| `browser_flow_binding` | `id_hash`, `hash_key_version` (together the primary key), `tenant_id`, `flow_kind` (`app` or `native`), `canonical_origin`, `application_origin_id`, `created_at`, `expires_at`, `consumed_at` |
+| `oidc_transaction` | `state_hash`, `hash_key_version` (together the primary key), `tenant_id`, `flow_kind`, `browser_flow_hash`, `provider_id`, `provider_auth_epoch`, `tenant_auth_generation`, `expected_issuer`, `expected_callback_uri`, `application_origin_id`, `nonce_hash`, `protected_pkce_context`, `pkce_context_key_ref`, `validated_return_path`, `native_request_id`, `created_at`, `expires_at`, `consumed_at` |
+| `session` | `internal_ref` (primary key), `id_hash`, `hash_key_version` (unique together), `tenant_id`, `application_origin_id`, `principal_id`, `human_authentication_id`, `provider_id`, `upstream_sub`, `upstream_sid`, `created_at`, `last_seen_at`, `idle_timeout_seconds`, `idle_expires_at`, `absolute_expires_at`, `revoked_at`, `csrf_verifier` |
+
+- **No secret is stored** (tasks section 3 "One-time state"; ADR-003 item
+  2; T10.3). The flow cookie, the state, the nonce and the session ticket
+  are keyed hashes, `bytea` of 32 to 64 bytes as `consumed_assertion`'s
+  digest, under the versioned key of OQ-ADR003-1; `hash_key_version`
+  (1 to 255 bytes, as `consumed_assertion.digest_key_version`) records the
+  key's version, one per row for all its hashes (inferred). A lookup matches
+  the version and the bytes. The PKCE context is opaque protected bytes (1
+  to 1024, inferred) with `pkce_context_key_ref`, the reference of the key
+  that protects them, which stays open (OQ-ADR003-3); the schema neither
+  encrypts nor reads them. The CSRF verifier is opaque bytes (32 to 64,
+  inferred). The keyed hashing, the keys and the protection are the
+  service's: nothing here computes them.
+- **Same tenant, same kind** (IR-031): every reference is a composite
+  foreign key with the tenant. A transaction's binding is
+  `(tenant_id, browser_flow_hash, hash_key_version, flow_kind)`
+  (`oidc_transaction_browser_flow_fkey`, onto
+  `browser_flow_binding_tenant_flow_key`), so an app transaction never
+  belongs to a native binding or the reverse (ADR-003 item 6), and both use
+  one key version. A session's authentication is
+  `(tenant_id, human_authentication_id, principal_id, provider_id)`
+  (`session_human_authentication_id_fkey`), so its principal and provider
+  are its authentication's. `application_origin_id` is set exactly for an
+  app flow (`_origin_kind_check`, inferred: a native flow runs on the issuer
+  origin) and always for a session; `native_request_id` only for a native
+  transaction (inferred). Nothing cascades.
+- **Lifetimes** (lifetimes sections 3 and 4; OQ-LT-1, OQ-LT-2): every row
+  carries its own `expires_at` or deadlines. A binding and a transaction
+  each live at most 15 minutes after their `created_at`
+  (`browser_flow_binding_lifetime_check`,
+  `oidc_transaction_lifetime_check`; the 10-minute default is the
+  configuration's). The transaction's `created_at` is beyond tasks section
+  3's list (inferred). A session's absolute
+  deadline is at most 168 hours (7 days, in hours so no daylight-saving
+  change moves it) after `created_at` and never moves; its idle timeout is
+  1 to 86400 seconds; its idle deadline is at most the timeout after
+  `last_seen_at` and never after the absolute deadline
+  (`session_idle_deadline_check`); `last_seen_at` is not before
+  `created_at`.
+- **Fixed at insert** (`_immutable`): every column of a binding and of a
+  transaction but `consumed_at`; every column of a session but
+  `last_seen_at`, `idle_expires_at` and `revoked_at`. **Set once**
+  (`_consumed_once`, `session_revoked_once`): `consumed_at` and
+  `revoked_at` are never cleared or moved.
+- **Touch** (`session_touch`, on the new function
+  `skyoauth_check_session_touch()`, which pins `pg_catalog, pg_temp`): an
+  `UPDATE` that changes `last_seen_at` or `idle_expires_at` of a revoked
+  session or of one past either deadline by `clock_timestamp()`, read once
+  the row is locked, so a write that waited is judged when it runs, is
+  refused (`SK001`), and so is one that moves `last_seen_at` back or past
+  the statement's time. With the checks above, a delayed or coalesced write
+  can neither revive an expired session nor extend it (T10.10, T31.2;
+  design section 5.1).
+- **Not dated in the future** (`_not_future`, on the new function
+  `skyoauth_reject_future_row()`, which pins `pg_catalog, pg_temp`): an
+  `INSERT` with a `created_at`, or a session's `last_seen_at`, after
+  `statement_timestamp()` is refused (`SK001`), so no lifetime ceiling is
+  counted from a later time (inferred).
+- **One-time consume** is the repositories': a single conditional
+  `UPDATE` (unconsumed, unexpired by `statement_timestamp()`, and the
+  binding conditions), so of two racing consumes one wins. That holds under
+  `READ COMMITTED`, PostgreSQL's default; at `REPEATABLE READ` or
+  `SERIALIZABLE` the loser may instead fail with `40001` (`Retry`), which is
+  a deny too. A transaction is
+  consumed only with its binding hash, kind, origin and tenant, while its
+  binding is live and its provider is the tenant's active one at its
+  `auth_epoch` and `auth_generation`; both rows are consumed in the same
+  statement. A new flow in the same cookie slot invalidates the old one by
+  consuming the binding of the cookie it was sent: the slot is the
+  browser's cookie, and the schema holds no slot.
+- **Indexes:** the referencing side of each foreign key no key leads (the
+  `0007` rule), and `session (tenant_id, provider_id, upstream_sub,
+  upstream_sid)` for a verified logout (T30.6).
+- **Never removed** (`_no_delete`, `_no_truncate`): consumption, expiry or
+  revocation instead. Pruning expired rows is a later job, which brings its
+  own delete rule and grant.
+- **Runtime grants:** `SELECT` and `INSERT` on the three tables; `UPDATE`
+  only of `consumed_at` (binding, transaction) and of `last_seen_at`,
+  `idle_expires_at` and `revoked_at` (session); no `DELETE`.
+- **Left to the writing service (open):** that an app binding's
+  `canonical_origin` is its origin's; that the transaction's origin is its
+  binding's (checked when it is consumed, not stored); the form of
+  `validated_return_path`; whether a native transaction requires a
+  `native_request_id` (`0016` adds its table and foreign key); which selector a verified logout uses and whether one without a `sid` ends
+  every session of the subject (OQ-ADR003-2); the PKCE-context key
+  (OQ-ADR003-3).
+- **Decided, and checked by the writing service, not here:** a session is
+  created only for a security-enabled origin (OQ-API-1, API-134). The live
+  read does not check the origin's state, so a logout keeps working.
+
+## What 0016 adds
+
+The native login and refresh state of tasks section 3 (B1 PR 3):
+`oauth_authorization_request`, `oauth_authorization_code`,
+`cli_refresh_family` and `cli_refresh_credential`, with their repositories
+(`persistence::human`), and `oidc_transaction_native_request_id_fkey`, the
+foreign key `0015` left open from `oidc_transaction.native_request_id` to
+the request. No route, handler or command writes them yet. Two new unique
+keys are reference targets: `human_authentication_principal_key`
+(`tenant_id, id, principal_id`, the family's authentication) and
+`human_access_policy_id_client_audience_key`
+(`tenant_id, id, oauth_client_id, resource_server_id`, the code's policy).
+
+| Table | Columns |
+| --- | --- |
+| `oauth_authorization_request` | `id` (primary key), `id_hash`, `hash_key_version` (unique together), `tenant_id`, `flow_kind` (always `native`), `oauth_client_id`, `browser_flow_hash`, `principal_id`, `human_authentication_id`, `provider_id`, `provider_auth_epoch`, `tenant_auth_generation`, `redirect_uri`, `pkce_challenge`, `pkce_method` (`S256`), `resource_server_id`, `scopes`, `protected_client_state`, `client_state_key_ref`, `request_digest`, `csrf_verifier`, `confirmation_status`, `created_at`, `approved_at`, `expires_at`, `consumed_at` |
+| `oauth_authorization_code` | `code_hash`, `hash_key_version` (together the primary key), `tenant_id`, `request_id`, `oauth_client_id`, `principal_id`, `human_authentication_id`, `redirect_uri`, `pkce_challenge`, `pkce_method`, `resource_server_id`, `scopes`, `human_access_policy_id`, `human_access_policy_revision`, `issued_at`, `expires_at`, `consumed_at` |
+| `cli_refresh_family` | `id` (primary key), `tenant_id`, `oauth_client_id`, `principal_id`, `human_authentication_id`, `resource_server_id`, `approved_scopes`, `created_at`, `absolute_expires_at`, `idle_timeout_seconds`, `idle_expires_at`, `current_generation`, `last_issued_at`, `revoked_at` |
+| `cli_refresh_credential` | `id` (primary key), `token_hash`, `hash_key_version` (unique together), `tenant_id`, `family_id`, `generation`, `parent_id`, `scopes`, `issued_at`, `expires_at`, `consumed_at`, `retry_request_id_hash`, `retry_payload_hash`, `retry_until`, `retry_successor_generation`, `retry_policy_revision`, `encrypted_retry_response`, `retry_encryption_key_ref` |
+
+- **No secret is stored** (tasks section 3 "One-time state"; ADR-003 item
+  2; T10.3). The request handle, the code, the refresh token, the retry
+  request ID and the retry payload are keyed hashes as in `0015` (32 to 64
+  bytes, one `hash_key_version` per row, OQ-ADR003-1), which the caller
+  computes. The client state is opaque protected bytes (1 to 1024) with
+  `client_state_key_ref`; the retry response envelope is opaque encrypted
+  bytes (1 to 16384, inferred) with `retry_encryption_key_ref`. The schema
+  neither encrypts nor reads either, and nothing here holds key material.
+- **Same tenant** (IR-031): every reference is a composite foreign key with
+  the tenant; nothing cascades. A request's binding is
+  `(tenant_id, browser_flow_hash, hash_key_version, flow_kind)` onto a
+  native binding under the row's key version, one request per binding
+  (`_browser_flow_key`); its authentication, once set, is
+  `(tenant_id, human_authentication_id, principal_id, provider_id)`, so the
+  human's provider is the request's. A code's request reference carries
+  the client, audience, principal and authentication
+  (`oauth_authorization_code_request_fkey`, onto
+  `oauth_authorization_request_code_key`), one code per request (inferred),
+  and its policy is the client's for that audience
+  (`oauth_authorization_code_policy_fkey`). A code is inserted only for an
+  approved request, with its redirect, challenge and scopes
+  (`oauth_authorization_code_of_approved_request`, on
+  `skyoauth_check_code_request()`: a trigger, not the key, because the
+  values could exceed an index row). A family names its
+  authentication with its principal and the client's policy for the
+  audience (`cli_refresh_family_policy_fkey`, inferred: the snapshot's
+  source), one family per authentication, client and audience. A
+  credential's parent is a credential of the same family, generation 1
+  exactly has none, and `(family_id, generation)` is unique.
+- **Lifetimes** (lifetimes contract; ADR-004): a request lives at most 15
+  minutes after `created_at` (10 by default, the configuration's), a code
+  at most 5 minutes after `issued_at` (60 seconds by default). A family's
+  absolute deadline is at most 168 hours after `created_at` (12 hours by
+  default), its idle timeout 1 to 86400 seconds (1 hour by default), and its
+  idle deadline never passes the absolute one. A credential lives at most
+  168 hours after `issued_at`; the repository makes it expire at the
+  family's idle deadline (inferred). A retry window ends at most 30 seconds
+  after the consumption, non-sliding. The request's `created_at` is beyond
+  tasks section 3's list (inferred), so its ceiling is checked here.
+- **Transitions** (`oauth_authorization_request_transition`, on
+  `skyoauth_check_authorization_request()`): `pending` to `authenticated`,
+  `pending` or `authenticated` to `denied`, `authenticated` to `approved`;
+  the binding is rotated only in the update that stores the
+  authentication, and that update must rotate it (T40.12); a consumed
+  request never changes; an expired
+  one is not authenticated or approved, by `clock_timestamp()`. Each
+  status holds what it records (`_status_check`): an approval only with
+  its consumption. The status names and the internal `id` (as
+  `session.internal_ref`) are inferred.
+- **Refresh** (`cli_refresh_family_transition`, on
+  `skyoauth_check_refresh_family()`): the generation moves up by exactly
+  one; `last_issued_at` changes only with it, never back and never past
+  now; a rotation or an advance of the idle deadline only for a live
+  family, to at most the idle timeout after `clock_timestamp()`; the
+  absolute deadline and the idle timeout are never raised (LT-005, LT-010,
+  LT-011); a revoked family never changes again. The receipt
+  (`cli_refresh_credential_receipt`, on `skyoauth_check_refresh_receipt()`)
+  is written only in the update that consumes the credential, whole or not
+  at all, for the next generation; the envelope is then only cleared.
+- **Fixed at insert** (`_immutable`): every column but a request's callback
+  columns, status, `approved_at` and `consumed_at`; a code's
+  `consumed_at`; a family's deadlines, idle timeout, generation,
+  `last_issued_at` and `revoked_at`; a credential's `consumed_at`, receipt and envelope. **Set
+  once** (`_set_once`, `_consumed_once`, `_revoked_once`).
+- **Not dated in the future** (`_not_future`): `skyoauth_reject_future_row()`
+  of `0015` for a `created_at`, and the new
+  `skyoauth_reject_future_issue()` for an `issued_at`, by
+  `clock_timestamp()` because a rotation issues at the time it read after
+  waiting for its lock (inferred).
+- **Enabled assignment** (`_assignment_active`, the `0010` guard): when a
+  request, a code or a family is written (inferred: the three audience
+  references).
+- **Limits are those approved** (LT-010; ADR-004 item 12; design section
+  5.2.2): approval records the policy's revision on the code; the family is
+  created only while the policy is still at that revision, under a `FOR
+  SHARE` lock on its row, so a tightening is either seen or waits and then
+  narrows the family. It takes the shorter of the policy's limits (12 hours
+  and 1 hour where unset) and the caller's. Narrowing counts the new idle
+  timeout from the last rotation, the family's `last_issued_at` (LT-001:
+  the earliest bound), read from the row it writes, so a rotation it waited
+  for counts. Whoever writes a policy's limits must raise
+  its revision.
+- **One-time writes** are the repositories'. The callback and the rotation
+  lock their rows and judge every deadline by `clock_timestamp()` read
+  after the lock; the approval, the denial, the supersession and the code
+  redemption are single conditional `UPDATE`s by `statement_timestamp()`,
+  as every one-time consume. Of two racing writes one wins, under `READ
+  COMMITTED`, PostgreSQL's default; at `REPEATABLE READ` or `SERIALIZABLE`
+  the loser may instead fail with `40001` (`Retry`), a deny too. A rotation
+  consumes the presented credential, advances the family and inserts the
+  one successor in one statement.
+- **Indexes:** the referencing side of each foreign key no key leads (the
+  `0007` rule).
+- **Never removed** (`_no_delete`, `_no_truncate`); pruning is a later job.
+- **Runtime grants:** `SELECT` and `INSERT` on the four tables; `UPDATE`
+  only of the request's `browser_flow_hash`, `principal_id`,
+  `human_authentication_id`, `confirmation_status`, `approved_at` and
+  `consumed_at`; the code's `consumed_at`; the family's
+  `absolute_expires_at`, `idle_timeout_seconds`, `idle_expires_at`,
+  `current_generation`, `last_issued_at` and `revoked_at`; the credential's
+  `consumed_at`,
+  receipt and envelope columns; no `DELETE`.
+- **Inferred, beyond the sources:** the internal `id` of the request and
+  the credential; the request's `created_at` and `flow_kind`; the status
+  names; a loopback redirect with an explicit port and a path; one key
+  version per row; one code per request; the family's reference to the
+  policy; a credential expiring at the family's idle deadline; the
+  envelope bound of 16384 bytes; a purge
+  that clears the envelope and its key reference and keeps the receipt;
+  the assignment guard on the three tables; `clock_timestamp()` for
+  `issued_at`.
+- **Open, not enforced here:** whether a native transaction requires a
+  request (the column stays nullable); the client-state key (OQ-ADR003-3);
+  the retry envelope's key and lifecycle (OQ-ADR004-1); which events
+  advance the idle deadline (OQ-LT-3; the repository advances it only at
+  rotation); the instance limits of OQ-LT-7; that the
+  request's audience, scopes and redirect are the client's.
+- **Fail closed:** an approval whose binding a new native start consumes
+  while it runs consumes the request but issues no code.
 
 ## Limits
 
@@ -2934,7 +3642,9 @@ proposal's picks are listed there under "D6b as implemented".
 - Runners serialize on a session-level `pg_advisory_lock`. It needs a direct
   connection: through a transaction-pooling proxy such as PgBouncer in
   transaction mode the lock and the migration can land on different server
-  sessions. The lock wait has no timeout; adding one is a follow-up.
+  sessions. The migration session and the grants transaction set
+  `lock_timeout` to 60 seconds, so no lock wait of a `migrate` run is
+  unbounded.
 
 ## Follow-ups
 
@@ -3106,9 +3816,8 @@ Not done in `0002`:
 
 Not done in `0003`:
 
-- The M1b stream fields of `resource_action`, with the lease range of
-  IR-101 (default 15, at most 300) and `stream_class` once OQ-IR-8 defines
-  its values (T14.4; kept out of `0003` by lead decision, 2026-11-20).
+- `resource_action.stream_class` and the lease ceilings above 15 (up to 300,
+  IR-101), once OQ-IR-8 is answered (T14.4).
 - Rejecting duplicate list elements, if a source makes these lists sets.
 - Whether IR-021 (names unique within entity type and tenant) applies to
   instance-owned names such as `resource_server.name`.
@@ -3594,7 +4303,17 @@ registered or a binding that already exists is refused only at the
 approval, by the unique constraints `admin_credential_public_identity_key`
 and `admin_role_binding_admin_id_role_tenant_id_key`, and the operation
 stays pending until it is cancelled, rejected or expires.
-`service/tests/operator_approval.rs` tests them.
+`service/tests/operator_approval.rs` tests them. The egress kinds
+(`egress_allowlist_entry_create`, `egress_allowlist_entry_enable`; the
+pending forms of the widening writes of `crate::admin::egress`,
+`docs/proposals/egress-gated-operation-kinds.md`) needed no migration
+either, for the same reasons: they are instance operations, and their
+approval locks an enable's entry `FOR NO KEY UPDATE` after the operation
+row (`egress_allowlist_entry` is a `0002` table, after
+`administrative_operation`), locks no tenant or policy row, and refuses a
+moved entry (`StaleRevision`) or a pair or ID already taken
+(`AlreadyExists`) with the operation left pending;
+`service/tests/egress_approval.rs` tests them.
 
 Bootstrap (T13.4, T13.6; design §7.2; ADR-013 item 5; identity-registry
 §5.2): `bootstrap_instance(transaction, request)` runs in the caller's
@@ -3845,10 +4564,6 @@ Follow-ups for the registry surface:
 - Replacing a checker's whole tenant set with `k` adds and removes advances
   its revision by `k`. T14.3 may want a single replace operation that
   advances it by one.
-- A restoration refuses a new recovery key equal to the current one, but
-  not one equal to an older retired key: `recovery_state` keeps only the
-  current key. Refusing reuse needs the retired keys (or their digests)
-  kept somewhere; no code yet.
 - A restoration can deadlock (`40P01`, fail-closed, retried) with a caller
   that authorizes on a credential enrolled between the restoration's
   credential lock and its `recovery_state` lock and then writes. Closing
@@ -4086,7 +4801,9 @@ A gated request (`submit_create_version`, `submit_enable_version`) takes
 its operator rows through `authorize_roles_locked`, `FOR SHARE`, with the
 instance `security_admin` binding in the same ordered statement as the
 tenant `trust_admin` one, then the `instance_security_policy` row
-`FOR SHARE`, between the operator rows and the `trust_keyset` row. Applied
+`FOR SHARE` and the `tenant` row `FOR SHARE`, between the operator rows
+and the `trust_keyset` row ("The order of the gated tenant writes" under
+"What 0005 adds"). Applied
 at once, it goes on as a direct write. Pending, it takes the same
 `trust_keyset` lock and reads for its checks, writes no version, appends
 its `administrative_operation.create` event (the audit head) and then
@@ -4172,9 +4889,19 @@ the caller's transaction. The picks are the lead's (provisional lead pick,
   `CHECK`s (D27: the non-empty members, `review_timeout_ms > 0`,
   `stale_revocation_acknowledged` true, the `skyoauth_string_list` domain)
   with the `Invariant` the database gives, so an unauthorized caller gets
-  them too (inferred: scope and order). A pending operation's plan holds
-  the source's public members only (`ca_bundle_ref` and
-  `reviewer_credential_ref` are references, never secrets), with
+  them too (inferred: scope and order). A pending request then runs the
+  other `CHECK`s of the caller's own values (lead ruling, 2026-12-24: the
+  `_no_space_check`s and `_octet_length_check`s of the members it sends,
+  and the kind, profile and replay checks, an update's on the stored
+  kind) where the insert or the compare-and-set would, after the egress
+  entries and before it queues the operation, with the `Invariant` the
+  statement would give (the domain first, then by constraint name), so no
+  request is queued that no approve can apply and the answer is the same
+  with the gate on or off. The checks that read stored rows (the unique
+  name and `cluster_id`, the keyset's foreign key) stay the approve's. A
+  pending operation's plan holds the source's public members only
+  (`ca_bundle_ref` and `reviewer_credential_ref` are references, never
+  secrets), with
   destinations in canonical form; an update's also holds `changed`, the
   members that differ from the stored row. The approval reruns the write
   from the plan under its own locks: the syntax, the algorithm names (the
@@ -4197,7 +4924,9 @@ Lock order, extending the orders above for this write: the operator rows
 (`FOR SHARE`; a gated request also locks the instance `security_admin`
 binding, if any, in the same `authorize_roles_locked` statement), then, for
 a gated request, the `instance_security_policy` row `FOR SHARE` (every
-gated update, a disable-only one included; inferred), then, for an update,
+gated update, a disable-only one included; inferred), then the `tenant`
+row `FOR SHARE` (a create and every update; "The order of the gated
+tenant writes" under "What 0005 adds"), then, for an update,
 the `trust_source` row (`FOR NO KEY UPDATE`, raised to `FOR UPDATE` by the
 compare-and-set, see below), then the egress entry rows `FOR SHARE`
 (discovery before TokenReview; a valid source has at most one), then the
@@ -4210,7 +4939,9 @@ head. Since slice 2 of `docs/proposals/signature-algorithm-policy.md`, an
 approval also reads the `instance_security_policy` row `FOR SHARE`, after
 the operation row and before the source row, and checks the plan's names
 against the signature algorithm policy it reads then, not the request's;
-an ungated create or update without a policy row reads none. The order puts `instance_security_policy` and
+an ungated create or update without a policy row reads none. Between the
+policy row and the source row an approval reads the `tenant` row
+`FOR SHARE`, but for a disable-only update plan. The order puts `instance_security_policy` and
 `trust_source` before `egress_allowlist_entry`, against the by-name table
 order of step 1 of "What 0005 adds", which is for writes that create an
 operation: an update reads the stored row before it knows which entry to
@@ -4296,3 +5027,122 @@ Follow-ups and open questions:
   assignment references it is `0010`, and for the egress check it is
   `0011` (provisional lead pick, 2026-11-22; see "What 0011 adds"). The
   syntax rule has no database backstop.
+
+### The `0014` human-login tables
+
+`skyoauth_service::persistence::human` is the typed entry point to the
+`0014` tables, with the registry's conventions and its `RegistryError`:
+caller-supplied text IDs, tenant-scoped reads and updates (another tenant's
+ID is `NotFound`), revision compare-and-set (`StaleRevision`) and named
+constraint mapping. It holds create, get and a status update for origins
+(`update_application_origin_security`, on `security_revision`), clients
+(created with their audiences in one statement), policies and providers;
+create, get and an idempotent revoke for authentications; and a read of
+the login state, with no writer (T13.9). `get_live_human_authentication`
+is the read for a live decision: in one statement, by the database's
+clock, it returns the row only if it is not revoked, not expired, its
+provider is the tenant's active one, and its epochs are that provider's
+current `auth_epoch` and the tenant's current `auth_generation`; the create
+applies the same provider and epoch conditions (`StaleRevision`). The
+writers are crate-private; integration tests reach
+them through the `#[doc(hidden)]` `human::test_support` behind the
+`test-support` feature.
+
+### The `0015` browser-state tables
+
+The same module holds the `0015` tables. A hash is a `KeyedDigest`
+(`version` and `bytes`), which the caller computes; its `Debug` shows the
+version and the length, never the bytes, and `OpaqueBytes` (the PKCE
+context, the CSRF verifier) shows only its length. Lifetimes are a
+`Duration` added to `statement_timestamp()`, so every time comes from the
+database's clock.
+
+- **Flows:** `create_browser_flow_binding`, `get_browser_flow_binding`
+  (as stored) and `consume_browser_flow_binding` (one conditional `UPDATE`,
+  for a new flow replacing the cookie's old one);
+  `create_oidc_transaction` (its three hashes share one key version, or
+  `Other` before any statement), `get_oidc_transaction` (as stored),
+  `get_live_oidc_transaction` and `consume_oidc_transaction`. The consume
+  takes the tenant, flow kind, origin, state hash and flow hash; one
+  statement checks the transaction, its live binding and its provider's
+  current epochs, then sets `consumed_at` on both rows. `None` for any
+  failed condition.
+- **Sessions:** `create_session` inserts only if the authentication of the
+  tenant, principal and provider is live, by the conditions of
+  `get_live_human_authentication` (`StaleRevision` otherwise; a missing or
+  mismatched one is `Invariant` naming
+  `session_human_authentication_id_fkey`). `get_session` reads as stored;
+  `get_live_session` (tenant, origin, ticket hash) requires the session
+  unrevoked, before both deadlines and its authentication live, in one
+  statement. `touch_session` moves `last_seen_at` to now and the idle
+  deadline to the timeout after it, capped at the absolute deadline, only
+  for an unrevoked, unexpired session with a live authentication (it does
+  not take the origin). `revoke_session` is idempotent; and
+  `revoke_sessions_by_upstream_subject` (tenant, provider, `sub`, optional
+  `sid`) revokes the matching unrevoked sessions and returns them.
+
+The writers (`create_*`, `consume_*`, `touch_session`, `revoke_*`) are
+crate-private, reached by tests through `human::test_support`.
+`create_human_authentication` now inserts by a positive join of the
+matching provider and login state, and tells a provider missing from the
+tenant (`Invariant` naming `human_authentication_provider_id_fkey`) from a
+stale one (`StaleRevision`) in the same statement.
+
+### The `0016` native-state tables
+
+The same module holds the `0016` tables, with the same `KeyedDigest` and
+`OpaqueBytes`, and lifetimes from the database's clock. "Live" below means
+the conditions of `get_live_human_authentication` (not revoked, not
+expired, the provider the tenant's active one, both epochs current).
+
+- **Requests:** `create_authorization_request` (pending, no human; its two
+  hashes share one key version, or `Other` before any statement);
+  `get_authorization_request` (as stored); `get_live_authorization_request`
+  (tenant, handle hash, binding hash: authenticated, unconsumed, unexpired,
+  its binding unconsumed and unexpired, its provider active at its epochs,
+  its authentication not revoked or expired).
+  `authenticate_authorization_request` stores the human and rotates the
+  binding at the callback: it locks the request, reads `clock_timestamp()`,
+  and requires a pending, unexpired request, a live authentication of the
+  principal and the request's provider and epochs, and a native
+  replacement binding of the same key version, unconsumed, unexpired and
+  expiring no later than the request; the old binding is consumed.
+  `approve_authorization_request` (live, with the request digest and a
+  policy for the client and audience) approves and consumes the request,
+  consumes its binding and issues the one code, copying the request's
+  fields. `deny_authorization_request` denies an unconsumed request, even
+  an expired one; `consume_authorization_request` supersedes the request
+  on a binding, keeping its status. Each consumes the binding if it was
+  not.
+- **Codes:** `get_authorization_code` (as stored) and
+  `consume_authorization_code` (tenant, client, code hash, exact redirect
+  and challenge; unconsumed, unexpired, its authentication live).
+- **Refresh:** `create_cli_refresh_family` inserts the family and its first
+  credential only for a live authentication (`StaleRevision`; a missing or
+  mismatched one is `Invariant` naming
+  `cli_refresh_family_authentication_fkey`). `get_cli_refresh_family` and
+  `get_cli_refresh_credential` read as stored; `get_live_cli_refresh_family`
+  (tenant, authentication, client, audience) requires it unrevoked, before
+  its idle deadline and its authentication live.
+  `rotate_cli_refresh_credential` locks the credential and its family,
+  reads `clock_timestamp()`, and requires the credential unconsumed,
+  current and unexpired, the family unrevoked, before its idle deadline and
+  of the presenting client, the scopes within the approved ones and the
+  authentication live; then, in one statement, it consumes the credential
+  (with the retry receipt and envelope when the attempt opted in), moves
+  the family to the next generation and its idle deadline to the timeout
+  after now, capped at the absolute deadline, and inserts the successor.
+  A consumed credential presented again gets `None`; the caller decides on
+  replay. `get_live_refresh_retry` returns the consumed credential of an
+  exact retry only within its window, with its envelope, while the
+  successor is current, the family live and the policy at the issued
+  revision. `revoke_cli_refresh_family` is idempotent;
+  `narrow_cli_refresh_families` lowers the limits of a client's unrevoked
+  families for an audience and never raises any;
+  `purge_expired_refresh_retry_envelopes` clears the envelopes whose window
+  passed and returns how many.
+
+These writers are crate-private too, reached by tests through
+`human::test_support`. The two consumes of `0015` judge by
+`statement_timestamp()`, as one-time consumes; their doc comments now say
+so.

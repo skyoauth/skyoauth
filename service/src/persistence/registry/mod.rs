@@ -25,7 +25,9 @@
 //! presented operator credential holds a role in a scope (design section
 //! 7.2; API-002, API-120; see its module for the one-way rules, the
 //! reserved actor IDs and what the lookup does not do), and
-//! [`authenticate_operator`] whether it is usable at all.
+//! [`authenticate_operator`] whether it is usable at all, and the
+//! crate-private `authorize_any_binding` whether it holds any binding that
+//! counts for the instance-identity read (public-api OQ-API-16).
 //! [`bootstrap_instance`] bootstraps the instance once: the policy row, the
 //! closed recovery state, the first `security_admin`, whose credential
 //! identity it derives from the DER key it is given, and its audit event,
@@ -40,6 +42,12 @@
 //! ([`get_recovery_state`] reads the key and its epoch;
 //! [`preview_recovery_response`] checks a response without writing; design
 //! section 7.2; T13.5; see its module for the flow and what is signed).
+//! [`PairPublicKey`], [`verify_pair_signature`] and
+//! [`recovery_key_identity`] are the primitives of the hybrid recovery
+//! key, ML-DSA-87 and ECDSA P-384 (T13.11; PR 1a of
+//! `docs/proposals/recovery-hybrid-key.md`), which nothing uses yet: its
+//! public encoding, its signature encoding and verifier, and the recovery
+//! identity of either algorithm.
 //! `insert_administrative_operation` and the functions beside it are the
 //! unwired registry floor of the second-approver flow: the operation rows
 //! of a pending gated write, an approval and a revocation, the policy row
@@ -388,21 +396,24 @@
 //!   [`crate::admin::egress`] call them (inferred, as above);
 //! - the service identity writers `create_service_identity`,
 //!   `update_service_identity`, `add_service_identity_resource_server` and
-//!   `remove_service_identity_resource_server`, and the grant writers
-//!   `create_service_grant`, `update_service_grant` and
-//!   `delete_service_grant`, also `pub(crate)`: only the audited,
-//!   authorized writes of [`crate::admin::workload`] call them, the grant
-//!   writes through the D3 gate (inferred, as above);
-//! - the other writers of the principal binding, grant and trust keyset
-//!   tables: `create_principal_binding`, `update_principal_binding`,
-//!   `add_service_grant_binding`, `remove_service_grant_binding`,
-//!   `add_service_grant_resource_server`,
-//!   `remove_service_grant_resource_server`, `create_trust_keyset` and
-//!   `update_trust_keyset`, `pub(super)` with no caller in the crate, so
-//!   each carries the `expect(dead_code)` that `update_admin_role_binding`
-//!   carried before S5b (inferred: the narrowest visibility; the
-//!   follow-up of the same survey; the scenario tests under
-//!   `tests/security` name them through `test_support` too);
+//!   `remove_service_identity_resource_server`, the grant writers
+//!   `create_service_grant`, `update_service_grant`,
+//!   `delete_service_grant`, `add_service_grant_binding`,
+//!   `remove_service_grant_binding`, `add_service_grant_resource_server`
+//!   and `remove_service_grant_resource_server` (the list writers since
+//!   S3c-2), and the principal binding writers `create_principal_binding`,
+//!   `update_principal_binding` and `delete_principal_binding` (S3c-1),
+//!   also `pub(crate)`: only the audited, authorized writes of
+//!   [`crate::admin::workload`] call them, the grant and binding writes that
+//!   widen through the D3 gate (inferred, as above);
+//! - the other writers of the trust keyset table: `create_trust_keyset`
+//!   and `update_trust_keyset` (a re-enable included), `pub(crate)` since
+//!   the keyset parent writes (`pub(super)` with `expect(dead_code)` before
+//!   them): only the audited, authorized and gated writes of
+//!   [`crate::trust::keyset_parent`] and the approval of their pending
+//!   operations in [`crate::operation`] call them (inferred, as above; the
+//!   scenario tests under `tests/security` name them through
+//!   `test_support` too);
 //! - the operator writers that only narrow, `disable_admin_identity` and
 //!   `revoke_admin_credential` (unconditional and idempotent, unlike the
 //!   status compare-and-sets), `pub(super)` with no caller in the crate
@@ -469,6 +480,8 @@ mod operation;
 mod operator;
 mod predicate;
 mod recovery;
+mod recovery_pair;
+mod recovery_v2;
 mod selection;
 mod tenant;
 // Off in a normal build: for tests only, the bare registry trust writers
@@ -485,9 +498,10 @@ pub use assertion::{
     Consumption, MAX_ASSERTION_SET, NewConsumedAssertion, consume_assertion, consume_assertion_set,
 };
 pub use audience::{
-    get_audience_tenant_assignment, get_resource_action, get_resource_server,
-    get_resource_server_checker, list_audience_tenant_assignments, list_resource_actions,
-    list_resource_server_checkers, list_resource_servers,
+    get_audience_tenant_assignment, get_audience_tenant_assignment_rendered, get_resource_action,
+    get_resource_server, get_resource_server_checker, get_resource_server_rendered,
+    list_audience_tenant_assignments, list_resource_actions, list_resource_server_checkers,
+    list_resource_servers,
 };
 // Crate-private: `crate::admin` calls them from its audited, authorized
 // writes; tests reach them through `test_support`.
@@ -497,6 +511,19 @@ pub(crate) use audience::{
     update_audience_tenant_assignment, update_resource_action, update_resource_server,
     update_resource_server_checker,
 };
+/// Whether this build has the Ed25519 recovery path, the `ed25519-recovery`
+/// feature (`docs/proposals/recovery-hybrid-key.md`, section 6): without
+/// it, [`RecoveryKey::from_bytes`] refuses every `ed25519` key, so no
+/// Ed25519 recovery key is enrolled, put in a challenge or verified.
+pub(crate) const ED25519_RECOVERY: bool = cfg!(feature = "ed25519-recovery");
+
+/// Test only (the `test-support` feature): [`ED25519_RECOVERY`], so that a
+/// switch-off test build can assert the configuration it resolved before
+/// anything else (the proposal, section 6, "Feature unification").
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub const ED25519_RECOVERY_ENABLED: bool = ED25519_RECOVERY;
+
 #[cfg(feature = "test-support")]
 pub use bootstrap::BootstrapRequest;
 pub use bootstrap::{
@@ -505,13 +532,14 @@ pub use bootstrap::{
 };
 // Crate-private: `crate::local_transport` (Unix only) checks a request's
 // values with the registry's own checks before it calls bootstrap and
-// recovery.
-#[cfg(unix)]
+// recovery, and `crate::admin_http` (every platform) checks the stored
+// `instance_id` of the instance-identity read with it, so the re-export is
+// not gated on Unix.
 pub(crate) use bootstrap::is_lowercase_uuid_v7;
 pub use ceilings::{CeilingRecord, LoadedCeilings, load_scope_ceilings};
 pub use error::{
-    ASSIGNMENT_ACTIVE, DISTINCT_APPROVER, EGRESS_ENTRY_ENABLED, InvariantKind, KNOWN_CONSTRAINTS,
-    PredicateProblem, RegistryError, SAME_TENANT_OPERATION,
+    ASSIGNMENT_ACTIVE, DISTINCT_APPROVER, EGRESS_ENTRY_ENABLED, HUMAN_ASSIGNMENT_ACTIVE,
+    InvariantKind, KNOWN_CONSTRAINTS, PredicateProblem, RegistryError, SAME_TENANT_OPERATION,
 };
 pub use event_actions::{AUDIT_ACTIONS, is_audit_action, is_audit_action_syntax};
 pub use events::{
@@ -519,27 +547,33 @@ pub use events::{
     NewAuditEvent, verify_audit_chain,
 };
 pub(crate) use events::{append_audit_event, push_string};
-// The audit sink forwarder's read (D6b).
-pub(crate) use events::{first_oversized_event, read_events_after};
+// The audit sink forwarder's read (D6b) and its heartbeat's time (D6d).
+pub(crate) use events::{first_oversized_event, read_events_after, rfc3339_utc};
 pub use grant::{
-    get_principal_binding, get_service_grant, get_service_identity, list_principal_bindings,
-    list_service_grants, list_service_identities,
+    get_principal_binding, get_service_grant, get_service_grant_rendered, get_service_identity,
+    get_service_identity_rendered, list_principal_bindings, list_service_grants,
+    list_service_identities,
 };
 // Crate-private: `crate::admin` calls them from its audited, authorized
 // writes; tests reach them through `test_support`.
+pub(crate) use grant::read_back_jsonb;
 pub(crate) use grant::{
-    add_service_identity_resource_server, create_service_grant, create_service_identity,
-    delete_service_grant, remove_service_identity_resource_server, update_service_grant,
+    add_service_grant_binding, add_service_grant_resource_server,
+    add_service_identity_resource_server, create_principal_binding, create_service_grant,
+    create_service_identity, delete_principal_binding, delete_service_grant,
+    remove_service_grant_binding, remove_service_grant_resource_server,
+    remove_service_identity_resource_server, update_principal_binding, update_service_grant,
     update_service_identity,
 };
 pub use instance::{
     get_egress_allowlist_entry, get_instance_security_policy, list_egress_allowlist_entries,
 };
-#[cfg(unix)]
-pub(crate) use recovery::recovery_key;
 // Crate-private: `crate::admin::egress` calls them from its audited,
 // authorized writes; tests reach them through `test_support`.
 pub(crate) use instance::{create_egress_allowlist_entry, update_egress_allowlist_entry};
+// Crate-private: the admin API's tenant object reads the policy's two
+// mirrors with it (S10a-5).
+pub(crate) use instance::get_tenant_policy_mirrors;
 pub use model::{
     ActivationState, AdminRole, AssertionProfile, AudienceTenantAssignment,
     AudienceTenantAssignmentChanges, BindingProfile, EgressAllowlistEntry, EgressPurpose,
@@ -547,25 +581,34 @@ pub use model::{
     NewEgressAllowlistEntry, NewPrincipal, NewPrincipalBinding, NewResourceAction,
     NewResourceServer, NewResourceServerChecker, NewServiceGrant, NewServiceIdentity, NewTenant,
     NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, Principal, PrincipalBinding,
-    PrincipalBindingChanges, PrincipalKind, PrincipalPatch, Profile, ReplayMode, ResourceAction,
-    ResourceActionChanges, ResourceServer, ResourceServerChanges, ResourceServerChecker,
-    ResourceServerCheckerChanges, ServiceGrant, ServiceGrantChanges, ServiceIdentity,
-    ServiceIdentityChanges, Status, Tenant, TenantPatch, TrustKeyset, TrustKeysetChanges,
-    TrustKeysetVersion, TrustSource, TrustSourceChanges, TrustSourceKind, UnknownValue,
+    PrincipalBindingChanges, PrincipalKind, PrincipalPatch, Profile, Rendered, ReplayMode,
+    ResourceAction, ResourceActionChanges, ResourceServer, ResourceServerChanges,
+    ResourceServerChecker, ResourceServerCheckerChanges, ServiceGrant, ServiceGrantChanges,
+    ServiceIdentity, ServiceIdentityChanges, Status, Tenant, TenantPatch, TrustKeyset,
+    TrustKeysetChanges, TrustKeysetVersion, TrustSource, TrustSourceChanges, TrustSourceKind,
+    UnknownValue,
 };
 pub(crate) use model::{EARLIEST_MICROSECONDS, LATEST_MICROSECONDS, floor_to_microsecond};
+// The row helpers `crate::persistence::human` reads and writes its rows
+// with, as the registry's own modules do.
+pub(in crate::persistence) use model::{
+    Origin, json, required_timestamp, since_epoch, text, timestamp,
+};
 pub use operation::{
     AdministrativeOperation, ApprovalAuthority, NewAdministrativeOperation, RolesHeld,
     authorize_approval_locked, authorize_roles_locked, get_signature_algorithm_policy,
     lock_administrative_operation, lock_instance_security_policy,
     lock_instance_security_policy_shared, share_signature_algorithm_policy,
 };
+pub use operation::{
+    OpenOperations, get_administrative_operation, list_open_administrative_operations,
+};
 pub(crate) use operation::{
-    consume_administrative_operation, insert_administrative_operation,
+    consume_administrative_operation, credential_key_policy,
+    get_available_signature_algorithm_policy, insert_administrative_operation,
     revoke_administrative_operation, set_widening_second_approver,
     share_available_signature_algorithm_policy,
 };
-pub use operation::{get_administrative_operation, list_open_administrative_operations};
 pub use operator::{
     AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding,
     AdminRoleBindingChanges, AuthorizedOperator, DEPLOYMENT_OPERATOR_ACTOR, MAX_TRUST_ANCHOR_REF,
@@ -574,7 +617,11 @@ pub use operator::{
     authorize_operator, authorize_operator_locked, get_admin_credential, get_admin_identity,
     get_admin_role_binding, is_reserved_actor_id, is_valid_trust_anchor_ref,
     list_admin_credentials, list_admin_identities, list_admin_role_bindings, recovery_key_actor,
+    security_admin_lockout,
 };
+// Crate-private: the instance-identity read of `crate::admin_http` is its
+// one caller (public-api OQ-API-16); no test crate needs it.
+pub(crate) use operator::authorize_any_binding;
 // Private to the registry: `recovery` enrolls a restoration's replacement
 // with it, whose identity string the signed plan holds; tests reach it
 // through `test_support` (second-approver proposal, PR 10).
@@ -585,7 +632,7 @@ use operator::insert_admin_credential;
 pub(crate) use operator::{
     create_admin_credential, create_admin_identity, create_admin_role_binding,
     disable_enabled_admin_identity, lock_active_security_admin, revoke_unrevoked_admin_credential,
-    update_admin_role_binding,
+    update_admin_role_binding, usable_security_admin_exists,
 };
 pub use predicate::{GITHUB_JOB_WORKFLOW_REF, required_claims, validate_claim_match_policy};
 #[cfg(feature = "test-support")]
@@ -601,21 +648,65 @@ pub use recovery::{
     issue_recovery_challenge, preview_recovery_response, read_recovery_status, restore_operator,
     restore_operator_with_flagged_event, revoked_by_restoration,
 };
+pub use recovery_pair::{
+    ED25519_ALGORITHM, MLDSA87_PUBLIC_KEY_LENGTH, MLDSA87_SIGNATURE_LENGTH, P384_POINT_LENGTH,
+    P384_SIGNATURE_LENGTH, PAIR_ALGORITHM, PAIR_ENCODING_VERSION, PAIR_PUBLIC_KEY_LENGTH,
+    PAIR_SIGNATURE_LENGTH, PAIR_SUITE, PairKeyError, PairPublicKey, PairVerifyError,
+    RECOVERY_IDENTITY_LENGTH, RECOVERY_IDENTITY_PREFIX, RecoveryKeyAlgorithm,
+    recovery_key_identity, verify_pair_signature,
+};
+pub use recovery_v2::{
+    CHALLENGE_PREFIX_V2, ChallengeV2Error, MAX_CHALLENGE_V2_BYTES, PLAN_NEW_RECOVERY_KEY_ALGORITHM,
+    PLAN_RECOVERY_KEY_ALGORITHM, PLAN_RECOVERY_PUBLIC_KEY, RecoveryChallengeV2, RecoveryKey,
+    RestorationPlanV2, encode_challenge_v2, parse_challenge_v2, parse_plan_v2,
+    verify_recovery_response_v2,
+};
 pub use selection::{Selection, SelectionError, select_grant};
 pub use tenant::{get_principal, get_tenant, list_principals, list_tenants};
 // Crate-private: `crate::admin` calls them from its audited, authorized
 // writes; tests reach them through `test_support`.
 pub(crate) use tenant::{create_principal, create_tenant, update_principal, update_tenant};
+// Crate-private: the locked reads of the gated grant writes of
+// `crate::admin` and their approve (`crate::operation`), and the batched
+// existence check of the resource servers a grant names.
+pub(crate) use audience::{
+    check_resource_servers, lock_audience_tenant_assignment_shared, read_resource_servers,
+};
+// Crate-private: the admin API's resource server, assignment, action and
+// checker lists read with them, and its routes under a resource server's
+// path check the path's resource server and its child with the checks.
+pub(crate) use audience::{
+    ActionPage, AssignmentPage, CheckerPage, ResourceServerPage, ServerChild,
+    check_resource_server, check_server_child, list_action_page, list_assignment_page,
+    list_checker_page, list_resource_server_page,
+};
+pub(crate) use grant::lock_principal_bindings_shared;
+pub(crate) use tenant::lock_principal_shared;
+// Crate-private: the admin API's tenant list reads with it (S10a-5).
+pub(crate) use tenant::{TenantPage, list_tenant_page};
+// Crate-private: the admin API's principal and service lists read with them,
+// and its routes under a tenant's path check the path's tenant and its child
+// with the checks (S10a-7).
+pub(crate) use grant::{ServiceIdentityPage, list_service_identity_page};
+pub(crate) use tenant::{
+    PrincipalPage, TenantChild, check_tenant_child, check_tenant_row, list_principal_page,
+};
+// Crate-private: the admin API's binding list reads with it (S10a-8).
+pub(crate) use grant::{PrincipalBindingPage, list_principal_binding_page};
+// Crate-private: the admin API's grant list reads with it (S10a-9).
+pub(crate) use grant::{ServiceGrantPage, list_service_grant_page};
 pub use trust::{
     IdentityKeyCounts, PolicyKeyCounts, count_identities_by_policy_key,
     count_keyset_versions_by_policy_key, get_trust_keyset, get_trust_keyset_version,
     get_trust_source, list_trust_keyset_versions, list_trust_keysets, list_trust_sources,
 };
 pub(crate) use trust::{
-    KeysetVersionText, create_trust_keyset_version, create_trust_source,
-    read_enabled_keyset_versions, read_keyset_version, update_trust_keyset_version,
-    update_trust_source,
+    KeysetVersionText, create_trust_keyset, create_trust_keyset_version, create_trust_source,
+    read_enabled_keyset_versions, read_keyset_version, update_trust_keyset,
+    update_trust_keyset_version, update_trust_source,
 };
+// Crate-private: the admin API's keyset list reads with it.
+pub(crate) use trust::{TrustKeysetPage, list_trust_keyset_page};
 // Crate-private: the admin API's keyset versions read lists with it, and
 // its single version read reads with it.
 pub(crate) use trust::{
@@ -623,9 +714,11 @@ pub(crate) use trust::{
     list_trust_keyset_version_summaries,
 };
 // Crate-private: the admin API's trust source reads (and the short disable,
-// `TrustSourceText`) read with them.
+// `TrustSourceText`) read with them; a pending binding create's plan
+// carries its source as they read it, and its approve locks it.
 pub(crate) use trust::{
-    TrustSourcePage, TrustSourceText, list_trust_source_page, read_trust_source_text,
+    TrustSourcePage, TrustSourceText, list_trust_source_page, lock_trust_source_text_shared,
+    read_trust_source_text,
 };
 
 use sqlx::{FromRow, Row, postgres::PgRow};
@@ -695,7 +788,9 @@ macro_rules! micros {
         )
     };
 }
-use micros;
+// Also used by `crate::persistence::human`, as are the compare-and-set
+// below, `updated` and the model's row helpers re-exported above.
+pub(in crate::persistence) use micros;
 
 /// The value [`micros!`] gives for a time outside the readable range:
 /// `i64::MAX`, one past the latest readable microsecond.
@@ -750,7 +845,7 @@ macro_rules! tenant_compare_and_set {
         )
     };
 }
-use tenant_compare_and_set;
+pub(in crate::persistence) use tenant_compare_and_set;
 
 /// `SELECT $columns FROM $table` for one [`Page`]: `$1` is the cursor and
 /// `$2` the limit.
@@ -784,7 +879,7 @@ macro_rules! tenant_list_page {
 use tenant_list_page;
 
 /// The outcome of a [`compare_and_set!`] statement.
-fn updated<T>(row: &PgRow) -> Result<T, RegistryError>
+pub(in crate::persistence) fn updated<T>(row: &PgRow) -> Result<T, RegistryError>
 where
     T: for<'r> FromRow<'r, PgRow>,
 {

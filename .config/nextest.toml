@@ -2,7 +2,8 @@
 # `service-nextest` job: `ci` for the workspace tests, then `ci-root` for
 # the root-only run of skyoauth-service's `local_transport` tests,
 # skyoauth-operator's `local_path` tests and its
-# `cli::sign::seed_file_protection_on_unix` test, and skyoauth-scenarios'
+# `cli::sign::seed_file_protection_on_unix` and
+# `cli::remote::unix::a_key_file_of_another_owner_is_exit_3` tests, and skyoauth-scenarios'
 # `harness::socket_path_fixture` tests and skyoauth-service's `serve_local_socket` test
 # `a_socket_directory_of_another_uid_refuses_the_start`. The default profile is left as
 # nextest ships it for local runs.
@@ -20,10 +21,11 @@ fail-fast = false
 path = "junit.xml"
 
 # The `service-nextest` job's second run, as root with a second local user,
-# of five root selections (see the step "Run the root-only local transport
+# of six root selections (see the step "Run the root-only local transport
 # tests", whose filterset picks them): the `local_transport` integration
 # tests of skyoauth-service, the `local_path` module and the
-# `cli::sign::seed_file_protection_on_unix` test of skyoauth-operator's
+# `cli::sign::seed_file_protection_on_unix` and
+# `cli::remote::unix::a_key_file_of_another_owner_is_exit_3` tests of skyoauth-operator's
 # `operator` target, and the `harness::socket_path_fixture` module of
 # skyoauth-scenarios' `pg` target, and the `a_socket_directory_of_another_uid_refuses_the_start`
 # test of skyoauth-service's `serve_local_socket` target. Same settings as `ci`; its own JUnit

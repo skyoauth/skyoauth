@@ -425,8 +425,10 @@ request the service accepts can be approved and then refused at every approve.
 Each refuses the approve as it refuses the direct write (`AlreadyExists`,
 `Invariant`), writes nothing and leaves the operation pending (D14). PRs 4 and 5
 may pre-validate the plainly typed ones (non-empty, `> 0`, `true`) at the
-request where that is cheap (D27, a pick, not a promise); the others stay
-approve-time. A savepoint dry run of the write at the request is rejected (D7).
+request where that is cheap (D27, a pick, not a promise). Since 2026-12-24 a
+source request also checks the other `CHECK`s of the caller's own values
+(D27's amendment); the checks that read stored rows stay approve-time. A
+savepoint dry run of the write at the request is rejected (D7).
 
 **Approve** (`prepare_approval`, then `approve_operation`):
 
@@ -1524,6 +1526,11 @@ OF revocation_operation_id` variant) is folded into migration `0005` itself,
     range, unique and foreign-key checks stay approve-time. Rejected:
     duplicating every constraint in the service (drift); none (a request
     the service accepts is refused at every approve for a typo).
+    **Amended 2026-12-24 for trust sources:** a pending create or update
+    also runs the kind, replay, profile, length and character checks of the
+    caller's own values before it queues the operation, so that no request
+    is queued that no approve can apply; unique and foreign-key checks stay
+    approve-time (`trust::source`, "The gate").
 28. **D28.** **The approve samples a fresh server clock after its registry
     write, just before `append_audit_event`**, through an injected `Clock`,
     and uses that one sample for the expiry check, both events and
@@ -1788,8 +1795,10 @@ the syntax of a create's destinations, then the non-empty, `> 0` and
 `true` checks of section 3's list and the `skyoauth_string_list` domain,
 each refused as the `Invariant` the database names, the domain first and
 then the table checks by name, as PostgreSQL runs them (inferred: scope
-and order; the kind, profile, replay, length, character, unique and
-foreign-key checks stay approve-time). A source parses nothing in the
+and order; the kind, profile, replay, length and character checks ran at
+the approve until 2026-12-24 and now run before the operation is queued,
+D27's amendment; unique and foreign-key checks stay approve-time). A source
+parses nothing in the
 transaction, so `ValidationBusy` does not arise. The plans are
 `CreateSourcePlan` and `UpdateSourcePlan`
 (`service/src/operation/source_plan.rs`), each with its fifteen mutable members in a private `source` field, built
@@ -2349,7 +2358,12 @@ of the twenty, `create_resource_server`, `update_resource_server`,
 hardening PR narrowed: the audited, authorized writes of `crate::admin`
 call those fourteen, and nothing else in the crate does. The other
 fourteen of the twenty keep the follow-up's `pub(super)` and
-`expect(dead_code)` form. The integration tests, the scenario tests under
+`expect(dead_code)` form, but for two: since the keyset parent writes
+(T11.9), `create_trust_keyset` and `update_trust_keyset` are `pub(crate)`
+without that form, keeping their wrappers, called by the audited, gated
+writes of `crate::trust::keyset_parent` and the approval of their
+operations (and those by the admin API's keyset routes), so twelve keep
+it. The integration tests, the scenario tests under
 `tests/security` and that `seed` changed their paths only
 (`registry::X` to `registry::test_support::X`, with what `cargo fmt`
 re-wraps). `ungated_writes_private.rs` lists the twenty in
@@ -2427,7 +2441,7 @@ Still open after PRs 7, 9 and 10:
   | 5    | `create_tenant`, `update_tenant`, `create_principal`, `update_principal`                                                                                                                                                                                                                   | `tenant.rs:38`, `:97`, `:121`, `:176`                                            | tenants and principals, a re-enable included                                                         | **Done (hardening PR, follow-up and T13.3):** `update_tenant` and `update_principal` were made `pub(super)` with the `expect(dead_code)` form and `test_support` wrappers by the hardening PR, and `create_tenant` and `create_principal` by the follow-up; all four are now `pub(crate)` without that form, keeping the wrappers: the audited, authorized writes of `crate::admin` call them, and nothing else in the crate does; a re-enable widens; 22, 2, 13 and 1 test files                                                                                                                                                                                                                                                                                                                                                                    |
   | 6    | `append_audit_event`                                                                                                                                                                                                                                                                       | `events.rs:541`                                                                  | one chained audit event                                                                              | **Done (PR 10):** `pub(crate)`; every audited write (PR 9's form); widens no trust, but a caller can append a well-chained event of its choosing (the trail's integrity); 11 test files                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
   | 7    | `insert_administrative_operation`, `consume_administrative_operation`, `revoke_administrative_operation`                                                                                                                                                                                   | `operation.rs:344`, `:382`, `:406`                                               | the gate's own operation rows                                                                        | **Done (PR 10):** `pub(crate)`; `crate::operation` (PR 9's form); write no target: an operation is applied only by `crate::operation`, whose apply steps are crate-private, and the `0005` guard checks the rows; 5, 1 and 1 test files                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-  | 8    | `create_trust_keyset`, `update_trust_keyset`                                                                                                                                                                                                                                               | `trust.rs:44`, `:97`                                                             | a keyset and its `status`                                                                            | **Done (follow-up):** both `pub(super)` with the `expect(dead_code)` form and `test_support` wrappers. None outside tests; section 1 does not classify a keyset's status (the ruling names version and source writes); 9 and 4 test files                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+  | 8    | `create_trust_keyset`, `update_trust_keyset`                                                                                                                                                                                                                                               | `trust.rs:44`, `:97`                                                             | a keyset and its `status`                                                                            | **Done (follow-up, then T11.9):** both `pub(super)` with the `expect(dead_code)` form and `test_support` wrappers by the follow-up; since the keyset parent writes (T11.9) both `pub(crate)` without that form, keeping the wrappers: the audited, gated writes of `crate::trust::keyset_parent` (a create and a re-enable gated, every other update direct; lead ruling) and the approval of their `trust_keyset_create` and `trust_keyset_enable` operations call them, and the admin API's keyset routes (`/admin/v1/tenants/{tenant}/keysets`, `.../keysets/{keyset}`) call those writes; nothing else in the crate does; section 1 does not classify a keyset's status (the ruling names version and source writes); 9 and 4 test files                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 
   Not listed: `set_widening_second_approver` (`operation.rs:452`) is
   already `pub(crate)`; the egress allowlist and the instance policy have
@@ -2655,7 +2669,8 @@ correct; neither session edits it.
   `a29_pos_route_bundle_approval_by_its_preparer_is_written` (a
   `route_bundle_approval` by its preparer's actor is written).
 - A37 M1a (conformance-layout:149; T12.2): predicate removal through the
-  same machinery, once binding writes have a service path (not here).
+  same machinery, once binding writes have a service path (not here;
+  implemented since, `tests/security/a37.rs`).
 - A47 M1b (conformance-layout:159): out of scope; the approve endpoint's
   kind check keeps provider plans out (ADR-008 item 15).
 - A64 M1a (conformance-layout:176): an approve sent by `skyoauth-operator`

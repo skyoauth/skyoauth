@@ -1,31 +1,45 @@
-//! The recovery signature fixture
-//! `tests/conformance/fixtures/_recovery/signature.v1.json` and its test
-//! keys `recovery.test-key.json` against the service, so that the
+//! The recovery signature fixture of the format v2
+//! `tests/conformance/fixtures/_recovery/signature.v2.json`, over the
+//! challenges of `challenge.v2.json`, and the kept `signature.v1.json` with
+//! its test keys `recovery.test-key.json`, against the service, so that the
 //! workstation's signer and verifier (`skyoauth_operator::recovery`, which
-//! `operator/tests/operator.rs` checks against the same files) and the
-//! service's restore agree on every case. They test the fixture files, not
-//! a scenario: no name here matches `a\d\d_`, and no stage of
+//! `operator/tests/` checks against the same files) and the service's
+//! restore agree on every case. They test the fixture files, not a
+//! scenario: no name here matches `a\d\d_`, and no stage of
 //! `tests/conformance/scenarios.toml` lists them (layout §3).
 //!
 //! These tests do not use the workstation crate (a dev-dependency of this
 //! package for `harness::local_client_round_trip` alone): the fixture is
-//! the bridge. The operator's tests pin that its `sign_challenge` of the
-//! challenge fixture's op_1 returns the fixture's `valid` signature; here,
-//! an independent signer (`ed25519-dalek`'s `SigningKey`) re-makes every
-//! real signature of the fixture, and the service, which issued that op_1
-//! challenge itself, restores with the `valid` signature and refuses every
-//! other case.
+//! the bridge. The operator's tests pin that its signers return the
+//! fixtures' Ed25519 signatures; here, an independent signer
+//! (`ed25519-dalek`'s `SigningKey`) re-makes them, and the service, which
+//! issued the challenges itself, restores with a valid signature and
+//! refuses every other case.
 //!
-//! - The test keys: each seed's public key, and the RFC 8032 test 1 vector
-//!   (no database needed).
-//! - On a database bootstrapped with the test recovery key: the challenge
-//!   [`issue_recovery_challenge`] issues for op_1 is the fixture's `M`; the
-//!   independent signer's signature over it is the `valid` case; every case
-//!   through [`preview_recovery_response`] and [`restore_operator`] is the
-//!   fixture's `service_expected` for its class (`valid` previews and
-//!   restores, every other case, the cofactor case `mixed_order_r`
-//!   included, is `NotRestorable(BadSignature)` and leaves the challenge
-//!   unconsumed); and a replay of the restore is `Consumed`.
+//! - The test keys: each seed's public key, and the RFC 8032 test 1 vector;
+//!   every real signature of version 1 and every Ed25519 `sign_cases`
+//!   signature of version 2, re-made (no database needed).
+//! - Version 2, on a database bootstrapped with the recovery key of each
+//!   vector the service issues (an Ed25519 key to another, to a pair, and a
+//!   pair to another): the challenge [`issue_recovery_challenge`] issues is
+//!   the vector's `M`; every `verify_cases` case of that vector verified
+//!   with that key, through [`preview_recovery_response`] and
+//!   [`restore_operator`], is its `service_expected` (each refusal leaves
+//!   the challenge unconsumed, each valid signature previews the plan's
+//!   admin, credential, binding and epoch 2); the first valid one restores,
+//!   the state then holds the plan's new key and algorithm (`mldsa87+p384`
+//!   after the Ed25519 key to a pair), and a replay of it is `Consumed`.
+//!   The Ed25519 cases include the lengths, the malleability and the
+//!   cofactor cases of version 1 (`mixed_order_r`, R = rB + T for T of
+//!   small order, is one a cofactored verifier would accept). The cases
+//!   verified with another key than the vector's are the verifier's
+//!   (`service/tests/recovery_pair`): the service verifies with the stored
+//!   key only.
+//! - Version 1 after the cutover: the service issues `M` of the format v2
+//!   for op_1, so every case of `signature.v1.json`, its `valid` signature
+//!   over the format v1's `M` included, is `NotRestorable(BadSignature)` at
+//!   the preview and at the restore and leaves the challenge unconsumed,
+//!   and the test key's signature over the issued `M` restores.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -39,9 +53,10 @@ use skyoauth_service::{
         registry::{
             BootstrapRequest, DEFAULT_CHALLENGE_TTL, IssueChallenge, NotRestorableReason,
             OPERATOR_RESTORATION, PLAN_ADMIN_ID, PLAN_BINDING_ID, PLAN_CREDENTIAL_ID,
-            PLAN_INSTANCE_ID, PLAN_NEW_RECOVERY_PUBLIC_KEY, PLAN_RECOVERY_KEY_EPOCH, RestoreError,
-            RestoreRequest, SignedRecoveryResponse, bootstrap_instance, issue_recovery_challenge,
-            preview_recovery_response, restore_operator,
+            PLAN_INSTANCE_ID, PLAN_NEW_RECOVERY_KEY_ALGORITHM, PLAN_NEW_RECOVERY_PUBLIC_KEY,
+            PLAN_RECOVERY_KEY_EPOCH, RestoreError, RestoreRequest, SignedRecoveryResponse,
+            bootstrap_instance, issue_recovery_challenge, preview_recovery_response,
+            restore_operator,
         },
     },
 };
@@ -105,9 +120,15 @@ fn test_key(name: &str) -> SigningKey {
     signing
 }
 
-/// The challenge fixture's vector `case`, and the fixture's prefix.
+/// The version 1 challenge fixture's vector `case`, and the fixture's
+/// prefix.
 fn challenge_vector(case: &str) -> (Value, Vec<u8>) {
-    let challenge = fixture("challenge.v1.json");
+    challenge_vector_in("challenge.v1.json", case)
+}
+
+/// The vector `case` of the challenge fixture `file`, and its prefix.
+fn challenge_vector_in(file: &str, case: &str) -> (Value, Vec<u8>) {
+    let challenge = fixture(file);
     let vector = list(&challenge, "vectors")
         .iter()
         .find(|vector| vector["case"] == case)
@@ -195,7 +216,65 @@ fn signature_fixture_signatures_are_remade_independently() {
     assert!(remade >= 8, "{remade}");
 }
 
-/// The outcome of a preview or a restore, as the fixture's
+/// `M` of the version 2 challenge vector `vector`: the prefix and `C`.
+fn message_v2(vector: &Value, prefix: &[u8]) -> Vec<u8> {
+    [prefix, text(vector, "canonical").as_bytes()].concat()
+}
+
+/// The signature of a version 2 case: the named signature after its
+/// edits, in order (the fixture's description).
+fn signature_v2(fixture: &Value, case: &Value) -> Vec<u8> {
+    let mut bytes = unhex(text(&fixture["signatures"], text(case, "signature")));
+    for edit in case["edits"].as_array().expect("edits") {
+        if let Some(at) = edit.get("at") {
+            let at = usize::try_from(at.as_u64().unwrap()).unwrap();
+            let hex = unhex(text(edit, "hex"));
+            bytes[at..at + hex.len()].copy_from_slice(&hex);
+        } else if let Some(length) = edit.get("truncate_to") {
+            bytes.truncate(usize::try_from(length.as_u64().unwrap()).unwrap());
+        } else {
+            bytes.extend(unhex(text(edit, "append")));
+        }
+    }
+    bytes
+}
+
+/// Every Ed25519 signature of version 2's `sign_cases` is its signer's
+/// over the vector's `M`, made again by `ed25519-dalek` (no database
+/// needed).
+#[test]
+fn signature_v2_sign_cases_are_remade_independently() {
+    let signature = fixture("signature.v2.json");
+    assert_eq!(signature["fixture_version"], 2);
+    assert_eq!(signature["challenge_file"], "challenge.v2.json");
+    let cases = list(&signature, "sign_cases");
+    for case in cases {
+        let (vector, prefix) = challenge_vector_in("challenge.v2.json", text(case, "vector"));
+        assert_eq!(
+            test_key(text(case, "signer"))
+                .sign(&message_v2(&vector, &prefix))
+                .to_bytes()
+                .to_vec(),
+            unhex(text(&signature["signatures"], text(case, "signature"))),
+            "{}",
+            text(case, "vector")
+        );
+    }
+    assert!(cases.len() >= 2);
+}
+
+/// The outcome of a preview or a restore, as version 2's
+/// `service_expected` names it: `valid`, or the reason it is not
+/// restorable.
+fn outcome_v2<T: std::fmt::Debug>(result: &Result<T, RestoreError>, name: &str) -> String {
+    match result {
+        Ok(_) => "valid".to_owned(),
+        Err(RestoreError::NotRestorable(reason)) => format!("{reason:?}"),
+        Err(other) => panic!("{name}: {other:?}"),
+    }
+}
+
+/// The outcome of a preview or a restore, as version 1's
 /// `service_expected` names it: `ok` or `bad_signature`.
 fn outcome<T: std::fmt::Debug>(result: &Result<T, RestoreError>, name: &str) -> &'static str {
     match result {
@@ -237,28 +316,45 @@ async fn restore(
     restored
 }
 
-/// The service issues op_1 to an instance whose recovery key is the test
-/// key; the independent signer's signature over the issued `M` is the
-/// fixture's `valid` case (the one the workstation's `sign_challenge`
-/// returns); every case previews and restores as the fixture says; the
-/// valid one restores once.
-#[tokio::test]
-async fn signature_fixture_cases_through_preview_and_restore() {
-    let signature = fixture("signature.v1.json");
-    let service_expected = signature["service_expected"]
-        .as_object()
-        .expect("service_expected");
-    let (vector, _) = challenge_vector(text(&signature, "challenge_case"));
+/// Previews `signature` for `operation_id` at `at` in a transaction that
+/// is rolled back.
+async fn preview(
+    pool: &PgPool,
+    operation_id: &str,
+    signature: &[u8],
+    at: SystemTime,
+) -> Result<skyoauth_service::persistence::registry::RecoveryPreview, RestoreError> {
+    let mut transaction = pool.begin().await.unwrap();
+    let preview = preview_recovery_response(
+        &mut transaction,
+        &SignedRecoveryResponse {
+            operation_id,
+            signature,
+        },
+        at,
+    )
+    .await;
+    transaction.rollback().await.unwrap();
+    preview
+}
+
+/// Bootstraps the instance of `vector`'s plan with the recovery key
+/// `recovery_public_key` (its algorithm inferred from its length, as the
+/// test-support request does) and issues `vector`'s challenge, committed;
+/// returns the issued challenge, after checking the stored digest and hash
+/// against the vector's when `check_digests` (a v2 vector: a v1 vector's
+/// plan is completed by the service, so its digest and hash are not the
+/// stored ones).
+async fn bootstrap_and_issue(
+    pool: &PgPool,
+    vector: &Value,
+    recovery_public_key: &[u8],
+    check_digests: bool,
+) -> skyoauth_service::persistence::registry::RecoveryChallenge {
     let plan: &Map<String, Value> = vector["plan"].as_object().expect("a plan");
-    let plan_value = &vector["plan"];
-    let signer = test_key(text(&signature, "signer"));
     let expires_at = UNIX_EPOCH
         + Duration::from_micros(u64::try_from(vector["expires_at"].as_i64().unwrap()).unwrap());
     let issued_at: SystemTime = expires_at - DEFAULT_CHALLENGE_TTL;
-    let checked_at = expires_at - Duration::from_secs(1);
-
-    let db = TestDb::create().await;
-    let pool = db.pool().await;
     let mut transaction = pool.begin().await.unwrap();
     bootstrap_instance(
         &mut transaction,
@@ -269,7 +365,7 @@ async fn signature_fixture_cases_through_preview_and_restore() {
             public_identity: PUBLIC_IDENTITY,
             trust_anchor_ref: "deployment/operator-ca",
             binding_id: "rb_signature_fixture",
-            recovery_public_key: signer.verifying_key().as_bytes(),
+            recovery_public_key,
             audit_event_id: "aud_signature_fixture_bootstrap",
             now: issued_at,
         },
@@ -280,7 +376,7 @@ async fn signature_fixture_cases_through_preview_and_restore() {
     let issued = issue_recovery_challenge(
         &mut transaction,
         &IssueChallenge {
-            operation_id: text(&vector, "id"),
+            operation_id: text(vector, "id"),
             kind: OPERATOR_RESTORATION,
             immutable_plan: plan,
             ttl: DEFAULT_CHALLENGE_TTL,
@@ -291,139 +387,230 @@ async fn signature_fixture_cases_through_preview_and_restore() {
     .await
     .unwrap();
     transaction.commit().await.unwrap();
-    assert_eq!(issued.challenge, unhex(text(&vector, "message_hex")));
     assert_eq!(issued.expires_at, expires_at);
     let (request_digest, challenge_hash): (Vec<u8>, Option<Vec<u8>>) = sqlx::query_as(
         "SELECT request_digest, challenge_hash FROM administrative_operation WHERE id = $1",
     )
-    .bind(text(&vector, "id"))
-    .fetch_one(&pool)
+    .bind(text(vector, "id"))
+    .fetch_one(pool)
     .await
     .unwrap();
-    assert_eq!(request_digest, unhex(text(&vector, "request_digest")));
-    assert_eq!(challenge_hash, Some(unhex(text(&vector, "challenge_hash"))));
+    if check_digests {
+        assert_eq!(request_digest, unhex(text(vector, "request_digest")));
+        assert_eq!(challenge_hash, Some(unhex(text(vector, "challenge_hash"))));
+    } else {
+        assert_ne!(request_digest, unhex(text(vector, "request_digest")));
+        assert_ne!(challenge_hash, Some(unhex(text(vector, "challenge_hash"))));
+    }
+    issued
+}
 
-    // The signer signs what the service issued: the fixture's `valid`.
-    let cases = list(&signature, "cases");
-    let valid = cases
-        .iter()
-        .find(|case| text(case, "expected") == "valid")
-        .expect("a valid case");
-    let signed = signer.sign(&issued.challenge).to_bytes().to_vec();
-    assert_eq!(signed, unhex(text(valid, "signature")));
+/// The time every case of `vector` is checked at: a second before its
+/// expiry.
+fn checked_at(vector: &Value) -> SystemTime {
+    UNIX_EPOCH
+        + Duration::from_micros(u64::try_from(vector["expires_at"].as_i64().unwrap()).unwrap())
+        - Duration::from_secs(1)
+}
 
-    // Every case, previewed and restored: only `valid` passes, and a
-    // refused restore leaves the challenge for the next one.
-    let mut refused = Vec::new();
-    for (n, case) in cases.iter().enumerate() {
-        let name = text(case, "case");
-        if text(case, "expected") == "valid" {
-            continue;
+/// Version 2: for each vector the service issues, on a database
+/// bootstrapped with the vector's recovery key, the issued challenge is the
+/// vector's `M`; every case of that vector verified with that key previews
+/// and restores as its `service_expected` says, the refusals leaving the
+/// challenge unconsumed; the first valid case restores once.
+#[tokio::test]
+async fn signature_fixture_cases_through_preview_and_restore() {
+    let signature = fixture("signature.v2.json");
+    let cases = list(&signature, "verify_cases");
+    let mut checked = Vec::new();
+    for name in ["ed25519_to_ed25519", "ed25519_to_pair", "pair_to_pair"] {
+        let (vector, prefix) = challenge_vector_in("challenge.v2.json", name);
+        let plan_value = &vector["plan"];
+        let algorithm = text(plan_value, "recovery_key_algorithm");
+        let key = unhex(text(plan_value, "recovery_public_key"));
+        let key_name = match algorithm {
+            "ed25519" => "recovery",
+            _ => "a",
+        };
+        let db = TestDb::create().await;
+        let pool = db.pool().await;
+        let issued = bootstrap_and_issue(&pool, &vector, &key, true).await;
+        assert_eq!(issued.challenge, message_v2(&vector, &prefix), "{name}");
+        let at = checked_at(&vector);
+        let mut valid = Vec::new();
+        for (n, case) in cases.iter().enumerate() {
+            let what = text(case, "case");
+            if text(case, "vector") != name
+                || text(&case["key"], "algorithm") != algorithm
+                || text(&case["key"], "name") != key_name
+            {
+                continue;
+            }
+            let bytes = signature_v2(&signature, case);
+            let expected = text(case, "service_expected");
+            let previewed = preview(&pool, &issued.operation_id, &bytes, at).await;
+            assert_eq!(outcome_v2(&previewed, what), expected, "{what}: preview");
+            checked.push(what);
+            if let Ok(previewed) = previewed {
+                assert_eq!(
+                    previewed.admin_id,
+                    text(plan_value, PLAN_ADMIN_ID),
+                    "{what}"
+                );
+                assert_eq!(
+                    previewed.credential_id,
+                    text(plan_value, PLAN_CREDENTIAL_ID),
+                    "{what}"
+                );
+                assert_eq!(
+                    previewed.binding_id,
+                    text(plan_value, PLAN_BINDING_ID),
+                    "{what}"
+                );
+                assert_eq!(previewed.new_recovery_key_epoch, 2, "{what}");
+                valid.push(bytes);
+                continue;
+            }
+            let restored = restore(
+                &pool,
+                &issued.operation_id,
+                &bytes,
+                &format!("aud_signature_fixture_refused_{n}"),
+                at,
+            )
+            .await;
+            assert_eq!(outcome_v2(&restored, what), expected, "{what}: restore");
         }
-        let bytes = unhex(text(case, "signature"));
-        let expected = service_expected[text(case, "expected")]
-            .as_str()
-            .expect("a service outcome");
-        assert_eq!(expected, "bad_signature", "{name}");
-        let mut transaction = pool.begin().await.unwrap();
-        let preview = preview_recovery_response(
-            &mut transaction,
-            &SignedRecoveryResponse {
-                operation_id: &issued.operation_id,
-                signature: &bytes,
-            },
-            checked_at,
+        assert!(!valid.is_empty(), "{name}: no valid case");
+        let restored = restore(
+            &pool,
+            &issued.operation_id,
+            &valid[0],
+            "aud_signature_fixture_restore",
+            at,
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored.admin_id, text(plan_value, PLAN_ADMIN_ID));
+        assert_eq!(restored.credential_id, text(plan_value, PLAN_CREDENTIAL_ID));
+        assert_eq!(restored.binding_id, text(plan_value, PLAN_BINDING_ID));
+        assert_eq!(restored.recovery_key_epoch, 2);
+        assert_eq!(
+            restored.revoked_credential_ids,
+            ["crd_signature_fixture".to_owned()]
+        );
+        // The state holds the plan's new key, of the plan's new algorithm.
+        let (state_algorithm, state_key, state_epoch): (String, Vec<u8>, i64) = sqlx::query_as(
+            "SELECT recovery_key_algorithm, recovery_public_key, recovery_key_epoch \
+             FROM recovery_state",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let new_algorithm = text(plan_value, PLAN_NEW_RECOVERY_KEY_ALGORITHM);
+        assert_eq!(state_algorithm, new_algorithm, "{name}");
+        assert_eq!(
+            state_key,
+            unhex(text(plan_value, PLAN_NEW_RECOVERY_PUBLIC_KEY)),
+            "{name}"
+        );
+        assert_eq!(state_epoch, 2, "{name}");
+        if name == "ed25519_to_pair" {
+            assert_eq!(state_algorithm, "mldsa87+p384");
+        }
+        let replay = restore(
+            &pool,
+            &issued.operation_id,
+            &valid[0],
+            "aud_signature_fixture_replay",
+            at,
         )
         .await;
-        transaction.rollback().await.unwrap();
-        assert_eq!(outcome(&preview, name), expected, "{name}: preview");
+        assert!(
+            matches!(
+                replay,
+                Err(RestoreError::NotRestorable(NotRestorableReason::Consumed))
+            ),
+            "{name}: {replay:?}"
+        );
+        db.drop([pool]).await;
+    }
+    // The Ed25519 lengths, malleability and cofactor cases (each refused:
+    // `mixed_order_r` is one a cofactored verifier would accept), the prefix
+    // cases and a pair half alone, each among those checked.
+    for name in [
+        "ed25519_valid",
+        "ed25519_valid_new_key_is_a_pair",
+        "ed25519_length_0",
+        "ed25519_length_63",
+        "ed25519_length_65",
+        "ed25519_length_128",
+        "ed25519_s_plus_l",
+        "ed25519_small_order_r",
+        "ed25519_non_canonical_r",
+        "ed25519_mixed_order_r",
+        "ed25519_over_v1_prefix",
+        "pair_signature_offered_to_an_ed25519_key",
+        "pair_valid",
+        "pair_valid_with_s_replaced_by_n_minus_s",
+        "pair_over_v1_prefix",
+        "pair_mldsa_alone",
+        "pair_p384_alone",
+        "ed25519_signature_offered_to_a_pair",
+    ] {
+        assert!(checked.contains(&name), "{name} is not checked");
+    }
+    assert!(checked.len() >= 33, "{checked:?}");
+}
+
+/// Version 1 after the cutover: the service issues `M` of the format v2
+/// for op_1 to an instance whose recovery key is the test key, so every
+/// case of `signature.v1.json`, its `valid` signature over the format v1's
+/// `M` included, is refused at the preview and at the restore as a bad
+/// signature, and leaves the challenge unconsumed; the test key's
+/// signature over the issued `M` then restores.
+#[tokio::test]
+async fn signature_fixture_v1_cases_are_refused_at_preview_and_restore() {
+    let signature = fixture("signature.v1.json");
+    let (vector, _) = challenge_vector(text(&signature, "challenge_case"));
+    let signer = test_key(text(&signature, "signer"));
+    let at = checked_at(&vector);
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    let issued =
+        bootstrap_and_issue(&pool, &vector, signer.verifying_key().as_bytes(), false).await;
+    assert_ne!(issued.challenge, unhex(text(&vector, "message_hex")));
+    let cases = list(&signature, "cases");
+    for (n, case) in cases.iter().enumerate() {
+        let name = text(case, "case");
+        let bytes = unhex(text(case, "signature"));
+        let previewed = preview(&pool, &issued.operation_id, &bytes, at).await;
+        assert_eq!(
+            outcome(&previewed, name),
+            "bad_signature",
+            "{name}: preview"
+        );
         let restored = restore(
             &pool,
             &issued.operation_id,
             &bytes,
             &format!("aud_signature_fixture_refused_{n}"),
-            checked_at,
+            at,
         )
         .await;
-        assert_eq!(outcome(&restored, name), expected, "{name}: restore");
-        refused.push(name);
+        assert_eq!(outcome(&restored, name), "bad_signature", "{name}: restore");
     }
-    assert!(refused.len() >= 18, "{refused:?}");
-    // The lengths, the malleability and the cofactor cases, each refused:
-    // `mixed_order_r` (R = rB + T, T of small order) is one a cofactored
-    // verifier would accept and ed25519-dalek's `verify` and
-    // `verify_strict` both refuse.
-    for name in [
-        "length_0",
-        "length_63",
-        "length_65",
-        "length_128",
-        "s_plus_l",
-        "small_order_r",
-        "non_canonical_r",
-        "mixed_order_r",
-    ] {
-        assert!(refused.contains(&name), "{name} is not refused");
-    }
-
-    let bytes = unhex(text(valid, "signature"));
-    let mut transaction = pool.begin().await.unwrap();
-    let preview = preview_recovery_response(
-        &mut transaction,
-        &SignedRecoveryResponse {
-            operation_id: &issued.operation_id,
-            signature: &bytes,
-        },
-        checked_at,
-    )
-    .await;
-    transaction.rollback().await.unwrap();
-    assert_eq!(
-        outcome(&preview, "valid"),
-        service_expected["valid"],
-        "valid: preview"
-    );
-    let preview = preview.unwrap();
-    assert_eq!(preview.admin_id, text(plan_value, PLAN_ADMIN_ID));
-    assert_eq!(preview.credential_id, text(plan_value, PLAN_CREDENTIAL_ID));
-    assert_eq!(preview.binding_id, text(plan_value, PLAN_BINDING_ID));
-    assert_eq!(preview.new_recovery_key_epoch, 2);
-
+    assert!(cases.iter().any(|case| text(case, "expected") == "valid"));
+    let signed = signer.sign(&issued.challenge).to_bytes().to_vec();
     let restored = restore(
         &pool,
         &issued.operation_id,
-        &bytes,
+        &signed,
         "aud_signature_fixture_restore",
-        checked_at,
+        at,
     )
-    .await;
-    assert_eq!(
-        outcome(&restored, "valid"),
-        service_expected["valid"],
-        "valid: restore"
-    );
-    let restored = restored.unwrap();
-    assert_eq!(restored.admin_id, text(plan_value, PLAN_ADMIN_ID));
+    .await
+    .unwrap();
     assert_eq!(restored.recovery_key_epoch, 2);
-    assert_eq!(
-        restored.revoked_credential_ids,
-        ["crd_signature_fixture".to_owned()]
-    );
-    // Once: a replay is refused at the consume.
-    let replay = restore(
-        &pool,
-        &issued.operation_id,
-        &bytes,
-        "aud_signature_fixture_replay",
-        checked_at,
-    )
-    .await;
-    assert!(
-        matches!(
-            replay,
-            Err(RestoreError::NotRestorable(NotRestorableReason::Consumed))
-        ),
-        "{replay:?}"
-    );
     db.drop([pool]).await;
 }

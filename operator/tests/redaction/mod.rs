@@ -3,10 +3,14 @@
 //! one and of every error; the traits `SoftwareSigner` and `SigningRequest`
 //! must not have; and source checks that every top-level module is
 //! classified, that nothing under `operator/src` but the deployment-local
-//! client and the binary writes a file or prints, that the signer's key and
-//! request have no way out, that the deployment-local client, once it
-//! exists, never names the signer, and that the binary signs and writes a
-//! file only where `sign` does, never overwriting one. And the wiping of
+//! client, the remote module and the binary writes a file or prints, that
+//! the signer's key and request have no way out, that the deployment-local
+//! client, once it exists, never names the signer, that the remote module
+//! reads its credential files and does nothing else with a file, and that
+//! the binary signs and writes a file only where `sign` does, never
+//! overwriting one. The remote module's configuration shows none of its
+//! values (its credential types are checked by its unit tests, which own
+//! the key files they read). And the wiping of
 //! the seed: compile-time checks that its holders are wiped on drop, the
 //! wipe observed on values still alive, and source checks of each wipe
 //! where nothing can be observed.
@@ -22,9 +26,11 @@ use ed25519_dalek::SigningKey;
 use skyoauth_operator::{
     identity::IdentityError,
     recovery::{
-        ChallengeError, Expectations, KeyError, RecoveryPublicKey, RecoverySigner, Refusal,
-        RestorationPlan, SignError, SignerError, SigningRequest, SoftwareSigner, VerifyError,
-        challenge_message, check_challenge, parse_challenge, sign_challenge,
+        ChallengeError, Expectations, ExpectationsV2, KeyError, PairKeyError, RecoveryKey,
+        RecoveryPublicKey, RecoverySigner, Refusal, RestorationPlan, RestorationPlanV2, SignError,
+        SignerError, SigningRequest, SigningRequestV2, SoftwareSigner, VerifyError,
+        challenge_message, challenge_message_v2, check_challenge, check_challenge_v2,
+        parse_challenge, parse_challenge_v2, sign_challenge, sign_challenge_v2,
     },
 };
 use zeroize::{ZeroizeOnDrop, Zeroizing};
@@ -154,6 +160,45 @@ fn no_sentinel_value_is_shown() {
     add("RestorationPlan of the challenge", debugs(challenge.plan()));
     add("VerifiedChallenge", debugs(&verified));
     add("Expectations", debugs(&expectations));
+
+    // The same plan in the format v2, from the signer's key to the new one.
+    let current_v2 = RecoveryKey::Ed25519(signer.public_key());
+    let new_v2 = RecoveryKey::Ed25519(new_key);
+    let plan_v2 = RestorationPlanV2 {
+        instance_id: INSTANCE.into(),
+        recovery_key_epoch: 7_310_411,
+        admin_id: "adm_SENTINEL_admin".into(),
+        credential_id: "crd_SENTINEL_credential".into(),
+        binding_id: "rb_SENTINEL_binding".into(),
+        public_identity: IDENTITY.into(),
+        trust_anchor_ref: ANCHOR.into(),
+        recovery_public_key: current_v2.clone(),
+        new_recovery_public_key: new_v2.clone(),
+    };
+    let message_v2 = challenge_message_v2(OPERATION, 7_310_412, EXPIRES_AT, &plan_v2);
+    let challenge_v2 = parse_challenge_v2(&message_v2).unwrap();
+    let expectations_v2 = ExpectationsV2 {
+        instance_id: INSTANCE,
+        now_micros: EXPIRES_AT - 1,
+        recovery_key_epoch: Some(7_310_411),
+        replacement_public_identity: Some(IDENTITY),
+        trust_anchor_ref: Some(ANCHOR),
+        new_recovery_public_key: Some(&new_v2),
+    };
+    let verified_v2 = check_challenge_v2(&challenge_v2, &expectations_v2).unwrap();
+    let response_v2 = sign_challenge_v2(&verified_v2, &signer).unwrap();
+    needles.extend(needles_of(response_v2.signature()));
+    add("RecoveryKey", debugs(&current_v2));
+    add("new RecoveryKey", debugs(&new_v2));
+    add("RestorationPlanV2", debugs(&plan_v2));
+    add("ChallengeV2", debugs(&challenge_v2));
+    add(
+        "RestorationPlanV2 of the challenge",
+        debugs(challenge_v2.plan()),
+    );
+    add("ExpectationsV2", debugs(&expectations_v2));
+    add("VerifiedChallengeV2", debugs(&verified_v2));
+    add("SignedResponse v2", debugs(&response_v2));
     add(
         "Result<SignedResponse>",
         debugs(&sign_challenge(&verified, &signer)),
@@ -163,11 +208,16 @@ fn no_sentinel_value_is_shown() {
         SignError::RecoveryKeyUnchanged,
         SignError::Signer(SignerError::Failed),
         SignError::NotVerified,
+        SignError::OtherSigningKey,
     ] {
         add("SignError", shown_error(&error));
     }
     add("SignerError", shown_error(&SignerError::Failed));
-    for error in [VerifyError::Length, VerifyError::NotVerified] {
+    for error in [
+        VerifyError::Length,
+        VerifyError::NotVerified,
+        VerifyError::OtherKey,
+    ] {
         add("VerifyError", shown_error(&error));
     }
     for error in [
@@ -193,6 +243,10 @@ fn no_sentinel_value_is_shown() {
         ChallengeError::FixedValue,
         ChallengeError::TextBounds,
         ChallengeError::NewRecoveryKey(KeyError::SmallOrder),
+        ChallengeError::Algorithm,
+        ChallengeError::RecoveryKey(KeyError::SmallOrder),
+        ChallengeError::RecoveryKeyPair(PairKeyError::WeakKey),
+        ChallengeError::NewRecoveryKeyPair(PairKeyError::WeakKey),
         ChallengeError::NotCanonical,
     ] {
         add("ChallengeError", shown_error(&error));
@@ -400,6 +454,34 @@ const FORMAT_MODULES: [&str; 3] = ["identity", "recovery", "text"];
 /// to [`the_local_client_never_names_the_signer`] instead.
 const LOCAL_MODULE: &str = "local";
 
+/// The remote client's module (docs/proposals/operator-cli-remote.md),
+/// which reads its credential files, held to
+/// [`the_remote_module_reads_its_credential_files_only`] instead.
+const REMOTE_MODULE: &str = "remote";
+
+/// The remote module's one file that reads a file.
+const REMOTE_READING_FILE: &str = "remote/credential.rs";
+
+/// The remote module's one file that talks to the network: a socket and
+/// `std::io`'s traits and error kinds, no file.
+const REMOTE_NETWORK_FILE: &str = "remote/client.rs";
+
+/// The remote module's unit tests, which write the files they read, read
+/// the shared fixture or stand in for a socket.
+const REMOTE_TEST_DIRS: [&str; 4] = [
+    "remote/client",
+    "remote/credential",
+    "remote/http",
+    "remote/tls",
+];
+
+/// Whether `path` is a source of the remote module: `src/remote.rs` or a
+/// file under `src/remote/`.
+fn is_remote(path: &Path) -> bool {
+    let src = source_dir();
+    path == src.join("remote.rs") || path.starts_with(src.join(REMOTE_MODULE))
+}
+
 /// The modules `lib.rs` declares (`mod x;`, with or without a visibility
 /// or an attribute on the line).
 fn declared_modules() -> BTreeSet<String> {
@@ -420,8 +502,9 @@ fn declared_modules() -> BTreeSet<String> {
         .collect()
 }
 
-/// Every top-level module is classified: each is a format module or the
-/// local client, every format module is declared, and every file or
+/// Every top-level module is classified: each is a format module, the
+/// local client or the remote module, every format module is declared and
+/// so is the remote module, and every file or
 /// directory in `src/` is `lib.rs`, `bin/` or names a declared module (a
 /// `local.rs` or `local/` is checked as the local client whether declared
 /// or not). `bin/` holds the one binary's directory and nothing else. So a
@@ -430,7 +513,7 @@ fn declared_modules() -> BTreeSet<String> {
 #[test]
 fn every_top_level_module_is_classified() {
     let declared = declared_modules();
-    for module in FORMAT_MODULES {
+    for module in FORMAT_MODULES.into_iter().chain([REMOTE_MODULE]) {
         assert!(
             declared.contains(module),
             "lib.rs does not declare {module}"
@@ -438,7 +521,9 @@ fn every_top_level_module_is_classified() {
     }
     for module in &declared {
         assert!(
-            FORMAT_MODULES.contains(&module.as_str()) || module == LOCAL_MODULE,
+            FORMAT_MODULES.contains(&module.as_str())
+                || module == LOCAL_MODULE
+                || module == REMOTE_MODULE,
             "module {module} is not classified"
         );
     }
@@ -470,7 +555,10 @@ fn every_top_level_module_is_classified() {
 
 /// Nothing under `operator/src` but the deployment-local client
 /// (`src/local.rs` or `src/local/`, which talks to a socket and is held to
-/// its own check below) and the binary (`src/bin/`, which reads files and
+/// its own check below), the remote module (`src/remote/`, which reads its
+/// credential files and is held to
+/// [`the_remote_module_reads_its_credential_files_only`]) and the binary
+/// (`src/bin/`, which reads files and
 /// prints, and writes and signs in `sign` only, held to
 /// [`the_binary_signs_and_writes_only_in_sign`])
 /// touches a file, a writer, the console, the process or its environment,
@@ -484,7 +572,7 @@ fn no_source_writes_a_file() {
     let src = source_dir();
     let sources: Vec<(PathBuf, String)> = sources(&src)
         .into_iter()
-        .filter(|(path, _)| !is_local(path) && !is_bin(path))
+        .filter(|(path, _)| !is_local(path) && !is_bin(path) && !is_remote(path))
         .collect();
     for read in [
         "lib.rs",
@@ -553,6 +641,196 @@ fn the_local_client_never_names_the_signer() {
     }
 }
 
+/// The remote module (`src/remote/`, docs/proposals/operator-cli-remote.md)
+/// reads its credential files and nothing else:
+///
+/// - only [`REMOTE_READING_FILE`] names a file, a reader or `std::io`, but
+///   [`REMOTE_NETWORK_FILE`], which may name `std::io` (a socket's reads,
+///   writes and error kinds) and no file; the reading file checks the path
+///   without following a link, then the opened file again, as the same
+///   file by device and inode, with the key file's mode compared to 0600
+///   whole (a swap between the checks cannot be tested without a race);
+/// - no source writes, creates, removes or renames a file, changes a
+///   permission, prints, reads the environment, touches the process, uses
+///   `unsafe` or names the signer, its request, its key or a seed in code,
+///   nor `ed25519-dalek`;
+/// - one exemption: `remote/tls.rs` names `rustls`'s trait `SigningKey`
+///   (the signer seam, S9c), in the forms of `SIGNER_SEAM_FORMS` alone,
+///   and implements it nowhere;
+/// - its unit tests ([`REMOTE_TEST_DIRS`]), which write the files they
+///   read, read the shared fixture or stand in for a socket, are held to
+///   none of this.
+///
+/// The check fails if it does not read the module's `mod.rs`, its
+/// configuration, [`REMOTE_READING_FILE`], [`REMOTE_NETWORK_FILE`], its
+/// TLS configuration, its HTTP parser, its routes, its JSON parser, its
+/// reads' shapes, its decisions, its `--body` scanner and its trust source
+/// writes (their unit tests too: they write no file and stand in for no
+/// socket).
+#[test]
+fn the_remote_module_reads_its_credential_files_only() {
+    const SIGNER_SEAM_FORMS: [&str; 3] = [
+        "dyn SigningKey",
+        "sign::{CertifiedKey, SigningKey}",
+        "[`SigningKey`]",
+    ];
+    let src = source_dir();
+    let sources: Vec<(PathBuf, String)> = sources(&src)
+        .into_iter()
+        .filter(|(path, _)| {
+            is_remote(path)
+                && !REMOTE_TEST_DIRS
+                    .iter()
+                    .any(|dir| path.starts_with(src.join(dir)))
+        })
+        .collect();
+    for read in [
+        "remote/mod.rs",
+        "remote/config.rs",
+        REMOTE_READING_FILE,
+        REMOTE_NETWORK_FILE,
+        "remote/tls.rs",
+        "remote/http.rs",
+        "remote/route.rs",
+        "remote/json.rs",
+        "remote/reads.rs",
+        "remote/decide.rs",
+        "remote/decide/tests.rs",
+        "remote/body.rs",
+        "remote/body/tests.rs",
+        "remote/source_write.rs",
+        "remote/source_write/tests.rs",
+    ] {
+        assert!(
+            sources.iter().any(|(path, _)| *path == src.join(read)),
+            "{read} is read"
+        );
+    }
+    for (path, text) in &sources {
+        let reads = *path == src.join(REMOTE_READING_FILE);
+        let mut named = text.clone();
+        if *path == src.join("remote/tls.rs") {
+            assert!(!text.contains("impl SigningKey"), "{}", path.display());
+            for form in SIGNER_SEAM_FORMS {
+                named = named.replace(form, "");
+            }
+        }
+        for name in [
+            "SigningKey",
+            "SoftwareSigner",
+            "RecoverySigner",
+            "SigningRequest",
+            "signing_key",
+            "sign_challenge",
+            // The recovery key's library, under any alias of its path.
+            "dalek",
+        ] {
+            assert!(!named.contains(name), "{name} in {}", path.display());
+        }
+        for (number, line) in code_lines(text) {
+            let place = format!("{}:{number}: {line}", path.display());
+            let mut tokens = vec![
+                "seed",
+                "fs::write",
+                "File::create",
+                "OpenOptions",
+                "create_dir",
+                "remove_",
+                "rename",
+                "set_permissions",
+                "std::env",
+                "env::",
+                "std::process",
+                "process::",
+                "unsafe ",
+                "unsafe{",
+                "print!",
+                "println!",
+                "eprint",
+                "dbg!",
+                "to_scalar",
+            ];
+            if !reads {
+                tokens.extend(["std::fs", "fs::", "File::"]);
+            }
+            if !reads && *path != src.join(REMOTE_NETWORK_FILE) {
+                tokens.extend(["std::io", "io::"]);
+            }
+            for token in tokens {
+                assert!(!line.contains(token), "{token} at {place}");
+            }
+        }
+        if reads {
+            let code = joined_code(text);
+            for token in [
+                "fs::symlink_metadata(path)",
+                "check(&checked,owner,cap)",
+                "check(&opened,owner,cap)",
+                "same_file(&checked,&opened)",
+                "checked.dev()==opened.dev()&&checked.ino()==opened.ino()",
+                "metadata.mode()&0o7777!=KEY_FILE_MODE",
+            ] {
+                assert!(code.contains(token), "{token} not in {}", path.display());
+            }
+        }
+    }
+}
+
+/// The remote module's configuration values show nothing of what they
+/// hold in their `Debug` (they have no `Display`), and its value errors
+/// none of the value refused.
+// Mutant: a derived `Debug` on `Endpoint`, `Host`, `ServerName`,
+// `InstanceId`, `PathValue`, `RequestDigest` or `ExpectedRevision`; a
+// `ValueError` message that repeats the value.
+#[test]
+fn no_remote_configuration_value_is_shown() {
+    use skyoauth_operator::remote::{
+        Endpoint, ExpectedRevision, InstanceId, PathValue, RequestDigest, ServerName,
+    };
+    let endpoint = Endpoint::parse("sentinel-7f3a.example:8443").unwrap();
+    let v6 = Endpoint::parse("[fd00::7f3a]:8443").unwrap();
+    let v4 = Endpoint::parse("192.0.2.173:8443").unwrap();
+    let name = ServerName::parse("name-sentinel.example").unwrap();
+    let instance = InstanceId::parse("019a9f3c-5b2e-7c41-9d8e-00000007f3a1").unwrap();
+    let tenant = PathValue::parse("ten_sentinel-7f3a").unwrap();
+    let digest = RequestDigest::parse("sentinel-7f3aAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap();
+    let revision = ExpectedRevision::parse("8443").unwrap();
+    let mut shown = Vec::new();
+    for value in [
+        &tenant as &dyn Debug,
+        &digest,
+        &revision,
+        &endpoint,
+        &v6,
+        &v4,
+        endpoint.host(),
+        v6.host(),
+        &ServerName::of_host(v4.host()),
+        &name,
+        &instance,
+    ] {
+        shown.extend(debugs(value));
+    }
+    for refused in [
+        Endpoint::parse("sentinel-7f3a.example").unwrap_err(),
+        Endpoint::parse("sentinel-7f3a.example:98443").unwrap_err(),
+        ServerName::parse("sentinel_7f3a.example").unwrap_err(),
+        InstanceId::parse("SENTINEL-7f3a").unwrap_err(),
+        PathValue::parse("SENTINEL-7f3a").unwrap_err(),
+        RequestDigest::parse("sentinel-7f3a").unwrap_err(),
+        ExpectedRevision::parse("08443").unwrap_err(),
+    ] {
+        shown.extend(shown_error(&refused));
+    }
+    for text in &shown {
+        for needle in [
+            "sentinel", "SENTINEL", "7f3a", "8443", "173", "fd00", "019a9f3c",
+        ] {
+            assert!(!text.contains(needle), "{needle} in {text:?}");
+        }
+    }
+}
+
 /// The binary's file that signs (`sign`), the one place in it that may
 /// name the signer or `sign_challenge`.
 const BIN_SIGNING_FILE: &str = "cmd_sign.rs";
@@ -560,8 +838,8 @@ const BIN_SIGNING_FILE: &str = "cmd_sign.rs";
 /// The binary's file that reads the seed file.
 const BIN_SEED_FILE: &str = "seed_file.rs";
 
-/// The binary's file that writes `sign`'s `--out`, the one place in it
-/// that may open a file for writing.
+/// The binary's file that writes `sign`'s `--out` and `keygen`'s two
+/// files, the one place in it that may open a file for writing.
 const BIN_OUT_FILE: &str = "out_file.rs";
 
 /// The binary's files that may name a seed: the flag and its help
@@ -580,8 +858,10 @@ const BIN_SEED_NAMING_FILES: [&str; 4] = ["args.rs", "main.rs", BIN_SIGNING_FILE
 ///   only with `create_new(true)`: never `create(true)`, `truncate` or
 ///   `append`, so no existing file is overwritten, and synchronizes it
 ///   (`sync_all`, which no test can observe); no source writes a file
-///   otherwise (`fs::write`, `File::create`), creates a directory, removes
-///   or renames anything or changes a permission;
+///   otherwise (`fs::write`, `File::create`), creates a directory or renames
+///   anything; only [`BIN_OUT_FILE`] removes a file or changes a mode, each
+///   in one place (`keygen`'s: the mode of a file it has just created, and
+///   the removal of what a failed run created);
 /// - [`BIN_SEED_FILE`] derives nothing and formats nothing with `Debug`,
 ///   so the seed's bytes have no way into a message, and it checks the
 ///   path without following a link and the opened file again, as the same
@@ -634,8 +914,16 @@ fn the_binary_signs_and_writes_only_in_sign() {
         if !BIN_SEED_NAMING_FILES.contains(&name.as_str()) {
             forbidden.push("seed");
         }
+        // The library's refusal `SignError::OtherSigningKey`, which the
+        // signing file maps to `refused (KeyMismatch)`, names no key type:
+        // it is the one name with `SigningKey` in it allowed there.
+        let checked = if name == BIN_SIGNING_FILE {
+            text.replace("SignError::OtherSigningKey", "")
+        } else {
+            text.clone()
+        };
         for word in forbidden {
-            assert!(!text.contains(word), "{word} in {}", path.display());
+            assert!(!checked.contains(word), "{word} in {}", path.display());
         }
         for (number, line) in code_lines(text) {
             let place = format!("{}:{number}: {line}", path.display());
@@ -643,9 +931,8 @@ fn the_binary_signs_and_writes_only_in_sign() {
                 "fs::write",
                 "File::create",
                 "create_dir",
-                "remove_",
+                "remove_dir",
                 "rename",
-                "set_permissions",
                 "env::var",
                 "env::set",
                 "env::current",
@@ -657,7 +944,7 @@ fn the_binary_signs_and_writes_only_in_sign() {
                 "dbg!",
             ];
             if name != BIN_OUT_FILE {
-                tokens.push("OpenOptions");
+                tokens.extend(["OpenOptions", "remove_", "set_permissions"]);
             }
             if name == BIN_SEED_FILE {
                 tokens.extend(["derive", ":?"]);
@@ -673,7 +960,7 @@ fn the_binary_signs_and_writes_only_in_sign() {
             let code = joined_code(text);
             for token in [
                 "fs::symlink_metadata(path)",
-                "check(&opened,&owner)?;",
+                "check(flag,max,&opened,&owner)?;",
                 "same_file(&checked,&opened)",
                 "checked.dev()==opened.dev()&&checked.ino()==opened.ino()",
             ] {
@@ -694,6 +981,17 @@ fn the_binary_signs_and_writes_only_in_sign() {
             );
             for token in [".create(true)", "truncate", "append"] {
                 assert!(!code.contains(token), "{token} in {}", path.display());
+            }
+            // The one mode change is on the file just created, the one
+            // removal is of a `keygen` output.
+            for token in [
+                "file.set_permissions(Permissions::from_mode(output.mode))",
+                "std::fs::remove_file(output.path)",
+            ] {
+                assert_eq!(code.matches(token).count(), 1, "{token}");
+            }
+            for token in ["set_permissions", "remove_"] {
+                assert_eq!(code.matches(token).count(), 1, "{token}");
             }
         }
     }
@@ -726,12 +1024,13 @@ fn impls_of<'a>(lines: &[&'a str], name: &str) -> Vec<&'a str> {
 }
 
 /// `SoftwareSigner` derives nothing, implements only `Debug` (by hand) and
-/// `RecoverySigner`, and its fields have no visibility; its signing key is
-/// named only where it is declared, made, stored, signs and gives its
-/// public key; no function in `sign.rs` returns a seed or a signing key.
-/// A `SigningRequest` is made in one place, `sign_challenge`, has a
-/// private field, derives nothing and has only `Debug` and its `message`
-/// accessor.
+/// `RecoverySigner` and `RecoverySignerV2`, and its fields have no
+/// visibility; its signing key is named only where it is declared, made,
+/// stored, signs (once per request format) and gives its public key; no
+/// function in `sign.rs` returns a seed or a signing key. A
+/// `SigningRequest` is made in one place, `sign_challenge`, and a
+/// `SigningRequestV2` in one, `sign_challenge_v2`; each has a private
+/// field, derives nothing and has only `Debug` and its `message` accessor.
 #[test]
 fn software_signer_source_has_no_way_out_for_the_seed() {
     let path = source_dir().join("recovery").join("sign.rs");
@@ -747,6 +1046,7 @@ fn software_signer_source_has_no_way_out_for_the_seed() {
         impls_of(&lines, "SoftwareSigner"),
         [
             "impl RecoverySigner for SoftwareSigner",
+            "impl RecoverySignerV2 for SoftwareSigner",
             "impl SoftwareSigner",
             "impl fmt::Debug for SoftwareSigner",
         ]
@@ -758,22 +1058,34 @@ fn software_signer_source_has_no_way_out_for_the_seed() {
         ),
         "SoftwareSigner's fields changed or gained a visibility"
     );
-    // Every use of the signing key, each exactly once.
+    // Every use of the signing key, each exactly as often as listed: it
+    // signs twice, a request of each format.
     let uses = [
-        "pubstructSoftwareSigner{signing_key:SigningKey,",
-        "letsigning_key=SigningKey::from_bytes(seed);",
-        "RecoveryPublicKey::from_bytes(signing_key.verifying_key().as_bytes())?;",
-        "Ok(Self{signing_key,public_key,})",
-        "self.signing_key.try_sign(request.message())",
+        ("pubstructSoftwareSigner{signing_key:SigningKey,", 1),
+        ("letsigning_key=SigningKey::from_bytes(seed);", 1),
+        (
+            "RecoveryPublicKey::from_bytes(signing_key.verifying_key().as_bytes())?;",
+            1,
+        ),
+        ("Ok(Self{signing_key,public_key,})", 1),
+        ("self.signing_key.try_sign(request.message())", 2),
     ];
-    for allowed in uses {
-        assert_eq!(code.matches(allowed).count(), 1, "{allowed}");
+    for (allowed, times) in uses {
+        assert_eq!(code.matches(allowed).count(), times, "{allowed}");
     }
     assert_eq!(
         code.matches("signing_key").count(),
-        uses.len(),
+        uses.iter().map(|(_, times)| times).sum::<usize>(),
         "the signing key is used other than to be made, stored, sign and give its public key"
     );
+    // It signs a request of the format v2 only in `sign_v2`, a v1 request
+    // only in `sign`.
+    assert!(code.contains(
+        "fnsign(&self,request:&SigningRequest<'_>)->Result<[u8;SIGNATURE_LENGTH],SignerError>{self.signing_key.try_sign(request.message())"
+    ));
+    assert!(code.contains(
+        "fnsign_v2(&self,request:&SigningRequestV2<'_>,)->Result<[u8;SIGNATURE_LENGTH],SignerError>{self.signing_key.try_sign(request.message())"
+    ));
 
     assert_eq!(
         attributes_above(&lines, "pub struct SigningRequest"),
@@ -783,7 +1095,9 @@ fn software_signer_source_has_no_way_out_for_the_seed() {
         impls_of(&lines, "SigningRequest"),
         [
             "impl fmt::Debug for SigningRequest<'_>",
+            "impl fmt::Debug for SigningRequestV2<'_>",
             "impl<'a> SigningRequest<'a>",
+            "impl<'a> SigningRequestV2<'a>",
         ]
     );
     assert!(
@@ -805,6 +1119,33 @@ fn software_signer_source_has_no_way_out_for_the_seed() {
     ));
     assert!(!code.contains("->SigningRequest"));
 
+    // The same for `SigningRequestV2`, made only in `sign_challenge_v2`
+    // and in the pair's own entry point, `sign_challenge_pair`.
+    assert_eq!(
+        attributes_above(&lines, "pub struct SigningRequestV2"),
+        Vec::<&str>::new()
+    );
+    assert!(
+        code.contains("pubstructSigningRequestV2<'a>{message:&'a[u8],}"),
+        "SigningRequestV2's field changed or gained a visibility"
+    );
+    assert!(
+        code.contains(
+            "impl<'a>SigningRequestV2<'a>{pubconstfnmessage(&self)->&'a[u8]{self.message}}"
+        )
+    );
+    assert_eq!(
+        code.matches("SigningRequestV2{").count(),
+        2,
+        "a SigningRequestV2 is made elsewhere than in sign_challenge_v2 and sign_challenge_pair"
+    );
+    assert!(code.contains(
+        "letrequest=SigningRequestV2{message:checked.message(),};letsignature=signer.sign_v2(&request)"
+    ));
+    assert!(code.contains(
+        "letrequest=SigningRequestV2{message:checked.message(),};letsignature=signer.sign(&request)"
+    ));
+
     for (number, line) in code_lines(&text) {
         for token in [
             "-> [u8; 32]",
@@ -823,10 +1164,13 @@ fn software_signer_source_has_no_way_out_for_the_seed() {
                 continue;
             }
             // Public key bytes: the verifying key's, and a recovery public
-            // key's when it is decoded.
+            // key's when it is decoded (as an Ed25519 key's 32 bytes, its
+            // encoding a slice since a pair's is longer).
             if token == "as_bytes()"
                 && (line.contains("verifying_key().as_bytes()")
-                    || line.contains("VerifyingKey::from_bytes(key.as_bytes())"))
+                    || line.contains("VerifyingKey::from_bytes(key.as_bytes())")
+                    || line
+                        .contains("<&[u8; RECOVERY_PUBLIC_KEY_LENGTH]>::try_from(key.as_bytes())"))
             {
                 continue;
             }
@@ -846,6 +1190,9 @@ fn software_signer_source_has_no_way_out_for_the_seed() {
 fn signing_request_has_no_trait_to_copy_or_make_it() {
     for (name, has) in traits_of!(SigningRequest<'static>) {
         assert!(!has, "SigningRequest implements {name}");
+    }
+    for (name, has) in traits_of!(SigningRequestV2<'static>) {
+        assert!(!has, "SigningRequestV2 implements {name}");
     }
 }
 
@@ -943,7 +1290,7 @@ fn body_of<'a>(code: &'a str, header: &str) -> &'a str {
 ///   of the bytes or the seed: no dereference of either, no `String`,
 ///   `Vec`, `Box`, `to_vec`, `to_owned`, `into_owned`, `from_utf8`,
 ///   `collect`, `copied`, `cloned`, `clone`, `Copy` or `mem::`;
-/// - `sign`'s block that holds the seed and the signer is pinned: the seed
+/// - `sign_ed25519`, which holds the seed and the signer, is pinned: the seed
 ///   is a `Seed`, read in place and lent to `from_seed`, never dereferenced,
 ///   dropped by hand or copied; the signer is borrowed from its `Result`,
 ///   never moved out of it.
@@ -996,7 +1343,9 @@ fn the_seed_is_wiped_in_the_source() {
         "pubtypeSeed=Zeroizing<[u8;SEED_BYTES]>;",
         "typeBuffer=Zeroizing<[u8;MAX_SEED_FILE_BYTES+1]>;",
         "constfnassert_wiped_on_drop<T:ZeroizeOnDrop>(){}",
-        "const_:()={assert_wiped_on_drop::<Seed>();assert_wiped_on_drop::<Buffer>();};",
+        "const_:()={assert_wiped_on_drop::<Seed>();assert_wiped_on_drop::<Buffer>();\
+         assert_wiped_on_drop::<KeyFileBuffer>();};",
+        "pubtypeKeyFileBuffer=Zeroizing<[u8;MAX_KEY_FILE_BYTES+1]>;",
         "letmutbuffer=Buffer::new([0_u8;MAX_SEED_FILE_BYTES+1]);",
         "file.read(&mutbuffer[length..])",
         "decode(&buffer[..length],seed)",
@@ -1014,11 +1363,15 @@ fn the_seed_is_wiped_in_the_source() {
         (2, 1),
         "read uses its seed other than to decode into it"
     );
+    // The buffer is named three times: made, lent to `read_protected` (the
+    // file checks and the bounded read, shared with the pair's key file)
+    // and lent to `decode`.
     assert_eq!(
         read.matches("buffer").count(),
-        4,
+        3,
         "read uses its buffer otherwise"
     );
+    assert!(read.contains("read_protected(FLAG,path,&mutbuffer[..])"));
     assert_eq!(
         body_of(
             &seed_file,
@@ -1037,10 +1390,12 @@ fn the_seed_is_wiped_in_the_source() {
         1,
         "{BIN_SEED_FILE} declares an array other than its buffer"
     );
+    // The seed's, the seed buffer's and the pair key file buffer's types,
+    // and decode's seed parameter.
     assert_eq!(
         seed_file.matches("[u8;").count(),
-        3,
-        "{BIN_SEED_FILE} names an array type other than its seed's and its buffer's"
+        4,
+        "{BIN_SEED_FILE} names an array type other than its seed's and its buffers'"
     );
     for token in [
         "*seed",
@@ -1066,17 +1421,23 @@ fn the_seed_is_wiped_in_the_source() {
 
     let cmd_sign = joined_code(&bin_source(BIN_SIGNING_FILE));
     assert_eq!(
-        body_of(&cmd_sign, "letsigned={"),
+        body_of(
+            &cmd_sign,
+            "fnsign_ed25519(path:&Path,verified:&VerifiedChallengeV2<'_>)->Result<Signed,Failure>{"
+        ),
         "letmutseed=seed_file::Seed::default();\
-         seed_file::read(&flags.seed_file,&mutseed)?;\
+         seed_file::read(path,&mutseed)?;\
          letsigner=SoftwareSigner::from_seed(&mutseed);\
          letsigner=match&signer{\
          Ok(signer)=>signer,\
          Err(err)=>{returnErr(Failure::Refused(format!(\
          \"--seed-file:theseed'spublickeyisrefused({err:?}):{err}\"\
          )));}};\
-         sign_challenge(&verified,signer)\
-         .map_err(|err|Failure::Refused(format!(\"refused({err:?}):{err}\")))?",
+         letsigned=sign_challenge_v2(verified,signer).map_err(sign_refusal)?;\
+         Ok(Signed{\
+         operation_id:signed.operation_id().to_owned(),\
+         signature:signed.signature().to_vec(),\
+         })",
         "{BIN_SIGNING_FILE}'s signing block changed"
     );
     assert_eq!(cmd_sign.matches("seed_file::Seed").count(), 1);

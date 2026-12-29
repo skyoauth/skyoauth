@@ -336,6 +336,15 @@ CREATE TRIGGER recovery_state_no_truncate
     FOR EACH STATEMENT EXECUTE FUNCTION skyoauth_reject_truncate();
 ALTER TABLE recovery_state ENABLE ALWAYS TRIGGER recovery_state_no_truncate;
 
+-- The recovery key history (0005) is insert-only: its rows are never
+-- updated or deleted (recovery_key_history_append_only), nor truncated. A
+-- plain TRUNCATE fails earlier on recovery_state's foreign key (0A000);
+-- with CASCADE this guard rejects it.
+CREATE TRIGGER recovery_key_history_no_truncate
+    BEFORE TRUNCATE ON recovery_key_history
+    FOR EACH STATEMENT EXECUTE FUNCTION skyoauth_reject_truncate();
+ALTER TABLE recovery_key_history ENABLE ALWAYS TRIGGER recovery_key_history_no_truncate;
+
 CREATE TRIGGER administrative_operation_no_truncate
     BEFORE TRUNCATE ON administrative_operation
     FOR EACH STATEMENT EXECUTE FUNCTION skyoauth_reject_truncate();

@@ -57,7 +57,8 @@ const SEED: &str = r#"
     INSERT INTO admin_identity VALUES ('adm_1', 'enabled');
     INSERT INTO admin_credential VALUES ('crd_1', 'adm_1', 'sha256:c1', 'ed25519', 'ops-ca', 'enabled', NULL);
     INSERT INTO admin_role_binding VALUES ('rb_1', 'adm_1', 'security_admin', NULL, 'enabled');
-    INSERT INTO recovery_state VALUES ('inst_1', true, '\x0a0b', 1);
+    INSERT INTO recovery_state VALUES ('inst_1', true, 'ed25519', sha256('k1'), 1);
+    INSERT INTO recovery_key_history VALUES (1, 'ed25519', sha256('k1'));
     INSERT INTO administrative_operation VALUES
         ('op_1', NULL, 'adm_1', 'tenant.update', sha256('op_1'), 1, '{}', NULL, NULL, NULL, NULL, NULL, NULL, 1, 'applied', 'evt_1'),
         ('op_2', NULL, 'adm_1', 'tenant.update', sha256('op_2'), 1, '{}', NULL, NULL, NULL, NULL, NULL, NULL, 1, 'applied', 'evt_1');
@@ -110,9 +111,46 @@ const fn case(
 /// The `timestamptz` columns added after `0007`, which carry the same
 /// named range check from the migration that adds them. They are not in
 /// [`RANGE_CASES`], whose rows the `0006` upgrade precondition counts.
-const LATER_RANGE_COLUMNS: [(&str, &str); 2] = [
+const LATER_RANGE_COLUMNS: [(&str, &str); 36] = [
     ("audit_sink_cursor", "lease_expires_at"),
     ("audit_sink_cursor", "updated_at"),
+    ("issuer_key_version", "published_at"),
+    ("issuer_key_version", "activate_after"),
+    ("issuer_key_version", "valid_until"),
+    // The human-login anchors of 0014.
+    ("application_origin", "created_at"),
+    ("human_authentication", "auth_time"),
+    ("human_authentication", "expires_at"),
+    ("human_authentication", "revoked_at"),
+    // The browser state of 0015.
+    ("browser_flow_binding", "created_at"),
+    ("browser_flow_binding", "expires_at"),
+    ("browser_flow_binding", "consumed_at"),
+    ("oidc_transaction", "created_at"),
+    ("oidc_transaction", "expires_at"),
+    ("oidc_transaction", "consumed_at"),
+    ("session", "created_at"),
+    ("session", "last_seen_at"),
+    ("session", "idle_expires_at"),
+    ("session", "absolute_expires_at"),
+    ("session", "revoked_at"),
+    // The native state of 0016.
+    ("oauth_authorization_request", "created_at"),
+    ("oauth_authorization_request", "approved_at"),
+    ("oauth_authorization_request", "expires_at"),
+    ("oauth_authorization_request", "consumed_at"),
+    ("oauth_authorization_code", "issued_at"),
+    ("oauth_authorization_code", "expires_at"),
+    ("oauth_authorization_code", "consumed_at"),
+    ("cli_refresh_family", "created_at"),
+    ("cli_refresh_family", "absolute_expires_at"),
+    ("cli_refresh_family", "idle_expires_at"),
+    ("cli_refresh_family", "last_issued_at"),
+    ("cli_refresh_family", "revoked_at"),
+    ("cli_refresh_credential", "issued_at"),
+    ("cli_refresh_credential", "expires_at"),
+    ("cli_refresh_credential", "consumed_at"),
+    ("cli_refresh_credential", "retry_until"),
 ];
 
 /// Every `timestamptz` column of `0001` to `0005`.
@@ -331,7 +369,9 @@ const INDEXES: [(&str, &str, &str); 18] = [
 /// The foreign keys with no index led by their columns: the leading column
 /// of their table's primary key is one of their columns and identifies the
 /// referenced row on its own.
-const UNINDEXED_FOREIGN_KEYS: [&str; 5] = [
+const UNINDEXED_FOREIGN_KEYS: [&str; 6] = [
+    // The OAuth client audience list of 0014, as the 0004 lists.
+    "oauth_client_resource_server_client_id_fkey",
     "resource_server_checker_tenant_checker_fkey",
     "service_grant_binding_grant_id_fkey",
     "service_grant_resource_server_grant_id_fkey",

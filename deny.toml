@@ -1,0 +1,55 @@
+# cargo-deny policy. Run by .github/workflows/supply-chain.yml (pull requests:
+# licenses, bans and sources; weekly schedule: advisories). Pinned tool:
+# cargo-deny 0.22.3.
+
+[graph]
+all-features = true
+
+[advisories]
+# No ignore entries. A new advisory is fixed (lock bump or dependency change)
+# or escalated; if an ignore is ever unavoidable it needs a dated reason.
+ignore = []
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-1-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MIT-0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+# The workspace crates (FSL-1.1-ALv2, `license-file`, publish = false) are
+# private and are not covered by the allow list above: FSL is deliberately not
+# allowed for dependencies.
+[licenses.private]
+ignore = true
+
+# aws-lc-sys 0.47.0: `ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND
+# BSD-3-Clause AND ...`. Every term is on the allow list; the bundled
+# OpenSSL/SSLeay-derived terms are the open legal item (d) in the legal tasks
+# row. This comment is NOT a settled legal review: do not treat a green
+# licence check as closing (d).
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+# Path dependencies between the private workspace crates carry no version.
+allow-wildcard-paths = true
+# ring is not used: rustls runs on aws-lc-rs (also checked by the `cargo tree`
+# grep in ci.yml, which stays until the lead says otherwise).
+deny = [{ crate = "ring" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

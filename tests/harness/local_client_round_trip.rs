@@ -111,8 +111,9 @@ use skyoauth_operator::{
         RestoreVerdict, SocketExpectations, Status, StatusRequest, Timeouts, parse_reply,
     },
     recovery::{
-        CHALLENGE_PREFIX, Challenge, Expectations, RecoveryPublicKey, RecoverySigner as _,
-        SoftwareSigner, check_challenge, parse_challenge, sign_challenge,
+        CHALLENGE_PREFIX, ChallengeV2, ExpectationsV2, RecoveryKey, RecoveryPublicKey,
+        RecoverySigner as _, SoftwareSigner, check_challenge_v2, parse_challenge_v2,
+        sign_challenge_v2,
     },
 };
 use skyoauth_scenarios::pg::TestDb;
@@ -128,6 +129,10 @@ const INSTANCE: &str = "019a9f3c-5b2e-7c41-9d8e-0123456789ab";
 const SEED: [u8; 32] = [0x51; 32];
 /// The seed of the key a restore rotates to.
 const NEW_SEED: [u8; 32] = [0x52; 32];
+/// The recovery identities of the keys of [`SEED`] and [`NEW_SEED`], as
+/// `tests/conformance/fixtures/_wire/local_transport.v2.json` has them.
+const IDENTITY: &str = "recovery-sha384:f462331048bc8fd7263277a4730888b8c786bab3fdc7f4198cec84bb46a1434c3314a7ce9b6cf4aaea2f30408762f522";
+const NEW_IDENTITY: &str = "recovery-sha384:b0d6eea281234a4bad45b06f6ee0ecf4d8d1af08318c846ac0870fcc8c5ad7dc4bc0547c5aac19289a7056e4550ccf9f";
 const ANCHOR: &str = "deployment/operator-ca";
 /// The DER prefix of an Ed25519 `SubjectPublicKeyInfo`.
 const ED25519_SPKI_PREFIX: [u8; 12] = [
@@ -335,12 +340,12 @@ fn issue_request(credential: u8) -> IssueChallengeRequest {
 /// checked against the replacement with operator key `credential` the
 /// operator approves (at epoch 1, the bootstrap's, at the time `now`),
 /// then signed by the [`SoftwareSigner`] of [`SEED`].
-fn signed(challenge: &Challenge, credential: u8, now: SystemTime) -> ResponseRequest {
+fn signed(challenge: &ChallengeV2, credential: u8, now: SystemTime) -> ResponseRequest {
     let identity = public_identity_of_spki(&spki(credential)).unwrap();
-    let new_key = recovery_key(NEW_SEED);
-    let verified = check_challenge(
+    let new_key = RecoveryKey::Ed25519(recovery_key(NEW_SEED));
+    let verified = check_challenge_v2(
         challenge,
-        &Expectations {
+        &ExpectationsV2 {
             instance_id: INSTANCE,
             now_micros: micros_of(now),
             recovery_key_epoch: Some(1),
@@ -353,10 +358,10 @@ fn signed(challenge: &Challenge, credential: u8, now: SystemTime) -> ResponseReq
     assert!(verified.replacement_confirmed());
     let mut seed = SEED;
     let signer = SoftwareSigner::from_seed(&mut seed).unwrap();
-    let response = sign_challenge(&verified, &signer).unwrap();
+    let response = sign_challenge_v2(&verified, &signer).unwrap();
     ResponseRequest {
         operation_id: response.operation_id().to_owned(),
-        signature: *response.signature(),
+        signature: response.signature().to_vec(),
     }
 }
 
@@ -819,18 +824,18 @@ async fn each_operation_state_reaches_the_client_through_the_transport() {
 /// absolute path. Cargo sets `CARGO_BIN_EXE_<name>` only for the tests of
 /// the binary's own package, so the job that runs this target builds the
 /// binary (`cargo build -p skyoauth-operator --locked`) and sets this.
-const OPERATOR_BIN: &str = "SKYOAUTH_OPERATOR_BIN";
+pub(crate) const OPERATOR_BIN: &str = "SKYOAUTH_OPERATOR_BIN";
 
 /// The coreutils `timeout` every run of the binary goes through (this
 /// module is compiled on Linux only).
-const TIMEOUT: &str = "/usr/bin/timeout";
+pub(crate) const TIMEOUT: &str = "/usr/bin/timeout";
 /// How long a run may take before `timeout` stops it with `SIGTERM`, and
 /// then how long until it sends `SIGKILL`: a hung binary ends the run
 /// with exit 124, outside 0 to 6, or, if it ignores `SIGTERM`, with
 /// `timeout` itself killed by `SIGKILL` (no exit code), so the test fails
 /// instead of hanging.
-const RUN_LIMIT: &str = "120s";
-const KILL_AFTER: &str = "10s";
+pub(crate) const RUN_LIMIT: &str = "120s";
+pub(crate) const KILL_AFTER: &str = "10s";
 
 /// The end of every `status` that succeeded.
 const STATUS_OK: &str = "result: ok; the service answered; status changes nothing\n";
@@ -843,7 +848,7 @@ const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv
 /// this first, and fails here when the variable is unset, empty or not an
 /// absolute path, or names no file: it never passes without running the
 /// binary.
-fn operator_bin() -> PathBuf {
+pub(crate) fn operator_bin() -> PathBuf {
     let how = "build it with `cargo build -p skyoauth-operator --locked` and set \
                SKYOAUTH_OPERATOR_BIN to the absolute path of target/debug/skyoauth-operator";
     let value = std::env::var_os(OPERATOR_BIN).unwrap_or_else(|| {
@@ -894,6 +899,48 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
+}
+
+/// Runs the binary `bin` with `arguments` under [`TIMEOUT`] with an empty
+/// environment, on this worker thread (a server on the test's runtime
+/// serves meanwhile), and checks it as every run of the binary is checked:
+/// an exit code from 0 to 6, and standard output and error that are
+/// printable ASCII only. Its exit code and both outputs; `command` names
+/// the run in a failure.
+pub(crate) fn run_checked(
+    bin: &Path,
+    arguments: &[OsString],
+    command: &str,
+) -> (i32, String, String) {
+    let output = call(|| {
+        Command::new(TIMEOUT)
+            .args(["-k", KILL_AFTER, "--", RUN_LIMIT])
+            .arg(bin)
+            .args(arguments)
+            .env_clear()
+            .output()
+    })
+    .unwrap_or_else(|err| panic!("{command}: {TIMEOUT} could not run the binary: {err}"));
+    let code = output.status.code().unwrap_or_else(|| {
+        panic!(
+            "{command}: ended without an exit code: {} (SIGKILL: it ran past {RUN_LIMIT} \
+                 and then {KILL_AFTER} more, and {TIMEOUT} killed it)",
+            output.status
+        )
+    });
+    assert!(
+        (0..=6).contains(&code),
+        "{command}: exit code {code} (124: it ran past {RUN_LIMIT} and {TIMEOUT} stopped \
+         it; 125 to 127: {TIMEOUT} could not run it; 128 + N: signal N ended it); stdout \
+         {:?}, stderr {:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (
+        code,
+        printable(output.stdout, "standard output", command),
+        printable(output.stderr, "standard error", command),
+    )
 }
 
 /// One run of the binary: its command, exit code and outputs.
@@ -978,35 +1025,11 @@ impl Workstation {
     /// ASCII only, and keeps the run.
     fn run(&mut self, arguments: Vec<OsString>) -> Run {
         let command = arguments[0].to_string_lossy().into_owned();
-        let bin = &self.bin;
-        let output = call(|| {
-            Command::new(TIMEOUT)
-                .args(["-k", KILL_AFTER, "--", RUN_LIMIT])
-                .arg(bin)
-                .args(&arguments)
-                .env_clear()
-                .output()
-        })
-        .unwrap_or_else(|err| panic!("{command}: {TIMEOUT} could not run the binary: {err}"));
-        let code = output.status.code().unwrap_or_else(|| {
-            panic!(
-                "{command}: ended without an exit code: {} (SIGKILL: it ran past {RUN_LIMIT} \
-                     and then {KILL_AFTER} more, and {TIMEOUT} killed it)",
-                output.status
-            )
-        });
-        assert!(
-            (0..=6).contains(&code),
-            "{command}: exit code {code} (124: it ran past {RUN_LIMIT} and {TIMEOUT} stopped \
-             it; 125 to 127: {TIMEOUT} could not run it; 128 + N: signal N ended it); stdout \
-             {:?}, stderr {:?}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let (code, stdout, stderr) = run_checked(&self.bin, &arguments, &command);
         let run = Run {
             code,
-            stdout: printable(output.stdout, "standard output", &command),
-            stderr: printable(output.stderr, "standard error", &command),
+            stdout,
+            stderr,
             command,
         };
         self.runs.push(run.clone());
@@ -1087,12 +1110,7 @@ fn debug_forms(bytes: &[u8]) -> Vec<Vec<u8>> {
 /// recovery public keys raw and in their `Debug` forms (their hexadecimal
 /// is [`recovery_keys`]); and the paths of the sockets and of the
 /// workstation's files.
-fn secrets(
-    signature: &[u8; 64],
-    message: &[u8],
-    hashes: &[Vec<u8>],
-    paths: &[&Path],
-) -> Vec<Vec<u8>> {
+fn secrets(signature: &[u8], message: &[u8], hashes: &[Vec<u8>], paths: &[&Path]) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
     let mut add = |bytes: &[u8]| {
         out.push(bytes.to_vec());
@@ -1217,7 +1235,12 @@ fn revoked_lines(ids: &[String]) -> String {
 
 /// The output of a `restore` of `plan` that revoked `count` credentials
 /// and listed `listed`, at the recovery state revision `revision`.
-fn restore_output(challenge: &Challenge, count: usize, listed: &[String], revision: i64) -> String {
+fn restore_output(
+    challenge: &ChallengeV2,
+    count: usize,
+    listed: &[String],
+    revision: i64,
+) -> String {
     let plan = challenge.plan();
     let complete = listed.len() == count;
     let mut out = format!(
@@ -1480,7 +1503,7 @@ async fn the_operator_binary_bootstraps_restores_and_reconciles_through_the_tran
         Ok(_) => panic!("--out is not an issue_challenge reply"),
         Err(err) => panic!("--out is refused: {err:?}"),
     };
-    let challenge = parse_challenge(&issued.challenge).unwrap();
+    let challenge = parse_challenge_v2(&issued.challenge).unwrap();
     assert_eq!(challenge.operation_id(), issued.operation_id);
     assert_eq!(issued.expires_at, micros_of(clock.now() + TTL));
     let printed = format!(
@@ -1515,11 +1538,21 @@ async fn the_operator_binary_bootstraps_restores_and_reconciles_through_the_tran
     arguments.extend(expectations.iter().cloned());
     let run = ws.run(arguments);
     let plan = challenge.plan();
+    // The keys `M` names: the bootstrap's, which signs, and the new one.
+    assert_eq!(
+        (
+            plan.recovery_public_key.to_hex(),
+            plan.new_recovery_public_key.to_hex()
+        ),
+        (recovery_key(SEED).to_hex(), recovery_key(NEW_SEED).to_hex())
+    );
     let printed = format!(
         "clock: --now {now}\noperation_id: \"{}\"\nexpected_revision: {}\nexpires_at: {}\n\
          instance_id: \"{}\"\nrecovery_key_epoch: {}\nadmin_id: \"{}\"\ncredential_id: \"{}\"\n\
          binding_id: \"{}\"\npublic_identity: \"{}\"\ntrust_anchor_ref: \"{}\"\n\
-         new_recovery_public_key: {}\ngiven: instance_id, expires_at, recovery_key_epoch, \
+         recovery_key_algorithm: {}\nrecovery_key_identity: {}\n\
+         new_recovery_key_algorithm: {}\nnew_recovery_key_identity: {}\n\
+         given: instance_id, expires_at, recovery_key_epoch, \
          public_identity, trust_anchor_ref, new_recovery_public_key\nnot checked (generated by \
          the service): admin_id, credential_id, binding_id\nreplacement_confirmed: yes\nresult: \
          ok; every check passed, the replacement is confirmed\n",
@@ -1533,7 +1566,10 @@ async fn the_operator_binary_bootstraps_restores_and_reconciles_through_the_tran
         plan.binding_id,
         plan.public_identity,
         plan.trust_anchor_ref,
-        plan.new_recovery_public_key.to_hex(),
+        "ed25519",
+        IDENTITY,
+        "ed25519",
+        NEW_IDENTITY,
     );
     assert_eq!(run.result(), (0, printed.as_str(), ""), "{run:?}");
 
@@ -1869,7 +1905,7 @@ fn challenge_and_signature(challenge: &Path, response: &Path) -> (Vec<u8>, [u8; 
         *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
     }
     (
-        parse_challenge(&issued.challenge)
+        parse_challenge_v2(&issued.challenge)
             .unwrap()
             .message()
             .to_vec(),

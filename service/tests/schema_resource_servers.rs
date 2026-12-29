@@ -188,7 +188,8 @@ async fn resource_server_catalog_pins_collation_triggers_and_search_path() {
     .unwrap();
     assert_eq!(not_c, [("resource_server".into(), "name".into())]);
 
-    // No column is nullable by design.
+    // No column is nullable by design, but an action's stream duration
+    // bound (NULL: none of its own).
     let nullable: Vec<(String, String)> = sqlx::query_as(
         "SELECT c.relname::text, a.attname::text FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
          WHERE c.relnamespace = to_regnamespace(current_schema()) AND c.relname = ANY($1)
@@ -199,7 +200,13 @@ async fn resource_server_catalog_pins_collation_triggers_and_search_path() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert!(nullable.is_empty(), "{nullable:?}");
+    assert_eq!(
+        nullable,
+        [(
+            "resource_action".into(),
+            "max_stream_duration_seconds".into()
+        )]
+    );
 
     // Foreign keys are named for the service's 23503 mapping, take no
     // action on delete or update and are checked at once.
@@ -283,11 +290,25 @@ async fn resource_server_catalog_pins_collation_triggers_and_search_path() {
         ("resource_action_id_check", non_empty("id")),
         ("resource_action_id_octet_length_check", at_most("id", 255)),
         (
+            "resource_action_max_session_lease_seconds_check",
+            "CHECK (((max_session_lease_seconds >= 1) AND (max_session_lease_seconds <= 15)))"
+                .to_string(),
+        ),
+        (
+            "resource_action_max_stream_duration_seconds_check",
+            "CHECK (((max_stream_duration_seconds >= 1) AND (max_stream_duration_seconds <= 3600)))"
+                .to_string(),
+        ),
+        (
             "resource_action_resource_server_id_octet_length_check",
             at_most("resource_server_id", 255),
         ),
         ("resource_action_revision_check", revision.clone()),
         ("resource_action_status_check", status.clone()),
+        (
+            "resource_action_stream_duration_capable_check",
+            "CHECK ((stream_capable OR (max_stream_duration_seconds IS NULL)))".to_string(),
+        ),
         ("resource_server_audience_check", non_empty("audience")),
         (
             "resource_server_audience_no_space_check",
@@ -296,6 +317,10 @@ async fn resource_server_catalog_pins_collation_triggers_and_search_path() {
         (
             "resource_server_audience_octet_length_check",
             at_most("audience", 2048),
+        ),
+        (
+            "resource_server_audience_printable_check",
+            "CHECK ((audience ~ '^[!-~]+$'::text))".to_string(),
         ),
         ("resource_server_constraint_versions_check", versions),
         ("resource_server_id_check", non_empty("id")),
@@ -350,7 +375,10 @@ async fn resource_server_catalog_pins_collation_triggers_and_search_path() {
     expected.sort();
     assert_eq!(checks, expected);
 
-    // The service always states whether an action needs a live check.
+    // The service always states whether an action needs a live check. The
+    // stream settings are the last columns, after `revision`, each with its
+    // fail-closed default: no stream, no duration bound of its own, the
+    // shortest lease IR-101 allows any action.
     let live_check: (bool, bool) = sqlx::query_as(
         "SELECT attnotnull, atthasdef FROM pg_attribute
          WHERE attrelid = 'resource_action'::regclass AND attname = 'live_check_required'",
@@ -359,6 +387,133 @@ async fn resource_server_catalog_pins_collation_triggers_and_search_path() {
     .await
     .unwrap();
     assert_eq!(live_check, (true, false));
+    let last: Vec<(String, String, bool, Option<String>)> = sqlx::query_as(
+        "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull,
+                pg_get_expr(d.adbin, d.adrelid)
+         FROM pg_attribute a
+         LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+         WHERE a.attrelid = 'resource_action'::regclass AND a.attnum > 0
+           AND NOT a.attisdropped
+         ORDER BY a.attnum DESC LIMIT 4",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let column = |name: &str, kind: &str, not_null, default: Option<&str>| {
+        (
+            name.into(),
+            kind.into(),
+            not_null,
+            default.map(str::to_owned),
+        )
+    };
+    assert_eq!(
+        last,
+        [
+            column("max_session_lease_seconds", "integer", true, Some("15")),
+            column("max_stream_duration_seconds", "integer", false, None),
+            column("stream_capable", "boolean", true, Some("false")),
+            column("revision", "bigint", true, Some("1")),
+        ]
+    );
+    db.drop([pool]).await;
+}
+
+/// An action's stream settings (IR-101, IR-103): a row written without them
+/// holds their defaults (not stream-capable, no duration, a lease of 15
+/// seconds); the duration is 1 to 3600 seconds or NULL, the lease 1 to 15
+/// and never NULL, and a duration needs `stream_capable`, each refusal a
+/// 23514 of its named check, on an insert and on an update alike; and a
+/// change of them is a revisioned write as any other.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn action_stream_settings_default_fail_closed_and_are_bounded() {
+    let (db, pool) = seeded().await;
+    let stored = || async {
+        sqlx::query_as::<_, (String, bool, Option<i32>, i32)>(
+            "SELECT id, stream_capable, max_stream_duration_seconds, max_session_lease_seconds
+             FROM resource_action ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    // The seeded action names none of them.
+    assert_eq!(stored().await, [("act_1".into(), false, None, 15)]);
+
+    let insert = "INSERT INTO resource_action (id, resource_server_id, action_name, \
+                  required_scopes, accepted_profiles, required_resource_dimensions, \
+                  live_check_required, status, stream_capable, max_stream_duration_seconds, \
+                  max_session_lease_seconds) \
+                  VALUES ('act_2', 'rs_1', 'x', '[]', '[]', '[]', false, 'enabled', {v})";
+    let update = "UPDATE resource_action SET (stream_capable, max_stream_duration_seconds, \
+                  max_session_lease_seconds) = ({v}), revision = revision + 1 \
+                  WHERE id = 'act_1'";
+    let lease = "resource_action_max_session_lease_seconds_check";
+    let duration = "resource_action_max_stream_duration_seconds_check";
+    let capable = "resource_action_stream_duration_capable_check";
+    for (values, constraint) in [
+        ("true, NULL, 0", lease),
+        ("true, NULL, 16", lease),
+        ("true, NULL, -1", lease),
+        ("true, 60, 2147483647", lease),
+        ("true, 0, 15", duration),
+        ("true, 3601, 15", duration),
+        ("true, -2147483648, 15", duration),
+        ("false, 1, 15", capable),
+        ("false, 3600, 1", capable),
+    ] {
+        for sql in [insert, update] {
+            violates(&pool, sql.replace("{v}", values), constraint).await;
+        }
+    }
+    assert_eq!(stored().await, [("act_1".into(), false, None, 15)]);
+    assert_eq!(revision(&pool, "resource_action").await, [1]);
+    rejects(
+        &pool,
+        "
+        23502 UPDATE resource_action SET max_session_lease_seconds = NULL, revision = revision + 1
+        23502 UPDATE resource_action SET stream_capable = NULL, revision = revision + 1
+        SK001 UPDATE resource_action SET max_session_lease_seconds = 1 WHERE id = 'act_1'
+        SK001 UPDATE resource_action SET stream_capable = true WHERE id = 'act_1'
+    ",
+    )
+    .await;
+
+    // Each bound is taken, on an insert and on an update.
+    for (n, values) in [
+        "true, 1, 1",
+        "true, 3600, 15",
+        "true, NULL, 1",
+        "false, NULL, 1",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let inserted = insert
+            .replace("act_2", &format!("act_{}", n + 2))
+            .replace("'x'", &format!("'x{n}'"))
+            .replace("{v}", values);
+        for sql in [inserted, update.replace("{v}", values)] {
+            if let Err(err) = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
+                .execute(&pool)
+                .await
+            {
+                panic!("{sql}: {err}");
+            }
+        }
+    }
+    assert_eq!(
+        stored().await,
+        [
+            ("act_1".into(), false, None, 1),
+            ("act_2".into(), true, Some(1), 1),
+            ("act_3".into(), true, Some(3600), 15),
+            ("act_4".into(), true, None, 1),
+            ("act_5".into(), false, None, 1),
+        ]
+    );
+    assert_eq!(revision(&pool, "resource_action").await, [5, 1, 1, 1, 1]);
     db.drop([pool]).await;
 }
 
@@ -558,6 +713,8 @@ async fn free_text_keys_are_bounded_and_names_have_no_whitespace_or_controls() {
         23514 INSERT INTO resource_server VALUES ('rs_3', 'x-api' || chr(1), 'X', '[]', '[]', '[]', 'enabled')
         23514 INSERT INTO resource_server VALUES ('rs_3', 'x-api' || chr(127), 'X', '[]', '[]', '[]', 'enabled')
         23514 INSERT INTO resource_server VALUES ('rs_3', 'x-api' || chr(133), 'X', '[]', '[]', '[]', 'enabled')
+        23514 INSERT INTO resource_server VALUES ('rs_3', 'café-api', 'X', '[]', '[]', '[]', 'enabled')
+        23514 INSERT INTO resource_server VALUES ('rs_3', 'x-api' || chr(160), 'X', '[]', '[]', '[]', 'enabled')
         23514 INSERT INTO resource_action VALUES ('act_2', 'rs_1', repeat('a', 2049), '[]', '[]', '[]', false, 'enabled')
         23514 INSERT INTO resource_action VALUES ('act_2', 'rs_1', repeat('a', 5000), '[]', '[]', '[]', false, 'enabled')
         23514 INSERT INTO resource_action VALUES ('act_2', 'rs_1', 'projects.list ', '[]', '[]', '[]', false, 'enabled')
@@ -914,6 +1071,8 @@ async fn resource_server_guards_hold_under_replica_role() {
         SK001 UPDATE resource_action SET action_name = 'projects.list', revision = revision + 1
         SK001 INSERT INTO resource_action VALUES ('act_2', 'rs_2', 'x', '[]', '[]', '[]', false, 'enabled', 0)
         23514 UPDATE resource_server SET scopes = '["a b"]', revision = revision + 1
+        23514 UPDATE resource_action SET max_session_lease_seconds = 16, revision = revision + 1
+        23514 UPDATE resource_action SET max_stream_duration_seconds = 60, revision = revision + 1
     "#).await;
     conn.close().await.unwrap();
     for table in TABLES {

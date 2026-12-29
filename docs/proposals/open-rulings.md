@@ -98,6 +98,13 @@ question this draft left open, which events E receives first, is settled
 by the ruling: the change event; the events before it are not sent to E
 and stay in the database chain (inferred).
 
+**Built** in D6d ([forwarder proposal](audit-sink-forwarder.md), "D6d as
+implemented"): the cursor is handed over at the earliest mirror
+`change_sink` event after it, D is drained best-effort through it when
+`SKYOAUTH_AUDIT_SINK_PREVIOUS_*` gives D, and the lease holder sends a
+heartbeat every 60 seconds. "What exists today" below describes the code
+before D6d.
+
 **What is decided.** When the configured sink changes from D to E between
 two starts, what happens to the forwarder's cursor and lease and to the
 events D has not yet acknowledged; and whether the contract's "first emits

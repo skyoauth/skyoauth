@@ -9,7 +9,8 @@
 //! in the host only; the stored destination checked again at an enable,
 //! never at a disable), the widening gate of a create and an enable
 //! (IR-052: the acknowledgement, the policy row `FOR SHARE`, the outcome,
-//! the refusal with the toggle on; a disable never gated), the isolation
+//! the pending request with the toggle on, its plan and its refusals; a
+//! disable never gated), the isolation
 //! level, the locked lookup, a refused or failed write that leaves nothing
 //! behind, errors that never quote the destination, and the trust source
 //! writes that an entry disabled through the writer refuses (at the write,
@@ -44,8 +45,9 @@ use skyoauth_service::{
     },
     jwk::DEFAULT_ALLOWED_ALGORITHMS,
     operation::{
-        ApprovalEcho, ApprovalError, ApprovalIds, ApprovalScope, Clock, Gated, Submission,
-        approve_operation, prepare_approval,
+        Applied, ApprovalEcho, ApprovalError, ApprovalIds, ApprovalScope, Clock, Gated,
+        OperationKind, PENDING_OPERATION_TTL, PendingOperation, Submission, approve_operation,
+        prepare_approval,
     },
     persistence::{
         self, PgPool,
@@ -59,7 +61,7 @@ use skyoauth_service::{
     },
     trust::{SourceWriteError, submit_create_source, submit_update_source},
 };
-use sqlx::{AssertSqlSafe, Connection, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, Connection, Postgres, Transaction, types::Json};
 
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0123456789ab";
 const T0: u64 = 1_790_000_000_123_456;
@@ -336,6 +338,16 @@ async fn revision(pool: &PgPool, id: &str) -> i64 {
         .revision
 }
 
+/// A gated write's result that must have applied at once (the gate off, or
+/// single-actor): panics on a pending operation.
+#[track_caller]
+fn at_once<T: std::fmt::Debug>(gated: Gated<T>) -> T {
+    match gated {
+        Gated::Applied(done) => done,
+        Gated::Pending(pending) => panic!("pending, not applied: {pending:?}"),
+    }
+}
+
 /// `write` by `key` at `expected` in `transaction`, acknowledged.
 async fn call(
     transaction: &mut Transaction<'_, Postgres>,
@@ -360,11 +372,15 @@ async fn call_with(
     let request = request(key, ids);
     match write {
         Write::Create => {
-            admin::create_egress_entry(transaction, &request, &created(CREATED), acknowledge).await
+            admin::create_egress_entry(transaction, &request, &created(CREATED), acknowledge)
+                .await
+                .map(at_once)
         }
         Write::Enable => {
             let target = write.target();
-            admin::enable_egress_entry(transaction, &request, target, expected, acknowledge).await
+            admin::enable_egress_entry(transaction, &request, target, expected, acknowledge)
+                .await
+                .map(at_once)
         }
         Write::Disable => {
             admin::disable_egress_entry(transaction, &request, write.target(), expected).await
@@ -678,13 +694,13 @@ const WIDENING: [Widening; 3] = [
 /// `write` by [`KEY_SEC`] with `acknowledge`, in a transaction committed
 /// either way: a create for `https://<host>-on.example/` (enabled) or
 /// `https://<host>-off.example/` (disabled), an enable of `egr_off` at its
-/// current revision.
+/// current revision; applied or pending.
 async fn widening(
     pool: &PgPool,
     ids: &dyn IdGenerator,
     (write, host): (Widening, &str),
     acknowledge: bool,
-) -> Result<Audited<EgressAllowlistEntry>, AdminWriteError> {
+) -> Result<Gated<Audited<EgressAllowlistEntry>>, AdminWriteError> {
     let expected = revision(pool, "egr_off").await;
     let sec = request(KEY_SEC, ids);
     committed(pool, async |tx| match write {
@@ -741,6 +757,7 @@ async fn a_widening_egress_write_needs_the_acknowledgement() {
     for write in WIDENING {
         let done = widening(&pool, &ids, (write, "h2"), true)
             .await
+            .map(at_once)
             .unwrap_or_else(|err| panic!("{write:?}: {err:?}"));
         assert_eq!(done.event.outcome, "success_widening", "{write:?}");
         assert_eq!(last_event(&pool).await.7, "success_widening", "{write:?}");
@@ -756,25 +773,22 @@ async fn a_widening_egress_write_needs_the_acknowledgement() {
 }
 
 /// With `widening_second_approver` on and `single_actor_mode` off, a
-/// create (enabled or disabled) and an enable are refused, acknowledged or
-/// not, writing nothing and taking no ID: `SecondApproverRequired` (IR-052:
-/// no effect before an approval), after `WideningNotAcknowledged` and after
-/// the authorization. A disable is never gated: it applies with `success`.
-/// With `single_actor_mode` on too, the requester, an instance
-/// `security_admin`, applies them at once with `success_single_actor`
-/// (Q4).
+/// create (enabled or disabled) and an enable go pending (IR-052: no
+/// effect before an approval), each an operation of its kind; without the
+/// acknowledgement they are `WideningNotAcknowledged`, and for an operator
+/// without the role `Unauthorized`, writing nothing and taking no ID. A
+/// disable is never gated: it applies with `success`. With
+/// `single_actor_mode` on too, the requester, an instance `security_admin`,
+/// applies them at once with `success_single_actor` (Q4), and no operation
+/// is created.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
-async fn with_the_gate_on_a_widening_egress_write_is_refused() {
+async fn with_the_gate_on_a_widening_egress_write_goes_pending() {
     let (db, pool) = seeded().await;
     set_policy(&pool, true, false).await;
     let ids = SequentialIds::with_seed(23);
     let before = snapshot(&pool).await;
     for write in WIDENING {
-        refused(
-            widening(&pool, &ids, (write, "h3"), true).await,
-            "SecondApproverRequired",
-        );
         refused(
             widening(&pool, &ids, (write, "h4"), false).await,
             "WideningNotAcknowledged",
@@ -796,6 +810,16 @@ async fn with_the_gate_on_a_widening_egress_write_is_refused() {
     }
     assert_eq!(snapshot(&pool).await, before);
     no_id_taken(&ids, 23);
+    for write in WIDENING {
+        let kind = match write {
+            Widening::Create(_) => OperationKind::EgressAllowlistEntryCreate,
+            Widening::Enable => OperationKind::EgressAllowlistEntryEnable,
+        };
+        match widening(&pool, &ids, (write, "h3"), true).await {
+            Ok(Gated::Pending(pending)) => assert_eq!(pending.kind, kind, "{write:?}"),
+            other => panic!("{write:?} not pending: {other:?}"),
+        }
+    }
     let ids = SequentialIds::with_seed(24);
     let done = try_set_entry(&pool, &ids, "egr_disc", false).await.unwrap();
     assert_eq!(
@@ -803,16 +827,252 @@ async fn with_the_gate_on_a_widening_egress_write_is_refused() {
         (Status::Disabled, "success")
     );
     set_policy(&pool, true, true).await;
+    let operations = operation_count(&pool).await;
     for write in WIDENING {
         let done = widening(&pool, &ids, (write, "h5"), true)
             .await
+            .map(at_once)
             .unwrap_or_else(|err| panic!("{write:?}: {err:?}"));
         assert_eq!(done.event.outcome, "success_single_actor", "{write:?}");
     }
+    assert_eq!(operation_count(&pool).await, operations);
     refused(
         widening(&pool, &ids, (Widening::Enable, "h6"), false).await,
         "WideningNotAcknowledged",
     );
+    db.drop([pool]).await;
+}
+
+async fn operation_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM administrative_operation")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A stored operation's columns a request writes: tenant, actor, kind,
+/// expected revision, plan, event, outcome and expiry in microseconds.
+type StoredOperation = (
+    Option<String>,
+    String,
+    String,
+    i64,
+    Json<Value>,
+    String,
+    String,
+    i64,
+);
+
+async fn stored_operation(pool: &PgPool, id: &str) -> StoredOperation {
+    sqlx::query_as(
+        "SELECT tenant_id, actor_id, kind, expected_revision, immutable_plan, audit_id, \
+         outcome, (extract(epoch FROM expires_at) * 1000000)::bigint \
+         FROM administrative_operation WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// [`PENDING_OPERATION_TTL`] in microseconds.
+const DAY: u64 = 86_400_000_000;
+
+/// With the gate on and not single-actor, a create (enabled or disabled)
+/// and an enable each go pending
+/// (`docs/proposals/egress-gated-operation-kinds.md`, sections 3 and 5):
+/// an instance operation of `adm_sec` whose plan holds the requester's
+/// credential, the entry's ID, `purpose`, `exact_destination` and
+/// `status` (a create's the new entry's, its ID generated; an enable's the
+/// stored entry's, at its revision), with its `administrative_operation.create`
+/// event; the IDs come in the order entry, operation, event (E3). Only
+/// `administrative_operation`, `audit_event` and the chain head change: no
+/// entry is written.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_pending_egress_write_stores_its_plan_and_nothing_else() {
+    let (db, pool) = seeded().await;
+    set_policy(&pool, true, false).await;
+    let ids = SequentialIds::with_seed(30);
+    let expected_ids = SequentialIds::with_seed(30);
+    assert_eq!(PENDING_OPERATION_TTL, Duration::from_micros(DAY));
+    let keep = |row: &String| {
+        !row.starts_with("administrative_operation ")
+            && !row.starts_with("audit_event ")
+            && !row.starts_with("audit_chain_head ")
+    };
+    for write in WIDENING {
+        let mut before = snapshot(&pool).await;
+        let count = event_count(&pool).await;
+        let pending = match widening(&pool, &ids, (write, "p1"), true).await {
+            Ok(Gated::Pending(pending)) => pending,
+            other => panic!("{write:?} not pending: {other:?}"),
+        };
+        let (kind, plan, expected_revision) = match write {
+            Widening::Create(status) => {
+                let entry_id = expected_ids.new_id(IdKind::EgressEntry).unwrap();
+                let suffix = if status == Status::Enabled {
+                    "on"
+                } else {
+                    "off"
+                };
+                let plan = json!({
+                    "requester_credential_id": "crd_adm_sec",
+                    "entry_id": entry_id,
+                    "purpose": "oidc_discovery",
+                    "exact_destination": format!("https://p1-{suffix}.example/"),
+                    "status": status.as_str(),
+                });
+                assert!(
+                    registry::get_egress_allowlist_entry(&pool, &entry_id)
+                        .await
+                        .is_err(),
+                    "{write:?}"
+                );
+                ("egress_allowlist_entry_create", plan, 0)
+            }
+            Widening::Enable => {
+                let plan = json!({
+                    "requester_credential_id": "crd_adm_sec",
+                    "entry_id": "egr_off",
+                    "purpose": "oidc_discovery",
+                    "exact_destination": DISCOVERY_OFF,
+                    "status": "disabled",
+                });
+                ("egress_allowlist_entry_enable", plan, 1)
+            }
+        };
+        let operation_id = expected_ids
+            .new_id(IdKind::AdministrativeOperation)
+            .unwrap();
+        let event_id = expected_ids.new_id(IdKind::AuditEvent).unwrap();
+        assert_eq!(pending.id, operation_id, "{write:?}");
+        assert_eq!(pending.kind.as_str(), kind);
+        assert_eq!(pending.expected_revision, expected_revision);
+        assert_eq!(
+            stored_operation(&pool, &operation_id).await,
+            (
+                None,
+                "adm_sec".into(),
+                kind.into(),
+                expected_revision,
+                Json(plan),
+                event_id.clone(),
+                "pending".into(),
+                micros(5 + DAY),
+            ),
+            "{write:?}"
+        );
+        assert_eq!(event_count(&pool).await, count + 1, "{write:?}");
+        assert_eq!(
+            last_event(&pool).await,
+            (
+                event_id,
+                None,
+                AuditActor::Operator("adm_sec".into()).canonical_json(),
+                "administrative_operation.create".into(),
+                operation_id,
+                None,
+                Some(1),
+                "success".into(),
+                micros(5),
+            ),
+            "{write:?}"
+        );
+        let mut after = snapshot(&pool).await;
+        assert_ne!(after, before, "{write:?}");
+        before.retain(keep);
+        after.retain(keep);
+        assert_eq!(after, before, "{write:?}");
+    }
+    // The generator gave nothing else.
+    for kind in IdKind::ALL {
+        assert_eq!(ids.new_id(kind), expected_ids.new_id(kind), "{kind:?}");
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A pending request runs every check the direct write runs, in its order
+/// (D7), and a refusal writes nothing and takes no ID: an operator without
+/// the role is `Unauthorized`, no acknowledgement `WideningNotAcknowledged`,
+/// a create's invalid destination `InvalidDestination`, an enable of a
+/// missing entry `Registry(NotFound)`, at another revision
+/// `Registry(StaleRevision)`, of an entry whose stored destination fails
+/// the rule `InvalidStoredDestination` (at its revision; at another, the
+/// revision is checked first: `Registry(StaleRevision)`). (Without a policy row the mode is
+/// never read: `a_widening_egress_write_needs_the_policy_row`.)
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_pending_egress_request_refuses_as_the_direct_write() {
+    let (db, pool) = seeded().await;
+    seed_entry(
+        &pool,
+        "egr_bad",
+        "https://k8s-a.example:6443",
+        Status::Disabled,
+    )
+    .await;
+    set_policy(&pool, true, false).await;
+    let ids = SequentialIds::with_seed(31);
+    let before = snapshot(&pool).await;
+    let create = async |key: &str, destination: &str, acknowledge: bool| {
+        let request = request(key, &ids);
+        committed(&pool, async |tx| {
+            admin::create_egress_entry(tx, &request, &created(destination), acknowledge).await
+        })
+        .await
+    };
+    let enable = async |key: &str, id: &str, expected: i64, acknowledge: bool| {
+        let request = request(key, &ids);
+        committed(&pool, async |tx| {
+            admin::enable_egress_entry(tx, &request, id, expected, acknowledge).await
+        })
+        .await
+    };
+    for key in NEITHER {
+        refused(create(key, CREATED, ACK).await, "Unauthorized");
+        refused(enable(key, "egr_off", 1, ACK).await, "Unauthorized");
+    }
+    refused(
+        create(KEY_SEC, CREATED, false).await,
+        "WideningNotAcknowledged",
+    );
+    refused(
+        enable(KEY_SEC, "egr_off", 1, false).await,
+        "WideningNotAcknowledged",
+    );
+    for destination in ["http://idp.example/", "https://*.idp.example/"] {
+        refused(
+            create(KEY_SEC, destination, ACK).await,
+            "InvalidDestination",
+        );
+    }
+    refused(
+        enable(KEY_SEC, "egr_missing", 1, ACK).await,
+        "Registry(NotFound)",
+    );
+    for expected in [0, 2, i64::MAX] {
+        refused(
+            enable(KEY_SEC, "egr_off", expected, ACK).await,
+            "Registry(StaleRevision)",
+        );
+    }
+    refused(
+        enable(KEY_SEC, "egr_bad", 1, ACK).await,
+        "InvalidStoredDestination",
+    );
+    // The revision first, as the direct write's compare-and-set does:
+    // `egr_bad` at another revision is `StaleRevision`, not its destination.
+    refused(
+        enable(KEY_SEC, "egr_bad", 2, ACK).await,
+        "Registry(StaleRevision)",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+    let fresh = SequentialIds::with_seed(31);
+    for kind in IdKind::ALL {
+        assert_eq!(ids.new_id(kind), fresh.new_id(kind), "{kind:?}");
+    }
     db.drop([pool]).await;
 }
 
@@ -889,6 +1149,117 @@ async fn a_widening_egress_write_holds_the_policy_row() {
     db.drop([pool]).await;
 }
 
+/// A generator that gives the IDs of `inner` and records the kind of each
+/// call, in order.
+struct RecordingIds {
+    inner: SequentialIds,
+    kinds: std::sync::Mutex<Vec<IdKind>>,
+}
+
+impl RecordingIds {
+    fn new(seed: u64) -> Self {
+        Self {
+            inner: SequentialIds::with_seed(seed),
+            kinds: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The kinds asked for since the last call, in order.
+    fn take(&self) -> Vec<IdKind> {
+        std::mem::take(&mut *self.kinds.lock().unwrap())
+    }
+}
+
+impl IdGenerator for RecordingIds {
+    fn new_id(&self, kind: IdKind) -> Result<String, IdError> {
+        self.kinds.lock().unwrap().push(kind);
+        self.inner.new_id(kind)
+    }
+}
+
+/// The order a request takes its IDs in, call by call (E3): a pending
+/// create takes the entry's, then the operation's, then its event's; a
+/// pending enable the operation's, then its event's; applied at once, a
+/// create the entry's, then its event's, and an enable its event's.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn an_egress_request_takes_its_ids_in_order() {
+    let (db, pool) = seeded().await;
+    let ids = RecordingIds::new(33);
+    let sec = request(KEY_SEC, &ids);
+    let (entry, operation, event) = (
+        IdKind::EgressEntry,
+        IdKind::AdministrativeOperation,
+        IdKind::AuditEvent,
+    );
+    for (gate, write, expected) in [
+        (true, Write::Create, vec![entry, operation, event]),
+        (true, Write::Enable, vec![operation, event]),
+        (false, Write::Create, vec![entry, event]),
+        (false, Write::Enable, vec![event]),
+    ] {
+        set_policy(&pool, gate, false).await;
+        let mut tx = pool.begin().await.unwrap();
+        let result = match write {
+            Write::Create => {
+                let destination = format!("https://order-{gate}.example/");
+                admin::create_egress_entry(&mut tx, &sec, &created(&destination), ACK).await
+            }
+            _ => admin::enable_egress_entry(&mut tx, &sec, write.target(), 1, ACK).await,
+        };
+        tx.rollback().await.unwrap();
+        match (gate, result) {
+            (true, Ok(Gated::Pending(_))) | (false, Ok(Gated::Applied(_))) => {}
+            (_, other) => panic!("{gate} {write:?}: {other:?}"),
+        }
+        assert_eq!(ids.take(), expected, "{gate} {write:?}");
+    }
+    db.drop([pool]).await;
+}
+
+/// With the gate on, a pending create or enable takes no lock on any entry:
+/// a pending enable reads its entry without one (the approval locks it), so
+/// while the request's transaction is open another transaction locks every
+/// entry `FOR UPDATE` (which waits for any row lock) at once; the request
+/// still holds the policy row `FOR SHARE`.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_pending_egress_request_locks_no_entry() {
+    let (db, pool) = seeded().await;
+    set_policy(&pool, true, false).await;
+    let ids = SequentialIds::with_seed(32);
+    let sec = request(KEY_SEC, &ids);
+    for write in [Write::Create, Write::Enable] {
+        let mut tx = pool.begin().await.unwrap();
+        let result = match write {
+            Write::Create => {
+                admin::create_egress_entry(&mut tx, &sec, &created(CREATED), ACK).await
+            }
+            _ => admin::enable_egress_entry(&mut tx, &sec, write.target(), 1, ACK).await,
+        };
+        assert!(
+            matches!(result, Ok(Gated::Pending(_))),
+            "{write:?}: {result:?}"
+        );
+        let mut other = pool.begin().await.unwrap();
+        let locked = sqlx::query("SELECT FROM egress_allowlist_entry FOR UPDATE NOWAIT")
+            .execute(&mut *other)
+            .await
+            .unwrap_or_else(|err| panic!("{write:?} locked an entry: {err:?}"));
+        assert_eq!(locked.rows_affected(), 3, "{write:?}");
+        let policy = sqlx::query("SELECT FROM instance_security_policy FOR UPDATE NOWAIT")
+            .execute(&mut *other)
+            .await;
+        assert!(
+            format!("{policy:?}").contains("55P03"),
+            "{write:?}: {policy:?}"
+        );
+        other.rollback().await.unwrap();
+        tx.rollback().await.unwrap();
+    }
+    db.drop([pool]).await;
+}
+
 /// A status write at another revision is the registry's `StaleRevision`,
 /// and of an entry that does not exist `NotFound`; neither writes
 /// anything or takes an ID.
@@ -952,7 +1323,9 @@ async fn a_repeated_status_write_is_recorded_again() {
     ] {
         let done = committed(&pool, async |tx| {
             if enable {
-                admin::enable_egress_entry(tx, &sec, "egr_disc", expected, ACK).await
+                admin::enable_egress_entry(tx, &sec, "egr_disc", expected, ACK)
+                    .await
+                    .map(at_once)
             } else {
                 admin::disable_egress_entry(tx, &sec, "egr_disc", expected).await
             }
@@ -990,6 +1363,7 @@ async fn a_repeated_status_write_is_recorded_again() {
         admin::create_egress_entry(tx, &sec, &new, ACK).await
     })
     .await
+    .map(at_once)
     .unwrap();
     assert_eq!((done.row.status, done.row.revision), (Status::Disabled, 1));
     assert_eq!(done.event.action, "egress_allowlist_entry.create");
@@ -998,6 +1372,7 @@ async fn a_repeated_status_write_is_recorded_again() {
         admin::enable_egress_entry(tx, &sec, &id, 1, ACK).await
     })
     .await
+    .map(at_once)
     .unwrap();
     assert_eq!((done.row.status, done.row.revision), (Status::Enabled, 2));
     assert_eq!(done.event.action, "egress_allowlist_entry.enable");
@@ -1046,6 +1421,7 @@ async fn a_taken_pair_is_already_exists() {
             admin::create_egress_entry(tx, &sec, &new, ACK).await
         })
         .await
+        .map(at_once)
         .unwrap();
         assert_eq!(
             (done.row.purpose, done.row.exact_destination.as_str()),
@@ -1207,6 +1583,7 @@ async fn a_destination_must_be_an_exact_canonical_https_url() {
             admin::create_egress_entry(tx, &sec, &new, ACK).await
         })
         .await
+        .map(at_once)
         .unwrap_or_else(|err| panic!("{label}: {err:?}"));
         assert_eq!(done.row.exact_destination, destination, "{label}");
     }
@@ -1214,11 +1591,12 @@ async fn a_destination_must_be_an_exact_canonical_https_url() {
     db.drop([pool]).await;
 }
 
-/// A create checks the gate before the destination: with an invalid
-/// destination, the gate on is `SecondApproverRequired` and no
+/// A create checks the acknowledgement before the destination, and the
+/// destination before the mode's branch: with an invalid destination, no
 /// acknowledgement is `WideningNotAcknowledged`, never `InvalidDestination`;
-/// with the gate off and the acknowledgement given it is
-/// `InvalidDestination`. Nothing is written and no ID is taken.
+/// with the acknowledgement given it is `InvalidDestination`, the gate off
+/// or on (a pending create checks the destination as the direct write
+/// does, before any ID). Nothing is written and no ID is taken.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn a_create_checks_the_gate_before_the_destination() {
@@ -1233,7 +1611,7 @@ async fn a_create_checks_the_gate_before_the_destination() {
         for (gate, acknowledge, expected) in [
             (false, false, "WideningNotAcknowledged"),
             (false, true, "InvalidDestination"),
-            (true, true, "SecondApproverRequired"),
+            (true, true, "InvalidDestination"),
             (true, false, "WideningNotAcknowledged"),
         ] {
             set_policy(&pool, gate, false).await;
@@ -1282,6 +1660,7 @@ async fn only_a_star_in_the_host_is_refused() {
                 admin::create_egress_entry(tx, &sec, &new, ACK).await
             })
             .await
+            .map(at_once)
             .unwrap_or_else(|err| panic!("{n} {status:?}: {err:?}"));
             assert_eq!(done.row.exact_destination, destination);
             assert_eq!(done.row.status, status);
@@ -1344,9 +1723,11 @@ async fn seed_entry(pool: &PgPool, id: &str, destination: &str, status: Status) 
 /// enable checks the stored destination of the row its revision-checked
 /// update returns, and is `InvalidStoredDestination` (not the create's
 /// `InvalidDestination`: a refusal by the stored state) with nothing
-/// written, no event and no ID taken. The authorization and the gate come first: a
-/// `trust_admin` gets `Unauthorized`, no acknowledgement
-/// `WideningNotAcknowledged`, the gate on `SecondApproverRequired`.
+/// written, no event and no ID taken. The authorization and the
+/// acknowledgement come first: a `trust_admin` gets `Unauthorized`, no
+/// acknowledgement `WideningNotAcknowledged`. With the gate on, the pending
+/// request reads the stored entry and refuses it the same way, creating no
+/// operation.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn an_enable_checks_the_stored_destination() {
@@ -1376,7 +1757,7 @@ async fn an_enable_checks_the_stored_destination() {
         refused(enable(KEY_TRUST_A, ACK).await, "Unauthorized");
         refused(enable(KEY_SEC, false).await, "WideningNotAcknowledged");
         set_policy(&pool, true, false).await;
-        refused(enable(KEY_SEC, ACK).await, "SecondApproverRequired");
+        refused(enable(KEY_SEC, ACK).await, "InvalidStoredDestination");
         set_policy(&pool, false, false).await;
     }
     // The snapshot leaves out the policy row, whose flags the test set.
@@ -1459,7 +1840,9 @@ async fn a_failing_generator_leaves_nothing() {
         let new = created("https://exhausted.example/");
         let request = request(KEY_SEC, &ids);
         let result = match write {
-            Write::Create => admin::create_egress_entry(&mut tx, &request, &new, ACK).await,
+            Write::Create => admin::create_egress_entry(&mut tx, &request, &new, ACK)
+                .await
+                .map(at_once),
             _ => admin::disable_egress_entry(&mut tx, &request, "egr_tr", 1).await,
         };
         refused(result, "Id(Exhausted)");
@@ -1492,10 +1875,12 @@ async fn a_failed_audit_append_rolls_the_write_back() {
         .unwrap();
     for write in WRITES {
         let result = match write {
-            Write::Create => {
-                admin::create_egress_entry(&mut tx, &sec, &created(CREATED), ACK).await
-            }
-            Write::Enable => admin::enable_egress_entry(&mut tx, &sec, "egr_off", 1, ACK).await,
+            Write::Create => admin::create_egress_entry(&mut tx, &sec, &created(CREATED), ACK)
+                .await
+                .map(at_once),
+            Write::Enable => admin::enable_egress_entry(&mut tx, &sec, "egr_off", 1, ACK)
+                .await
+                .map(at_once),
             Write::Disable => admin::disable_egress_entry(&mut tx, &sec, "egr_disc", 1).await,
         };
         let err = result.unwrap_err();
@@ -1829,7 +2214,9 @@ async fn try_set_entry(
     let sec = request(KEY_SEC, ids);
     committed(pool, async |tx| {
         if enabled {
-            admin::enable_egress_entry(tx, &sec, id, expected, ACK).await
+            admin::enable_egress_entry(tx, &sec, id, expected, ACK)
+                .await
+                .map(at_once)
         } else {
             admin::disable_egress_entry(tx, &sec, id, expected).await
         }
@@ -1888,6 +2275,7 @@ async fn a_source_write_through_a_disabled_entry_is_refused() {
             admin::create_egress_entry(tx, &sec, &new, ACK).await
         })
         .await
+        .map(at_once)
         .unwrap();
         entries.push(done.row.id);
     }
@@ -1979,13 +2367,59 @@ impl Clock for FixedClock {
     }
 }
 
+/// Approves the instance operation `pending` by [`KEY_SEC2`] at `at(20)`,
+/// with the approval IDs of `tag`, in a transaction committed either way.
+async fn approve_instance(
+    pool: &PgPool,
+    pending: &PendingOperation,
+    tag: &str,
+) -> Result<Applied, ApprovalError> {
+    let scope = ApprovalScope::Instance;
+    let prepared = prepare_approval(
+        pool,
+        KEY_SEC2,
+        scope,
+        &pending.id,
+        DEFAULT_ALLOWED_ALGORITHMS,
+        at(15),
+    )
+    .await?;
+    let echo = ApprovalEcho {
+        request_digest: pending.request_digest,
+        expected_revision: pending.expected_revision,
+    };
+    let approve_operation_id = format!("appr_{tag}");
+    let approve_event_id = format!("evt_appr_{tag}");
+    let write_event_id = format!("evt_write_{tag}");
+    let mut transaction = pool.begin().await.unwrap();
+    let result = approve_operation(
+        &mut transaction,
+        KEY_SEC2,
+        scope,
+        &prepared,
+        &echo,
+        &ApprovalIds {
+            approve_operation_id: &approve_operation_id,
+            approve_event_id: &approve_event_id,
+            write_event_id: &write_event_id,
+        },
+        &FixedClock,
+    )
+    .await;
+    transaction.commit().await.unwrap();
+    result
+}
+
 /// With the gate on, a source create on an enabled entry goes pending; the
 /// entry is then disabled through the writer (a disable is never gated),
 /// and the approval by a distinct `security_admin` is refused with the
 /// source path's `EgressNotAllowed`: no source is written and the operation
 /// stays pending. The entry's re-enable is widening, so with the gate on it
-/// is refused too, writing nothing; with the gate off for the re-enable and
-/// on again, the same approval applies.
+/// goes pending and changes nothing a source reads: the source's approval
+/// is still refused. Once a distinct `security_admin` approves the
+/// re-enable, the same source approval applies
+/// (`docs/proposals/egress-gated-operation-kinds.md`, section 7, the A05
+/// order).
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn an_approval_after_the_writer_disables_its_entry_is_refused() {
@@ -1996,6 +2430,7 @@ async fn an_approval_after_the_writer_disables_its_entry_is_refused() {
         admin::create_egress_entry(tx, &sec, &created(CREATED), ACK).await
     })
     .await
+    .map(at_once)
     .unwrap()
     .row;
     set_policy(&pool, true, false).await;
@@ -2051,14 +2486,39 @@ async fn an_approval_after_the_writer_disables_its_entry_is_refused() {
         other => panic!("expected ApprovalError::Source: {other:?}"),
     }
     assert_eq!(snapshot(&pool).await, before);
-    refused(
-        try_set_entry(&pool, &ids, &entry.id, true).await,
-        "SecondApproverRequired",
+    let expected = revision(&pool, &entry.id).await;
+    let enable = match committed(&pool, async |tx| {
+        admin::enable_egress_entry(tx, &sec, &entry.id, expected, ACK).await
+    })
+    .await
+    {
+        Ok(Gated::Pending(pending)) => pending,
+        other => panic!("the re-enable is not pending: {other:?}"),
+    };
+    assert_eq!(enable.kind, OperationKind::EgressAllowlistEntryEnable);
+    let disabled = registry::get_egress_allowlist_entry(&pool, &entry.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        (disabled.status, disabled.revision),
+        (Status::Disabled, expected)
     );
+    let before = snapshot(&pool).await;
+    match approve("still_refused").await {
+        Err(ApprovalError::Source(err)) => assert_eq!(
+            format!("{err:?}"),
+            "EgressNotAllowed { member: \"discovery_url\" }"
+        ),
+        other => panic!("expected ApprovalError::Source: {other:?}"),
+    }
     assert_eq!(snapshot(&pool).await, before);
-    set_policy(&pool, false, false).await;
-    set_entry(&pool, &ids, &entry.id, true).await;
-    set_policy(&pool, true, false).await;
+    match approve_instance(&pool, &enable, "enable").await {
+        Ok(Applied::EgressAllowlistEntry(row)) => assert_eq!(
+            (row.id.as_str(), row.status, row.revision),
+            (entry.id.as_str(), Status::Enabled, expected + 1)
+        ),
+        other => panic!("the re-enable's approval: {other:?}"),
+    }
     approve("applied").await.unwrap();
     let written = registry::get_trust_source(&pool, "ten_a", "src_pending")
         .await

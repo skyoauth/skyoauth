@@ -4,7 +4,10 @@ use std::fmt;
 
 use ed25519_dalek::VerifyingKey;
 
-use super::RECOVERY_PUBLIC_KEY_LENGTH;
+use super::{
+    PAIR_PUBLIC_KEY_LENGTH, PairPublicKey, RECOVERY_PUBLIC_KEY_LENGTH, RecoveryKey,
+    RecoveryKeyAlgorithm, recovery_key_identity,
+};
 use crate::text::{decode_hex, encode_hex};
 
 /// Why bytes or text are not a usable recovery public key. Carries no input
@@ -45,14 +48,32 @@ impl fmt::Display for KeyError {
 
 impl std::error::Error for KeyError {}
 
-/// A raw 32-byte Ed25519 recovery public key that passed the service's
-/// checks: a canonically encoded curve point not of small order.
+/// A recovery public key that passed the service's checks, of either
+/// algorithm, as the deployment-local transport's `bootstrap` and
+/// `issue_challenge` carry it:
+///
+/// - a raw 32-byte Ed25519 key, a canonically encoded curve point not of
+///   small order ([`RecoveryPublicKey::from_bytes`],
+///   [`RecoveryPublicKey::from_hex`]);
+/// - the public encoding of a hybrid pair, checked by
+///   [`PairPublicKey::from_bytes`] ([`RecoveryPublicKey::from_pair`]).
+///
+/// The constructors of the Ed25519 key are unchanged; the transport's
+/// algorithm member is derived from the key
+/// ([`RecoveryPublicKey::algorithm`];
+/// docs/proposals/recovery-hybrid-key.md, section 9, "Protected tests in
+/// PR 2"). The key is `Copy`: the pair's 2695 bytes are held inline.
 ///
 /// A public key is not secret, but `Debug` prints no byte of it, like the
 /// service's types that carry key material; [`RecoveryPublicKey::to_hex`]
 /// is the explicit way to show it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RecoveryPublicKey([u8; RECOVERY_PUBLIC_KEY_LENGTH]);
+pub struct RecoveryPublicKey {
+    algorithm: RecoveryKeyAlgorithm,
+    /// The encoding, then zeros: the first 32 bytes for Ed25519, all of
+    /// them for a pair.
+    bytes: [u8; PAIR_PUBLIC_KEY_LENGTH],
+}
 
 impl fmt::Debug for RecoveryPublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -60,8 +81,42 @@ impl fmt::Debug for RecoveryPublicKey {
     }
 }
 
+impl From<&PairPublicKey> for RecoveryPublicKey {
+    fn from(key: &PairPublicKey) -> Self {
+        Self::from_pair(key)
+    }
+}
+
+impl From<&RecoveryKey> for RecoveryPublicKey {
+    /// The key of either algorithm. An [`RecoveryKey::Ed25519`] holds an
+    /// Ed25519 key wherever the crate makes one.
+    fn from(key: &RecoveryKey) -> Self {
+        match key {
+            RecoveryKey::Ed25519(key) => *key,
+            RecoveryKey::Pair(key) => Self::from_pair(key),
+        }
+    }
+}
+
 impl RecoveryPublicKey {
-    /// The key in `bytes`, checked as the service checks it.
+    /// The pair `key`, checked when it was made.
+    pub fn from_pair(key: &PairPublicKey) -> Self {
+        Self {
+            algorithm: RecoveryKeyAlgorithm::MlDsa87P384,
+            bytes: *key.as_bytes(),
+        }
+    }
+
+    /// The key's algorithm: [`RecoveryKeyAlgorithm::Ed25519`] for a key of
+    /// [`RecoveryPublicKey::from_bytes`] or [`RecoveryPublicKey::from_hex`],
+    /// [`RecoveryKeyAlgorithm::MlDsa87P384`] for one of
+    /// [`RecoveryPublicKey::from_pair`].
+    pub const fn algorithm(&self) -> RecoveryKeyAlgorithm {
+        self.algorithm
+    }
+
+    /// The key in `bytes`, an Ed25519 key, checked as the service checks
+    /// it.
     ///
     /// # Errors
     ///
@@ -80,7 +135,12 @@ impl RecoveryPublicKey {
         if key.is_weak() {
             return Err(KeyError::SmallOrder);
         }
-        Ok(Self(*bytes))
+        let mut inline = [0; PAIR_PUBLIC_KEY_LENGTH];
+        inline[..RECOVERY_PUBLIC_KEY_LENGTH].copy_from_slice(bytes);
+        Ok(Self {
+            algorithm: RecoveryKeyAlgorithm::Ed25519,
+            bytes: inline,
+        })
     }
 
     /// The key in `text`, 64 lowercase hexadecimal digits (the form of the
@@ -100,13 +160,25 @@ impl RecoveryPublicKey {
         Self::from_bytes(&bytes)
     }
 
-    /// The 32 bytes of the key.
-    pub const fn as_bytes(&self) -> &[u8; RECOVERY_PUBLIC_KEY_LENGTH] {
-        &self.0
+    /// The key's encoding: the 32 bytes of an Ed25519 key, the 2695 bytes
+    /// of a pair's public encoding.
+    pub fn as_bytes(&self) -> &[u8] {
+        match self.algorithm {
+            RecoveryKeyAlgorithm::Ed25519 => &self.bytes[..RECOVERY_PUBLIC_KEY_LENGTH],
+            RecoveryKeyAlgorithm::MlDsa87P384 => &self.bytes,
+        }
     }
 
-    /// The key as 64 lowercase hexadecimal digits.
+    /// The encoding as lowercase hexadecimal digits: 64 for Ed25519, 5390
+    /// for a pair.
     pub fn to_hex(&self) -> String {
-        encode_hex(&self.0)
+        encode_hex(self.as_bytes())
+    }
+
+    /// The key's recovery identity, of its algorithm over its encoding
+    /// (docs/proposals/recovery-hybrid-key.md, section 3; see
+    /// [`recovery_key_identity`]).
+    pub fn identity(&self) -> String {
+        recovery_key_identity(self.algorithm, self.as_bytes())
     }
 }

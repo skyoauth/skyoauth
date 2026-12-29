@@ -2,8 +2,9 @@
 //!
 //! - The challenge artifact is the `issue_challenge` reply line exactly as
 //!   the deployment-local transport sent it, read with the transport's own
-//!   codec ([`parse_reply`]); its `challenge` is `M`, read with
-//!   [`parse_challenge`], and its `operation_id`, `expires_at` and
+//!   codec ([`parse_reply`]); its `challenge` is `M` of the format v2,
+//!   read with [`parse_challenge_v2`] (one of the format v1 is refused,
+//!   `refused (Version)`), and its `operation_id`, `expires_at` and
 //!   `expected_revision` must be `M`'s.
 //! - The response artifact is one line, `{"operation_id":"…","signature":"…"}`
 //!   and its newline: the two members in that order, no whitespace, the
@@ -14,7 +15,7 @@
 
 use skyoauth_operator::{
     local::{CallError, Op, Reply, UnknownOutcome, parse_reply},
-    recovery::{Challenge, parse_challenge},
+    recovery::{CHALLENGE_PREFIX_V1, ChallengeV2, parse_challenge_v2},
 };
 
 use crate::Failure;
@@ -26,7 +27,7 @@ use crate::Failure;
 /// [`Failure::Refused`] when the artifact is not an `issue_challenge` reply
 /// (a refusal of the transport included), its challenge is refused, or its
 /// members are not its challenge's.
-pub fn challenge(artifact: &[u8]) -> Result<Challenge, Failure> {
+pub fn challenge(artifact: &[u8]) -> Result<ChallengeV2, Failure> {
     let issued = match parse_reply(Op::IssueChallenge, artifact) {
         Ok(Reply::Issued(issued)) => issued,
         Ok(_) => {
@@ -51,7 +52,14 @@ pub fn challenge(artifact: &[u8]) -> Result<Challenge, Failure> {
             ));
         }
     };
-    let challenge = parse_challenge(&issued.challenge).map_err(|err| {
+    if issued.challenge.starts_with(CHALLENGE_PREFIX_V1) {
+        return Err(Failure::Refused(
+            "refused (Version): the challenge is of the format v1, which this build does not \
+             read; issue a new challenge"
+                .to_owned(),
+        ));
+    }
+    let challenge = parse_challenge_v2(&issued.challenge).map_err(|err| {
         Failure::Refused(format!(
             "the challenge artifact's challenge is refused ({err:?}): {err}"
         ))
@@ -69,11 +77,11 @@ pub fn challenge(artifact: &[u8]) -> Result<Challenge, Failure> {
 }
 
 /// A response artifact: the operation ID and the signature's bytes, of
-/// any length (the length is [`verify_response`]'s to refuse).
+/// any length (the length is [`verify_response_v2`]'s to refuse).
 ///
 /// No `Debug`: the signature is not shown.
 ///
-/// [`verify_response`]: skyoauth_operator::recovery::verify_response
+/// [`verify_response_v2`]: skyoauth_operator::recovery::verify_response_v2
 pub struct Response {
     pub operation_id: String,
     pub signature: Vec<u8>,

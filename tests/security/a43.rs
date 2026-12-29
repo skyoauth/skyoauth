@@ -3,10 +3,12 @@
 //! audience are refused (tasks §8; T14.1, T14.2, T52.6; identity-registry
 //! IR-070, IR-071, IR-080, IR-082; ADR-018 items 1, 3 and 4; design §7.1).
 //!
-//! **A43 partial: the registry-level write slice only; A43 M1a stays
-//! planned (scope "write").** These tests are registered on A43's planned
-//! M1a stage, so they are no evidence for it: the reporter lists their
-//! results as not counted, and they are no claim. They run through the
+//! **A43 M1a (`implemented`, scope `write (exact registered audience)`): the
+//! registry-level part.** These tests are part of the stage's evidence,
+//! with [`super::a43_admin`] (the audited library writers),
+//! [`super::a43_wire`] and [`super::a43_wire_recheck`] (the served admin
+//! routes over real mutual TLS); "What A43 M1a claims" below says what the
+//! stage claims and what it does not. They run through the
 //! typed registry API (`skyoauth_service::persistence::registry`: the
 //! resource server and assignment writes and reads, and the service
 //! identity and service grant writes that name an audience) against a real
@@ -57,17 +59,16 @@
 //! - **Negative, exactness.** Variants of a registered audience are each
 //!   either refused or a resource server of their own: leading, trailing or
 //!   ASCII whitespace and control characters are refused
-//!   (`resource_server_audience_no_space_check`); case, a trailing slash or
-//!   dot, a Cyrillic lookalike letter, a no-break space, a zero-width space
-//!   and the NFD spelling of an NFC audience are each registered as a
-//!   distinct audience, stored and read back byte for byte, and each is then
-//!   unique in its own right; the original stays the only resource server
-//!   with its exact bytes (`a43_neg_audience_variants_are_distinct_or_refused`).
-//!   All of it is registry behaviour, not the spec's. Known gap: accepting
-//!   the no-break space, the zero-width space and the NFD spelling. Its
-//!   owner is audience syntax and Unicode normalization (OQ-IR-9, open; a
-//!   service rule per migrations README "What 0003 adds"; T14.1), and a
-//!   service-layer fix will not turn this test red (see "Known gaps").
+//!   (`resource_server_audience_no_space_check`); a Cyrillic lookalike
+//!   letter, the NFC and NFD spellings of a non-ASCII name, a no-break space
+//!   and a zero-width space are refused, as every byte outside printable
+//!   ASCII is (`resource_server_audience_printable_check`; OQ-IR-9, the
+//!   owner, 2026-12-27; IR-070); case and a trailing slash or dot are each
+//!   registered as a distinct audience, stored and read back byte for byte,
+//!   and each is then unique in its own right; the original stays the only
+//!   resource server with its exact bytes
+//!   (`a43_neg_audience_variants_are_distinct_or_refused`). The whitespace
+//!   refusal is registry behaviour, not the spec's.
 //! - **Negative, concurrency.** Of 8 replicas (REP, `skyoauth_scenarios::rep`)
 //!   that register one audience at once under 8 resource server IDs,
 //!   exactly one succeeds and 7 get `AlreadyExists` with
@@ -130,25 +131,11 @@
 //! not define them: that every refusal of a reference outside the tenant's
 //! assignments is the one composite foreign key error, whatever the reason
 //! (the spec's non-disclosure rules, API-012 and ERR-020 and ERR-024, are
-//! for the exchange, not for writes); the byte-wise comparison of audiences
-//! (case, slash, dot and lookalikes distinct; their syntax and comparison
-//! rules are open, OQ-IR-9); the refusal of ASCII whitespace and control
-//! characters (a lead decision of 2026-11-20 for free-text keys,
+//! for the exchange, not for writes); the refusal of ASCII whitespace and
+//! control characters (a lead decision of 2026-11-20 for free-text keys,
 //! `service/migrations/README.md`); uniqueness that includes disabled
 //! resource servers and assignments; and one assignment per tenant and
 //! resource server (inferred in `0003`).
-//!
-//! Known gaps, asserted with that label: the NFD spelling of an NFC
-//! audience, a no-break space and a zero-width space are accepted as new
-//! audiences. Audience syntax and Unicode normalization are open (OQ-IR-9)
-//! and a service rule per `service/migrations/README.md`, "What 0003 adds"
-//! (T14.1), and the registry's character rule refuses ASCII whitespace and
-//! C0/C1 controls only. A service-layer fix will not turn this test red:
-//! the test calls the registry directly, below any service check, and keeps
-//! passing when the service validates or normalizes audiences. Only a
-//! change in the registry itself (its schema or its functions normalizing
-//! or refusing these values) fails it, and then the assertions and these
-//! docs need the update.
 //!
 //! # Not tested here
 //!
@@ -167,9 +154,9 @@
 //!   insert with a concurrent disable (the `FOR SHARE` lock, and `40001`
 //!   under REPEATABLE READ or SERIALIZABLE), a disabled resource server
 //!   behind an enabled assignment (a dormant reference that the live check
-//!   denies, IR-081: A31's M2 stage), and replica mode. Neither here nor
-//!   there: a delegation grant naming an audience of a disabled assignment
-//!   (the guard is per audience row, whatever the grant's mode). An
+//!   denies, IR-081: A31's M2 stage), and replica mode. A delegation grant
+//!   naming an audience of a disabled assignment is refused over the served
+//!   routes ([`super::a43_wire_recheck`]), not at the registry here. An
 //!   assignment cannot be removed (`0006` rejects its `DELETE`), and the
 //!   registry has no superseded assignment.
 //! - **Who may assign.** The registry authorizes nobody (`registry` "Not
@@ -178,24 +165,35 @@
 //!   only `security_admin` may make (IR-070, API-147). That scoped tenant
 //!   admins cannot self-assign or shadow another audience is T14.1's own
 //!   tenant-admin clause, enforced by T13.2's scoped roles at the T13.8
-//!   endpoints (API-147), not a registry rule. An assignment's tenant and
-//!   resource server and a resource server's audience cannot be changed by
-//!   any registry update (their change types have no such field), so
+//!   endpoints (API-147), not a registry rule; its tests are at the
+//!   audited library writers ([`super::a43_admin`]) and over the served
+//!   admin routes ([`super::a43_wire`]). An assignment's
+//!   tenant and resource server and a resource server's audience cannot be
+//!   changed by any registry update (their change types have no such
+//!   field), so
 //!   re-pointing one has no API to test; the immutability guards behind
 //!   them are the service tests'.
 //!
-//! **Missing, so not a claim.** A43 M1a needs its row end to end at write;
-//! these tests reach only the registry. Still needed, with the owner of
-//! each part:
-//!
-//! - Audience syntax and Unicode normalization (OQ-IR-9, open; a service
-//!   rule per migrations README "What 0003 adds"; T14.1).
-//! - The tenant-admin negative at the endpoint: T14.1 (its tenant-admin
-//!   clause), enforced by T13.2's scoped roles at the T13.8 endpoints
-//!   (API-147). A43's harness is PG and RB, with no operator endpoint, so
-//!   that negative cannot be finished in A43 as its row stands. It is
-//!   unowned until the maintainer rules between widening A43's harness (a
-//!   tasks-row change) and crediting it to A22 M1a.
+//! **What A43 M1a claims** (the row at write; lead rulings of 2026-12-26).
+//! For the exact bytes of a registered audience, named by its resource
+//! server's ID: only an instance `security_admin` registers, assigns or
+//! changes it, and a tenant's `trust_admin` (of the owning tenant or
+//! another) cannot self-assign, shadow, re-register, change or disable an
+//! audience or an assignment (at the library writers: the creates and the
+//! assignment update; over the served routes: every such write), one answer for existing and missing targets (T14.1); one
+//! resource server per exact audience and one assignment per tenant and
+//! audience, also under concurrency; a tenant's service identity and its
+//! direct and delegation grants are refused a write that adds an audience
+//! unless it has an enabled same-tenant assignment (over the served routes;
+//! at the registry, the service identity and the direct grant),
+//! another tenant's audience being the answer of a missing one, with the
+//! gate on refused before an operation is stored, and an approve refused
+//! when the assignment was disabled after the request (T14.2, IR-080); and
+//! each tenant uses its own audience. An audience is printable ASCII,
+//! compared byte for byte (OQ-IR-9, the owner, 2026-12-27; IR-070), so a
+//! case, slash or dot variant is another audience, which these tests do
+//! not claim for the tenant that registered the original. Issuance and the
+//! backend are its M2 stage.
 //!
 //! Not A43 M1a's, with their owners:
 //!
@@ -676,6 +674,7 @@ const ASSIGNMENT_PAIR_KEY: &str = "audience_tenant_assignment_tenant_id_resource
 const SERVICE_ASSIGNMENT_KEY: &str = "service_identity_resource_server_assignment_fkey";
 const GRANT_ASSIGNMENT_KEY: &str = "service_grant_resource_server_assignment_fkey";
 const NO_SPACE_CHECK: &str = "resource_server_audience_no_space_check";
+const PRINTABLE_CHECK: &str = "resource_server_audience_printable_check";
 
 #[tokio::test]
 async fn a43_pos_tenant_references_its_own_assigned_audiences() {
@@ -1134,24 +1133,40 @@ async fn a43_neg_audience_variants_are_distinct_or_refused() {
         );
     }
     assert_not_found(registry::get_resource_server(&pool, "rs_variant").await);
-    // Registered as audiences of their own, compared byte for byte:
-    // registry behaviour (OQ-IR-9 leaves the comparison rules open), the
-    // last three a known gap (no normalization, and only ASCII whitespace
-    // refused).
-    let nfc = "https://caf\u{e9}.example";
+    // Refused as bytes outside printable ASCII (OQ-IR-9; IR-070).
+    for variant in [
+        // U+0430 CYRILLIC SMALL LETTER A for the first `a`.
+        "https://\u{430}pi-a.example".to_string(),
+        // The NFC and NFD spellings of one name.
+        "https://caf\u{e9}.example".to_string(),
+        "https://cafe\u{301}.example".to_string(),
+        // U+00A0 NO-BREAK SPACE and U+200B ZERO WIDTH SPACE.
+        format!("{original}\u{a0}"),
+        "https://api\u{200b}-a.example".to_string(),
+    ] {
+        assert_eq!(
+            refusal(
+                registry::test_support::create_resource_server(
+                    &pool,
+                    &server("rs_variant", &variant)
+                )
+                .await
+            ),
+            Refusal {
+                kind: InvariantKind::Check,
+                constraint: PRINTABLE_CHECK,
+            },
+            "{variant:?}"
+        );
+    }
+    assert_not_found(registry::get_resource_server(&pool, "rs_variant").await);
+    // Registered as audiences of their own: compared byte for byte, with no
+    // case folding or other normalization.
     let variants = [
         ("rs_v_upper", "HTTPS://API-A.EXAMPLE".to_string()),
         ("rs_v_host_case", "https://API-A.example".to_string()),
         ("rs_v_slash", format!("{original}/")),
         ("rs_v_dot", format!("{original}.")),
-        // U+0430 CYRILLIC SMALL LETTER A for the first `a`.
-        ("rs_v_cyrillic", "https://\u{430}pi-a.example".to_string()),
-        ("rs_v_nfc", nfc.to_string()),
-        // Known gap: the NFD spelling of the NFC audience above.
-        ("rs_v_nfd", "https://cafe\u{301}.example".to_string()),
-        // Known gap: U+00A0 NO-BREAK SPACE and U+200B ZERO WIDTH SPACE.
-        ("rs_v_nbsp", format!("{original}\u{a0}")),
-        ("rs_v_zwsp", "https://api\u{200b}-a.example".to_string()),
     ];
     for (id, variant) in &variants {
         let new = server(id, variant);

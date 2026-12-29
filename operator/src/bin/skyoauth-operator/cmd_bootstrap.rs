@@ -3,8 +3,10 @@
 //! what the service wrote (`docs/proposals/operator-cli-online.md`,
 //! "`bootstrap`").
 //!
-//! In this order: the key file (`--credential-spki`) is read (exit 3), and
-//! only then is the socket's path checked and the one request sent. The
+//! In this order: the key file (`--credential-spki`) is read (exit 3), then
+//! a recovery public key file (`--recovery-key-file`: exit 3, or exit 1
+//! `refused (PublicKey)`), and only then is the socket's path checked and
+//! the one request sent. The
 //! instance ID is the one given, which is the one `status` prints before
 //! the bootstrap once the service holds its policy row (the service
 //! generates it at its first start; bootstrap adopts it and refuses
@@ -19,7 +21,7 @@ use std::fmt::Write as _;
 
 use skyoauth_operator::local::{BootstrapRequest, CallError, ErrorCode, Op};
 
-use crate::{Failure, Outcome, args::Bootstrap, online, show::quoted};
+use crate::{Failure, Outcome, args::Bootstrap, input, online, show::quoted};
 
 /// What to run after a bootstrap whose outcome is unknown.
 const RECONCILE: &str = "run skyoauth-operator status --reconcile bootstrap with the same flags";
@@ -44,7 +46,10 @@ fn bootstrap(flags: &Bootstrap) -> Result<String, Failure> {
         instance_id: flags.instance_id.clone(),
         credential_spki: online::credential_spki(&flags.credential_spki)?,
         trust_anchor_ref: flags.trust_anchor.clone(),
-        recovery_public_key: flags.recovery_key,
+        recovery_public_key: input::recovery_public_key(
+            "--recovery-key-file",
+            &flags.recovery_key,
+        )?,
     };
     let bootstrapped = online::client(&flags.socket)
         .bootstrap(&request)

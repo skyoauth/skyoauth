@@ -6,11 +6,10 @@
 //! T23.6; ADR-016 "Alternatives considered", "Single-use for projected or
 //! TokenReview tokens. Rejected"; OQ-ADR005-2).
 //!
-//! **A54 partial: the enrollment half of the M1a stage ("single_use
-//! rejection") only; the stage stays `planned`, with no stamp.** These
-//! tests are registered on A54's planned M1a stage, so they are no
-//! evidence for it: the reporter lists their results as not counted, and
-//! they are no claim. They run against a real PostgreSQL, one fresh
+//! **Evidence for A54's M1a stage ("single_use rejection (at import:
+//! M2)"), which is `implemented`**: the enrollment half; import is A54's M2
+//! stage.
+//! They run against a real PostgreSQL, one fresh
 //! database per test, through two library paths with no SQL of their own;
 //! the egress allowlist entries of the sources' destinations are written
 //! by the shared egress fixture (`security::egress_fixture`) through the
@@ -85,13 +84,12 @@
 //!   flow, change nothing until approved, and are then written as
 //!   requested, the update at revision 2
 //!   (`a54_neg_gated_single_use_write_is_refused_by_the_second_approver_flow`).
-//!   The test accepts both refusal points on purpose. Today the request
-//!   pre-validates only the plainly typed checks and leaves the kind,
-//!   profile and replay checks to the database (`trust::source`, "The
-//!   gate"), so a `single_use` TokenReview request goes pending and is
-//!   refused at its approval. That split is D27's explicit pick, accepted
-//!   as an implementation choice; a later D27 extension that refuses it at
-//!   the request would keep this test green.
+//!   The test accepts both refusal points on purpose. Since the lead
+//!   ruling of 2026-12-24 a pending request runs the database's checks of
+//!   the caller's own values, the replay check among them, before it
+//!   queues the write (`trust::source`, "The gate"), so a `single_use`
+//!   request is refused at the request; before it, D27 left the kind,
+//!   profile and replay checks to the approval.
 //!
 //! # Spec and registry picks
 //!
@@ -108,8 +106,10 @@
 //!
 //! - **Import.** The row's "enrollment/import": an import path does not
 //!   exist yet and is blocked on T10.5, so a `single_use` TokenReview or
-//!   projected source in an import is untested; tracked under T10.5.
-//! - **Renewal (A54's M2 stage, "renewal").** A reused projected token
+//!   projected source in an import is untested; it is A54's M2 stage's, with
+//!   T10.5.
+//! - **Renewal (A54's M2 stage, "renewal, and single_use rejection at
+//!   import").** A reused projected token
 //!   renewing with the same token and then the rotated one, each with a
 //!   fresh validation and a new output `jti`, and no verified-`jti`
 //!   assumption (T21.6, T23.5, T23.6): it needs the verifiers and the
@@ -117,8 +117,11 @@
 //!   `scenarios-pg`, and the envoy-k3s legs
 //!   (`scenarios-envoy-k3s/x86_64` and the nightly real kubelet rotation,
 //!   `scenarios-envoy-k3s-nightly`).
-//! - **Endpoints.** No admin endpoint writes a trust source yet (T13.8);
-//!   the gated functions here are the library that one will call.
+//! - **Endpoints.** The served trust source routes and the tenant's
+//!   approve route, which call the gated functions here, are
+//!   [`super::a54_wire`]'s: the same `single_use` writes and `reusable`
+//!   controls on the wire, where the check is a code (400
+//!   `invalid_request`, at the approve 409 `not_approvable`), not a name.
 //! - **The second approver's own refusals** (self-approval, an expired or
 //!   cancelled operation, a moved target): the service tests'
 //!   (`service/tests/source_approval.rs`).

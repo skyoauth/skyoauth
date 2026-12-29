@@ -777,6 +777,8 @@ async fn trust_catalog_pins_collation_triggers_and_search_path() {
         ("trust_source_algorithms_kind_check", None),
         ("trust_source_assertion_profile_check", None),
         ("trust_source_audiences_check", None),
+        ("trust_source_audiences_octet_length_check", None),
+        ("trust_source_audiences_printable_check", None),
         (
             "trust_source_ca_bundle_ref_check",
             Some(non_empty("ca_bundle_ref")),

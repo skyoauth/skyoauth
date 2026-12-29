@@ -1,7 +1,7 @@
 //! The audit sink in the server (slice D6c of
 //! `docs/proposals/audit-sink-forwarder.md`): after the start checks the
-//! server reads `SKYOAUTH_AUDIT_SINK_*`. No variable: one INFO line and
-//! nothing else. A partial or invalid configuration never stops the
+//! server reads `SKYOAUTH_AUDIT_SINK_*`. No variable: one warning-level
+//! alert and nothing else. A partial or invalid configuration never stops the
 //! server: it serves, alerts with `audit_sink.config_invalid` naming the
 //! variable, and forwards nothing. A configured sink: a background task,
 //! spawned before the listener serves, validates the sink (a failure
@@ -9,7 +9,10 @@
 //! `audit_sink.validate_failed`, forwards nothing and is retried; the
 //! server serves all along) and then forwards the audit events on the
 //! runtime pool; SIGTERM stops it with the listener, and the forwarder
-//! releases its cursor lease before the pool closes.
+//! releases its cursor lease before the pool closes. A restart with another
+//! sink hands the cursor over (D6d): the new sink's stream starts with the
+//! mirror's sink-changed event, and the previous sink
+//! (`SKYOAUTH_AUDIT_SINK_PREVIOUS_*`), when set, is drained through it.
 //!
 //! The sink here is a minimal TLS receiver of this file, with the
 //! committed test-only certificates of
@@ -46,7 +49,10 @@ use std::{
 
 use runtime_server::{RuntimeDb, server_command};
 use skyoauth_service::{
-    audit_sink::{CA_FILE_VAR, ENDPOINT_VAR, SERVER_NAME_VAR, SinkConfig},
+    audit_sink::{
+        CA_FILE_VAR, ENDPOINT_VAR, PREVIOUS_CA_FILE_VAR, PREVIOUS_ENDPOINT_VAR, SERVER_NAME_VAR,
+        SinkConfig,
+    },
     persistence::{
         PgPool,
         registry::{AuditActor, NewAuditEvent, test_support::append_audit_event},
@@ -108,7 +114,7 @@ struct Sink {
 
 impl Sink {
     async fn start(fixture: &Fixture) -> Self {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let certificate =
             CertificateDer::from_pem_slice(fixture.certificate("server_localhost").as_bytes())
                 .unwrap();
@@ -813,8 +819,8 @@ async fn a_partial_or_invalid_sink_configuration_alerts_naming_the_variable_and_
     runtime.drop().await;
 }
 
-/// Without a sink variable, the server logs one line about the sink and
-/// serves as before.
+/// Without a sink variable, the server raises one warning-level alert about
+/// the sink and serves as before.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn without_a_sink_the_server_logs_one_line_and_serves() {
@@ -832,12 +838,14 @@ async fn without_a_sink_the_server_logs_one_line_and_serves() {
         .collect();
     assert_eq!(sink_lines.len(), 1, "{logs}");
     assert!(
-        sink_lines[0].contains(" INFO ")
+        sink_lines[0].contains(" WARN ")
+            && sink_lines[0].contains("audit_sink.not_configured")
             && sink_lines[0]
                 .contains("no audit sink is configured (SKYOAUTH_AUDIT_SINK_ENDPOINT is not set)"),
         "{logs}"
     );
-    assert!(!logs.contains("WARN") && !logs.contains("ERROR"), "{logs}");
+    assert_eq!(logs.matches("WARN").count(), 1, "{logs}");
+    assert!(!logs.contains("ERROR"), "{logs}");
     runtime.drop().await;
 }
 
@@ -940,4 +948,132 @@ async fn an_unbuildable_sink_configuration_mirrors_as_no_sink() {
     );
     assert!(!logs.contains(&sink.address.to_string()), "{logs}");
     runtime.drop().await;
+}
+
+/// What a handover test sets of the previous sink's variables.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviousVars {
+    None,
+    /// D's endpoint and CA file.
+    Sink,
+    /// D's endpoint alone: partial.
+    Partial,
+}
+
+/// D6d at the binary: a server forwards to sink D through 3 (`aud_1`, the
+/// mirror's `create`, the validation's `change_sink`) and stops; `aud_2`
+/// is appended (4); the server starts again with sink E. Its mirror's
+/// digest change is event 5 (outcome `success`), E's validation event 6
+/// (outcome `validated`), and E's stream starts at 5: the cursor is handed
+/// over, with no restart and no refusal. Returns the server's second logs
+/// and what D received.
+async fn hand_over_from_d_to_e(previous: PreviousVars) -> (String, Vec<i64>) {
+    let runtime = RuntimeDb::create().await;
+    let fixture = Fixture::load();
+    let d = Sink::start(&fixture).await;
+    let e = Sink::start(&fixture).await;
+    let ca = CaFile::new(&fixture.certificate("server_ca"));
+    let d_vars = sink_vars(&d.address.to_string(), &ca);
+    append(&runtime.pool, "aud_1").await;
+
+    let mut command = server_command(Some(&runtime.url));
+    command.envs(d_vars.iter().cloned());
+    let mut server = Running::spawn(command);
+    server.address();
+    eventually(Duration::from_secs(30), || async {
+        cursor(&runtime.pool).await.0 == 3
+    })
+    .await;
+    server.sigterm();
+    let (code, _) = server.exit_within(Duration::from_secs(30));
+    assert_eq!(code, Some(0), "{}", server.logs());
+    append(&runtime.pool, "aud_2").await;
+
+    let mut command = server_command(Some(&runtime.url));
+    command.envs(sink_vars(&e.address.to_string(), &ca));
+    let previous_vars = [
+        (PREVIOUS_ENDPOINT_VAR, OsString::from(d.address.to_string())),
+        (PREVIOUS_CA_FILE_VAR, ca.path.clone().into_os_string()),
+    ];
+    match previous {
+        PreviousVars::None => {}
+        PreviousVars::Sink => {
+            command.envs(previous_vars.iter().cloned());
+        }
+        PreviousVars::Partial => {
+            command.envs(previous_vars[..1].iter().cloned());
+        }
+    }
+    let mut server = Running::spawn(command);
+    let address = server.address();
+    eventually(Duration::from_secs(30), || async {
+        cursor(&runtime.pool).await.0 == 6
+    })
+    .await;
+    assert_eq!(e.sequences(), [5, 6]);
+    let outcomes: Vec<String> = sqlx::query_scalar(
+        "SELECT outcome FROM audit_event \
+         WHERE action = 'instance_security_policy.change_sink' ORDER BY sequence",
+    )
+    .fetch_all(&runtime.pool)
+    .await
+    .unwrap();
+    assert_eq!(outcomes, ["validated", "success", "validated"]);
+    assert!(get_healthz(&address).starts_with("HTTP/1.1 200 OK"));
+    server.sigterm();
+    let (code, _) = server.exit_within(Duration::from_secs(30));
+    let logs = server.logs();
+    assert_eq!(code, Some(0), "{logs}");
+    assert!(
+        logs.contains("the sink changed and the cursor was handed over"),
+        "{logs}"
+    );
+    assert!(logs.contains("anchor=5 from=3"), "{logs}");
+    assert!(!logs.contains("audit_sink.sink_changed"), "{logs}");
+    assert!(!logs.contains("audit_sink.previous_drain_failed"), "{logs}");
+    for sink in [&d, &e] {
+        assert!(!logs.contains(&sink.address.to_string()), "{logs}");
+    }
+    runtime.drop().await;
+    (logs, d.sequences())
+}
+
+/// Without the previous sink's variables, nothing is drained: D got
+/// nothing after its cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_changed_sink_is_handed_over_at_the_sink_changed_event() {
+    let (logs, d) = hand_over_from_d_to_e(PreviousVars::None).await;
+    assert!(logs.contains("drain=\"absent\""), "{logs}");
+    assert_eq!(d, [1, 2, 3]);
+}
+
+/// With D as the previous sink, D is drained through the sink-changed
+/// event before the handover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_previous_sink_is_drained_through_the_sink_changed_event() {
+    let (logs, d) = hand_over_from_d_to_e(PreviousVars::Sink).await;
+    assert!(logs.contains("drain=\"done\""), "{logs}");
+    assert_eq!(d, [1, 2, 3, 4, 5]);
+}
+
+/// A partial previous configuration alerts once, naming the variable,
+/// and blocks neither the handover nor the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_partial_previous_configuration_alerts_and_the_handover_goes_on() {
+    let (logs, d) = hand_over_from_d_to_e(PreviousVars::Partial).await;
+    let alerts: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("alert=\"audit_sink.previous_config_invalid\""))
+        .collect();
+    assert_eq!(alerts.len(), 1, "{logs}");
+    assert!(alerts[0].contains(" ERROR "), "{logs}");
+    assert!(
+        alerts[0].contains(&format!("variable=\"{PREVIOUS_CA_FILE_VAR}\"")),
+        "{logs}"
+    );
+    assert!(logs.contains("drain=\"absent\""), "{logs}");
+    assert_eq!(d, [1, 2, 3]);
 }

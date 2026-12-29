@@ -57,8 +57,9 @@
 //!
 //! The user's ruling of 2026-12-04 (U3) on
 //! `docs/proposals/signature-algorithm-policy.md`, section 3: a start whose
-//! configured policy moves a key out of `refused` against the locked row
-//! ([`AlgorithmPolicy::widened_keys`]) is refused,
+//! configured policy moves a key out of `refused` to `flagged` or
+//! `allowed`, or out of `blocked` to any other state, against the locked
+//! row ([`AlgorithmPolicy::widened_keys`]) is refused,
 //! [`MirrorError::WideningNotAcknowledged`], before any write, unless the
 //! configured acknowledgement
 //! (`SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING`) is, byte for
@@ -91,7 +92,9 @@
 //! writes the validation time only where the stored time is `NULL` (no
 //! refresh of an unchanged digest that validates again); a failure sets a
 //! stored time to `NULL`, so a sink "present but failed validation" reads
-//! as not configured (IR-053). Each write appends one `change_sink` event.
+//! as not configured (IR-053). Each write appends one `change_sink` event,
+//! with the outcome [`VALIDATED`] for a written time and
+//! [`VALIDATION_CLEARED`] for a cleared one.
 //!
 //! # Events
 //!
@@ -99,7 +102,11 @@
 //! (IR-058), no tenant, `object_id` the `instance_id`, `previous_revision`
 //! and `new_revision` both the row's unchanged revision (O3), outcome
 //! `success`; the create event has no previous revision and new revision
-//! 1.
+//! one. The `change_sink` events of `record_validation` carry their own
+//! outcomes (D6d of `docs/proposals/audit-sink-forwarder.md`), so a
+//! `change_sink` event with outcome `success` is the mirror's digest
+//! change, the sink-changed record of IR-053 that the forwarder's handover
+//! starts the new sink's stream with.
 //!
 //! # Replicas
 //!
@@ -109,8 +116,10 @@
 //! change is audited, and the server logs one line naming the changed
 //! columns, never a digest (the signature algorithm policy, which is not
 //! secret, with its old and new canonical text). The events say which
-//! column changed, not which way (no event carries the values), so the log
-//! line and the row are the record of the direction. A replica that runs with another sink configuration sees
+//! column changed, not which way (no event carries the values; a
+//! `change_sink` event's outcome tells only a digest change from a
+//! recorded validation), so the log line and the row are the record of the
+//! direction. A replica that runs with another sink configuration sees
 //! `audit_sink.digest_mismatch` from its forwarder, and one still
 //! configured with a sink after a start that mirrored none sees
 //! `audit_sink.not_mirrored`.
@@ -146,8 +155,18 @@ pub const CHANGE_ALGORITHMS: &str = "instance_security_policy.change_algorithms"
 /// The audit action of the row's insert by the mirror.
 pub const CREATE: &str = "instance_security_policy.create";
 
-/// The outcome of every mirror event (inferred, as the other events).
-const OUTCOME: &str = "success";
+/// The outcome of every event of the write at start (inferred, as the
+/// other events). The audit sink's handover (D6d) finds the mirror's
+/// digest change by it: a `change_sink` event with this outcome.
+pub(crate) const OUTCOME: &str = "success";
+
+/// The outcome of the `change_sink` event of a passed validation that
+/// `record_validation` wrote, apart from the mirror's own (D6d).
+pub const VALIDATED: &str = "validated";
+
+/// The outcome of the `change_sink` event of a failed validation that
+/// `record_validation` cleared, apart from the mirror's own (D6d).
+pub const VALIDATION_CLEARED: &str = "validation_cleared";
 
 /// The insert of a missing row: `$1` the `instance_id`, `$2`
 /// `single_actor_mode`, `$3` the digest, `$4` the signature algorithm
@@ -410,8 +429,9 @@ impl fmt::Display for MirrorError {
                 let keys: Vec<&str> = keys.iter().map(|key| key.name()).collect();
                 write!(
                     f,
-                    "{SIGNATURE_ALGORITHMS_VAR} widens {} against the row, where refused, and \
-                     {ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR} does not acknowledge this change; \
+                    "{SIGNATURE_ALGORITHMS_VAR} widens {} against the row, where refused or \
+                     blocked, and {ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR} does not acknowledge \
+                     this change; \
                      to apply it once, set {ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR} to exactly \
                      {acknowledgement}",
                     keys.join(",")
@@ -546,8 +566,15 @@ pub(crate) async fn sync_in(
                 .fetch_optional(&mut **transaction)
                 .await?;
             if let Some(row) = inserted {
-                append_mirror_event(transaction, ids, now, CREATE, &row.instance_id, (None, 1))
-                    .await?;
+                append_mirror_event(
+                    transaction,
+                    ids,
+                    now,
+                    (CREATE, OUTCOME),
+                    &row.instance_id,
+                    (None, 1),
+                )
+                .await?;
                 return Ok(SyncOutcome {
                     mirror: MirrorOutcome {
                         instance_id: row.instance_id,
@@ -621,7 +648,7 @@ pub(crate) async fn sync_in(
         (algorithms_changed, CHANGE_ALGORITHMS),
     ] {
         if changed {
-            append_mirror_event(transaction, ids, now, action, id, revisions).await?;
+            append_mirror_event(transaction, ids, now, (action, OUTCOME), id, revisions).await?;
         }
     }
     Ok(outcome)
@@ -728,19 +755,21 @@ pub(crate) async fn record_validation_in(
     };
     // The digest is compared by the UPDATE's WHERE, not here: the locked
     // row only names the outcome when nothing was written.
-    let (query, done) = match validation {
+    let (query, done, outcome) = match validation {
         Validation::Passed(at) => (
             sqlx::query_as(RECORD_PASSED)
                 .bind(&locked.instance_id)
                 .bind(digest.as_slice())
                 .bind(since_epoch(at)?),
             Recorded::Written,
+            VALIDATED,
         ),
         Validation::Failed => (
             sqlx::query_as(RECORD_FAILED)
                 .bind(&locked.instance_id)
                 .bind(digest.as_slice()),
             Recorded::Cleared,
+            VALIDATION_CLEARED,
         ),
     };
     let written: Option<InstanceSecurityPolicy> = query.fetch_optional(&mut **transaction).await?;
@@ -757,7 +786,7 @@ pub(crate) async fn record_validation_in(
         transaction,
         ids,
         now,
-        CHANGE_SINK,
+        (CHANGE_SINK, outcome),
         &written.instance_id,
         revisions,
     )
@@ -780,13 +809,14 @@ async fn begin(
     Ok(transaction)
 }
 
-/// Appends the mirror event `action` for the row `instance_id`, with the
-/// revisions before and after (section 6 of the proposal).
+/// Appends the mirror event `action` with `outcome` for the row
+/// `instance_id`, with the revisions before and after (section 6 of the
+/// proposal).
 async fn append_mirror_event(
     transaction: &mut Transaction<'_, Postgres>,
     ids: &dyn IdGenerator,
     now: SystemTime,
-    action: &str,
+    (action, outcome): (&str, &str),
     instance_id: &str,
     (previous_revision, new_revision): (Option<i64>, i64),
 ) -> Result<(), MirrorError> {
@@ -801,7 +831,7 @@ async fn append_mirror_event(
             object_id: instance_id.into(),
             previous_revision,
             new_revision: Some(new_revision),
-            outcome: OUTCOME.into(),
+            outcome: outcome.into(),
         },
     )
     .await?;
@@ -929,8 +959,8 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "SKYOAUTH_SIGNATURE_ALGORITHMS widens p256,rsa2048 against the row, where \
-             refused, and SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING does not \
-             acknowledge this change; to apply it once, set \
+             refused or blocked, and SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING does \
+             not acknowledge this change; to apply it once, set \
              SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING to exactly initial;a;b"
         );
         assert_eq!(

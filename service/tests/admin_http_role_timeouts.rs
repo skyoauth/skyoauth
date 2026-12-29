@@ -21,6 +21,12 @@
 //! tests of `admin_http::write` check the statement itself against the
 //! `effective_bound` table and a statement past the bound (`pg_sleep`).
 //!
+//! The reads (S7a-3, the note's 2(c)) take the same minimum: while the
+//! owner holds `admin_credential` in `ACCESS EXCLUSIVE` mode (a read waits
+//! for no row lock, only behind a table lock), a trust sources list and an
+//! operation list answer the same 503 by the bound that applies, and 200
+//! once the lock is released; a role's own settings survive the reads.
+//!
 //! The database tests need `SKYOAUTH_IT_DATABASE_URL` (see
 //! `common/mod.rs`), with `CREATEROLE`; each creates and drops its own
 //! database. They are registry tests, not conformance scenarios.
@@ -43,7 +49,7 @@ use axum::{
 use common::TestDb;
 use serde_json::{Value, json};
 use skyoauth_service::{
-    admin_http::{AdminState, admin_router, test_support::with_admin_peer},
+    admin_http::{AdminState, DEFAULT_LOCK_TIMEOUT, admin_router, test_support::with_admin_peer},
     ids::test_support::SequentialIds,
     operation::Clock,
     persistence::{self, DatabaseConfig, PgPool},
@@ -67,6 +73,17 @@ const HANG: Duration = Duration::from_secs(10);
 /// A bound no test reaches: the state's other bound while a test measures
 /// one.
 const LONG: Duration = Duration::from_secs(60);
+
+/// The `statement_timeout` under test (the role's or the state's). The
+/// server applies it to every statement, those of the requests that must
+/// succeed too (the create, and the request once the lock is released), so
+/// it has room for a slow statement on a loaded server: at 300 ms another
+/// test's forced checkpoint cancelled a listing that waited on no lock.
+///
+/// A request blocked on the lock must answer before
+/// [`DEFAULT_LOCK_TIMEOUT`] (5 s): a route that fell back to the default
+/// bounds would answer the same 503 at that time.
+const STATEMENT: Duration = Duration::from_secs(2);
 
 /// The server's clock: one hour after `T0`.
 struct FixedClock;
@@ -203,6 +220,21 @@ async fn send(router: &Router, method: Method, uri: &str, body: &Value) -> Answe
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
+    answer(router, method, uri, request).await
+}
+
+/// `GET uri` by [`KEY_TRUST`], as [`send`].
+async fn get(router: &Router, uri: &str) -> Answer {
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    answer(router, Method::GET, uri, request).await
+}
+
+/// The answer to `request` (`method uri`) by [`KEY_TRUST`].
+async fn answer(router: &Router, method: Method, uri: &str, request: Request<Body>) -> Answer {
     let request = with_admin_peer(request, KEY_TRUST);
     let start = Instant::now();
     let response = tokio::time::timeout(HANG, router.clone().oneshot(request))
@@ -334,12 +366,17 @@ async fn the_disable_times_out(
     db.drop([owner, runtime]).await;
 }
 
-/// A role `lock_timeout` of 150 ms beats the state's 5 s.
+/// A role `lock_timeout` of 150 ms beats the state's 5 s (the role's
+/// `statement_timeout` set too, to 60 s, so that no inherited shorter one
+/// answers first, as on the reads).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_stricter_role_lock_timeout_wins() {
     the_disable_times_out(
-        &[("lock_timeout", "150ms", "150ms")],
+        &[
+            ("lock_timeout", "150ms", "150ms"),
+            ("statement_timeout", "60s", "1min"),
+        ],
         (Duration::from_secs(5), Duration::from_secs(30)),
         Duration::from_millis(150),
         Duration::from_secs(2),
@@ -347,12 +384,16 @@ async fn a_stricter_role_lock_timeout_wins() {
     .await;
 }
 
-/// A role `lock_timeout` of 60 s is capped by the state's 200 ms.
+/// A role `lock_timeout` of 60 s is capped by the state's 200 ms (the
+/// role's `statement_timeout` set too, to 60 s, as above).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_looser_role_lock_timeout_is_capped() {
     the_disable_times_out(
-        &[("lock_timeout", "60s", "1min")],
+        &[
+            ("lock_timeout", "60s", "1min"),
+            ("statement_timeout", "60s", "1min"),
+        ],
         (Duration::from_millis(200), Duration::from_secs(30)),
         Duration::from_millis(200),
         Duration::from_secs(5),
@@ -360,12 +401,16 @@ async fn a_looser_role_lock_timeout_is_capped() {
     .await;
 }
 
-/// A role `lock_timeout` of 0 (none) takes the state's 200 ms.
+/// A role `lock_timeout` of 0 (none) takes the state's 200 ms (the role's
+/// `statement_timeout` set too, to 60 s, as above).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_role_without_lock_timeout_takes_the_configured_one() {
     the_disable_times_out(
-        &[("lock_timeout", "0", "0")],
+        &[
+            ("lock_timeout", "0", "0"),
+            ("statement_timeout", "60s", "1min"),
+        ],
         (Duration::from_millis(200), Duration::from_secs(30)),
         Duration::from_millis(200),
         Duration::from_secs(5),
@@ -373,24 +418,24 @@ async fn a_role_without_lock_timeout_takes_the_configured_one() {
     .await;
 }
 
-/// A role `statement_timeout` of 300 ms beats the state's 30 s, cutting
+/// A role `statement_timeout` of 2 s beats the state's 30 s, cutting
 /// the lock wait (the state's `lock_timeout` at 60 s, the role's none).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_stricter_role_statement_timeout_wins() {
     the_disable_times_out(
         &[
-            ("statement_timeout", "300ms", "300ms"),
+            ("statement_timeout", "2s", "2s"),
             ("lock_timeout", "0", "0"),
         ],
         (LONG, Duration::from_secs(30)),
-        Duration::from_millis(300),
-        Duration::from_secs(2),
+        STATEMENT,
+        DEFAULT_LOCK_TIMEOUT,
     )
     .await;
 }
 
-/// A role `statement_timeout` of 60 s is capped by the state's 300 ms.
+/// A role `statement_timeout` of 60 s is capped by the state's 2 s.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_looser_role_statement_timeout_is_capped() {
@@ -399,22 +444,22 @@ async fn a_looser_role_statement_timeout_is_capped() {
             ("statement_timeout", "60s", "1min"),
             ("lock_timeout", "0", "0"),
         ],
-        (LONG, Duration::from_millis(300)),
-        Duration::from_millis(300),
-        Duration::from_secs(5),
+        (LONG, STATEMENT),
+        STATEMENT,
+        DEFAULT_LOCK_TIMEOUT,
     )
     .await;
 }
 
-/// A role `statement_timeout` of 0 (none) takes the state's 300 ms.
+/// A role `statement_timeout` of 0 (none) takes the state's 2 s.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_role_without_statement_timeout_takes_the_configured_one() {
     the_disable_times_out(
         &[("statement_timeout", "0", "0"), ("lock_timeout", "0", "0")],
-        (LONG, Duration::from_millis(300)),
-        Duration::from_millis(300),
-        Duration::from_secs(5),
+        (LONG, STATEMENT),
+        STATEMENT,
+        DEFAULT_LOCK_TIMEOUT,
     )
     .await;
 }
@@ -446,6 +491,143 @@ async fn the_session_settings_survive_the_write() {
             &send(&router, Method::POST, SOURCES_A, &oidc(name)).await,
             StatusCode::CREATED,
         );
+        assert_eq!(show(&runtime, "lock_timeout").await, "150ms");
+        assert_eq!(show(&runtime, "statement_timeout").await, "1min");
+    }
+    db.drop([owner, runtime]).await;
+}
+
+/// The reads of the role's tenant: a list of registry rows (`read_as`) and
+/// an operation list (the operation reads, in the router's transaction).
+const READS: [&str; 2] = [SOURCES_A, "/admin/v1/tenants/ten_a/operations"];
+
+/// The reads' test (the S7 note, 2(c)): a role whose own `settings` are
+/// given, and a router with the state's bounds `lock` and `statement`.
+/// While the owner holds `admin_credential` in `ACCESS EXCLUSIVE` mode (as
+/// a migration would; a read waits for no row lock), each of [`READS`]
+/// answers the 503 after at least `bound` and before `upper`; once the
+/// holder rolls back, each answers 200 as the role.
+async fn the_reads_time_out(
+    settings: &[(&str, &str, &str)],
+    (lock, statement): (Duration, Duration),
+    bound: Duration,
+    upper: Duration,
+) {
+    let (mut db, owner) = seeded().await;
+    let runtime = role_pool(&mut db, &owner, settings, 4).await;
+    let router = router(&runtime, lock, statement);
+
+    let mut holder: Transaction<'static, Postgres> = owner.begin().await.unwrap();
+    sqlx::query("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    for uri in READS {
+        assert_timed_out(&get(&router, uri).await, bound, upper);
+    }
+    holder.rollback().await.unwrap();
+
+    for uri in READS {
+        let answer = get(&router, uri).await;
+        assert_eq!(answer.status, StatusCode::OK, "{uri} {:?}", answer.body);
+        assert_eq!(answer.retry_after, None);
+    }
+    db.drop([owner, runtime]).await;
+}
+
+/// A role `lock_timeout` of 150 ms beats the state's 5 s on a read (the
+/// role's `statement_timeout` set too, to 60 s, so that no inherited
+/// shorter one answers first).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_stricter_role_lock_timeout_bounds_the_reads() {
+    the_reads_time_out(
+        &[
+            ("lock_timeout", "150ms", "150ms"),
+            ("statement_timeout", "60s", "1min"),
+        ],
+        (Duration::from_secs(5), Duration::from_secs(30)),
+        Duration::from_millis(150),
+        Duration::from_secs(2),
+    )
+    .await;
+}
+
+/// A role `lock_timeout` of 60 s is capped by the state's 200 ms on a
+/// read (the role's `statement_timeout` set too, to 60 s, as above).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_looser_role_lock_timeout_is_capped_on_the_reads() {
+    the_reads_time_out(
+        &[
+            ("lock_timeout", "60s", "1min"),
+            ("statement_timeout", "60s", "1min"),
+        ],
+        (Duration::from_millis(200), Duration::from_secs(30)),
+        Duration::from_millis(200),
+        Duration::from_secs(5),
+    )
+    .await;
+}
+
+/// A role `statement_timeout` of 2 s beats the state's 30 s on a read,
+/// cutting the lock wait (the state's `lock_timeout` at 60 s, the role's
+/// none).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_stricter_role_statement_timeout_bounds_the_reads() {
+    the_reads_time_out(
+        &[
+            ("statement_timeout", "2s", "2s"),
+            ("lock_timeout", "0", "0"),
+        ],
+        (LONG, Duration::from_secs(30)),
+        STATEMENT,
+        DEFAULT_LOCK_TIMEOUT,
+    )
+    .await;
+}
+
+/// A read that waits past the state's `statement_timeout` of 2 s (the
+/// role's 60 s capped, the `lock_timeout` 60 s) is the 503 with
+/// `Retry-After: 1`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_looser_role_statement_timeout_is_capped_on_the_reads() {
+    the_reads_time_out(
+        &[
+            ("statement_timeout", "60s", "1min"),
+            ("lock_timeout", "0", "0"),
+        ],
+        (LONG, STATEMENT),
+        STATEMENT,
+        DEFAULT_LOCK_TIMEOUT,
+    )
+    .await;
+}
+
+/// On a pool of one connection as a role with its own `lock_timeout` and
+/// `statement_timeout`, the reads (the state's defaults) answer, and
+/// afterwards the session answers the role's values again: the minimum is
+/// set for each read's transaction only.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_session_settings_survive_the_reads() {
+    let (mut db, owner) = seeded().await;
+    let runtime = role_pool(
+        &mut db,
+        &owner,
+        &[
+            ("lock_timeout", "150ms", "150ms"),
+            ("statement_timeout", "60s", "1min"),
+        ],
+        1,
+    )
+    .await;
+    let router = admin_router(AdminState::new(runtime.clone(), Arc::new(FixedClock)));
+    for uri in READS {
+        let answer = get(&router, uri).await;
+        assert_eq!(answer.status, StatusCode::OK, "{uri} {:?}", answer.body);
         assert_eq!(show(&runtime, "lock_timeout").await, "150ms");
         assert_eq!(show(&runtime, "statement_timeout").await, "1min");
     }

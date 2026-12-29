@@ -140,8 +140,8 @@ pub(crate) async fn authorize_gated_requester<E: WriteError>(
 }
 
 /// [`authorize_gated_requester`] for the credential of `public_identity`,
-/// shared with the gated grant writes of [`crate::admin::workload`], whose
-/// request is no [`Submission`].
+/// shared with the gated grant and binding writes of
+/// [`crate::admin::workload`], whose request is no [`Submission`].
 pub(crate) async fn authorize_gated_identity<E: WriteError>(
     transaction: &mut Transaction<'_, Postgres>,
     public_identity: &str,
@@ -187,6 +187,31 @@ pub(crate) async fn lock_policy_shared<E: From<RegistryError>>(
         Err(RegistryError::NotFound) => Ok(None),
         Err(err) => Err(err.into()),
     }
+}
+
+/// Whether a write's tenant is enabled, its row `FOR SHARE` (as the audited
+/// operator writes of [`crate::admin`] lock a tenant they write in), held
+/// until the transaction ends once the write succeeds: the statement of
+/// [`lock_tenant_enabled`].
+pub(super) const TENANT_ENABLED: &str =
+    "SELECT status = 'enabled' FROM tenant WHERE id = $1 FOR SHARE";
+
+/// The tenant row of `tenant_id` `FOR SHARE` ([`TENANT_ENABLED`]): whether
+/// the tenant is enabled. The keyset version, keyset and trust source writes
+/// take it, at the request and at the approve; each decides what a disabled
+/// tenant means. A tenant that does not exist is [`RegistryError::NotFound`],
+/// which the authorization before it makes unreachable at a request (a
+/// `trust_admin` binding names an existing tenant) and the `0005` foreign key
+/// at an approval (the operation's tenant exists).
+pub(super) async fn lock_tenant_enabled<E: From<sqlx::Error> + From<RegistryError>>(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: &str,
+) -> Result<bool, E> {
+    let enabled: Option<bool> = sqlx::query_scalar(TENANT_ENABLED)
+        .bind(tenant_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    Ok(enabled.ok_or(RegistryError::NotFound)?)
 }
 
 /// The signature algorithm policy of the row
@@ -263,8 +288,8 @@ impl GatedRequester {
 /// [`widening_mode`] for a requester who holds instance `security_admin`
 /// (`security_admin`) or not: the mode table on its own, shared with the
 /// egress allowlist writes of [`crate::admin::egress`], whose requester is
-/// always an instance `security_admin`, and the gated grant writes of
-/// [`crate::admin::workload`].
+/// always an instance `security_admin`, and the gated grant and binding
+/// writes of [`crate::admin::workload`].
 pub(crate) fn policy_mode<E: GatedWriteError>(
     security_admin: bool,
     policy: Option<&InstanceSecurityPolicy>,

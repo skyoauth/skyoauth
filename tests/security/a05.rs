@@ -7,14 +7,14 @@
 //! goes through a disabled entry (tasks §8; T11.2, T11.3, T11.5, T11.8,
 //! T24.3, T52.1; ADR-005 item 8; design §5.4; identity-registry IR-152).
 //!
-//! **A05 partial: the upload rejection and the write-time egress rejection
-//! of the M1a stage ("upload, token-header and egress-allowlist
-//! rejection") only, on `scenarios-pg/x86_64`; the stage stays `planned`,
-//! with no stamp, and cannot be implemented until a `scenarios-hermetic`
-//! job exists for its hermetic legs.** These tests are registered on A05's
-//! planned M1a stage, so they are no evidence for it: the reporter lists
-//! their results as not counted, and they are no claim. They run against a
-//! real PostgreSQL, one fresh database per test, through these library
+//! **Evidence for A05's M1a stage ("upload and egress-allowlist
+//! rejection"), which is `implemented`**, here the upload rejection and the
+//! write-time egress rejection on `scenarios-pg/x86_64`. Its hermetic legs
+//! test the upload rejection, `security::a05_hermetic` of the `hermetic`
+//! target, which the `scenarios-hermetic` job runs on x86_64 and on
+//! aarch64.
+//! They run against a real
+//! PostgreSQL, one fresh database per test, through these library
 //! paths:
 //!
 //! - the keyset version upload: Stage A, `trust::validate_upload`, which
@@ -131,8 +131,8 @@
 //! [`seed_entry`] acknowledges it and runs while `widening_second_approver`
 //! is still off (outcome `success_widening`), before a gated fixture turns
 //! it on; a disable is not widening and needs neither. No entry is
-//! SQL-seeded. The writer has no endpoint yet; its library call is what one
-//! will make.
+//! SQL-seeded. The writer's endpoint (`admin_http::egress`) is not driven here; its library call is what the
+//! endpoint makes.
 //!
 //! # Spec and registry picks
 //!
@@ -164,9 +164,9 @@
 //!
 //! # Not tested here, and what stays open
 //!
-//! None of these has a library path at M1a; each needs code that does not
-//! exist (no fetcher, no token verifier, no JWS header parsing), and none
-//! has a completion criterion yet:
+//! The token-header and fetch rejections are A05's M2 stage's (the owner
+//! moved the verifier and fetcher to M2, 2026-12-27): no fetcher, token
+//! verifier or JWS header parsing exists.
 //!
 //! - **Token headers.** A token whose header carries `jku`, `x5u` or an
 //!   embedded `jwk` is not trusted (T11.5, T11.7, T24.3); the verifier
@@ -181,12 +181,20 @@
 //!   entry disabled after the source was written (IR-152; the degraded
 //!   health signal).
 //! - **The hermetic legs** (`scenarios-hermetic/x86_64`,
-//!   `scenarios-hermetic/aarch64`): the job does not exist.
-//! - **A05's M2 stage** ("generic issuer keysets"): disallowed issuer or
+//!   `scenarios-hermetic/aarch64`): not here. The `scenarios-hermetic` job
+//!   runs the `hermetic` target on both; A05's tests there are
+//!   `security::a05_hermetic`'s, the upload rejection
+//!   through the validator, Stage A and the stored read-back only. The
+//!   floor, the write, the provenance and the egress rejection need a
+//!   database and are tested on the `pg` target only.
+//! - **A05's M2 stage** ("generic issuer keysets,
+//!   token-header and fetch rejection"): disallowed issuer or
 //!   algorithm, conflicting `kid`, cross-tenant keyset.
-//! - **Endpoints.** No admin endpoint writes a keyset version or a trust
-//!   source yet (T13.8); the gated functions here are the library that one
-//!   will call.
+//! - **Endpoints.** The admin write routes of the keyset versions, the
+//!   trust sources and the egress allowlist exist (`admin_http`); the gated
+//!   functions here are the library they call. `security::a05_wire` sends
+//!   their refusals over the router and over mutual TLS (the gate is off
+//!   there, and the fetches and the OP client are not covered).
 //!
 //! # Overlap
 //!
@@ -233,6 +241,14 @@ use skyoauth_service::trust::{
     submit_create_version, submit_update_source, validate_upload,
 };
 
+// The key vectors (RFC 7517, RFC 7638, RFC 8037 and the P-256 points 1G and
+// 2G) and the builders of keys and sets, shared with
+// `security::a05_hermetic`.
+use super::a05_keys::{
+    ED25519_D, ED25519_X, P256_1G, P256_2G, P256_D, P256_X, P256_Y, RSA_N, ed25519, good_key, p256,
+    rsa, set, with,
+};
+
 /// The tenant of every row.
 const TENANT: &str = "ten_a";
 /// The keyset every upload goes to.
@@ -261,57 +277,6 @@ fn object(value: Value) -> JsonObject {
         Value::Object(map) => map,
         other => panic!("not an object: {other}"),
     }
-}
-
-// Key vectors. RFC 7517 appendix A.1 / RFC 7638 section 3.1 (the RSA key,
-// kid "2011-04-29"); RFC 7517 appendices A.1 and A.2 (the P-256 key and its
-// private `d`); RFC 8037 appendices A.1 and A.2 (the Ed25519 key and its
-// private `d`); the P-256 points 1G and 2G (as in `tests/security/a04.rs`,
-// computed and cross-checked in Python there). The same values as
-// `service/tests/jwk.rs`.
-const RSA_N: &str = "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw";
-const P256_X: &str = "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4";
-const P256_Y: &str = "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM";
-const P256_D: &str = "870MB6gfuTJ4HtUnUvYMyJpr5eUZNP4Bk43bVdj3eAE";
-const ED25519_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
-const ED25519_D: &str = "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A";
-const P256_1G: (&str, &str) = (
-    "axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY",
-    "T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
-);
-const P256_2G: (&str, &str) = (
-    "fPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXg",
-    "B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E",
-);
-
-fn p256(kid: &str, (x, y): (&str, &str)) -> Value {
-    json!({"kty": "EC", "crv": "P-256", "kid": kid, "x": x, "y": y})
-}
-
-fn rsa(kid: &str) -> Value {
-    json!({"kty": "RSA", "alg": "RS256", "kid": kid, "n": RSA_N, "e": "AQAB"})
-}
-
-fn ed25519(kid: &str) -> Value {
-    json!({"kty": "OKP", "crv": "Ed25519", "kid": kid, "x": ED25519_X})
-}
-
-/// `key` with `member` set to `value`.
-fn with(mut key: Value, member: &str, value: Value) -> Value {
-    key.as_object_mut()
-        .expect("a key is an object")
-        .insert(member.to_owned(), value);
-    key
-}
-
-fn set(keys: Vec<Value>) -> Value {
-    json!({ "keys": keys })
-}
-
-/// The good key every negative set is built around: the RFC 7517 appendix
-/// A.1 P-256 public key.
-fn good_key() -> Value {
-    p256("good", (P256_X, P256_Y))
 }
 
 /// The private and symmetric key members (RFC 7518 section 6: `d`, `p`,
@@ -1183,8 +1148,8 @@ fn writer_ids() -> SequentialIds {
 
 /// Creates the egress allowlist entry of `purpose` for `destination` with
 /// `status` through the writer, acknowledged as widening, with the toggle
-/// off (see "Egress allowlist entries" in the module docs); it fails on a
-/// duplicate or with the toggle on.
+/// off (see "Egress allowlist entries" in the module docs); it panics on a
+/// duplicate or with the toggle on (a pending result).
 async fn seed_entry(pool: &PgPool, purpose: &str, destination: &str, status: Status) {
     let ids = writer_ids();
     let new = EgressEntryCreate {
@@ -1193,9 +1158,10 @@ async fn seed_entry(pool: &PgPool, purpose: &str, destination: &str, status: Sta
         status,
     };
     let mut transaction = pool.begin().await.unwrap();
-    admin::create_egress_entry(&mut transaction, &writer_request(&ids), &new, true)
-        .await
-        .unwrap_or_else(|err| panic!("{status:?} {purpose} entry: {err:?}"));
+    match admin::create_egress_entry(&mut transaction, &writer_request(&ids), &new, true).await {
+        Ok(Gated::Applied(_)) => {}
+        other => panic!("{status:?} {purpose} entry: {other:?}"),
+    }
     transaction.commit().await.unwrap();
 }
 

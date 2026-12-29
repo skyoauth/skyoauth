@@ -17,8 +17,8 @@
 //! (409; at the approve, a moved revision and a name taken since the
 //! request are 409 `not_approvable`), another tenant, an unknown tenant and a caller without the role
 //! (403), an unknown source or another tenant's (404), a member of another
-//! kind (400 when the write applies, 409 `not_approvable` at the approve),
-//! each refusal writing nothing; the peer before the body (401); the signature
+//! kind and any other `CHECK` of the caller's own values (400 in every gate
+//! mode, nothing queued), each refusal writing nothing; the peer before the body (401); the signature
 //! algorithm policy's refusals (400 at the request, 409 `not_approvable` at
 //! the approve) and its unreadable row (503, a disable-only update still
 //! applied); a replayed create (409) and a lost one found among the
@@ -52,7 +52,10 @@ use axum::{
 use common::TestDb;
 use serde_json::{Value, json};
 use skyoauth_service::{
-    admin_http::{AdminState, admin_router, test_support::with_admin_peer},
+    admin_http::{
+        AdminState, admin_router,
+        test_support::{with_admin_peer, with_admin_peer_anchored},
+    },
     ids::test_support::SequentialIds,
     operation::Clock,
     persistence::{
@@ -720,18 +723,17 @@ async fn a_create_applies_at_once_when_the_gate_allows_it() {
 
 /// Every refusal of a create, under the gate and with it off, writes
 /// nothing: a malformed body, a tenant or an ID in the body, a destination
-/// that is not canonical, an unknown algorithm name and a `CHECK` the
-/// source breaks (400); a destination with no enabled egress entry of its
-/// purpose (409); a tenant the caller holds no `trust_admin` binding on, an
-/// unknown tenant included, and a caller without the role (403); a
-/// credential that authenticates no one, and no peer at all, whatever the
-/// body (401); a `cluster_id` in the body, `null` included, is 400 (the
-/// server generates it). With the gate off, a name already used and a
-/// keyset the tenant does not hold are 409 too, two tenants (and one
-/// tenant's two sources) each enrol the same physical cluster under their
-/// own generated `cluster_id`, and a member of another
-/// kind (a `CHECK` the database keeps) is 400; under the gate such a
-/// create is pending and its approve is 409 `not_approvable`.
+/// that is not canonical, an unknown algorithm name and any `CHECK` the
+/// caller's own values break, a member of another kind included (400, in
+/// every gate mode: nothing is queued that no approve can apply); a
+/// destination with no enabled egress entry of its purpose (409); a tenant
+/// the caller holds no `trust_admin` binding on, an unknown tenant included,
+/// and a caller without the role (403); a credential that authenticates no
+/// one, and no peer at all, whatever the body (401); a `cluster_id` in the
+/// body, `null` included, is 400 (the server generates it). With the gate
+/// off, a name already used and a keyset the tenant does not hold are 409
+/// too, and two tenants (and one tenant's two sources) each enrol the same
+/// physical cluster under their own generated `cluster_id`.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn every_refused_create_writes_nothing() {
@@ -797,12 +799,67 @@ async fn every_refused_create_writes_nothing() {
             "stale_revocation_acknowledged",
             json!(false),
         ),
+        // The other checks of the caller's own values, where the insert
+        // would run them and so never queued (lead ruling, 2026-12-24): a
+        // space or a control character (a C1 one included) and over 2048
+        // bytes in a free-text member, a keyset ID over 255 bytes, and the
+        // kind, profile and replay checks.
+        with(oidc("issuer"), "name", json!("issuer one")),
+        with(oidc("issuer"), "name", json!("issuer\u{85}")),
+        with(oidc("issuer"), "name", json!("n".repeat(2049))),
+        with(
+            oidc("issuer"),
+            "exact_issuer",
+            json!("https://issuer.example\t"),
+        ),
+        with(oidc("issuer"), "exact_issuer", json!("i".repeat(2049))),
+        with(k8s("cluster"), "ca_bundle_ref", json!("ca k3s")),
+        with(k8s("cluster"), "ca_fingerprint", json!("f".repeat(2049))),
+        with(k8s("cluster"), "reviewer_credential_ref", json!("r\u{9f}")),
+        uploaded("keys", &"k".repeat(256)),
+        // An audience is 1 to 2048 bytes of 0x21 to 0x7E (OQ-IR-9).
+        with(oidc("issuer"), "audiences", json!(["aud a"])),
+        with(oidc("issuer"), "audiences", json!(["aud_a", "caf\u{e9}"])),
+        with(oidc("issuer"), "audiences", json!(["a".repeat(2049)])),
+        with(oidc("issuer"), "token_review_endpoint", json!(TOKEN_REVIEW)),
+        with(oidc("issuer"), "ca_bundle_ref", json!("ca_k3s")),
+        with(k8s("cluster-9"), "jwks_keyset_id", json!("ks_1")),
+        with(uploaded("keys", "ks_1"), "discovery_url", json!(DISCOVERY)),
+        with(oidc("issuer"), "algorithms", Value::Null),
+        with(k8s("cluster"), "algorithms", json!(["ES256"])),
+        with(k8s("cluster"), "review_timeout_ms", Value::Null),
+        with(k8s("cluster"), "assertion_profile", json!("on_demand_jwt")),
+        with(uploaded("keys", "ks_1"), "replay_mode", json!("single_use")),
+        with(oidc("issuer"), "stale_revocation_acknowledged", json!(true)),
+        with(
+            with(
+                oidc("issuer"),
+                "assertion_profile",
+                json!("projected_service_account"),
+            ),
+            "replay_mode",
+            json!("reusable"),
+        ),
     ];
     let conflicts = [
         with(oidc("issuer"), "discovery_url", json!(DISCOVERY_OFF)),
         with(oidc("issuer"), "discovery_url", json!(DISCOVERY_UNLISTED)),
         // A TokenReview entry does not list a discovery URL.
         with(oidc("issuer"), "discovery_url", json!(TOKEN_REVIEW)),
+        // The entries before the checks of the values, as the insert comes
+        // after them: with a member of another kind too, 409.
+        with(
+            with(oidc("issuer"), "discovery_url", json!(DISCOVERY_UNLISTED)),
+            "review_timeout_ms",
+            json!(5000),
+        ),
+        // No entry lists a destination over 2048 bytes (the entry's own
+        // bound), so its length is the entry check's.
+        with(
+            oidc("issuer"),
+            "discovery_url",
+            json!(format!("https://issuer.example/{}", "a".repeat(2048))),
+        ),
     ];
     let forbidden = [
         (KEY_TRUST, SOURCES_B),
@@ -889,37 +946,7 @@ async fn every_refused_create_writes_nothing() {
             "conflict",
         );
     }
-    // The kind's `CHECK`s stay the database's: a member of another kind is
-    // 400 when the create applies.
-    let other_kind = [
-        with(oidc("issuer"), "token_review_endpoint", json!(TOKEN_REVIEW)),
-        with(oidc("issuer"), "ca_bundle_ref", json!("ca_k3s")),
-        with(k8s("cluster-9"), "jwks_keyset_id", json!("ks_1")),
-    ];
-    for body in &other_kind {
-        assert_error(
-            &post(&router, KEY_TRUST, SOURCES_A, body).await,
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-        );
-    }
     assert_eq!(snapshot(&pool).await, before);
-    // Under the gate such a create is pending, and its approve is 409
-    // `not_approvable`, applying nothing.
-    set_policy(&pool, true, false).await;
-    for body in &other_kind {
-        let pending = post(&router, KEY_TRUST, SOURCES_A, body).await;
-        let (operation, approve, _) =
-            pending_operation(&pending, ("trust_source_create", "adm_trust", 0));
-        let before = snapshot(&pool).await;
-        assert_error(
-            &post(&router, KEY_SEC, &approve_uri(&operation), &approve).await,
-            StatusCode::CONFLICT,
-            "not_approvable",
-        );
-        assert_eq!(snapshot(&pool).await, before);
-    }
-    set_policy(&pool, false, false).await;
     // The same creates, valid, apply: the refusals above were the request's.
     let answer = post(&router, KEY_TRUST, SOURCES_A, &oidc("issuer")).await;
     assert_eq!(answer.status, StatusCode::CREATED, "{:?}", answer.body);
@@ -1094,8 +1121,11 @@ async fn the_update_classes_on_the_route() {
 /// other tenant's path, an unknown tenant and a caller without the role
 /// (403); a malformed body, an immutable, read-only or unknown member, a
 /// missing one (400); a changed destination that is not canonical or an
-/// added unknown algorithm name (400); a changed destination with no
-/// enabled entry (409); a credential that authenticates no one (401). A
+/// added unknown algorithm name (400); a `CHECK` the caller's own values
+/// break, a member of another kind on the stored kind included (400, in
+/// every gate mode: nothing is queued that no approve can apply); a changed
+/// destination with no enabled entry (409); a credential that authenticates
+/// no one (401). A
 /// destination whose entry was disabled after it was stored still takes a
 /// disable-only update.
 #[tokio::test]
@@ -1117,6 +1147,14 @@ async fn every_refused_update_writes_nothing() {
     );
     let stale = StatusCode::CONFLICT;
     let cases: Vec<(&str, String, Value, StatusCode, &str)> = vec![
+        // An audience outside 0x21 to 0x7E (OQ-IR-9) queues nothing.
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(widen.clone(), "audiences", json!(["aud a"])),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
         (
             KEY_TRUST,
             uri.clone(),
@@ -1297,6 +1335,111 @@ async fn every_refused_update_writes_nothing() {
             StatusCode::BAD_REQUEST,
             "invalid_request",
         ),
+        // The other checks of the caller's own values, where the
+        // compare-and-set would run them and so never queued (lead ruling,
+        // 2026-12-24): a space, a control character and over 2048 bytes in
+        // a free-text member, and the kind, profile and replay checks on
+        // the stored kind.
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(widen.clone(), "name", json!("renamed one")),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(widen.clone(), "exact_issuer", json!("i".repeat(2049))),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(widen.clone(), "reviewer_credential_ref", json!("r\u{7f}")),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        // They come after the egress entries: a changed destination no
+        // entry lists is the 409 first.
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(
+                with(
+                    widen.clone(),
+                    "discovery_url",
+                    json!("https://unlisted.example/.well-known/openid-configuration"),
+                ),
+                "name",
+                json!("renamed one"),
+            ),
+            StatusCode::CONFLICT,
+            "conflict",
+        ),
+        // Unlike D27's, they wait for the source: an unknown one is 404.
+        (
+            KEY_TRUST,
+            source_uri("ten_a", "tsrc_missing"),
+            with(disable.clone(), "ca_bundle_ref", json!("ca\u{7f}")),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(widen.clone(), "token_review_endpoint", json!(TOKEN_REVIEW)),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(widen.clone(), "review_timeout_ms", json!(5000)),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(widen.clone(), "algorithms", Value::Null),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(widen.clone(), "stale_revocation_acknowledged", json!(true)),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(
+                with(widen.clone(), "assertion_profile", json!("reusable_jwt")),
+                "replay_mode",
+                json!("single_use"),
+            ),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            uri.clone(),
+            with(
+                with(
+                    widen.clone(),
+                    "assertion_profile",
+                    json!("projected_service_account"),
+                ),
+                "replay_mode",
+                json!("reusable"),
+            ),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
     ];
     let mut malformed = Vec::new();
     for member in MUTABLE.iter().chain(&["expected_revision"]) {
@@ -1342,27 +1485,21 @@ async fn every_refused_update_writes_nothing() {
         assert_eq!(snapshot(&pool).await, before, "{widening} {single}");
     }
 
-    // The kind's `CHECK`s stay the database's: a member of another kind is
-    // 400 when the update applies (gate off).
-    set_policy(&pool, false, false).await;
-    let before = snapshot(&pool).await;
-    for (member, value) in [
-        ("token_review_endpoint", json!(TOKEN_REVIEW)),
-        ("review_timeout_ms", json!(5000)),
-    ] {
+    // A disabled tenant is refused before the checks of the values, in
+    // every gate mode.
+    set_tenant(&pool, "ten_a", "disabled").await;
+    let spaced = with(widen.clone(), "name", json!("renamed one"));
+    for (widening, single) in [(true, false), (false, false), (true, true)] {
+        set_policy(&pool, widening, single).await;
+        let before = snapshot(&pool).await;
         assert_error(
-            &patch(
-                &router,
-                KEY_TRUST,
-                &uri,
-                &with(widen.clone(), member, value),
-            )
-            .await,
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
+            &patch(&router, KEY_TRUST, &uri, &spaced).await,
+            StatusCode::CONFLICT,
+            "tenant_disabled",
         );
+        assert_eq!(snapshot(&pool).await, before, "{widening} {single}");
     }
-    assert_eq!(snapshot(&pool).await, before);
+    set_tenant(&pool, "ten_a", "enabled").await;
 
     // The stored destination's entry disabled since: an update that leaves
     // the destination unchanged is never refused for it, so the disable
@@ -1620,6 +1757,18 @@ async fn a_create_in_a_disabled_tenant_is_409_before_an_unreadable_algorithm_pol
             // A widening update: the policy first.
             unavailable(&patch(&router, key, &uri, &rename).await);
         }
+        // Over an anchored peer the caller check reads the policy before
+        // the handler: the same create is 503.
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(SOURCES_A)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(oidc("new").to_string()))
+            .unwrap();
+        let request = with_admin_peer_anchored(request, KEY_TRUST, &["deployment/operator-ca"]);
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
         // The approve: the policy first.
         for (id, echo) in [(&create_op, &create_echo), (&update_op, &update_echo)] {
             unavailable(&post(&router, KEY_SEC, &approve_uri(id), echo).await);
@@ -2169,10 +2318,12 @@ const HUGE_BOUNDS: &str = "{\"max_ttl_s\": 1e400, \"nested\": [-1e400, [1e400], 
 ///
 /// The full replace is unchanged: its echo of the imprecise row is
 /// widening (422 without the acknowledgement; 409 `tenant_disabled` with it
-/// in a disabled tenant), and a row beyond range does not decode, so every
-/// full replace of it is 500 (the tasks' note (k)). The `GET` of each row
-/// and the list `GET` of the page holding them answer them as the short
-/// disable does (200).
+/// in a disabled tenant). A row beyond range, which the full replace once
+/// failed to read (500), is read with its bounds as text (the tasks' note
+/// (k), done), and its disable is widening too, also when it echoes the
+/// `GET`'s clamped bounds: no request's bounds equal the stored ones. The
+/// `GET` of each row and the list `GET` of the page holding them answer
+/// them as the short disable does (200).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
@@ -2198,9 +2349,10 @@ async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
     let precise_id = cases[0].1.clone();
     let huge_id = cases[2].1.clone();
 
-    // The full replace, unchanged, in an enabled tenant: the echo of the
-    // imprecise row is widening, and the row beyond range is 500 (the
-    // stored row cannot be read under the replace's lock; its `GET` is 200).
+    // The full replace in an enabled tenant: the echo of the imprecise row
+    // is widening, and so is a disable of the row beyond range, with the
+    // bounds as created or as the `GET` answers them, clamped (once 500:
+    // the replace could not read the stored row under its lock).
     let echoed = |object: &Value, bounds: Value| {
         with(
             with(
@@ -2224,17 +2376,17 @@ async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
         StatusCode::UNPROCESSABLE_ENTITY,
         "widening_not_acknowledged",
     );
-    for ack in [false, true] {
+    for bounds in [cases[2].0["proof_bounds"].clone(), huge.clone()] {
         let body = with(
-            echoed(&cases[2].0, cases[2].0["proof_bounds"].clone()),
+            echoed(&cases[2].0, bounds),
             "acknowledge_widening",
-            json!(ack),
+            json!(false),
         );
         let uri = source_uri("ten_a", &huge_id);
         assert_error(
             &patch(&router, KEY_TRUST, &uri, &body).await,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
         );
     }
     // The reads answer every row as the short disable does: the imprecise
@@ -2266,11 +2418,12 @@ async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
         set_tenant(&pool, "ten_a", tenant).await;
         for (object, id, bounds, answered, _) in cases.iter().filter(|case| case.4 == tenant) {
             let uri = source_uri("ten_a", id);
-            if tenant == "disabled" && *bounds == PRECISE_BOUNDS {
-                // The acknowledged full replace that echoes the imprecise
-                // row is widening: 409 in a disabled tenant.
+            if tenant == "disabled" {
+                // The acknowledged full replace that echoes the row as the
+                // `GET` answers it (rounded or clamped) is widening: 409 in
+                // a disabled tenant.
                 let body = with(
-                    echoed(object, precise.clone()),
+                    echoed(object, (*answered).clone()),
                     "acknowledge_widening",
                     json!(true),
                 );
@@ -2352,8 +2505,10 @@ fn deep_bounds() -> String {
 /// as written but `proof_bounds`, `null`: the stored bounds cannot be
 /// rendered. Again on the disabled source, it applies the same way. The
 /// `GET` of the row and the list `GET` of the page holding it answer it the
-/// same way (200, `proof_bounds` `null`); the full replace of it stays 500
-/// `server_error` and writes nothing (the tasks' note (k)).
+/// same way (200, `proof_bounds` `null`). A full replace of it, once 500,
+/// reads it (the tasks' note (k), done): its disable is widening (422
+/// without the acknowledgement, 409 `tenant_disabled` with it in a disabled
+/// tenant) and writes nothing.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_short_disable_of_bounds_too_deep_to_render_applies_and_answers_null() {
@@ -2389,27 +2544,35 @@ async fn a_short_disable_of_bounds_too_deep_to_render_applies_and_answers_null()
         assert!(listed.contains(&read), "{tenant}");
         assert!(listed.iter().all(|source| source["proof_bounds"].is_null()));
         assert_eq!(list.body["next"], Value::Null);
-        for ack in [false, true] {
-            let body = with(
-                with(
-                    with(echo(object), "expected_revision", json!(2)),
-                    "status",
-                    json!("disabled"),
-                ),
-                "acknowledge_widening",
-                json!(ack),
-            );
+        let replace = with(
+            with(echo(object), "expected_revision", json!(2)),
+            "status",
+            json!("disabled"),
+        );
+        assert_error(
+            &patch(&router, KEY_TRUST, &uri, &replace).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
+        );
+        if *tenant == "disabled" {
             assert_error(
-                &patch(&router, KEY_TRUST, &uri, &body).await,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
+                &patch(
+                    &router,
+                    KEY_TRUST,
+                    &uri,
+                    &with(replace, "acknowledge_widening", json!(true)),
+                )
+                .await,
+                StatusCode::CONFLICT,
+                "tenant_disabled",
             );
         }
-        // A client that echoes the `GET`'s answer as a full replace sends
+        // A client that echoes the `GET`'s mutable members as a full replace
+        // (`echo`: no response-only member, `expected_revision`) sends
         // `"proof_bounds": null`, which is no object: 400, before the store
-        // is read, and nothing written.
+        // is read, and nothing written; `null` is the only invalid member.
         let echoed = with(
-            with(read.clone(), "status", json!("disabled")),
+            with(echo(&read), "status", json!("disabled")),
             "acknowledge_widening",
             json!(true),
         );
@@ -2472,6 +2635,200 @@ async fn a_short_disable_of_bounds_too_deep_to_render_applies_and_answers_null()
         }
     }
     assert_eq!(operations(&pool).await, 0);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// Every column of the stored source `id` that a full replace echoing its
+/// members leaves as stored, as the database's own text: all but
+/// `proof_bounds`, `status` and `revision`.
+async fn other_columns(pool: &PgPool, id: &str) -> String {
+    sqlx::query_scalar(
+        "SELECT (to_jsonb(t) - 'proof_bounds' - 'status' - 'revision')::text \
+         FROM trust_source t WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Whether the stored `proof_bounds` of the source `id` is `jsonb`-equal to
+/// `bounds`, and its status and revision.
+async fn stored_bounds(pool: &PgPool, id: &str, bounds: &Value) -> (bool, String, i64) {
+    sqlx::query_as(
+        "SELECT proof_bounds = $2::text::jsonb, status, revision FROM trust_source WHERE id = $1",
+    )
+    .bind(id)
+    .bind(bounds.to_string())
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The full replace reads a row whose stored `proof_bounds` holds a number
+/// beyond `f64` range or nests deeper than `serde_json`'s recursion limit
+/// (written by raw SQL; once 500 `server_error`, the tasks' note (k)), and
+/// compares the stored bounds in the database: no request's bounds equal
+/// them, so the bounds are a changed member and every replace widening.
+///
+/// On one row of each: its disable echoing the bounds as the `GET`
+/// answers them (clamped; for the row too deep, whose `GET` answers `null`,
+/// no object, an empty object), is 422 without the acknowledgement and
+/// writes nothing; under the gate it is pending with `changed`
+/// `["proof_bounds","status"]`, the row untouched, and the approve applies
+/// it (200): the stored bounds are the request's, every other column as
+/// stored. On another row of each, with the gate off, an acknowledged
+/// replace that sets ordinary bounds applies at once (200,
+/// `success_widening`), answers the written row, and stores the request's
+/// bounds, every other column as stored. On a third row of each, with the
+/// gate off, the disable echoing the rendered bounds is 422 without the
+/// acknowledgement, and with it applies at once (200) as a widening write,
+/// outcome `success_widening`, not the `success` of a disable-only one.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_full_replace_of_bounds_beyond_f64_range_or_too_deep_applies() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let max = f64::MAX;
+    let clamped = json!({
+        "max_ttl_s": max, "nested": [-max, [max], {"x": max}], "s": "1e400", "1e400": 600
+    });
+    let deep = deep_bounds();
+    for (raw, echoed) in [(HUGE_BOUNDS, &clamped), (deep.as_str(), &json!({}))] {
+        let mut rows = Vec::new();
+        for case in ["gated", "replaced", "disabled"] {
+            let name = format!("issuer-{}-{case}", raw.len());
+            let object = created(&router, &pool, &oidc(&name)).await;
+            let id = object["id"].as_str().unwrap().to_owned();
+            set_raw_bounds(&pool, &id, raw).await;
+            rows.push((object, id));
+        }
+
+        // Under the gate: the disable echoing the rendered bounds.
+        set_policy(&pool, true, false).await;
+        let (object, id) = &rows[0];
+        let uri = source_uri("ten_a", id);
+        let get = send(&router, Some(KEY_TRUST), Method::GET, &uri, "").await;
+        assert_eq!(get.status, StatusCode::OK, "{:?}", get.body);
+        let rendered = if raw == HUGE_BOUNDS {
+            echoed
+        } else {
+            &Value::Null
+        };
+        assert_eq!(&get.body["proof_bounds"], rendered);
+        let disable = with(
+            with(echo(&get.body), "status", json!("disabled")),
+            "proof_bounds",
+            echoed.clone(),
+        );
+        let (others, kept) = (
+            other_columns(&pool, id).await,
+            kept_columns(&pool, id).await,
+        );
+        let before = snapshot(&pool).await;
+        assert_error(
+            &patch(&router, KEY_TRUST, &uri, &disable).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
+        );
+        assert_eq!(snapshot(&pool).await, before);
+        let acknowledged = with(disable.clone(), "acknowledge_widening", json!(true));
+        let pending = patch(&router, KEY_TRUST, &uri, &acknowledged).await;
+        let (operation, approve, plan) =
+            pending_operation(&pending, ("trust_source_update", "adm_trust", 2));
+        assert_eq!(plan["changed"], json!(["proof_bounds", "status"]));
+        assert_eq!(kept_columns(&pool, id).await, kept);
+        let approved = post(&router, KEY_SEC, &approve_uri(&operation), &approve).await;
+        assert_eq!(approved.status, StatusCode::OK, "{:?}", approved.body);
+        let written = with(
+            with(object.clone(), "status", json!("disabled")),
+            "proof_bounds",
+            echoed.clone(),
+        );
+        assert_eq!(approved.body["object"], with(written, "revision", json!(3)));
+        assert_eq!(
+            stored_bounds(&pool, id, echoed).await,
+            (true, "disabled".into(), 3)
+        );
+        assert_eq!(other_columns(&pool, id).await, others);
+
+        // With the gate off: an acknowledged replace setting ordinary
+        // bounds applies at once.
+        set_policy(&pool, false, false).await;
+        let (object, id) = &rows[1];
+        let uri = source_uri("ten_a", id);
+        let bounds = json!({"max_ttl_s": 900, "skew": 1.5});
+        let replace = with(
+            with(
+                with(echo(object), "expected_revision", json!(2)),
+                "proof_bounds",
+                bounds.clone(),
+            ),
+            "acknowledge_widening",
+            json!(true),
+        );
+        let others = other_columns(&pool, id).await;
+        let answer = patch(&router, KEY_TRUST, &uri, &replace).await;
+        let written = assert_source(&answer, StatusCode::OK, ("ten_a", &replace, 3));
+        assert_eq!(
+            written,
+            with(
+                with(object.clone(), "proof_bounds", bounds.clone()),
+                "revision",
+                json!(3)
+            )
+        );
+        let (_, _, action, object_id, outcome) = last_event(&pool).await;
+        assert_eq!(
+            (action.as_str(), object_id.as_str(), outcome.as_str()),
+            ("trust_source.update", id.as_str(), "success_widening")
+        );
+        assert_eq!(
+            stored_bounds(&pool, id, &bounds).await,
+            (true, "enabled".into(), 3)
+        );
+        assert_eq!(other_columns(&pool, id).await, others);
+        let get = send(&router, Some(KEY_TRUST), Method::GET, &uri, "").await;
+        assert_eq!(get.body, written);
+
+        // With the gate off: the disable echoing the rendered bounds is
+        // still widening, never disable-only: 422 without the
+        // acknowledgement, writing nothing; with it, applied at once (200)
+        // with outcome `success_widening`, not `success`.
+        let (object, id) = &rows[2];
+        let uri = source_uri("ten_a", id);
+        let disable = with(
+            with(
+                with(echo(object), "expected_revision", json!(2)),
+                "status",
+                json!("disabled"),
+            ),
+            "proof_bounds",
+            echoed.clone(),
+        );
+        let others = other_columns(&pool, id).await;
+        let before = snapshot(&pool).await;
+        assert_error(
+            &patch(&router, KEY_TRUST, &uri, &disable).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
+        );
+        assert_eq!(snapshot(&pool).await, before);
+        let acknowledged = with(disable, "acknowledge_widening", json!(true));
+        let answer = patch(&router, KEY_TRUST, &uri, &acknowledged).await;
+        assert_source(&answer, StatusCode::OK, ("ten_a", &acknowledged, 3));
+        let (_, _, action, object_id, outcome) = last_event(&pool).await;
+        assert_eq!(
+            (action.as_str(), object_id.as_str(), outcome.as_str()),
+            ("trust_source.update", id.as_str(), "success_widening")
+        );
+        assert_eq!(
+            stored_bounds(&pool, id, echoed).await,
+            (true, "disabled".into(), 3)
+        );
+        assert_eq!(other_columns(&pool, id).await, others);
+    }
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

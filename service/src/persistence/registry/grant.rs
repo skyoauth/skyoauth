@@ -3,12 +3,13 @@
 //! tenant-owned, so every read, update and list-set change names the
 //! tenant.
 
-use sqlx::{PgExecutor, types::Json};
+use sqlx::{PgConnection, PgExecutor, types::Json};
 
+use super::trust::within;
 use super::{
-    NewPrincipalBinding, NewServiceGrant, NewServiceIdentity, Page, PrincipalBinding,
-    PrincipalBindingChanges, RegistryError, ServiceGrant, ServiceGrantChanges, ServiceIdentity,
-    ServiceIdentityChanges, list_change, micros, model::optional_since_epoch,
+    JsonObject, NewPrincipalBinding, NewServiceGrant, NewServiceIdentity, Page, PrincipalBinding,
+    PrincipalBindingChanges, RegistryError, Rendered, ServiceGrant, ServiceGrantChanges,
+    ServiceIdentity, ServiceIdentityChanges, list_change, micros, model::optional_since_epoch,
     tenant_compare_and_set, tenant_list_page, updated, validate_claim_match_policy,
 };
 
@@ -19,19 +20,34 @@ macro_rules! binding_columns {
     };
 }
 
+/// The columns of a [`ServiceIdentity`] row; with an argument, the select
+/// expression in place of `max_resource_constraints` (for a [`Rendered`]
+/// row, the placeholder `{}` and the stored value as text), so the two
+/// lists cannot drift.
 macro_rules! service_base_columns {
     () => {
-        "id, tenant_id, name, max_scopes, max_resource_constraints, status, revision"
+        service_base_columns!("max_resource_constraints")
+    };
+    ($max_resource_constraints:expr) => {
+        concat!(
+            "id, tenant_id, name, max_scopes, ",
+            $max_resource_constraints,
+            ", status, revision"
+        )
     };
 }
 
 /// `resource_server_ids` is derived from the identity's rows; the subquery
 /// names the table, not an alias, so the list serves `SELECT` and
-/// `RETURNING`, as for checkers.
+/// `RETURNING`, as for checkers. An argument is
+/// [`service_base_columns!`]'s.
 macro_rules! service_columns {
     () => {
+        service_columns!("max_resource_constraints")
+    };
+    ($max_resource_constraints:expr) => {
         concat!(
-            service_base_columns!(),
+            service_base_columns!($max_resource_constraints),
             ", ARRAY(SELECT r.resource_server_id FROM service_identity_resource_server r \
              WHERE r.service_id = service_identity.id \
              ORDER BY r.resource_server_id COLLATE \"C\") AS resource_server_ids"
@@ -39,11 +55,19 @@ macro_rules! service_columns {
     };
 }
 
+/// The columns of a [`ServiceGrant`] row but its derived lists; with an
+/// argument, the select expression in place of `resource_constraints`, as
+/// for [`service_base_columns!`].
 macro_rules! grant_base_columns {
     () => {
+        grant_base_columns!("resource_constraints")
+    };
+    ($resource_constraints:expr) => {
         concat!(
             "id, tenant_id, name, actor_principal_id, target_service_id, mode, scopes, \
-             default_scopes, resource_constraints, max_ttl, ",
+             default_scopes, ",
+            $resource_constraints,
+            ", max_ttl, ",
             micros!("valid_until"),
             ", status, activation_state, revision"
         )
@@ -52,11 +76,15 @@ macro_rules! grant_base_columns {
 pub(super) use grant_base_columns;
 
 /// `allowed_binding_ids` and `resource_server_ids` are derived from the
-/// grant's rows, as for service identities.
+/// grant's rows, as for service identities. An argument is
+/// [`grant_base_columns!`]'s.
 macro_rules! grant_columns {
     () => {
+        grant_columns!("resource_constraints")
+    };
+    ($resource_constraints:expr) => {
         concat!(
-            grant_base_columns!(),
+            grant_base_columns!($resource_constraints),
             ", ARRAY(SELECT b.binding_id FROM service_grant_binding b \
              WHERE b.grant_id = service_grant.id \
              ORDER BY b.binding_id COLLATE \"C\") AS allowed_binding_ids, \
@@ -159,11 +187,7 @@ async fn change_list<'e>(
 /// `claim_match_policy` must have every predicate its profile requires
 /// ([`validate_claim_match_policy`], checked before the statement; an unmet
 /// one is [`RegistryError::RequiredPredicate`]).
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn create_principal_binding<'e>(
+pub(crate) async fn create_principal_binding<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewPrincipalBinding,
 ) -> Result<PrincipalBinding, RegistryError> {
@@ -204,6 +228,28 @@ pub async fn get_principal_binding<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// The bindings of `tenant_id` among `ids`, locked `FOR SHARE` in one
+/// statement, by ID byte-wise (the `0005` order of rows): the bindings a
+/// pending grant create names, at its request and at its approve
+/// (`docs/proposals/workload-admin-routes.md`, "The pending path", step 7).
+/// An ID of no binding of the tenant has no row; a repeated ID one.
+pub(crate) async fn lock_principal_bindings_shared<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    ids: &[String],
+) -> Result<Vec<PrincipalBinding>, RegistryError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        binding_columns!(),
+        " FROM principal_binding WHERE tenant_id = $1 AND id = ANY($2) \
+         ORDER BY id COLLATE \"C\" FOR SHARE"
+    ))
+    .bind(tenant_id)
+    .bind(ids)
+    .fetch_all(executor)
+    .await?)
+}
+
 /// Lists the bindings of `tenant_id` by ID.
 pub async fn list_principal_bindings<'e>(
     executor: impl PgExecutor<'e>,
@@ -228,11 +274,7 @@ pub async fn list_principal_bindings<'e>(
 /// the binding exists).
 /// Removing an optional predicate widens the binding; reviewing that stays
 /// with the service (ADR-016 item 2).
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn update_principal_binding<'e>(
+pub(crate) async fn update_principal_binding<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     id: &str,
@@ -255,6 +297,42 @@ pub(super) async fn update_principal_binding<'e>(
     .fetch_one(executor)
     .await?;
     updated(&row)
+}
+
+/// Hard-deletes the binding of `tenant_id` at `expected_revision`, in one
+/// statement that locks the row `FOR UPDATE` at that revision first
+/// (ADR-008 item 3; migrations README: "hard-delete a binding or grant only
+/// under ADR-008 item 3"). A binding of another tenant, or none, is
+/// [`RegistryError::NotFound`]; another revision is
+/// [`RegistryError::StaleRevision`]. The `0006` guard refuses an enabled
+/// binding with `SK001` ([`RegistryError::Guard`]), and a grant's binding
+/// row that names it makes its foreign key refuse the delete
+/// ([`RegistryError::Invariant`] with
+/// `service_grant_binding_binding_id_fkey`); nothing is deleted either way.
+/// The other references, an approval of an open operation, are the
+/// service's to check before this call (migrations README, "The database
+/// does not enforce these rules").
+pub(crate) async fn delete_principal_binding<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+    expected_revision: i64,
+) -> Result<(), RegistryError> {
+    let row = sqlx::query(
+        "WITH target AS (SELECT id FROM principal_binding \
+         WHERE id = $1 AND tenant_id = $3 AND revision = $2 FOR UPDATE), \
+         deleted AS (DELETE FROM principal_binding WHERE id IN (SELECT id FROM target) \
+         RETURNING revision) \
+         SELECT (SELECT revision FROM deleted) AS revision, \
+         (SELECT revision FROM principal_binding WHERE id = $1 AND tenant_id = $3) \
+         AS current_revision, true AS listed",
+    )
+    .bind(id)
+    .bind(expected_revision)
+    .bind(tenant_id)
+    .fetch_one(executor)
+    .await?;
+    list_change(&row, expected_revision).map(|_| ())
 }
 
 /// Creates a service identity at revision 1 with its initial audiences, in
@@ -315,6 +393,29 @@ pub async fn get_service_identity<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// Reads a service identity of `tenant_id` as [`get_service_identity`]
+/// does, but its `max_resource_constraints` rendered from its text
+/// ([`Rendered`]), so a stored value that cannot be rendered fails no read.
+pub async fn get_service_identity_rendered<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+) -> Result<Rendered<ServiceIdentity>, RegistryError> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        service_columns!(
+            "'{}'::jsonb AS max_resource_constraints, \
+             max_resource_constraints::text AS max_resource_constraints_text"
+        ),
+        " FROM service_identity WHERE tenant_id = $1 AND id = $2"
+    ))
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_optional(executor)
+    .await?
+    .ok_or(RegistryError::NotFound)
+}
+
 /// Lists the service identities of `tenant_id`, with their audiences, by
 /// ID.
 pub async fn list_service_identities<'e>(
@@ -330,6 +431,240 @@ pub async fn list_service_identities<'e>(
             .fetch_all(executor)
             .await?,
     )
+}
+
+/// The service identities of one tenant [`list_service_identity_page`]
+/// fetched, by ID, each with its audiences and its
+/// `max_resource_constraints` rendered ([`Rendered`]), and whether one
+/// follows the last of them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ServiceIdentityPage {
+    pub(crate) identities: Vec<Rendered<ServiceIdentity>>,
+    /// A further service identity of the tenant exists after the last one
+    /// fetched: the fetch was cut by its budget, or it is full and one
+    /// follows. Never set on an empty fetch.
+    pub(crate) more: bool,
+}
+
+/// The condition of [`list_service_identity_page`]'s statements that a
+/// service identity has its service principal (the same tenant and ID, kind
+/// `service`), as the single read's check asks
+/// ([`check_tenant_child`](super::check_tenant_child)): one written past its
+/// foreign key is not listed.
+macro_rules! has_service_principal {
+    () => {
+        " AND EXISTS (SELECT 1 FROM principal AS p \
+         WHERE p.tenant_id = service_identity.tenant_id AND p.id = service_identity.id \
+         AND p.kind = 'service')"
+    };
+}
+
+/// The probe of [`list_service_identity_page`]: the service identities of
+/// the tenant `$1`, each with its service principal, after the ID `$2` (`NULL`: from the first), at most
+/// `$3`, by ID byte-wise, each row only its ID and its size: the length in
+/// bytes of the row as PostgreSQL writes it as a JSON object (`row_to_json`
+/// of every column of [`ServiceIdentity`], its audiences included, so the
+/// members of the admin API's service identity object, by the same names),
+/// plus the length of its ID as a JSON string, as the resource server
+/// probe measures a resource server. An estimate: it only bounds what is
+/// fetched. No row's `jsonb` reaches the caller.
+const SERVICE_IDENTITY_PROBE: &str = concat!(
+    "SELECT s.id, (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
+     FROM (SELECT ",
+    service_columns!(),
+    " FROM service_identity WHERE tenant_id = $1",
+    has_service_principal!(),
+    " AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+     ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+);
+
+/// The rows of [`list_service_identity_page`]: every column of the service
+/// identities of the tenant `$2` whose IDs are in `$1`, by ID byte-wise,
+/// each with its audiences, `max_resource_constraints` as its text
+/// ([`Rendered`], as [`get_service_identity_rendered`] reads one).
+const SERVICE_IDENTITY_ROWS: &str = concat!(
+    "SELECT ",
+    service_columns!(
+        "'{}'::jsonb AS max_resource_constraints, \
+         max_resource_constraints::text AS max_resource_constraints_text"
+    ),
+    " FROM service_identity WHERE id = ANY($1) AND tenant_id = $2",
+    has_service_principal!(),
+    " ORDER BY id COLLATE \"C\""
+);
+
+/// The leading service identities of the tenant `tenant_id` by ID
+/// byte-wise that a page of the admin API may hold, each row whole with its
+/// audiences, its `max_resource_constraints` rendered ([`Rendered`], so a
+/// stored value that cannot be rendered fails no page): at most
+/// `page.limit()`, and while the running sum of their sizes as
+/// [`SERVICE_IDENTITY_PROBE`] estimates them stays at most `fetch_budget`,
+/// but always the first, whatever its size, as the admin API's other pages
+/// read theirs. [`ServiceIdentityPage::more`] says whether a service
+/// identity of the tenant follows the last one fetched. A tenant with none,
+/// or one that does not exist, is an empty page: the caller checks the
+/// tenant.
+///
+/// Two statements on `connection`, which the caller runs in one
+/// `REPEATABLE READ` transaction to read one snapshot (the admin API's
+/// service list does). Takes no lock and writes nothing.
+pub(crate) async fn list_service_identity_page(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    page: Page<'_>,
+    fetch_budget: i64,
+) -> Result<ServiceIdentityPage, RegistryError> {
+    let probe: Vec<(String, i64)> = sqlx::query_as(SERVICE_IDENTITY_PROBE)
+        .bind(tenant_id)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+    let taken = within(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        fetch_budget,
+    );
+    if taken == 0 {
+        return Ok(ServiceIdentityPage {
+            identities: Vec::new(),
+            more: false,
+        });
+    }
+    let ids: Vec<&str> = probe[..taken].iter().map(|(id, _)| id.as_str()).collect();
+    let identities = sqlx::query_as(SERVICE_IDENTITY_ROWS)
+        .bind(&ids)
+        .bind(tenant_id)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(ServiceIdentityPage {
+        identities,
+        more: taken < probe.len(),
+    })
+}
+
+/// The condition that the binding row named `$binding` (a table name or an
+/// alias) has the rows it depends on besides its tenant: its trust source
+/// (the same tenant and ID) and its workload principal (the same tenant and
+/// ID, kind `workload`), each read, not inferred from the binding's
+/// composite foreign keys, so that a binding written past them (a
+/// replica-mode session, a restore) is not there for the admin API. The
+/// one text of the single read's check
+/// ([`check_tenant_child`](super::check_tenant_child) for
+/// [`TenantChild::Binding`](super::TenantChild::Binding)) and of
+/// [`list_principal_binding_page`]'s statements, so a binding the read
+/// answers 404 is never listed, nor the other way round.
+macro_rules! has_binding_parents {
+    ($binding:literal) => {
+        concat!(
+            " AND EXISTS (SELECT 1 FROM trust_source AS s WHERE s.tenant_id = ",
+            $binding,
+            ".tenant_id AND s.id = ",
+            $binding,
+            ".trust_source_id) AND EXISTS (SELECT 1 FROM principal AS p WHERE p.tenant_id = ",
+            $binding,
+            ".tenant_id AND p.id = ",
+            $binding,
+            ".workload_principal_id AND p.kind = 'workload')"
+        )
+    };
+}
+pub(super) use has_binding_parents;
+
+/// The principal bindings of one tenant [`list_principal_binding_page`]
+/// fetched, by ID, and whether one follows the last of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrincipalBindingPage {
+    pub(crate) bindings: Vec<PrincipalBinding>,
+    /// A further binding of the tenant, with its trust source and its
+    /// workload principal, exists after the last one fetched: the fetch was
+    /// cut by its budget, or it is full and one follows. Never set on an
+    /// empty fetch.
+    pub(crate) more: bool,
+}
+
+/// The probe of [`list_principal_binding_page`]: the bindings of the tenant
+/// `$1` that have their trust source and their workload principal
+/// ([`has_binding_parents!`]), after the ID `$2` (`NULL`: from the first),
+/// at most `$3`, by ID byte-wise, each row only its ID and its size: the
+/// length in bytes of the row as PostgreSQL writes it as a JSON object
+/// (`row_to_json` of every column of [`PrincipalBinding`], so the members
+/// of the admin API's binding object, by the same names), plus the length
+/// of its ID as a JSON string, as the resource server probe measures a
+/// resource server. An estimate: it only bounds what is fetched (a
+/// binding's `claim_match_policy` has no bound of its own in the database,
+/// only the write's 64 KiB body bounds it). No row's `jsonb` reaches the
+/// caller.
+const BINDING_PROBE: &str = concat!(
+    "SELECT s.id, (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
+     FROM (SELECT ",
+    binding_columns!(),
+    " FROM principal_binding WHERE tenant_id = $1",
+    has_binding_parents!("principal_binding"),
+    " AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+     ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+);
+
+/// The rows of [`list_principal_binding_page`]: every column of the
+/// bindings of the tenant `$2` whose IDs are in `$1` and that have their
+/// trust source and their workload principal, by ID byte-wise, read as
+/// [`get_principal_binding`] reads one.
+const BINDING_ROWS: &str = concat!(
+    "SELECT ",
+    binding_columns!(),
+    " FROM principal_binding WHERE id = ANY($1) AND tenant_id = $2",
+    has_binding_parents!("principal_binding"),
+    " ORDER BY id COLLATE \"C\""
+);
+
+/// The leading principal bindings of the tenant `tenant_id` by ID
+/// byte-wise that a page of the admin API may hold, each with its trust
+/// source and its workload principal ([`has_binding_parents!`]: one
+/// written past its foreign keys is not listed): at most `page.limit()`,
+/// and while the running sum of their sizes as [`BINDING_PROBE`] estimates
+/// them stays at most `fetch_budget`, but always the first, whatever its
+/// size, as the admin API's other pages read theirs.
+/// [`PrincipalBindingPage::more`] says whether one follows the last one
+/// fetched. A tenant with none, or one that does not exist, is an empty
+/// page: the caller checks the tenant. A stored `claim_match_policy` is an
+/// object of strings (the `0004` check), so every row decodes.
+///
+/// Two statements on `connection`, which the caller runs in one
+/// `REPEATABLE READ` transaction to read one snapshot (the admin API's
+/// binding list does). Takes no lock and writes nothing.
+pub(crate) async fn list_principal_binding_page(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    page: Page<'_>,
+    fetch_budget: i64,
+) -> Result<PrincipalBindingPage, RegistryError> {
+    let probe: Vec<(String, i64)> = sqlx::query_as(BINDING_PROBE)
+        .bind(tenant_id)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+    let taken = within(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        fetch_budget,
+    );
+    if taken == 0 {
+        return Ok(PrincipalBindingPage {
+            bindings: Vec::new(),
+            more: false,
+        });
+    }
+    let ids: Vec<&str> = probe[..taken].iter().map(|(id, _)| id.as_str()).collect();
+    let bindings = sqlx::query_as(BINDING_ROWS)
+        .bind(&ids)
+        .bind(tenant_id)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(PrincipalBindingPage {
+        bindings,
+        more: taken < probe.len(),
+    })
 }
 
 /// Replaces the mutable columns of a service identity of `tenant_id` at
@@ -513,6 +848,31 @@ pub async fn get_service_grant<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// Reads a grant of `tenant_id` as [`get_service_grant`] does, but its
+/// `resource_constraints` rendered from its text ([`Rendered`]), so a
+/// stored value that cannot be rendered fails no read: the re-read of a
+/// grant's list-set change and of its short disable. The runtime selection
+/// reads the grant strictly, as [`get_service_grant`] does.
+pub async fn get_service_grant_rendered<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+) -> Result<Rendered<ServiceGrant>, RegistryError> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        grant_columns!(
+            "'{}'::jsonb AS resource_constraints, \
+             resource_constraints::text AS resource_constraints_text"
+        ),
+        " FROM service_grant WHERE tenant_id = $1 AND id = $2"
+    ))
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_optional(executor)
+    .await?
+    .ok_or(RegistryError::NotFound)
+}
+
 /// Lists the grants of `tenant_id`, with their bindings and audiences, by
 /// ID.
 pub async fn list_service_grants<'e>(
@@ -528,6 +888,141 @@ pub async fn list_service_grants<'e>(
             .fetch_all(executor)
             .await?,
     )
+}
+
+/// The condition that the grant row named `$grant` (a table name or an
+/// alias) has the rows it depends on besides its tenant: its actor (the
+/// same tenant and ID, kind `workload`) and, when it names one, its target
+/// service identity (the same tenant and ID) with that identity's service
+/// principal (the same tenant and ID, kind `service`, as the service
+/// identity's own check asks), each read, not inferred from the grant's
+/// foreign keys, so that a grant written past them (a replica-mode session,
+/// a restore) is not there for the admin API. The one text of the single
+/// read's check ([`check_tenant_child`](super::check_tenant_child) for
+/// [`TenantChild::Grant`](super::TenantChild::Grant)) and of
+/// [`list_service_grant_page`]'s statements, so a grant the read answers
+/// 404 is never listed, nor the other way round.
+macro_rules! has_grant_parents {
+    ($grant:literal) => {
+        concat!(
+            " AND EXISTS (SELECT 1 FROM principal AS p WHERE p.tenant_id = ",
+            $grant,
+            ".tenant_id AND p.id = ",
+            $grant,
+            ".actor_principal_id AND p.kind = 'workload') AND (",
+            $grant,
+            ".target_service_id IS NULL OR EXISTS (SELECT 1 FROM service_identity AS i \
+             JOIN principal AS q ON q.tenant_id = i.tenant_id AND q.id = i.id \
+             AND q.kind = 'service' WHERE i.tenant_id = ",
+            $grant,
+            ".tenant_id AND i.id = ",
+            $grant,
+            ".target_service_id))"
+        )
+    };
+}
+pub(super) use has_grant_parents;
+
+/// The service grants of one tenant [`list_service_grant_page`] fetched, by
+/// ID, each with its bindings and audiences and its `resource_constraints`
+/// rendered ([`Rendered`]), and whether one follows the last of them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ServiceGrantPage {
+    pub(crate) grants: Vec<Rendered<ServiceGrant>>,
+    /// A further grant of the tenant, with its actor and its target
+    /// ([`has_grant_parents!`]), exists after the last one fetched: the
+    /// fetch was cut by its budget, or it is full and one follows. Never set
+    /// on an empty fetch.
+    pub(crate) more: bool,
+}
+
+/// The probe of [`list_service_grant_page`]: the grants of the tenant `$1`
+/// that have their actor and their target ([`has_grant_parents!`]), after
+/// the ID `$2` (`NULL`: from the first), at most `$3`, by ID byte-wise, each
+/// row only its ID and its size: the length in bytes of the row as
+/// PostgreSQL writes it as a JSON object (`row_to_json` of every column of
+/// [`ServiceGrant`], its bindings and audiences included and `valid_until`
+/// as integer microseconds, so the members of the admin API's grant object,
+/// by the same names), plus the length of its ID as a JSON string, as the
+/// resource server probe measures a resource server. An estimate: it only
+/// bounds what is fetched. No row's `jsonb` reaches the caller.
+const GRANT_PROBE: &str = concat!(
+    "SELECT s.id, (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
+     FROM (SELECT ",
+    grant_columns!(),
+    " FROM service_grant WHERE tenant_id = $1",
+    has_grant_parents!("service_grant"),
+    " AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+     ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+);
+
+/// The rows of [`list_service_grant_page`]: every column of the grants of
+/// the tenant `$2` whose IDs are in `$1` and that have their actor and their
+/// target, by ID byte-wise, each with its bindings and audiences,
+/// `resource_constraints` as its text ([`Rendered`], as
+/// [`get_service_grant_rendered`] reads one).
+const GRANT_ROWS: &str = concat!(
+    "SELECT ",
+    grant_columns!(
+        "'{}'::jsonb AS resource_constraints, \
+         resource_constraints::text AS resource_constraints_text"
+    ),
+    " FROM service_grant WHERE id = ANY($1) AND tenant_id = $2",
+    has_grant_parents!("service_grant"),
+    " ORDER BY id COLLATE \"C\""
+);
+
+/// The leading service grants of the tenant `tenant_id` by ID byte-wise
+/// that a page of the admin API may hold, each with its actor and its target
+/// ([`has_grant_parents!`]: one written past its foreign keys is not
+/// listed), each row whole with its bindings and audiences, its
+/// `resource_constraints` rendered ([`Rendered`], so a stored value that
+/// cannot be rendered fails no page): at most `page.limit()`, and while the
+/// running sum of their sizes as [`GRANT_PROBE`] estimates them stays at
+/// most `fetch_budget`, but always the first, whatever its size, as the
+/// admin API's other pages read theirs. [`ServiceGrantPage::more`] says
+/// whether one follows the last one fetched. A tenant with none, or one that
+/// does not exist, is an empty page: the caller checks the tenant. A member
+/// other than `resource_constraints` that does not decode (a `valid_until`
+/// out of the service's range, scopes written past the domain) fails the
+/// page, as it fails the single read.
+///
+/// Two statements on `connection`, which the caller runs in one
+/// `REPEATABLE READ` transaction to read one snapshot (the admin API's
+/// grant list does). Takes no lock and writes nothing.
+pub(crate) async fn list_service_grant_page(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    page: Page<'_>,
+    fetch_budget: i64,
+) -> Result<ServiceGrantPage, RegistryError> {
+    let probe: Vec<(String, i64)> = sqlx::query_as(GRANT_PROBE)
+        .bind(tenant_id)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+    let taken = within(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        fetch_budget,
+    );
+    if taken == 0 {
+        return Ok(ServiceGrantPage {
+            grants: Vec::new(),
+            more: false,
+        });
+    }
+    let ids: Vec<&str> = probe[..taken].iter().map(|(id, _)| id.as_str()).collect();
+    let grants = sqlx::query_as(GRANT_ROWS)
+        .bind(&ids)
+        .bind(tenant_id)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(ServiceGrantPage {
+        grants,
+        more: taken < probe.len(),
+    })
 }
 
 /// Replaces the mutable columns of a grant of `tenant_id` at
@@ -561,6 +1056,21 @@ pub(crate) async fn update_service_grant<'e>(
     .fetch_one(executor)
     .await?;
     updated(&row)
+}
+
+/// `object` as a `jsonb` column gives it back, decoded as the rows' `jsonb`
+/// members are: PostgreSQL prints a number in full, so a `1e18` written as
+/// a float is read as the integer of 19 digits, and renders longer than it
+/// was submitted. It reads no table.
+pub(crate) async fn read_back_jsonb<'e>(
+    executor: impl PgExecutor<'e>,
+    object: &JsonObject,
+) -> Result<JsonObject, RegistryError> {
+    let Json(read) = sqlx::query_scalar::<_, Json<JsonObject>>("SELECT $1::jsonb")
+        .bind(Json(object))
+        .fetch_one(executor)
+        .await?;
+    Ok(read)
 }
 
 /// Hard-deletes the grant of `tenant_id` at `expected_revision` with its
@@ -610,12 +1120,14 @@ pub(crate) async fn delete_service_grant<'e>(
 /// actor: otherwise [`RegistryError::Invariant`] with
 /// `service_grant_binding_binding_id_fkey`. One already listed is
 /// [`RegistryError::AlreadyExists`] with `service_grant_binding_pkey`.
-/// Neither error changes the revision.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn add_service_grant_binding<'e>(
+/// Neither error changes the revision. On an impersonation grant the
+/// change is [`RegistryError::Guard`] (`0009`).
+///
+/// Unauthorized and unaudited: its one caller in the crate is
+/// `crate::admin::workload::apply_grant_binding_add`, the list statement of
+/// the audited [`crate::admin::add_service_grant_binding`] applied at once
+/// and of the approve of a `service_grant_binding_add`.
+pub(crate) async fn add_service_grant_binding<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     grant_id: &str,
@@ -648,11 +1160,10 @@ pub(super) async fn add_service_grant_binding<'e>(
 /// ([`RegistryError::Guard`]): at once on an executor that commits at once,
 /// at the caller's commit inside a transaction, unless a binding is added
 /// before it.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn remove_service_grant_binding<'e>(
+///
+/// Unauthorized and unaudited: its one caller in the crate is the audited
+/// [`crate::admin::remove_service_grant_binding`].
+pub(crate) async fn remove_service_grant_binding<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     grant_id: &str,
@@ -688,12 +1199,13 @@ pub(super) async fn remove_service_grant_binding<'e>(
 /// grant row, then the assignment `FOR SHARE`, then the caller's audit
 /// event.
 ///
+/// Unauthorized and unaudited: its one caller in the crate is
+/// `crate::admin::workload::apply_grant_audience_add`, the list statement
+/// of the audited [`crate::admin::add_service_grant_resource_server`]
+/// applied at once and of the approve of a `service_grant_audience_add`.
+///
 /// [`InvariantKind::AssignmentActive`]: super::InvariantKind::AssignmentActive
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn add_service_grant_resource_server<'e>(
+pub(crate) async fn add_service_grant_resource_server<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     grant_id: &str,
@@ -721,11 +1233,10 @@ pub(super) async fn add_service_grant_resource_server<'e>(
 /// `tenant_id` at `expected_revision` and advances its revision by one,
 /// returning the new revision. An audience not listed is
 /// [`RegistryError::NotFound`] and changes nothing.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn remove_service_grant_resource_server<'e>(
+///
+/// Unauthorized and unaudited: its one caller in the crate is the audited
+/// [`crate::admin::remove_service_grant_resource_server`].
+pub(crate) async fn remove_service_grant_resource_server<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     grant_id: &str,
@@ -750,6 +1261,141 @@ pub(super) async fn remove_service_grant_resource_server<'e>(
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        BINDING_PROBE, BINDING_ROWS, GRANT_PROBE, GRANT_ROWS, SERVICE_IDENTITY_PROBE,
+        SERVICE_IDENTITY_ROWS,
+    };
+    use crate::persistence::registry::micros;
+
+    /// The grant probe measures each row as the resource server probe does,
+    /// over every column of `ServiceGrant`, its bindings and audiences
+    /// included, of the grants of the one tenant `$1` with their actor and
+    /// their target after the cursor `$2` byte-wise, at most `$3`; the rows
+    /// statement reads the probed IDs of that tenant, with the same
+    /// condition, in the same order, `resource_constraints` as text.
+    #[test]
+    fn the_grant_page_statements_measure_then_read_the_probed_rows() {
+        assert!(
+            GRANT_PROBE.starts_with(
+                "SELECT s.id, (octet_length(row_to_json(s)::text) \
+                 + octet_length(to_json(s.id)::text))::bigint FROM (SELECT "
+            ),
+            "{GRANT_PROBE}"
+        );
+        assert!(
+            GRANT_PROBE.contains(concat!(
+                "(SELECT ",
+                grant_columns!(),
+                " FROM service_grant WHERE tenant_id = $1",
+                has_grant_parents!("service_grant"),
+                " AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+                 ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+            )),
+            "{GRANT_PROBE}"
+        );
+        assert!(GRANT_PROBE.contains(" AS resource_server_ids FROM "));
+        assert!(GRANT_ROWS.contains("resource_constraints::text AS resource_constraints_text"));
+        assert!(GRANT_ROWS.ends_with(concat!(
+            " FROM service_grant WHERE id = ANY($1) AND tenant_id = $2",
+            has_grant_parents!("service_grant"),
+            " ORDER BY id COLLATE \"C\""
+        )));
+        // The condition reads the actor and, when named, the target with its
+        // service principal.
+        assert_eq!(
+            has_grant_parents!("c"),
+            " AND EXISTS (SELECT 1 FROM principal AS p WHERE p.tenant_id = c.tenant_id \
+             AND p.id = c.actor_principal_id AND p.kind = 'workload') \
+             AND (c.target_service_id IS NULL OR EXISTS (SELECT 1 FROM service_identity AS i \
+             JOIN principal AS q ON q.tenant_id = i.tenant_id AND q.id = i.id \
+             AND q.kind = 'service' WHERE i.tenant_id = c.tenant_id \
+             AND i.id = c.target_service_id))"
+        );
+    }
+
+    /// The binding probe measures each row as the resource server probe
+    /// does, over every column of `PrincipalBinding`, of the bindings of the
+    /// one tenant `$1` with their trust source and workload principal after
+    /// the cursor `$2` byte-wise, at most `$3`; the rows statement reads the
+    /// probed IDs of that tenant, with the same condition, every column as
+    /// `get_principal_binding` reads one, in the same order.
+    #[test]
+    fn the_binding_page_statements_measure_then_read_the_probed_rows() {
+        assert!(
+            BINDING_PROBE.starts_with(
+                "SELECT s.id, (octet_length(row_to_json(s)::text) \
+                 + octet_length(to_json(s.id)::text))::bigint FROM (SELECT "
+            ),
+            "{BINDING_PROBE}"
+        );
+        assert!(
+            BINDING_PROBE.contains(concat!(
+                "(SELECT ",
+                binding_columns!(),
+                " FROM principal_binding WHERE tenant_id = $1",
+                has_binding_parents!("principal_binding"),
+                " AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+                 ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+            )),
+            "{BINDING_PROBE}"
+        );
+        assert_eq!(
+            BINDING_ROWS,
+            concat!(
+                "SELECT ",
+                binding_columns!(),
+                " FROM principal_binding WHERE id = ANY($1) AND tenant_id = $2",
+                has_binding_parents!("principal_binding"),
+                " ORDER BY id COLLATE \"C\""
+            )
+        );
+        // The condition reads both parents of the named row.
+        assert_eq!(
+            has_binding_parents!("c"),
+            " AND EXISTS (SELECT 1 FROM trust_source AS s WHERE s.tenant_id = c.tenant_id \
+             AND s.id = c.trust_source_id) AND EXISTS (SELECT 1 FROM principal AS p \
+             WHERE p.tenant_id = c.tenant_id AND p.id = c.workload_principal_id \
+             AND p.kind = 'workload')"
+        );
+    }
+
+    /// The service identity probe measures each row as the resource server
+    /// probe does, over every column of `ServiceIdentity`, its audiences
+    /// included, of the one tenant `$1` after the cursor `$2` byte-wise, at
+    /// most `$3`; the rows statement reads the probed IDs of that tenant in
+    /// the same order, `max_resource_constraints` as text.
+    #[test]
+    fn the_service_identity_page_statements_measure_then_read_the_probed_rows() {
+        assert!(
+            SERVICE_IDENTITY_PROBE.starts_with(
+                "SELECT s.id, (octet_length(row_to_json(s)::text) \
+                 + octet_length(to_json(s.id)::text))::bigint FROM (SELECT "
+            ),
+            "{SERVICE_IDENTITY_PROBE}"
+        );
+        assert!(
+            SERVICE_IDENTITY_PROBE.contains(concat!(
+                "(SELECT ",
+                service_columns!(),
+                " FROM service_identity WHERE tenant_id = $1",
+                has_service_principal!(),
+                " AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+                 ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+            )),
+            "{SERVICE_IDENTITY_PROBE}"
+        );
+        assert!(SERVICE_IDENTITY_PROBE.contains(" AS resource_server_ids FROM "));
+        assert!(
+            SERVICE_IDENTITY_ROWS
+                .contains("max_resource_constraints::text AS max_resource_constraints_text")
+        );
+        assert!(SERVICE_IDENTITY_ROWS.ends_with(concat!(
+            " FROM service_identity WHERE id = ANY($1) AND tenant_id = $2",
+            has_service_principal!(),
+            " ORDER BY id COLLATE \"C\""
+        )));
+    }
+
     #[test]
     fn list_add_bumps_the_owner_revision_and_copies_its_columns() {
         assert_eq!(

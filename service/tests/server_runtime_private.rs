@@ -4,119 +4,17 @@
 //! a runtime of `#[tokio::main]`'s defaults or one of its own.
 //!
 //! The source check reads `main.rs` with comments and string and character
-//! literals blanked, as `admin_http_private.rs` does: `main` is a plain
+//! literals blanked, through the shared `source_scan` module, as
+//! `admin_http_private.rs` does: `main` is a plain
 //! `fn main() -> ExitCode` that calls `server_runtime()` and `block_on`s on
 //! it; `main.rs` names `server_runtime` in its import and in `main` only,
 //! and names no `tokio::main`, no runtime `Builder` and no `Runtime`.
 //!
 //! It needs no database, so it is not `#[ignore]`d (inferred).
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+mod source_scan;
 
-fn service_src() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
-}
-
-/// `source` with comments and literals blanked: as
-/// `local_transport_private.rs`'s and `admin_http_private.rs`'s function of
-/// the same name.
-fn strip_comments_and_literals(source: &str) -> String {
-    let chars: Vec<char> = source.chars().collect();
-    let mut out = String::with_capacity(source.len());
-    let blank = |out: &mut String, run: &[char]| {
-        for c in run {
-            out.push(if *c == '\n' { '\n' } else { ' ' });
-        }
-    };
-    let is_identifier = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let mut i = 0;
-    while i < chars.len() {
-        let rest = &chars[i..];
-        let end = if rest.starts_with(&['/', '/']) {
-            rest.iter().position(|c| *c == '\n').unwrap_or(rest.len())
-        } else if rest.starts_with(&['/', '*']) {
-            let (mut depth, mut j) = (0_usize, 0);
-            while j < rest.len() {
-                if rest[j..].starts_with(&['/', '*']) {
-                    depth += 1;
-                    j += 2;
-                } else if rest[j..].starts_with(&['*', '/']) {
-                    depth -= 1;
-                    j += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            j
-        } else if rest[0] == 'r'
-            && !(i > 0 && is_identifier(chars[i - 1]) && !matches!(chars[i - 1], 'b' | 'c'))
-            && {
-                let hashes = rest[1..].iter().take_while(|c| **c == '#').count();
-                rest.get(1 + hashes) == Some(&'"')
-            }
-        {
-            let hashes = rest[1..].iter().take_while(|c| **c == '#').count();
-            let close: Vec<char> = std::iter::once('"')
-                .chain(std::iter::repeat_n('#', hashes))
-                .collect();
-            let body = 2 + hashes;
-            body + rest[body..]
-                .windows(close.len())
-                .position(|window| window == close.as_slice())
-                .map_or(rest.len() - body, |at| at + close.len())
-        } else if rest[0] == '"' {
-            let mut j = 1;
-            while j < rest.len() && rest[j] != '"' {
-                j += if rest[j] == '\\' { 2 } else { 1 };
-            }
-            (j + 1).min(rest.len())
-        } else if rest[0] == '\'' && rest.get(1) == Some(&'\\') {
-            2 + rest[2..]
-                .iter()
-                .skip(1)
-                .position(|c| *c == '\'')
-                .map_or(rest.len() - 2, |at| at + 2)
-        } else if rest[0] == '\'' && rest.get(2) == Some(&'\'') {
-            3
-        } else {
-            0
-        };
-        if end == 0 {
-            out.push(chars[i]);
-            i += 1;
-        } else {
-            blank(&mut out, &rest[..end]);
-            i += end;
-        }
-    }
-    out
-}
-
-fn identifier_count(text: &str, word: &str) -> usize {
-    let is_identifier = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    text.match_indices(word)
-        .filter(|(start, _)| {
-            let before = text[..*start].chars().next_back();
-            let after = text[start + word.len()..].chars().next();
-            !before.is_some_and(is_identifier) && !after.is_some_and(is_identifier)
-        })
-        .count()
-}
-
-fn read_stripped(relative: &str) -> String {
-    strip_comments_and_literals(&fs::read_to_string(service_src().join(relative)).unwrap())
-}
-
-/// The text with all whitespace removed.
-fn squeezed(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace()).collect()
-}
+use source_scan::{identifier_count, read_stripped, squeezed};
 
 #[test]
 fn main_runs_on_the_server_runtime() {

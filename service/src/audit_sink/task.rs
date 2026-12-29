@@ -123,6 +123,10 @@ impl SinkTask {
     /// [`MirroredDigest::Unchanged`]. A result whose write fails is kept
     /// and written again after a backoff until the write ends.
     ///
+    /// `previous`, the sink configured before this one
+    /// (`SKYOAUTH_AUDIT_SINK_PREVIOUS_*`), is drained in a handover of the
+    /// cursor from its digest (D6d), best effort.
+    ///
     /// # Errors
     ///
     /// When the operating system's random source cannot give the lease
@@ -134,10 +138,14 @@ impl SinkTask {
     pub fn spawn(
         pool: PgPool,
         sink: SinkConfig,
+        previous: Option<SinkConfig>,
         mirrored: MirroredDigest,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<Self, ForwarderInitError> {
-        let forwarder = Forwarder::new(pool, sink, false)?.recording(mirrored);
+        let mut forwarder = Forwarder::new(pool, sink, false)?.recording(mirrored);
+        if let Some(previous) = previous {
+            forwarder = forwarder.previous(previous);
+        }
         Ok(Self::start(forwarder, shutdown))
     }
 

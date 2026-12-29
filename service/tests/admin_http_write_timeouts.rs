@@ -3,7 +3,9 @@
 //! with `tower::ServiceExt::oneshot` through the tests' fake acceptor
 //! (`admin_http::test_support::with_admin_peer`), with a test's bounds
 //! (`AdminState::with_write_timeouts`): a `lock_timeout` of 200 ms and a
-//! `statement_timeout` of 5 s, or the two the other way round.
+//! `statement_timeout` of 5 s, or the two the other way round. Every
+//! connection of the tests' pools starts with both session timeouts set to
+//! 0 (none), a known baseline whatever the login role's own settings are.
 //!
 //! While a second session holds, uncommitted, a row a write locks (the
 //! tenant row's status `UPDATE`, the policy row, the caller's credential
@@ -16,13 +18,17 @@
 //! pending. With the audit chain head held, a write times out after its
 //! own statements ran (the source's `UPDATE`, the approve's insert, seen
 //! as their table locks while the write waits), and they are rolled back.
-//! The approve's `prepare_approval` and the reads, outside the write's
-//! transaction, are not delayed; another operator's write is not either. A
+//! The approve's approval reads and the reads, outside the write's
+//! transaction, are not delayed (they take no row lock); another
+//! operator's write is not either. A
 //! `FOR SHARE` holder of the tenant and policy rows blocks no write. Once
 //! the holder ends, the same requests apply. With the audit chain head held,
-//! one valid request of each of the seventeen write routes
+//! one valid request of each of the twenty-three write routes
 //! (`ADMIN_WRITE_ROUTES`, the test's list checked against it), the operator
-//! routes and the keyset version disable among them, times out the same
+//! routes, the egress allowlist routes, the resource server routes, the
+//! tenant assignment routes, the keyset create and rename and the keyset
+//! version disable among them,
+//! times out the same
 //! way. That the bounds are set for
 //! the transaction only, before the credential check, and that a
 //! statement past the `statement_timeout` is cut while one past the
@@ -65,7 +71,7 @@ use skyoauth_service::{
         registry::{ChainVerdict, verify_audit_chain},
     },
 };
-use sqlx::{Postgres, Transaction};
+use sqlx::{Postgres, Transaction, postgres::PgPoolOptions};
 use tower::ServiceExt;
 
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0123456789ab";
@@ -133,12 +139,35 @@ fn bounded(state: &AdminState, lock: Duration, statement: Duration) -> Router {
     admin_router(state.clone().with_write_timeouts(lock, statement))
 }
 
+/// A pool of `db`'s database whose every connection starts with no
+/// `lock_timeout` and no `statement_timeout` (0): a known baseline, so
+/// that a login role or a database with timeouts of its own cannot change
+/// the writes' bounds (the minimum rule) nor the holders' waits, and the
+/// timing assertions hold. A role's own timeouts are
+/// `admin_http_role_timeouts.rs`'s.
+async fn pool_without_timeouts(db: &TestDb) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(10))
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::raw_sql("SET lock_timeout = 0; SET statement_timeout = 0")
+                    .execute(conn)
+                    .await
+                    .map(drop)
+            })
+        })
+        .connect_with(db.connect_options())
+        .await
+        .unwrap()
+}
+
 /// The seeded database (plain SQL): the policy row (revision 1, the gate
 /// off), the tenant `ten_a` with the keyset `ks_1`, the egress entry of
 /// [`DISCOVERY`], and the operators of [`KEY_TRUST`] and [`KEY_SEC`].
 async fn seeded() -> (TestDb, PgPool) {
     let db = TestDb::create().await;
-    let pool = db.pool().await;
+    let pool = pool_without_timeouts(&db).await;
     persistence::migrate(&pool).await.unwrap();
     sqlx::query(
         "INSERT INTO instance_security_policy \
@@ -431,7 +460,9 @@ fn operation_uri(id: &str, action: &str) -> String {
 }
 
 /// What a write could change: the operation rows, the audit events, the
-/// trust sources, the keyset versions, the policy and tenant rows and the
+/// trust sources, the keyset versions, the policy and tenant rows, the
+/// egress allowlist entries, the resource servers, the tenant assignments,
+/// the resource actions, the checkers with their tenant sets and the
 /// operators' identities, credentials and bindings.
 async fn snapshot(pool: &PgPool) -> Vec<String> {
     let mut rows = Vec::new();
@@ -448,6 +479,23 @@ async fn snapshot(pool: &PgPool) -> Vec<String> {
         "SELECT id || ':' || status || ':' || revision FROM trust_keyset_version ORDER BY id",
         "SELECT widening_second_approver || ':' || revision FROM instance_security_policy",
         "SELECT id || ':' || status || ':' || revision FROM tenant ORDER BY id",
+        "SELECT id || ':' || status || ':' || revision FROM egress_allowlist_entry ORDER BY id",
+        "SELECT id || ':' || audience || ':' || status || ':' || revision \
+           FROM resource_server ORDER BY id",
+        "SELECT id || ':' || resource_server_id || ':' || tenant_id || ':' || status || ':' \
+           || revision FROM audience_tenant_assignment ORDER BY id",
+        "SELECT id || ':' || resource_server_id || ':' || action_name || ':' || status || ':' \
+           || revision FROM resource_action ORDER BY id",
+        "SELECT id || ':' || resource_server_id || ':' || public_mtls_identity || ':' \
+           || status || ':' || revision FROM resource_server_checker ORDER BY id",
+        "SELECT checker_id || ':' || tenant_id FROM resource_server_checker_tenant \
+           ORDER BY checker_id, tenant_id",
+        "SELECT id || ':' || tenant_id || ':' || kind || ':' || name || ':' || status || ':' \
+           || revision FROM principal ORDER BY id",
+        "SELECT id || ':' || name || ':' || status || ':' || revision \
+           FROM service_identity ORDER BY id",
+        "SELECT service_id || ':' || resource_server_id FROM service_identity_resource_server \
+           ORDER BY service_id, resource_server_id",
     ] {
         let found: Vec<String> = sqlx::query_scalar(statement).fetch_all(pool).await.unwrap();
         rows.push(statement.to_owned());
@@ -514,7 +562,7 @@ async fn set_gate(pool: &PgPool, on: bool) {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_held_tenant_row_bounds_the_source_writes() {
     let (db, pool) = seeded().await;
-    let holders = db.pool().await;
+    let holders = pool_without_timeouts(&db).await;
     let state = state(&pool);
     let router = bounded(&state, LOCK, STATEMENT);
     let object = applied(
@@ -585,7 +633,7 @@ async fn a_held_tenant_row_bounds_the_source_writes() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_held_policy_row_bounds_the_toggle_and_the_source_writes() {
     let (db, pool) = seeded().await;
-    let holders = db.pool().await;
+    let holders = pool_without_timeouts(&db).await;
     let router = bounded(&state(&pool), LOCK, STATEMENT);
     let object = applied(
         &post(&router, KEY_TRUST, SOURCES_A, &oidc("source-1")).await,
@@ -637,7 +685,7 @@ async fn a_held_policy_row_bounds_the_toggle_and_the_source_writes() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_held_operator_row_bounds_the_operators_writes() {
     let (db, pool) = seeded().await;
-    let holders = db.pool().await;
+    let holders = pool_without_timeouts(&db).await;
     let router = bounded(&state(&pool), LOCK, STATEMENT);
     let object = applied(
         &post(&router, KEY_TRUST, SOURCES_A, &oidc("source-1")).await,
@@ -684,7 +732,7 @@ async fn a_held_operator_row_bounds_the_operators_writes() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_held_keyset_row_bounds_the_keyset_version_create() {
     let (db, pool) = seeded().await;
-    let holders = db.pool().await;
+    let holders = pool_without_timeouts(&db).await;
     let router = bounded(&state(&pool), LOCK, STATEMENT);
     let before = snapshot(&pool).await;
     let holder = hold(
@@ -712,17 +760,17 @@ async fn a_held_keyset_row_bounds_the_keyset_version_create() {
 /// Under the gate: with the tenant row's status `UPDATE` held, the approve
 /// of a pending trust source create waits for the tenant row no longer
 /// than the `lock_timeout`, and the operation stays pending; its
-/// `prepare_approval`, outside the transaction, does not wait for the row
-/// (the approve of an unknown operation answers its 404, which it would
-/// never do while waiting: no timeout bounds that read), nor does the
-/// operation's read. With
+/// approval reads, in their own read transaction before the write's, do not
+/// wait for the row (the approve of an unknown operation answers its 404 at
+/// once: those reads take no row lock; a table lock they wait behind is the
+/// unit tests' of `admin_http::write`), nor does the operation's read. With
 /// two operation rows held `FOR UPDATE`, their cancel and reject time out
 /// the same way. Once the holders end, the three apply.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_held_lock_bounds_the_approve_cancel_and_reject() {
     let (db, pool) = seeded().await;
-    let holders = db.pool().await;
+    let holders = pool_without_timeouts(&db).await;
     let router = bounded(&state(&pool), LOCK, STATEMENT);
     set_gate(&pool, true).await;
     let (approved, echo) = pending(&post(&router, KEY_TRUST, SOURCES_A, &oidc("one")).await);
@@ -839,7 +887,7 @@ async fn sent_while_watching(
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_timeout_after_the_writes_own_statements_rolls_them_back() {
     let (db, pool) = seeded().await;
-    let holders = db.pool().await;
+    let holders = pool_without_timeouts(&db).await;
     let state = state(&pool);
     let router = bounded(&state, LOCK, STATEMENT);
     // A longer bound while the test watches the write's locks.
@@ -903,7 +951,7 @@ async fn a_timeout_after_the_writes_own_statements_rolls_them_back() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_held_for_share_lock_blocks_no_write() {
     let (db, pool) = seeded().await;
-    let holders = db.pool().await;
+    let holders = pool_without_timeouts(&db).await;
     let router = bounded(&state(&pool), LOCK, STATEMENT);
     let object = applied(
         &post(&router, KEY_TRUST, SOURCES_A, &oidc("source-1")).await,
@@ -977,7 +1025,7 @@ fn is_path_of(pattern: &str, uri: &str) -> bool {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_timeout() {
     let (db, pool) = seeded().await;
-    let holders = db.pool().await;
+    let holders = pool_without_timeouts(&db).await;
     let router = bounded(&state(&pool), LOCK, STATEMENT);
     for (admin, key, role) in [
         ("adm_sec2", KEY_SEC2, "security_admin"),
@@ -990,6 +1038,155 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     sqlx::query(
         "INSERT INTO admin_role_binding (id, admin_id, role, tenant_id, status) \
          VALUES ('rb_aud_off', 'adm_aud', 'auditor', 'ten_a', 'disabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // A resource server to disable and one to assign `ten_a` to; another,
+    // with an assignment of `ten_a` to disable.
+    sqlx::query(
+        "INSERT INTO resource_server \
+           (id, audience, name, allowed_profiles, scopes, constraint_versions, status) \
+         VALUES ('rsrv_t', 'https://api-t.example.com', 'api', '[\"wif\"]', '[\"read\"]', \
+           '[]', 'enabled'), \
+           ('rsrv_u', 'https://api-u.example.com', 'api', '[\"wif\"]', '[\"read\"]', \
+           '[]', 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO audience_tenant_assignment \
+           (id, resource_server_id, tenant_id, allowed_profiles, allowed_scopes, \
+            constraint_versions, status) \
+         VALUES ('ata_u', 'rsrv_u', 'ten_a', '[\"wif\"]', '[\"read\"]', '[]', 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // An action of `rsrv_u` to update (an action has no short form).
+    sqlx::query(
+        "INSERT INTO resource_action \
+           (id, resource_server_id, action_name, required_scopes, accepted_profiles, \
+            required_resource_dimensions, live_check_required, status) \
+         VALUES ('act_u', 'rsrv_u', 'read', '[\"read\"]', '[\"wif\"]', '[]', false, 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Checkers of `rsrv_u`: one to disable, one to give `ten_a`, one to take
+    // `ten_a` from (each at revision 1, as each request expects in both
+    // passes).
+    sqlx::query(
+        "INSERT INTO resource_server_checker \
+           (id, resource_server_id, public_mtls_identity, key_algorithm, status) \
+         VALUES ('chk_u', 'rsrv_u', 'spki-sha256:chk_u', 'ed25519', 'enabled'), \
+           ('chk_v', 'rsrv_u', 'spki-sha256:chk_v', 'ed25519', 'enabled'), \
+           ('chk_w', 'rsrv_u', 'spki-sha256:chk_w', 'ed25519', 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO resource_server_checker_tenant (checker_id, resource_server_id, tenant_id) \
+         VALUES ('chk_w', 'rsrv_u', 'ten_a')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // A tenant of its own to disable (at revision 1, as the request expects
+    // in both passes), so that `ten_a` stays enabled.
+    sqlx::query(
+        "INSERT INTO tenant (id, name, secret_namespace, status) \
+         VALUES ('ten_t', 'Tenant T', 'ns_t', 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // A workload principal of `ten_a` to disable; a resource server with an
+    // assignment of `ten_a` of its own (the one of `rsrv_u` is disabled
+    // above); services of `ten_a`: one to disable, one to give `rsrv_v`, one
+    // to take `rsrv_v` from; a workload principal and a trust source of
+    // `ten_a` for the bindings: one to disable, one (disabled) to delete
+    // (each at revision 1, as each request expects in both passes).
+    sqlx::raw_sql(
+        "INSERT INTO principal (id, tenant_id, kind, name, status) \
+           VALUES ('wld_t', 'ten_a', 'workload', 'wld-t', 'enabled'), \
+           ('svc_t', 'ten_a', 'service', 'svc-t', 'enabled'), \
+           ('svc_u', 'ten_a', 'service', 'svc-u', 'enabled'), \
+           ('svc_w', 'ten_a', 'service', 'svc-w', 'enabled'); \
+         INSERT INTO resource_server \
+           (id, audience, name, allowed_profiles, scopes, constraint_versions, status) \
+           VALUES ('rsrv_v', 'https://api-v.example.com', 'api', '[\"wif\"]', '[\"read\"]', \
+           '[]', 'enabled'); \
+         INSERT INTO audience_tenant_assignment \
+           (id, resource_server_id, tenant_id, allowed_profiles, allowed_scopes, \
+            constraint_versions, status) \
+           VALUES ('ata_v', 'rsrv_v', 'ten_a', '[\"wif\"]', '[\"read\"]', '[]', 'enabled'); \
+         INSERT INTO service_identity \
+           (id, tenant_id, name, max_scopes, max_resource_constraints, status) \
+           VALUES ('svc_t', 'ten_a', 'svc-t', '[]', '{}', 'enabled'), \
+           ('svc_u', 'ten_a', 'svc-u', '[]', '{}', 'enabled'), \
+           ('svc_w', 'ten_a', 'svc-w', '[]', '{}', 'enabled'); \
+         INSERT INTO service_identity_resource_server (service_id, tenant_id, resource_server_id) \
+           VALUES ('svc_w', 'ten_a', 'rsrv_v'); \
+         INSERT INTO principal (id, tenant_id, kind, name, status) \
+           VALUES ('wld_u', 'ten_a', 'workload', 'wld-u', 'enabled'); \
+         INSERT INTO trust_keyset (id, tenant_id, name, status) \
+           VALUES ('ks_t', 'ten_a', 'keyset-t', 'enabled'); \
+         INSERT INTO trust_source (id, tenant_id, name, kind, exact_issuer, jwks_keyset_id, \
+           audiences, algorithms, proof_bounds, assertion_profile, replay_mode, status) \
+           VALUES ('tsrc_t', 'ten_a', 'source-t', 'uploaded_jwks', 'https://issuer.example', \
+           'ks_t', '[\"a\"]', '[\"ES256\"]', '{}', 'reusable_jwt', 'reusable', 'enabled'); \
+         INSERT INTO principal_binding (id, tenant_id, name, trust_source_id, profile, \
+           claim_match_policy, workload_principal_id, status) \
+           VALUES ('bnd_t', 'ten_a', 'bnd-t', 'tsrc_t', 'generic_production', \
+           '{\"sub\":\"t\"}', 'wld_u', 'enabled'), \
+           ('bnd_u', 'ten_a', 'bnd-u', 'tsrc_t', 'generic_production', \
+           '{\"sub\":\"u\"}', 'wld_u', 'disabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // For the grants: a workload principal of `ten_a` with two bindings of
+    // its own, a service of `ten_a`, and grants of that principal: one to
+    // disable, one (disabled) to delete, one to give a binding and
+    // `rsrv_v`, one to take a binding from and one to take `rsrv_v` from
+    // (each at revision 1, as each request expects in both passes, so no
+    // two writes share a grant). One statement, so the commit-time check
+    // finds a binding on each grant.
+    sqlx::raw_sql(
+        "INSERT INTO principal (id, tenant_id, kind, name, status) \
+           VALUES ('wld_g', 'ten_a', 'workload', 'wld-g', 'enabled'), \
+           ('svc_g', 'ten_a', 'service', 'svc-g', 'enabled'); \
+         INSERT INTO service_identity \
+           (id, tenant_id, name, max_scopes, max_resource_constraints, status) \
+           VALUES ('svc_g', 'ten_a', 'svc-g', '[]', '{}', 'enabled'); \
+         INSERT INTO principal_binding (id, tenant_id, name, trust_source_id, profile, \
+           claim_match_policy, workload_principal_id, status) \
+           VALUES ('bnd_g', 'ten_a', 'bnd-g', 'tsrc_t', 'generic_production', \
+           '{\"sub\":\"g\"}', 'wld_g', 'enabled'), \
+           ('bnd_h', 'ten_a', 'bnd-h', 'tsrc_t', 'generic_production', \
+           '{\"sub\":\"h\"}', 'wld_g', 'enabled'); \
+         INSERT INTO service_grant (id, tenant_id, name, actor_principal_id, \
+           target_service_id, mode, scopes, resource_constraints, max_ttl, status, \
+           activation_state) \
+           VALUES ('grt_t', 'ten_a', 'grt-t', 'wld_g', NULL, 'direct', '[\"read\"]', '{}', \
+           60, 'enabled', 'not_required'), \
+           ('grt_u', 'ten_a', 'grt-u', 'wld_g', NULL, 'direct', '[\"read\"]', '{}', \
+           60, 'disabled', 'not_required'), \
+           ('grt_v', 'ten_a', 'grt-v', 'wld_g', 'svc_g', 'delegation', '[\"read\"]', '{}', \
+           60, 'enabled', 'not_required'), \
+           ('grt_w', 'ten_a', 'grt-w', 'wld_g', NULL, 'direct', '[\"read\"]', '{}', \
+           60, 'enabled', 'not_required'), \
+           ('grt_x', 'ten_a', 'grt-x', 'wld_g', NULL, 'direct', '[\"read\"]', '{}', \
+           60, 'enabled', 'not_required'); \
+         INSERT INTO service_grant_binding (grant_id, binding_id, tenant_id, actor_principal_id) \
+           VALUES ('grt_t', 'bnd_g', 'ten_a', 'wld_g'), ('grt_u', 'bnd_g', 'ten_a', 'wld_g'), \
+           ('grt_v', 'bnd_g', 'ten_a', 'wld_g'), ('grt_w', 'bnd_g', 'ten_a', 'wld_g'), \
+           ('grt_w', 'bnd_h', 'ten_a', 'wld_g'), ('grt_x', 'bnd_g', 'ten_a', 'wld_g'); \
+         INSERT INTO service_grant_resource_server (grant_id, tenant_id, resource_server_id) \
+           VALUES ('grt_x', 'ten_a', 'rsrv_v')",
     )
     .execute(&pool)
     .await
@@ -1025,7 +1222,7 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     let tenant = |(id, _): &(String, Value), action: &str| operation_uri(id, action);
     let echo = |(_, echo): &(String, Value)| echo.clone();
 
-    let cases: [(Method, &str, &str, String, Value); 17] = [
+    let cases: [(Method, &str, &str, String, Value); 49] = [
         (
             Method::POST,
             admin_http::INSTANCE_APPROVE,
@@ -1074,6 +1271,22 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             KEY_SEC,
             POLICY.to_owned(),
             toggle(false, policy_revision),
+        ),
+        (
+            Method::POST,
+            admin_http::KEYSETS,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/keysets".to_owned(),
+            json!({"name": "keyset-new", "status": "enabled", "acknowledge_widening": true}),
+        ),
+        (
+            // A rename of `ks_1` that keeps it enabled, so the version
+            // write below still finds its parent as seeded.
+            Method::PATCH,
+            admin_http::KEYSET,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/keysets/ks_1".to_owned(),
+            json!({"name": "keyset-1b", "status": "enabled", "expected_revision": 1}),
         ),
         (
             Method::POST,
@@ -1147,6 +1360,255 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             KEY_SEC,
             "/admin/v1/operator-roles/rb_aud_off".to_owned(),
             json!({"status": "enabled", "expected_revision": 1, "acknowledge_widening": true}),
+        ),
+        (
+            Method::POST,
+            admin_http::EGRESS_ALLOWLIST,
+            KEY_SEC,
+            admin_http::EGRESS_ALLOWLIST.to_owned(),
+            json!({
+                "purpose": "jwks", "exact_destination": "https://issuer.example/jwks",
+                "status": "enabled", "acknowledge_widening": true,
+            }),
+        ),
+        (
+            Method::PATCH,
+            admin_http::EGRESS_ENTRY,
+            KEY_SEC,
+            "/admin/v1/egress-allowlist/egr_disc".to_owned(),
+            short_disable(1),
+        ),
+        (
+            Method::POST,
+            admin_http::RESOURCE_SERVERS,
+            KEY_SEC,
+            admin_http::RESOURCE_SERVERS.to_owned(),
+            json!({
+                "audience": "https://api-new.example.com", "name": "api",
+                "allowed_profiles": ["wif"], "scopes": ["read"], "constraint_versions": [],
+                "status": "enabled",
+            }),
+        ),
+        (
+            Method::PATCH,
+            admin_http::RESOURCE_SERVER,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_t".to_owned(),
+            short_disable(1),
+        ),
+        (
+            Method::POST,
+            admin_http::TENANT_ASSIGNMENTS,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_t/tenant-assignments".to_owned(),
+            json!({
+                "tenant_id": "ten_a", "allowed_profiles": ["wif"], "allowed_scopes": ["read"],
+                "constraint_versions": [], "status": "enabled",
+            }),
+        ),
+        (
+            Method::PATCH,
+            admin_http::TENANT_ASSIGNMENT,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_u/tenant-assignments/ata_u".to_owned(),
+            short_disable(1),
+        ),
+        (
+            Method::POST,
+            admin_http::RESOURCE_ACTIONS,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_t/actions".to_owned(),
+            json!({
+                "action_name": "write", "required_scopes": ["read"],
+                "accepted_profiles": ["wif"], "required_resource_dimensions": [],
+                "live_check_required": false, "stream_capable": false,
+                "max_stream_duration_seconds": null, "max_session_lease_seconds": 15,
+                "status": "enabled",
+            }),
+        ),
+        (
+            Method::PATCH,
+            admin_http::RESOURCE_ACTION,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_u/actions/act_u".to_owned(),
+            json!({
+                "required_scopes": ["read"], "accepted_profiles": ["wif"],
+                "required_resource_dimensions": [], "live_check_required": false,
+                "stream_capable": false, "max_stream_duration_seconds": null,
+                "max_session_lease_seconds": 15, "status": "disabled", "expected_revision": 1,
+            }),
+        ),
+        (
+            Method::POST,
+            admin_http::CHECKER_IDENTITIES,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_t/checker-identities".to_owned(),
+            json!({"public_key_der": base64url(&spki(20)), "status": "enabled"}),
+        ),
+        (
+            Method::PATCH,
+            admin_http::CHECKER_IDENTITY,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_u/checker-identities/chk_u".to_owned(),
+            json!({"public_key_der": null, "status": "disabled", "expected_revision": 1}),
+        ),
+        (
+            Method::POST,
+            admin_http::CHECKER_TENANTS,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_u/checker-identities/chk_v/tenants".to_owned(),
+            json!({"tenant_id": "ten_a", "expected_revision": 1}),
+        ),
+        (
+            Method::DELETE,
+            admin_http::CHECKER_TENANT,
+            KEY_SEC,
+            "/admin/v1/resource-servers/rsrv_u/checker-identities/chk_w/tenants/ten_a".to_owned(),
+            json!({"expected_revision": 1}),
+        ),
+        (
+            Method::POST,
+            admin_http::TENANTS,
+            KEY_SEC,
+            admin_http::TENANTS.to_owned(),
+            json!({"name": "Tenant N", "status": "enabled"}),
+        ),
+        (
+            Method::PATCH,
+            admin_http::TENANT,
+            KEY_SEC,
+            "/admin/v1/tenants/ten_t".to_owned(),
+            json!({"status": "disabled", "expected_revision": 1}),
+        ),
+        (
+            Method::POST,
+            admin_http::PRINCIPALS,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/principals".to_owned(),
+            json!({"name": "runner", "status": "enabled"}),
+        ),
+        (
+            Method::PATCH,
+            admin_http::PRINCIPAL,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/principals/wld_t".to_owned(),
+            json!({"status": "disabled", "expected_revision": 1}),
+        ),
+        (
+            Method::POST,
+            admin_http::SERVICES,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/services".to_owned(),
+            json!({
+                "name": "svc-new", "max_scopes": ["read"], "max_resource_constraints": {},
+                "resource_server_ids": ["rsrv_v"], "status": "enabled",
+            }),
+        ),
+        (
+            Method::PATCH,
+            admin_http::SERVICE,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/services/svc_t".to_owned(),
+            json!({"status": "disabled", "expected_revision": 1}),
+        ),
+        (
+            Method::POST,
+            admin_http::SERVICE_AUDIENCES,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/services/svc_u/audiences".to_owned(),
+            json!({"resource_server_id": "rsrv_v", "expected_revision": 1}),
+        ),
+        (
+            Method::DELETE,
+            admin_http::SERVICE_AUDIENCE,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/services/svc_w/audiences/rsrv_v".to_owned(),
+            json!({"expected_revision": 1}),
+        ),
+        (
+            Method::POST,
+            admin_http::BINDINGS,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/bindings".to_owned(),
+            json!({
+                "name": "bnd-new", "trust_source_id": "tsrc_t",
+                "profile": "generic_production", "claim_match_policy": {"sub": "n"},
+                "workload_principal_id": "wld_u", "status": "enabled",
+                "acknowledge_widening": true,
+            }),
+        ),
+        (
+            Method::PATCH,
+            admin_http::BINDING,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/bindings/bnd_t".to_owned(),
+            json!({"status": "disabled", "expected_revision": 1}),
+        ),
+        (
+            Method::DELETE,
+            admin_http::BINDING,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/bindings/bnd_u".to_owned(),
+            json!({"expected_revision": 1, "acknowledge_widening": true}),
+        ),
+        (
+            Method::POST,
+            admin_http::GRANTS,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/grants".to_owned(),
+            json!({
+                "name": "grt-new", "actor_principal_id": "wld_g",
+                "target_service_id": null, "mode": "direct", "scopes": ["read"],
+                "default_scopes": null, "resource_constraints": {}, "max_ttl": 60,
+                "valid_until": null, "status": "enabled",
+                "activation_state": "not_required", "allowed_binding_ids": ["bnd_g"],
+                "resource_server_ids": [], "acknowledge_widening": true,
+            }),
+        ),
+        (
+            Method::PATCH,
+            admin_http::GRANT,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/grants/grt_t".to_owned(),
+            json!({"status": "disabled", "expected_revision": 1}),
+        ),
+        (
+            Method::DELETE,
+            admin_http::GRANT,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/grants/grt_u".to_owned(),
+            json!({"expected_revision": 1, "acknowledge_widening": true}),
+        ),
+        (
+            Method::POST,
+            admin_http::GRANT_BINDINGS,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/grants/grt_v/bindings".to_owned(),
+            json!({"binding_id": "bnd_h", "expected_revision": 1, "acknowledge_widening": true}),
+        ),
+        (
+            Method::DELETE,
+            admin_http::GRANT_BINDING,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/grants/grt_w/bindings/bnd_h".to_owned(),
+            json!({"expected_revision": 1}),
+        ),
+        (
+            Method::POST,
+            admin_http::GRANT_AUDIENCES,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/grants/grt_v/audiences".to_owned(),
+            json!({
+                "resource_server_id": "rsrv_v", "expected_revision": 1,
+                "acknowledge_widening": true,
+            }),
+        ),
+        (
+            Method::DELETE,
+            admin_http::GRANT_AUDIENCE,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_a/grants/grt_x/audiences/rsrv_v".to_owned(),
+            json!({"expected_revision": 1}),
         ),
     ];
     let routes: Vec<(Method, &str)> = (cases.iter())

@@ -25,6 +25,9 @@ sqlx = { version = "=0.9.1", default-features = false, features = ["postgres", "
 # `sync` and `time` for the replica harness (src/rep.rs): its barrier and
 # deadlines.
 tokio = { version = "1.54.1", features = ["rt", "sync", "time"] }
+# `TestDb::runtime_login_url` rewrites the database URL: the same version
+# as the service's.
+url = "2.5.8"
 
 [dev-dependencies]
 # The service with `test-support`, for the scenario tests only: they set up
@@ -63,15 +66,42 @@ ed25519-dalek = { version = "3.0.0", default-features = false }
 # run alone. The edge goes from this package to the operator crate only:
 # `skyoauth-operator` keeps no dependency on `skyoauth-service`, not even
 # as a dev-dependency (its manifest), so it still builds and tests with no
-# server or database.
+# server or database. The `recovery_offline_db` example below reads a
+# hybrid pair's public key file with its parser (`parse_public_key_file`).
 skyoauth-operator = { path = "../operator" }
+# The admin TLS harness (`harness/admin_tls.rs`): a blocking `rustls` client
+# that presents the fixture leaves of `_tls/tls.test-key.json` to the admin
+# listener, and its certificate checks. The same version and features as
+# the service's line (aws-lc-rs default provider), so this edge changes no
+# build. Not `tokio-rustls`: the service manifest is its only dependant
+# (`service/tests/ungated_writes_private.rs`).
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 serde_json = "1.0.154"
 # `rt-multi-thread` so replica races run in parallel
 # (`#[tokio::test(flavor = "multi_thread")]`).
 tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread"] }
+
+# Environment `hermetic` (layout §1.1): no database and no network. Run by
+# the `scenarios-hermetic` job, on x86_64 and aarch64.
+[[test]]
+name = "hermetic"
+path = "hermetic.rs"
 
 # Environment `pg` (layout §1.1): needs SKYOAUTH_IT_DATABASE_URL. Run by the
 # `scenarios-pg` job.
 [[test]]
 name = "pg"
 path = "pg.rs"
+
+# The database half of A64's `recovery-offline` chain (layout §5 Q6): a
+# helper run as a process by the chain's jobs and by the `recovery_offline`
+# target of `skyoauth-operator`, which keeps no dependency on the service.
+# It issues and applies a recovery challenge with the registry's own
+# functions at an injected clock, which the served binary never takes. An
+# example, so that no `cargo build` of the workspace or release builds it,
+# with `test = false`, so that no test run builds it as a test; outside
+# `examples/` (the target discovery of scripts/ci/root-transport-run.test.mjs).
+[[example]]
+name = "recovery_offline_db"
+path = "helpers/recovery_offline_db.rs"
+test = false

@@ -16,8 +16,11 @@ use std::fmt;
 
 use sqlx::{Connection, PgPool};
 
+use std::time::Duration;
+
 use super::config::RUNTIME_ROLE_VAR;
 use super::start_checks::{RoleCheckError, RoleReport, RoleSubject, RoleViolation, check_role};
+use super::{MIGRATE_LOCK_WAIT, lock_timeout_setting};
 
 /// The grants step's SQL, run in one transaction: a dedicated
 /// transaction-level advisory lock; a check that a schema is selected,
@@ -199,13 +202,28 @@ impl From<sqlx::Error> for GrantsStepError {
 /// of) every table, sequence, function and type of the schema, or when the
 /// role check refuses the runtime role. The role check's warnings (an extra
 /// `SELECT`, another role that can write the tables) are logged and
-/// returned. `migrate` calls it after the migrations, on every run.
+/// returned. `migrate` calls it after the migrations, on every run. Each
+/// lock wait in the transaction is bounded by [`MIGRATE_LOCK_WAIT`].
 pub async fn apply_runtime_privileges(
     pool: &PgPool,
     runtime_role: &str,
 ) -> Result<RoleReport, GrantsStepError> {
+    apply_runtime_privileges_within(pool, runtime_role, MIGRATE_LOCK_WAIT).await
+}
+
+/// [`apply_runtime_privileges`] with `lock_wait` as the bound of each lock
+/// wait.
+pub async fn apply_runtime_privileges_within(
+    pool: &PgPool,
+    runtime_role: &str,
+    lock_wait: Duration,
+) -> Result<RoleReport, GrantsStepError> {
     let mut conn = pool.acquire().await?;
     let mut tx = conn.begin().await?;
+    sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, true)")
+        .bind(lock_timeout_setting(lock_wait))
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SELECT pg_catalog.set_config('skyoauth.runtime_role', $1, true)")
         .bind(runtime_role)
         .execute(&mut *tx)
@@ -263,21 +281,35 @@ mod tests {
     }
 
     /// The tables of section 4 of the proposal.
-    const CLASSIFIED: [&str; 29] = [
+    const CLASSIFIED: [&str; 45] = [
         "_sqlx_migrations",
         "admin_credential",
         "admin_identity",
         "admin_role_binding",
         "administrative_operation",
+        "application_origin",
         "audience_tenant_assignment",
         "audit_chain_head",
         "audit_event",
         "audit_sink_cursor",
+        "browser_flow_binding",
+        "cli_refresh_credential",
+        "cli_refresh_family",
         "consumed_assertion",
         "egress_allowlist_entry",
+        "human_access_policy",
+        "human_authentication",
+        "human_provider",
         "instance_security_policy",
+        "issuer_key_version",
+        "oauth_authorization_code",
+        "oauth_authorization_request",
+        "oauth_client",
+        "oauth_client_resource_server",
+        "oidc_transaction",
         "principal",
         "principal_binding",
+        "recovery_key_history",
         "recovery_state",
         "resource_action",
         "resource_server",
@@ -289,7 +321,9 @@ mod tests {
         "service_grant_resource_server",
         "service_identity",
         "service_identity_resource_server",
+        "session",
         "tenant",
+        "tenant_login_state",
         "trust_keyset",
         "trust_keyset_version",
         "trust_source",
@@ -336,8 +370,9 @@ mod tests {
             }
         );
         // DELETE only on the list tables, whose rows the 0006 guards do not
-        // keep, and on service_grant, whose writer (S3b) deletes a disabled,
-        // non-impersonation grant (F6: not on principal_binding or
+        // keep, on service_grant, whose writer (S3b) deletes a disabled,
+        // non-impersonation grant, and on principal_binding, whose writer
+        // (S3c-1) deletes a disabled, unreferenced binding (F6: not on
         // consumed_assertion until a writer exists).
         let deletable: BTreeSet<&str> = entries
             .iter()
@@ -347,6 +382,7 @@ mod tests {
         assert_eq!(
             deletable,
             BTreeSet::from([
+                "principal_binding",
                 "resource_server_checker_tenant",
                 "service_grant",
                 "service_grant_binding",
@@ -359,14 +395,18 @@ mod tests {
         // lease and replicas").
         let cursor = &entries["audit_sink_cursor"];
         assert!(cursor.select && !cursor.insert && !cursor.delete);
-        // Every table gets INSERT but these four, and SELECT but the two
-        // of the second list.
+        // Every table gets INSERT but these six (no route writes the
+        // issuer keys of 0013 yet, and only the provider transition, T13.9,
+        // will write the login state of 0014), and SELECT but the two of
+        // the second list.
         for (name, entry) in &entries {
             if ![
                 "schema_info",
                 "_sqlx_migrations",
                 "audit_chain_head",
                 "audit_sink_cursor",
+                "issuer_key_version",
+                "tenant_login_state",
             ]
             .contains(&name.as_str())
             {
@@ -377,6 +417,16 @@ mod tests {
             }
         }
         assert_eq!(entries["service_grant_binding"].update, ["grant_id"]);
+        // The login state of 0014 is read only until T13.9 lands.
+        assert_eq!(
+            entries["tenant_login_state"],
+            Entry {
+                select: true,
+                insert: false,
+                delete: false,
+                update: Vec::new(),
+            }
+        );
     }
 
     /// The `UPDATE` columns of section 4's table, written out here and not
@@ -389,7 +439,7 @@ mod tests {
     /// `service_grant_binding`'s `grant_id` is the lock-only grant of F5.
     #[test]
     fn the_grants_file_updates_exactly_the_columns_of_section_4() {
-        let pinned: [(&str, &[&str]); 29] = [
+        let pinned: [(&str, &[&str]); 45] = [
             ("_sqlx_migrations", &[]),
             ("admin_credential", &["status", "revoked_at"]),
             ("admin_identity", &["status"]),
@@ -403,6 +453,12 @@ mod tests {
                     "outcome",
                     "revision",
                 ],
+            ),
+            // The security write of `persistence::human` (0014): the
+            // origin's compare-and-set counter is `security_revision`.
+            (
+                "application_origin",
+                &["security_status", "security_reason", "security_revision"],
             ),
             (
                 "audience_tenant_assignment",
@@ -427,8 +483,42 @@ mod tests {
                     "updated_at",
                 ],
             ),
+            // The one-time consumptions of `persistence::human` (0015).
+            ("browser_flow_binding", &["consumed_at"]),
+            // The rotation, retry receipt and envelope purge of
+            // `persistence::human` (0016).
+            (
+                "cli_refresh_credential",
+                &[
+                    "consumed_at",
+                    "retry_request_id_hash",
+                    "retry_payload_hash",
+                    "retry_until",
+                    "retry_successor_generation",
+                    "retry_policy_revision",
+                    "encrypted_retry_response",
+                    "retry_encryption_key_ref",
+                ],
+            ),
+            // The generation, the narrowed limits and the revocation of
+            // `persistence::human` (0016).
+            (
+                "cli_refresh_family",
+                &[
+                    "absolute_expires_at",
+                    "idle_timeout_seconds",
+                    "idle_expires_at",
+                    "current_generation",
+                    "last_issued_at",
+                    "revoked_at",
+                ],
+            ),
             ("consumed_assertion", &[]),
             ("egress_allowlist_entry", &["status", "revision"]),
+            // The status writes and the revocation of `persistence::human`.
+            ("human_access_policy", &["status", "revision"]),
+            ("human_authentication", &["revoked_at"]),
+            ("human_provider", &["status", "revision"]),
             (
                 "instance_security_policy",
                 &[
@@ -440,6 +530,25 @@ mod tests {
                     "revision",
                 ],
             ),
+            ("issuer_key_version", &[]),
+            // The one-time code consumption of `persistence::human` (0016).
+            ("oauth_authorization_code", &["consumed_at"]),
+            // The binding, approval and consumption of `persistence::human`
+            // (0016).
+            (
+                "oauth_authorization_request",
+                &[
+                    "browser_flow_hash",
+                    "principal_id",
+                    "human_authentication_id",
+                    "confirmation_status",
+                    "approved_at",
+                    "consumed_at",
+                ],
+            ),
+            ("oauth_client", &["status", "revision"]),
+            ("oauth_client_resource_server", &[]),
+            ("oidc_transaction", &["consumed_at"]),
             ("principal", &["name", "status", "revision"]),
             (
                 "principal_binding",
@@ -451,9 +560,16 @@ mod tests {
                     "revision",
                 ],
             ),
+            // Append-only: inserted with each key, never updated.
+            ("recovery_key_history", &[]),
             (
                 "recovery_state",
-                &["recovery_public_key", "recovery_key_epoch", "revision"],
+                &[
+                    "recovery_key_algorithm",
+                    "recovery_public_key",
+                    "recovery_key_epoch",
+                    "revision",
+                ],
             ),
             (
                 "resource_action",
@@ -462,6 +578,9 @@ mod tests {
                     "accepted_profiles",
                     "required_resource_dimensions",
                     "live_check_required",
+                    "stream_capable",
+                    "max_stream_duration_seconds",
+                    "max_session_lease_seconds",
                     "status",
                     "revision",
                 ],
@@ -515,7 +634,15 @@ mod tests {
                 ],
             ),
             ("service_identity_resource_server", &[]),
+            // The touch and the revocation of `persistence::human` (0015):
+            // never the absolute deadline.
+            (
+                "session",
+                &["last_seen_at", "idle_expires_at", "revoked_at"],
+            ),
             ("tenant", &["name", "status", "revision"]),
+            // Read only until the provider transition (T13.9) lands.
+            ("tenant_login_state", &[]),
             ("trust_keyset", &["name", "status", "revision"]),
             ("trust_keyset_version", &["status", "revision"]),
             (

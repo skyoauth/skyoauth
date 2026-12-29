@@ -4,8 +4,21 @@ Status: draft for the lead, 2026-12-04, revised twice after review; slice
 0 (#274), slice 1a (#285) and slice 1b (#303) are implemented. The user ruled U1 to U6 on 2026-12-04
 (relayed by the lead): see [Questions](#questions), where each is marked
 Decided, and the text below applies them; slices 1 to 3 and 2a are
-unblocked, slices 4 and 5 stay deferred (section 7). U7, on the recovery
-key's move off Ed25519, is open; the lead's questions are L1 to L8. This
+unblocked. Slice 4 (`blocked`), deferred by U2, is promoted to release
+scope (the owner, 2026-12-12, relayed by the lead;
+[crypto agility](crypto-agility.md) question 1, O2): its vocabulary is
+done (the `0002` `CHECK` admits `blocked`, merged), and its enforcement
+is implemented for the one kind of existing key the service checks
+today, operator credentials: the state is parsed, refuses new use as
+`refused` does, counts as `refused` for nothing-usable, needs W1 to be
+left, and refuses every admin request of a credential on it (401
+`unauthenticated`, the lead's ruling, section 5). Not built: the
+handshake TLS alert (deferred defence-in-depth, the lead's ruling) and
+the checker and keyset filters, which wait for T11.7 and T11.2 (slice
+table, row 4). Slice 5 stays deferred (section 7). U7, on the
+recovery key's move off Ed25519, is decided by the owner's rulings of
+2026-12-11 and 2026-12-12 but for the lead's encoding picks; the lead's
+questions are L1 to L8. This
 text changes no code, no contract and no test registry. It answers the user's request,
 relayed by the lead on 2026-12-04: "Given the new NSA advisory asking
 people to move off P-256, we need to add a feature to flag P-256
@@ -25,7 +38,10 @@ amendment moved their lines; the citations into
 [operator-cli-remote](operator-cli-remote.md) follow this PR's edit of
 it. The citations into `service/src/local_transport/mod.rs` were read
 again and re-pinned at `main` `452b20c`, after the restore issue took the
-replacement key's DER (#287) and moved their lines.
+replacement key's DER (#287) and moved their lines. The citation into
+`service/src/admin_http/peer.rs` was read again and re-pinned at `main`
+`6e54ddb`, after the anchored check at the admin edge (#360) gave
+`from_peer_spki` the trust anchor references and moved its lines.
 
 ## Who decided what
 
@@ -72,8 +88,8 @@ replacement key's DER (#287) and moved their lines.
   `allowed`, `p256` flaggable, and a 2048-bit RSA key is flaggable on its
   own (the `rsa2048` key, section 2); the recovery key stays exempt and
   Ed25519 for the first alpha release and must eventually move to ML-DSA
-  or a hybrid scheme (tasks T13.11; when and how is U7, partly decided
-  on 2026-12-11); refusing
+  or a hybrid scheme (tasks T13.11; when and how is U7, decided on
+  2026-12-11 and 2026-12-12 but for the lead's encoding picks); refusing
   an identity algorithm by deployment policy is allowed (slice 2a). U2,
   `refused` means refuse new only. U3, W1 as proposed. U4, TLS out of
   scope. U5, deployment-wide. U6, metrics: logs and audit only until an
@@ -134,8 +150,9 @@ kinds take theirs from elsewhere:
    Not served: the admin router exposes no write
    (`service/src/admin_http/mod.rs`:32-39).
 3. **The admin handshake:** `AdminPeer::from_peer_spki`
-   (`service/src/admin_http/peer.rs`:39-58) derives the peer identity the
-   same way; not yet called (no rustls acceptor until S6, :45-47).
+   (`service/src/admin_http/peer.rs`:83-114) derives the peer identity the
+   same way; called by the rustls acceptor of S7b (into which S6 is
+   folded), which the admin listener serves through since S7b-4.
 4. **Online operator credential writers:** take the DER key and derive the
    identity (identity-registry §7.3 "Checkers", :790-794); not served.
 5. **Recovery key** (bootstrap, the restore plan's new key at issue and
@@ -222,7 +239,7 @@ kinds take theirs from elsewhere:
 15. **Database TLS** (`sqlx` with `tls-rustls`, `service/Cargo.toml`:29):
     not examined (not verified).
 16. **Future TLS surfaces, none built:** the admin listener's server key
-    and the client certificate chain it verifies (S6; design :806: the
+    and the client certificate chain it verifies (S7b; design :806: the
     chain anchor must equal the credential's `trust_anchor_ref`); outbound
     TLS of the discovery, JWKS and TokenReview fetchers (T11.2, T11.8; the
     egress purposes `oidc_discovery`, `jwks`, `token_review`,
@@ -365,10 +382,12 @@ verification keep exactly today's checks (`recovery.rs`:1417-1429,
 Ed25519 is accepted for the first alpha release; the recovery key must
 eventually move to ML-DSA or a hybrid scheme (tasks T13.11). Since
 2026-12-11 the scheme is a hybrid ML-DSA-87 + ECDSA P-384, due before the
-first release (the owner's ruling; U7, now partly decided). The
-exemption stays: the owner's rulings do not change it, and whether the
-recovery key comes under the policy after the move is still open (U7;
-question 4 of [the crypto-agility spike](crypto-agility.md#questions)).
+first release, the first release that is not an alpha (the owner's
+rulings of 2026-12-11 and 2026-12-12; U7). The
+exemption stays, and is settled: the recovery key is exempt from the
+policy before and after the move (the owner, 2026-12-12, relayed by the
+lead; question 4 of
+[the crypto-agility spike](crypto-agility.md#questions)).
 `p384` names ordinary P-384 keys (keysets) only, not the P-384 half of
 the recovery pair; under the owner's "blocking is at combo level", a
 policy key for the pair would be the pair's own
@@ -390,12 +409,23 @@ policy key for the pair would be the pair's own
   source create naming it, or an update that **adds** it (section 2,
   "Per trust source kind"). Existing objects: below.
 
-These three are the only states in slices 1 to 3 (the user, 2026-12-04,
-U2: refuse new only). `blocked` (`refused`, and existing objects on it
-stop verifying) is not a state: it is an unknown state, so a
-configuration naming it refuses the start (section 3). Where `blocked`
-appears below, it describes slice 4: deferred (blocked state not
-adopted).
+These three were the only states in slices 1 to 3 (the user, 2026-12-04,
+U2: refuse new only). Slice 4 adds the fourth:
+
+- **blocked:** `refused` (the same writers refuse new use with the same
+  errors, events and approval behaviour), and existing objects on it stop
+  being accepted. Promoted to release scope (the owner, 2026-12-12,
+  relayed by the lead; [crypto-agility](crypto-agility.md) O2). Built for
+  operator credentials, the only existing keys the service checks today:
+  every admin request of a credential on a `blocked` key is refused,
+  401 `unauthenticated` (section 5, "`blocked` on established
+  connections"). Checkers and keyset versions on it keep their existing
+  use until their verification is built (T11.7, T11.2); the start WARN
+  counts them.
+
+Before slice 4 the `0002` `CHECK` admitted `blocked` while the service
+parsed it as an unknown state, so the variable naming it refused the start
+and a stored row holding it read as no policy. Both texts now parse it.
 
 Defaults (the user, 2026-12-04, U1): every key `allowed`, `p256` and
 `rsa2048` included; a deployment flags `p256` or `rsa2048` by setting it
@@ -450,7 +480,7 @@ reads; enforcing the row gives one value per instance. The precedent is
 
 ### Per trust source kind: what enrollment and verification mean (L8)
 
-| Kind | Enrollment (refused: refuse new) | Verification (`blocked` only; slice 4: deferred (blocked state not adopted)) |
+| Kind | Enrollment (refused and blocked: refuse new) | Verification (`blocked` only; slice 4: not built, waits for T11.7 and T11.2) |
 | --- | --- | --- |
 | `uploaded_jwks` | a keyset version create or re-enable, and its approval; the source's `algorithms` names on create, and names an update **adds** | the T11.7 verifier's live keys, filtered |
 | `oidc_discovery` | the source's `algorithms` names on create, and names an update adds; its keys are fetched, never enrolled | the fetcher's cache (T11.2, T11.8, not built): under `refused`, keys of a refused algorithm already cached stay until the cache's next refresh, and a refresh loads none (pick: a fetched key is new use); under `blocked`, dropped at once |
@@ -478,21 +508,23 @@ key's derived policy key after the parse (section 5).
 
 ### Existing objects, tokens in flight, verification
 
-| Object | `refused`: refuse new only (U2, decided) | `blocked` (slice 4: deferred (blocked state not adopted)) |
+| Object | `refused`: refuse new only (U2, decided) | `blocked` (slice 4: built for operator credentials only) |
 | --- | --- | --- |
 | Enabled keyset versions with such keys | stay enabled and verify; listed as flagged; re-enable after a disable is refused, at the request and at approval (fixes F2) | the verifier drops those keys from `live_keys` at once; a version left with none verifies nothing (T11.7, not built) |
 | Pending keyset creates and enables | refused at approval by the re-read under the approve's lock, 409 `not_approvable`; D25's preparation-time intersection alone is not enough (F5) | same |
 | Pending trust source creates and updates | refused at approval when the plan adds a refused name, 409 `not_approvable` (F5) | same |
-| Operator credentials, checkers | keep authenticating; flagged at each handshake (S6 sees the SPKI); a re-enable is refused | refused for every new handshake by a TLS alert, and for every request on an established connection, for both peer kinds (section 5, "`blocked` on established connections"): an operator on that key is locked out until a restore enrols an allowed replacement, a checker until it is rotated to an allowed key |
+| Operator credentials, checkers | keep authenticating; flagged at each handshake (S7b sees the SPKI); a re-enable is refused | operator credentials (built): every admin request is refused, 401 `unauthenticated`, on a new connection and on an established one (section 5, "`blocked` on established connections"); the handshake itself completes, since the TLS alert is deferred defence-in-depth, not built. An operator whose credentials are all on blocked keys is locked out until a restore enrols an allowed replacement, or an acknowledged start moves the key out of `blocked` (the credentials on it then sign in again, if the operator's identity and role binding are still enabled); a start after bootstrap that leaves no `security_admin` who can sign in logs a WARN `signature_algorithm.security_admin_lockout` naming the restore, and the unblocking start as a way out only while an active `security_admin` still has an enabled credential on a blocked key (with none active, the restore is the only way out). Checkers (not built): their authentication waits for T11.7; until then a checker on a blocked key is not refused, and the start WARN counts it |
+| Pending operations whose requester's credential is on that key | approved as before | refused at the approve as a disabled requester's is (the lead's ruling (d)): 409 `conflict`, nothing written, the operation stays pending, and a WARN `signature_algorithm.blocked` names the requester's credential (built) |
 | Outstanding recovery challenges | rechecked at restore; one without a recorded algorithm is refused (section 5) | same |
 | Recovery key | exempt | exempt |
 | Upstream tokens in flight (exchange, M2) | verified while their key is live | refused at verification |
 | Tokens SkyOAuth issues | none issued today; the issuer key algorithm is OQ-TP-3 | — |
 
 Decided (the user, 2026-12-04, U2): `refused` means refuse-new only, and
-`blocked` is not built; slice 4: deferred (blocked state not adopted),
-and it would also need S6
-and T11.7. Reason, as recommended: refusing to verify an existing
+`blocked` was not built, slice 4 deferred. Slice 4 is since promoted to
+release scope (the owner, 2026-12-12, relayed by the lead) and built for
+operator credentials; its checker and keyset enforcement needs T11.7 and
+T11.2. `refused` keeps U2's meaning. Reason, as recommended: refusing to verify an existing
 credential is an outage for its holder, and for the only `security_admin`
 it forces break-glass recovery; the rotation path (section 6) moves
 objects off a refused algorithm without one. The user's "disable" is an
@@ -514,7 +546,8 @@ start refuses (exit 1, naming the variable, before the database, as
 Refusing `rsa2048` alone, or `rsa` alone, leaves the other RSA size
 usable, so neither is a nothing-usable policy.
 
-`flagged` counts as usable. The recovery key needs no rule: it is exempt.
+`flagged` counts as usable, and `blocked` counts as `refused` (slice 4).
+The recovery key needs no rule: it is exempt.
 
 ## 3. Where the setting lives
 
@@ -523,8 +556,8 @@ usable, so neither is a nothing-usable policy.
 - **Variable** `SKYOAUTH_SIGNATURE_ALGORITHMS` (pick): a comma-separated
   list of `key=state`, e.g. `p256=flagged` or
   `p256=flagged,rsa2048=refused`. Unset or empty: every key
-  `allowed`. The states are `allowed`, `flagged` and `refused` (U2);
-  `blocked` is an unknown state. An unknown key or state, a repeated key,
+  `allowed`. The states are `allowed`, `flagged` and `refused` (U2),
+  and `blocked` (slice 4). An unknown key or state, a repeated key,
   whitespace or any other syntax refuses the start, naming the variable,
   never echoing the
   value (as `single_actor_mode_from_lookup`, `config.rs`:706-715). Read
@@ -547,9 +580,11 @@ usable, so neither is a nothing-usable policy.
   Pre-beta, `0002` is amended in place, as the first S8 PR did.
 - **Fail closed on a bad value** (pick): a `CHECK` constraint on the
   column admits only the canonical form (the six keys in order, each
-  with one of the three states `allowed`, `flagged` and `refused`), and a reader that still cannot parse the
-  row's value (a constraint dropped by hand, say) treats it as no policy
-  at all: the start refuses, and a request that reads it is refused as a
+  with one of four stored states: `allowed`, `flagged`, `refused` and
+  `blocked`). Since slice 4 the service parses all four (before it, a
+  stored `blocked` was a value the reader could not parse). A reader that
+  cannot parse the row's value (a constraint dropped by hand, say)
+  treats it as no policy at all: the start refuses, and a request that reads it is refused as a
   missing row is (`PolicyUnavailable`), never read as all `allowed`.
 - **Migration and inserts:** in the served path the row always carries
   the configured value: the mirror inserts a missing row with it
@@ -593,10 +628,10 @@ usable, so neither is a nothing-usable policy.
 
 By D3 ("can make some request succeed that failed before", tasks :1034),
 a widening is a move out of `refused` toward a state that accepts more:
-`refused` to `flagged` or `allowed`. (Slice 4: deferred (blocked state
-not adopted); were `blocked` adopted, a move out of it to any other
-state, `refused` included, would be a widening too, since existing
-objects would verify again.) `flagged` to `allowed` is **not** a widening: `flagged` already
+`refused` to `flagged` or `allowed`. A move out of `blocked` to any
+other state, `refused` included, is a widening too, since existing
+objects would be accepted again (slice 4, built); a move into `blocked`
+is a narrowing. `flagged` to `allowed` is **not** a widening: `flagged` already
 accepts every request `allowed` does; it removes a warning, not a
 refusal. Every other move is a narrowing, applied at the next start
 without acknowledgement.
@@ -609,7 +644,7 @@ needs no acknowledgement today (`SKYOAUTH_SINGLE_ACTOR_MODE`,
 | Option | Widening | Actor in the audit event | Cost |
 | --- | --- | --- | --- |
 | **W1** (the user's ruling, 2026-12-04, U3) | a start whose configuration widens a key against the row is refused (exit 1, before the mirror writes) unless `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` names exactly this one transition (below); any other value is logged and ignored | `system`: the service cannot know who restarted it | small; no endpoint needed |
-| W2 | the policy is an operator-owned column, written by a PATCH like the toggle: narrowing applied at once, widening with `acknowledge_widening` and, while `widening_second_approver` is on, a second `security_admin` (IR-052's closed list amended) | the operator | the write endpoint (after S6), a contract change; not "mirrored" |
+| W2 | the policy is an operator-owned column, written by a PATCH like the toggle: narrowing applied at once, widening with `acknowledge_widening` and, while `widening_second_approver` is on, a second `security_admin` (IR-052's closed list amended) | the operator | the write endpoint (after S7b), a contract change; not "mirrored" |
 | W3 | both: the deployment sets a floor (mirrored); operators may narrow further online, and widen back to the floor only with `acknowledge_widening` | `system` for the floor, the operator online | W1 plus W2 |
 
 W1, read against the mirror rule:
@@ -788,7 +823,8 @@ policy never relaxes a ruling.
 | Surface | Refusal | Status (pick) |
 | --- | --- | --- |
 | Identity writes (checker create, rotation and re-enable; future operator writes) | a new `AdminWriteError` variant, `AlgorithmRefused`; `canonical_public_identity` stays as it is, the policy is a separate step on the derived algorithm | 400 `invalid_request`, mapped in `from_admin_write` beside `InvalidDestination` and `PublicKey` (`admin_http/error.rs`:299, :312); no new code (below) |
-| An mTLS peer's connection, operator credential or checker (`blocked` only, S6; slice 4: deferred (blocked state not adopted)) | a new handshake: the acceptor ends it with a TLS alert (which alert: the S6 slice's choice); a request on an established connection: refused per request (below); both log WARN `signature_algorithm.blocked` with the credential's or checker's ID | none for the handshake; 403 `forbidden` per request (pick) |
+| An admin request of an operator credential (`blocked` only; slice 4, built) | the anchored credential check refuses it, on a new connection and on an established one alike (below), and logs WARN `signature_algorithm.blocked` with the credential's ID; the handshake completes: a TLS alert at the handshake is deferred defence-in-depth, not built (the lead's ruling) | 401 `unauthenticated`, byte for byte the answer to an anchor mismatch or a disabled credential (the lead's ruling, replacing this proposal's 403 `forbidden` pick) |
+| A checker's connection (`blocked` only) | not built: checker authentication waits for T11.7 | — |
 | Local socket bootstrap and `issue_challenge` | `invalid_request`, as every key refusal is (`local_transport/mod.rs`:501), plus a WARN naming the reason | unchanged v1 wire |
 | Local socket restore | `RestoreError::NotRestorable` with a new reason (below) | `not_restorable`, as every reason is (`local_transport/mod.rs`:507, :522-523) |
 | Keyset create and re-enable, direct or applied at approval | `JwkError::AlgorithmNotAllowed` (exists, `key.rs`:423) for a named `alg`; `JwkError::NoAllowedAlgorithm` (:427) for an EC or Ed25519 key without `alg`; for an RSA key whose `alg` stays allowed but whose size key (`rsa2048` or `rsa`, section 2) is refused, a new variant checked after the parse, `JwkError::RsaSizeRefused` (pick); inside `KeysetWriteError::Upload` | 400, as mapped today (`admin_http/error.rs`:319-322) |
@@ -822,17 +858,33 @@ to branch on it.
 
 ### `blocked` on established connections
 
-Slice 4: deferred (blocked state not adopted); this subsection is kept
-for the case that the user asks again. `blocked` "stops at once" only
-for new handshakes unless requests are checked too: the remote client
-reads and writes on one authenticated connection (operator-cli-remote
-:301-308). Proposed for slice 4 (pick):
-the admin layer checks the peer's stored `key_algorithm` against the row
-on every request, at the lookup it already makes for that peer, the
-operator credential's or the resource server checker's, and refuses a
-`blocked` one; established connections are not torn down. Test, for
-each peer kind: block its algorithm between the two requests of one
-established connection; the second is refused (L7).
+Slice 4 is in release scope (the owner, 2026-12-12) and built for
+operator credentials. A handshake-only refusal would not stop an
+established connection: the remote client reads and writes on one
+authenticated connection (operator-cli-remote :301-308). So the anchored
+credential check (`AdminPeer::check_anchor`,
+`service/src/admin_http/peer.rs`), which every admin read, write and dry
+run runs first in its own transaction (an approval and a listing
+included; a source scan in `service/tests/admin_http_private.rs` pins
+the call sites), reads the credential's stored `key_algorithm` with the
+policy row in the same statement and refuses a `blocked` one: 401
+`unauthenticated`, the same bytes as an anchor mismatch, and a WARN
+`signature_algorithm.blocked` naming the credential's ID. Established
+connections are not torn down; their next request is refused. A missing
+or unreadable policy row is 503 `auth_unavailable` with `Retry-After: 1`
+for a checked peer, as the credential check's other store failures are.
+
+The approve applies the same rule to the operation's requester: a
+pending operation whose requester's credential is now on a `blocked` key
+is refused as one whose requester was disabled (409 `conflict`, nothing
+written, still pending), checked after the requester and approver rows
+are locked.
+
+Not built: the handshake TLS alert (deferred defence-in-depth, the lead's
+ruling; the acceptor reads no policy), and the checker's refusal, which
+waits for checker authentication (T11.7). Test (L7): block the
+credential's algorithm between two requests of one peer; the second is
+401.
 
 ### Restore: the replacement key's algorithm
 
@@ -909,8 +961,9 @@ even with every key `allowed`:
   2048 bits to a larger modulus by the same fresh-`kid` path, or under the same `kid` and algorithm by the
   same-`kid` path. Under `refused` the old object
   keeps working until it is disabled, and cannot be re-enabled (under
-  `blocked`, slice 4: deferred (blocked state not adopted), it would stop
-  for new handshakes and for each further request, section 5).
+  `blocked`, slice 4, an operator credential is refused at its next
+  admin request, section 5; a checker or keyset key is not refused until
+  T11.7 and T11.2 are built).
 - **The mirror rule:** a fourth mirrored column. O1 to O7 hold for its
   revision and events (O3 gains `change_algorithms` and its order);
   W1's refusal before the write is new (section 3, L4).
@@ -928,11 +981,19 @@ bodies unchanged (section 4); M1a-7 (the audit trail) gains the new
 actions. M1a-8 (the replay primitive) also bootstraps
 (`tests/demo/m1a_8.rs`:152-153, :399-418), with the first operator's
 identity a hash string and no DER, so slice 1's new bootstrap parameter
-(the algorithm) changes its setup code, though not what it shows. M1a-1, M1a-5 and M1a-6 use Ed25519 test keys
-(`tests/security/a32.rs`:49, `tests/security/a22_wire.rs`:30,
-`tests/harness/wire_fixture_keys.rs`:20-22, `tests/demo/m1a_6.rs`:128),
-so `p256` does not touch them; flagging `ed25519` would add WARN lines
-and audit events to them (their local socket replies stay v1, byte for
+(the algorithm) changes its setup code, though not what it shows. M1a-2,
+M1a-4 and M1a-6 also enrol an operator with a P-256 certificate key
+(`client_p256`: `tests/demo/m1a_2.rs`:82, `m1a_4.rs`:93, `m1a_6.rs`:100),
+so under that setting their runs would likewise gain the WARN line and
+`admin_credential.use_flagged_algorithm` at that enrolment (inferred). The
+demos start with the default algorithms and assert only the two creation
+events there, so a journey run under `p256 = flagged` would have to expect
+the third. M1a-1 and M1a-5 use Ed25519 keys
+(`tests/demo/installation.rs`:51-53, `tests/security/a32.rs`:49,
+`tests/security/a22_wire.rs`:30,
+`tests/harness/wire_fixture_keys.rs`:20-22), so `p256` does not touch
+them. Flagging `ed25519` would add WARN lines and audit events to all of
+these that use an Ed25519 key (the local socket replies stay v1, byte for
 byte, section 4), and the goldens `tests/demo/golden/m1a/m1a-6.jsonl` and
 `m1a-9.jsonl` would change if their journeys enrol a key (inferred; no
 algorithm text is in them today). M2-4 (issuer rotation) waits for
@@ -940,14 +1001,19 @@ OQ-TP-3. A demo of the feature itself fits M1a-4 or M1a-7 (pick: M1a-7).
 
 ### Conformance scenarios
 
-Not edited here (`docs/testing/`, `tests/conformance/` untouched).
+Not edited here (`docs/testing/`, `tests/conformance/` untouched). The
+test session has since registered the cases as their own row, A65 (tasks
+§8), whose M1a stage is `implemented`; what that stage covers and what it
+does not claim is in `docs/testing/conformance-layout.md`, "Signature
+algorithm policy coverage (A65)". The notes on A04, A05, A22, A32, A48
+and A64 point there. The lists below are the proposal's, not that claim.
 Affected rows: A04 (keyset lifecycle: re-enable under a narrowed set),
 A05 (upload rejection: `AlgorithmNotAllowed` by policy, a 2048-bit RSA
 key refused under `rsa2048 = refused` while a larger one is accepted, the
 source allowlist names), A22 (operator credential at enrollment and handshake),
 A32 (bootstrap with a refused credential key; recovery stays Ed25519),
 A48 (gated keyset approval after a narrowing), A64 (the remote client's key
-forms), A03 (verifier selection, `blocked` only: slice 4, deferred), A19 and A62 (issuer and
+forms), A03 (verifier selection, `blocked` only: slice 4, not built, waits for T11.7), A19 and A62 (issuer and
 internal keys, once built). Under the defaults no behaviour changes, but
 the tests that pin the policy row's columns do (section 3).
 
@@ -969,12 +1035,9 @@ section 4; none at bootstrap) and log line, with every response body
 unchanged; a narrowing committed between
 `prepare_approval` and `approve_operation`, for a keyset create, a
 keyset enable and a trust source create and update, answering 409
-`not_approvable`; a block between two requests on one connection, for an
-operator credential and for a checker (slice 4, deferred); and the local socket's mixed-version test (section 4). Registering
-them needs either a new scenario row in tasks §8 (a task and an ID the
-lead assigns) or a declared required sub-ID range under A05 or A22,
-which only A58 has today (`docs/testing/conformance-layout.md`:193): a
-test-session decision (L2).
+`not_approvable`; a block between two requests of one peer, for an
+operator credential (slice 4, built), and for a checker once T11.7 is
+built; and the local socket's mixed-version test (section 4).
 
 ## 7. Slices, sizes and gates
 
@@ -989,15 +1052,19 @@ so it cannot ride with code.
 | 1 | Policy type with its six keys, `rsa2048` and `rsa` included, variable, start validation, mirrored column with its `DEFAULT`, `change_algorithms` event, W1 with its bound acknowledgement; the derivation of a keyset key's policy key (the curve, or for `kty` `RSA` the bit length of `n` as `modulus_bits` computes it, `key.rs`:539-544: 2048 is `rsa2048`, else `rsa`; section 2), used by the start WARN count; `key_algorithm` on credentials and checkers, written at every enrollment: the algorithm returned with the hash, bootstrap's parameter, the issue's `administrative_operation.credential_key_algorithm` column, the restore copying it and refusing a `NULL` one (`not_restorable`); the start WARN count; no policy refusal anywhere. `runtime_privileges.sql`: the `UPDATE` column lists of `instance_security_policy` (:49) gain `signature_algorithm_policy`, for the mirror, and of `resource_server_checker` (:56) gain `key_algorithm`, since a rotation updates `public_mtls_identity` and its algorithm together; `admin_credential.key_algorithm` and `administrative_operation.credential_key_algorithm` are written by inserts only, covered by the table-level `INSERT` grants, and stay out of their `UPDATE` lists (:69, :72). With IR-053's and identity-registry's column lists, tasks §3, IR-059, the README, the recovery module docs, the mirror proposal's O3 and column table | 500 code, 800 tests, `0002`, `0003` and `0005` amended | lead; unblocked: U3 ruled W1 (2026-12-04) |
 | 2a | The identity ruling's amendment: a deployment policy may refuse either accepted algorithm (identity-registry §7.3, design :808, tasks :1028). Docs only | docs | authorised by U1 (the user, 2026-12-04) |
 | 2 | Enforcement, reading the row: identity writers and re-enables, the local socket (issue and restore), keyset create and re-enable at request and approval (F2, F5), the per-key RSA size check (`rsa2048` or `rsa`) after the parse, trust source writes with the added-name rule (an RSA name refused only when both RSA keys are); typed errors and their 400 `invalid_request` or 409 `not_approvable`, existing codes (public-api's per-route refusals); `use_flagged_algorithm` events (none at bootstrap) and WARN | 500 code, 900 tests | lead; unblocked (U1, U2); its identity refusals after 2a |
-| 3 | The listing endpoint (after the S4 write router and S6), listing `rsa2048` and `rsa` apart; no response body gains a member, on either transport (section 4; a pick consistent with U6, L6 open) | 200 code, 300 tests | lead (contracts); unblocked |
-| 4 | `blocked`: handshake refusal and per-request refusal (after S6), verifier and fetcher filter (after T11.7, T11.2) | 200 code, 400 tests | slice 4: deferred (blocked state not adopted): U2 ruled refuse new only (2026-12-04); not built unless the user asks again |
+| 3 | The listing endpoint (after the S4 write router and S7b), listing `rsa2048` and `rsa` apart; no response body gains a member, on either transport (section 4; a pick consistent with U6, L6 open) | 200 code, 300 tests | lead (contracts); unblocked |
+| 4 | `blocked`: handshake refusal and per-request refusal (after S7b), verifier and fetcher filter (after T11.7, T11.2) | 200 code, 400 tests | release scope: promoted (the owner, 2026-12-12, relayed by the lead; was deferred by U2). Vocabulary done (merged): the `0002` `CHECK` admits `blocked`. Built: the state in both parses, W1 and the nothing-usable rule, the writers' refusals (as `refused`), the per-request refusal of an operator credential (401, the lead's ruling), the approve's requester check and the start WARN counts. Not built: the handshake TLS alert (deferred defence-in-depth, the lead's ruling), and the checker refusal and the verifier and fetcher filters (after T11.7, T11.2) |
 | 5 | Metrics | 50 code once an exporter exists | deferred: U6 ruled logs and audit only until an exporter exists (2026-12-04) |
-| W2/W3 | Operator-attributed widening | 250 code, 400 tests, after S6 | not taken: U3 ruled W1 |
+| W2/W3 | Operator-attributed widening | 250 code, 400 tests, after S7b | not taken: U3 ruled W1 |
 
 Order: 0 done (#274); 1; 2a before 2 refuses any identity key (2's
-keyset and source parts need not wait); 3 when its dependencies land.
-Slices 1 to 3 and 2a are unblocked by the user's rulings of 2026-12-04;
-slices 4 and 5 stay deferred, 5 on a metrics exporter. RSA-2048 is
+keyset and source parts need not wait); 3 when its dependencies land;
+4 in release scope (the owner, 2026-12-12, relayed by the lead): built
+for operator credentials (below); its other parts after their
+dependency (T11.7 for the checker refusal and the verifier filter,
+T11.2 for the fetcher filter); the handshake alert is deferred. Slices 1 to 3 and 2a are
+unblocked by the user's rulings of 2026-12-04; slice 5 stays deferred,
+on a metrics exporter. RSA-2048 is
 inside slices 1 to 3: slice 1 derives it from the modulus, slice 2
 enforces it, slice 3 lists it. No new dependency in any slice.
 
@@ -1101,6 +1168,72 @@ keyset write follows its event, and the other writes WARN in the
 transaction before the event. No operator credential re-enable exists
 yet, so none is checked; the handshake reads no policy (slice 4).
 
+**Slice 4 implemented for operator credentials.** `AlgorithmState::Blocked`
+is parsed by both texts (no migration: the `0002` `CHECK` admitted it;
+`RESERVED_STATE` is gone); `AlgorithmState::refuses_new_use` is true for
+`refused` and `blocked`, and every writer of slice 2 refuses through it,
+so a `blocked` key gets the same errors, approval refusals and WARN
+`signature_algorithm.refused` (its `state` field `blocked`) as a
+`refused` one; the local socket's bootstrap, issue, restore and preview
+refuse it by that path. W1: a move out of `blocked` to any other state,
+`refused` included, needs the acknowledgement; a move into it does not.
+Nothing-usable counts `blocked` as `refused`. Per request:
+`AdminPeer::check_anchor` reads the credential's `key_algorithm` and the
+policy row in one statement and refuses a `blocked` key, 401
+`unauthenticated`, with a WARN `signature_algorithm.blocked` (surface
+`admin_request`, the credential's ID and the key); a missing or
+unreadable row is 503 `auth_unavailable` for a checked peer (the
+test-only unchecked peer skips the check, as it skips the anchor). At the
+approve, after the requester and approver rows are locked (step 3), the
+requester's credential is read against the row: a `blocked` key is
+`ApprovalError::RequesterNotAuthorized`, as a disabled requester is (409
+`conflict`), with a WARN `signature_algorithm.blocked` (surface
+`approval_requester`); this read takes no lock on the policy row, since a
+`FOR SHARE` there, before the operation row, would break the `0005`
+order and the toggle's later `FOR NO KEY UPDATE`. A policy that cannot
+be read there is `ApprovalError::PolicyUnavailable` (503
+`auth_unavailable`), returned after the operation row's checks, so a
+mismatched echo stays `EchoMismatch` as A65 pins. The last-admin check
+of the narrowing operator writes (identity disable, credential
+revocation, role binding disable, and their dry runs; none is gated, so
+no approve repeats it) counts only a `security_admin` whose credential's
+key is not `blocked` (the lead's ruling, 2026-12-28): the write reads the
+policy row without a lock before its write (the startup mirror is its
+only writer of the column, and a block it commits meanwhile leaves what a
+mirror alone may leave; a lock there would be held across the target's
+update against a toggle approve's later `FOR NO KEY UPDATE`), an
+unreadable or missing row being `PolicyUnavailable` (503
+`auth_unavailable`), and whether a usable one exists; after the write
+the locked check runs with the blocked keys left out, and refuses with
+`LastSecurityAdmin` (409 `conflict`) only if a usable one existed
+before. Online the requester is itself a usable one (`check_anchor`
+refuses a blocked key), so that pass is met only by a request whose own
+key a start blocks between its sign-in and the write's read of the
+policy. The start WARN counts
+run when a key is flagged or blocked, and each blocked key gets one WARN
+`signature_algorithm.blocked` (surface `start`) with its enabled keyset
+versions, operator credentials and checkers. A count that fails or runs
+out of time is one WARN per state that holds a key, under that state's
+alert (so a policy with a flagged and a blocked key tells both), and so
+is the line of unreadable keyset versions; each blocked key's WARN comes
+even when both counts failed, without the numbers, while the flagged
+keys' lines then do not. After them, when a key is
+blocked, bootstrap is closed and no `security_admin` is usable as the
+last-admin check counts (`registry::security_admin_lockout`, one bounded
+read-only statement after the mirror's commit), the start logs one WARN
+`signature_algorithm.security_admin_lockout` naming the lockout and the
+ways out: a restore with an allowed replacement key always, and a start
+that moves the key out of `blocked` with the acknowledgement it prints
+only if an active `security_admin` still has an enabled credential on
+that key (the WARN states that condition rather than telling the two
+cases apart; with no active `security_admin` at all, as a library write may
+leave it when none was usable, only the restore helps). A
+check that fails or runs out of time is a WARN of the same alert, never
+a refusal (the lead's review, 2026-12-28). Not built: the handshake
+TLS alert (deferred defence-in-depth, the lead's ruling), and the
+checker refusal and keyset filters (T11.7, T11.2), so checkers and
+keyset versions on a blocked key keep their existing use.
+
 ## Questions
 
 For the user (U), decision-shaped:
@@ -1120,7 +1253,11 @@ For the user (U), decision-shaped:
    algorithm amends the canonical-identity ruling (slice 2a).
 2. **U2. What refused means for existing objects.** **Decided** (the
    user, 2026-12-04, relayed by the lead): refuse new only; `blocked` is
-   not built (slice 4 deferred). Original question: refuse new only, or
+   not built (slice 4 deferred). The deferral is since reversed: slice 4
+   is promoted to release scope (the owner, 2026-12-12, relayed by the
+   lead; [crypto agility](crypto-agility.md#questions) question 1), and
+   built for operator credentials (section 7); `refused` keeps this
+   meaning. Original question: refuse new only, or
    also stop verifying existing credentials, keysets and tokens in
    flight (`blocked`)?
 3. **U3. Widening.** **Decided** (the user, 2026-12-04, relayed by the
@@ -1142,23 +1279,32 @@ For the user (U), decision-shaped:
    document's pick, consistent with U6 (section 4, L6), and U6 does not
    rule out the slice 3 listing. Original question: logs and audit
    only, or build an exporter for this?
-7. **U7. The recovery key's move off Ed25519** (partly decided; follows
-   from U1). **Partly decided** (2026-12-11, relayed by the lead): the
-   owner's rulings are recorded: the allowed scheme is a "hybrid
+7. **U7. The recovery key's move off Ed25519** (follows from U1).
+   **Decided but for the lead's encoding picks** (2026-12-11 and
+   2026-12-12, relayed by the lead): the owner's rulings of 2026-12-11
+   are recorded: the allowed scheme is a "hybrid
    ML-DSA-87 + ECDSA P-384 (CNSA 2.0 aligned)"; it is a release gate, not
    a milestone gate (tasks T13.11); the provider is "option A: one crypto
-   provider, aws-lc-rs"; and the migration path is the per-use rotation
-   as in [the recovery-key signature format note](recovery-key-signature-format.md)
-   section 8 (a lead proposal, accepted with the release-gate ruling).
-   What remains open of the question below: the pair's encoding, which
-   revisits the raw 32-byte encoding (the note recommends a raw 97-byte
-   P-384 point beside the 2592-byte ML-DSA-87 key, the lead's to
-   confirm); the versioned challenge format, whose format of `M` goes to
-   the user for confirmation; whether the recovery signer may sign with
-   randomness (the provider's signing is randomized; the lead is putting
-   it to the owner); and whether the recovery key comes under this
-   policy after the move (question 4 of
-   [the crypto-agility spike](crypto-agility.md#questions); the user's).
+   provider, aws-lc-rs". The owner's rulings of 2026-12-12: "the first
+   release" is the first release that is not an alpha, and alpha
+   releases keep the Ed25519 recovery key; the v2 challenge and
+   signed-message format of
+   [the recovery-key signature format note](recovery-key-signature-format.md)
+   section 4 is confirmed; the recovery signer signs with randomness
+   from the OS random source (the provider's signing is randomized;
+   accepted); and an existing alpha deployment moves its key by an
+   operator restoration, which revokes the operator credentials and
+   enrolls a replacement `security_admin` (T13.5), not by an in-place
+   rotation, guaranteed for upgrades between tagged releases (always by
+   a forward migration) and not for an untagged alpha database, which is
+   recreated (that note's sections 5 and 8). What remains open of the question
+   below, for the lead: the pair's encoding, which revisits the raw
+   32-byte encoding (the note recommends a raw 97-byte P-384 point
+   beside the 2592-byte ML-DSA-87 key), and the note's other lead
+   decisions. Whether the recovery key comes under this policy
+   after the move (question 4 of
+   [the crypto-agility spike](crypto-agility.md#questions)) is decided:
+   it stays exempt (the owner, 2026-12-12, relayed by the lead).
    ADR-013 item 7 carries a dated amendment line for the rulings.
    Original question: when, and how? Which scheme (ML-DSA alone, or which hybrid with
    Ed25519, and its encoding); the revisit of ADR-013 item 7 ("Ed25519
@@ -1173,7 +1319,8 @@ For the lead (L):
 
 - **L1.** Slice 0 now, ahead of the user's answers? Done: slice 0 is
   implemented (#274).
-- **L2.** The conformance ID or sub-ID range for the new cases.
+- **L2.** The conformance ID or sub-ID range for the new cases. Done: they
+  are A65 (tasks §8), whose M1a stage is `implemented`.
 - **L3.** Enforce the mirrored row read under each request's lock, as
   `single_actor_mode` is, with checker writes gaining a `FOR SHARE`
   read, `approve_operation` re-reading it under its lock for the four
@@ -1204,7 +1351,10 @@ For the lead (L):
   and audit only until an exporter exists), which ruled on metrics only.
 - **L7.** `blocked` on an established admin connection: refuse per
   request at the credential lookup (recommended), or tear the
-  connection down? Deferred with slice 4 (U2: `blocked` is not built).
+  connection down? **Decided** by the lead with slice 4: refuse per
+  request, 401 `unauthenticated` (not this document's 403 pick), the
+  connection not torn down; no handshake alert now (deferred
+  defence-in-depth, not built).
 - **L8.** For `oidc_discovery`, is a fetched key "new use" (so
   `refused` empties the cache at the next refresh), and is "added" the
   set difference over the stored list?
@@ -1283,23 +1433,27 @@ Each slice changes these with its code (section 7; not edited here):
   `audit_event_instance_action_object_id_sequence_idx`, and the test
   `the_latest_change_algorithms_lookup_reads_the_instance_event_index`
   (`service/tests/policy_mirror.rs`) pins the plan.
-- Which TLS alert the S6 acceptor would send, and which key agreement
+- Which TLS alert the S7b acceptor (S6 folded into it) would send (answered in the S7 note's 7.2), and which key agreement
   groups the `ring` default offers: not built, not checked.
 - The sizes in section 7: estimates from the size of comparable modules.
 
 ## Open questions
 
-Added 2026-12-11 for the recovery key's rulings; the questions of
-[Questions](#questions) not listed here are unchanged.
+Added 2026-12-11 for the recovery key's rulings, updated 2026-12-12; the
+questions of [Questions](#questions) not listed here are unchanged.
 
-- **U7, what remains** (above): the pair's encoding, the versioned
-  challenge format, and whether the recovery key comes under this policy
-  (also question 4 of [the crypto-agility spike](crypto-agility.md#questions)).
-- **Randomized signing** of the recovery pair: the lead is putting it to
-  the owner
-  ([format note](recovery-key-signature-format.md#open-question-randomized-signing)).
-- **Crypto agility questions 1 and 2** (promoting slice 4; the
-  introduction state of a new key): open; question 3 is decided
+- **U7, what remains** (above): the pair's encoding (the lead's). The
+  versioned challenge format is confirmed (the owner, 2026-12-12).
+  Whether the recovery key comes under this policy is
+  decided: it stays exempt (the owner, 2026-12-12, relayed by the lead;
+  question 4 of [the crypto-agility spike](crypto-agility.md#questions)).
+- **Randomized signing** of the recovery pair: decided (the owner,
+  2026-12-12, relayed by the lead): accepted, with the OS random source
+  ([format note](recovery-key-signature-format.md#randomized-signing-decided-2026-12-12)).
+- **Crypto agility questions 1 and 2. Decided** (the owner, 2026-12-12,
+  relayed by the lead): slice 4 is promoted to release scope (built for
+  operator credentials, its other parts pending, section 7), and a key
+  added later starts `allowed`; question 3 was decided earlier
   ("blocking is at combo level", the owner, 2026-12-11).
 - **The exact policy key name for the hybrid** (`mldsa87+p384` is a
   working name) and **the P-384 public-key encoding** (the raw point is

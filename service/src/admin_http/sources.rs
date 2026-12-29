@@ -31,8 +31,9 @@
 //! (401 for a credential that authenticates no one, 403 for a usable one
 //! without it, both before any row is read), then the source or the page,
 //! so both see one snapshot. A page holds at most `limit` sources and its
-//! body, as written, at most [`SOURCES_PAGE_BUDGET`] bytes but for a
-//! single larger source; its `next` is set exactly when a source follows.
+//! body, as written, at most [`SOURCES_PAGE_BUDGET`] bytes except a page
+//! of one source, listed alone whatever its size; its `next` is set
+//! exactly when a source follows.
 //! Both read `proof_bounds` as text and answer each source as the short
 //! disable does ([`rendered`]): a stored number beyond `f64` range clamped
 //! to the largest finite `f64` of its sign, and bounds that cannot be
@@ -44,20 +45,21 @@ use std::str::FromStr;
 
 use axum::{
     Json,
-    extract::{
-        Path, Query, State,
-        rejection::{PathRejection, QueryRejection},
-    },
+    extract::{Path, State, rejection::PathRejection},
 };
 use serde::de::{self, Deserializer, Unexpected};
 use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 
+use super::dry_run::{Preview, Target};
 use super::keysets::{WireStatus, status, trust_admin_read};
 use super::objects::SourceObject;
-use super::operations::{ListQuery, OperationBody, end_read, list_query, store};
+use super::operations::{ListParams, OperationBody, end_read, list_query, store};
 use super::page_body::{trim, unwritable};
-use super::write::{AdminWrite, Written, no_nul, parameter, required, run_write};
+use super::write::{
+    AcknowledgeWidening, AdminWrite, Runner, WRITE_BODY_LIMIT, Written, acknowledgement,
+    no_acknowledgement, no_nul, parameter, required,
+};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::IdKind;
 use crate::operation::{Gated, Submission};
@@ -75,8 +77,9 @@ use crate::trust::{
 /// `replay_mode`: a JSON string, parsed as the registry parses the stored
 /// value (the type's `FromStr`), so the stored names and nothing else. No
 /// derived `Deserialize`: serde's enum forms are not a string, and a
-/// malformed body (400), as a `status` ([`status`]).
-fn stored<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+/// malformed body (400), as a `status` ([`status`]). An egress entry
+/// create's `purpose` too (`egress`).
+pub(super) fn stored<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: FromStr,
@@ -86,12 +89,30 @@ where
         .map_err(|_| de::Error::invalid_value(Unexpected::Str(&text), &"a stored name"))
 }
 
+/// The `deserialize_with` of a list of stored names (a resource server's
+/// `allowed_profiles`, in `resource_servers`): a JSON array of strings,
+/// each parsed as [`stored`] parses one.
+pub(super) fn stored_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: FromStr,
+{
+    Vec::<String>::deserialize(deserializer)?
+        .iter()
+        .map(|text| {
+            T::from_str(text)
+                .map_err(|_| de::Error::invalid_value(Unexpected::Str(text), &"a stored name"))
+        })
+        .collect()
+}
+
 /// The body of a create: every member of the new source but its ID, its
 /// tenant and its `cluster_id`, all required (a nullable one included, sent
 /// as `null` where the source's kind leaves it unset), and
 /// `acknowledge_widening`, which may be left out (false). The kind decides
-/// which of the kind-specific members are set; the database's kind checks
-/// refuse the others (400). `cluster_id` is server-generated
+/// which of the kind-specific members are set; the database's kind checks,
+/// which a pending create runs before it is queued, refuse the others
+/// (400). `cluster_id` is server-generated
 /// (OQ-ADR011-1), so it is an unknown member here (400), `null` included,
 /// as `id` and `tenant_id` are.
 #[derive(Debug, Deserialize)]
@@ -232,14 +253,15 @@ impl UpdateBody {
 /// The short disable of an update (public-api API-157's exception):
 /// exactly `{"status":"disabled","expected_revision":n}`, no other member,
 /// `acknowledge_widening` included. A `status` other than `"disabled"` is
-/// not this body.
+/// not this body. A resource server's `PATCH` takes it too
+/// (`resource_servers`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DisableBody {
     #[serde(deserialize_with = "disabled")]
     #[expect(dead_code, reason = "read to refuse every other status")]
     status: (),
-    expected_revision: i64,
+    pub(super) expected_revision: i64,
 }
 
 /// The `deserialize_with` of [`DisableBody`]'s `status`: the string
@@ -254,16 +276,30 @@ fn disabled<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> 
     }
 }
 
-/// The body of `PATCH .../trust-sources/{source}`: the short disable when
+/// The body of `PATCH .../trust-sources/{source}` (and, with its own full
+/// replace `R`, of a resource server's `PATCH`): the short disable when
 /// the body is exactly that shape, else the full replace, whose every
 /// member is then required. So a body with one more member than the short
 /// disable, or `"status":"enabled"` and the revision alone, is a full
 /// replace with members missing (400).
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-pub(super) enum PatchBody {
+pub(super) enum PatchBody<R = UpdateBody> {
     Disable(DisableBody),
-    Replace(Box<UpdateBody>),
+    Replace(Box<R>),
+}
+
+acknowledgement!(CreateBody, UpdateBody);
+no_acknowledgement!(DisableBody);
+
+/// The full replace's acknowledgement; the short disable takes none.
+impl<R: AcknowledgeWidening> AcknowledgeWidening for PatchBody<R> {
+    fn acknowledge_widening(&mut self) {
+        match self {
+            Self::Disable(_) => {}
+            Self::Replace(body) => body.acknowledge_widening(),
+        }
+    }
 }
 
 /// The answer of a gated write: the applied source, as `applied` wraps it
@@ -288,12 +324,12 @@ async fn written(
 /// `POST /admin/v1/tenants/{tenant}/trust-sources`: 201 with the source
 /// when the create applied, 202 with the pending operation when it needs a
 /// second approver. Every create is widening.
-pub(super) async fn create(
+pub(super) async fn create<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    write: AdminWrite<CreateBody>,
-) -> Result<Written<SourceObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<CreateBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<SourceObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path(tenant_id) = parameter(path)?;
     no_nul([tenant_id.as_str()])?;
     // The second ID is the source's `cluster_id`, used only by a
@@ -308,7 +344,14 @@ pub(super) async fn create(
         IdKind::AuditEvent,
         IdKind::AuditEvent,
     ];
-    run_write(&state, &peer, kinds, |transaction, call| {
+    let tenant = tenant_id.clone();
+    let preview = Preview::create(move |source: &SourceObject| {
+        vec![Target::Source {
+            tenant,
+            source: source.id().to_owned(),
+        }]
+    });
+    R::run(&state, &peer, kinds, preview, |transaction, call| {
         Box::pin(async move {
             let [
                 source_id,
@@ -346,12 +389,12 @@ pub(super) async fn create(
 /// once (200) once authorized at the expected revision, never pending,
 /// its answer's `proof_bounds` `null` when the stored value cannot be
 /// rendered.
-pub(super) async fn update(
+pub(super) async fn update<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<PatchBody>,
-) -> Result<Written<SourceObject, OperationBody>, AdminHttpError> {
-    let AdminWrite { peer, body } = write;
+    write: AdminWrite<PatchBody, WRITE_BODY_LIMIT, R>,
+) -> Result<R::Answer<SourceObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body, .. } = write;
     let Path((tenant_id, source_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), source_id.as_str()])?;
     // The last ID is the flagged-use event's, as for a create.
@@ -360,7 +403,16 @@ pub(super) async fn update(
         IdKind::AuditEvent,
         IdKind::AuditEvent,
     ];
-    run_write(&state, &peer, kinds, |transaction, call| {
+    let expected_revision = match &body {
+        PatchBody::Disable(body) => body.expected_revision,
+        PatchBody::Replace(body) => body.expected_revision,
+    };
+    let target = Target::Source {
+        tenant: tenant_id.clone(),
+        source: source_id.clone(),
+    };
+    let preview = Preview::update(target, expected_revision);
+    R::run(&state, &peer, kinds, preview, |transaction, call| {
         Box::pin(async move {
             let [operation_id, event_id, flagged_event_id] = &call.ids;
             let mut submission = Submission {
@@ -400,8 +452,8 @@ pub(super) async fn update(
 
 /// One page of a tenant's trust sources: each the object a write answers,
 /// and the cursor of the next page (the last ID) when a source follows the
-/// last one listed, else `null`. As the keyset versions read, and unlike
-/// the operation lists, a full page with nothing behind it has `next`
+/// last one listed, else `null`. As the keyset versions read and the
+/// operation lists, a full page with nothing behind it has `next`
 /// `null`, and a short page is not the last unless `next` is `null` (the
 /// page is also cut by [`SOURCES_PAGE_BUDGET`]).
 #[derive(Debug, Serialize)]
@@ -411,8 +463,8 @@ pub(super) struct SourcesPage {
 }
 
 /// The page budget of the trust sources read: 1 MiB, the most bytes a page
-/// body holds, measured as [`trimmed`] writes it, but for a single source
-/// larger than that, which is listed alone. The same number bounds what
+/// body holds, measured as [`trimmed`] writes it, except a page of one
+/// source, listed alone whatever its size. The same number bounds what
 /// [`list_trust_source_page`] fetches, by PostgreSQL's estimate of each
 /// source. A source's `audiences`, `algorithms` and `proof_bounds` have no
 /// bound of their own in the database (only the write's 64 KiB body bounds
@@ -449,7 +501,7 @@ pub(super) async fn list(
     peer: AdminPeer,
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
-    query: Result<Query<ListQuery>, QueryRejection>,
+    query: ListParams,
 ) -> Result<Json<SourcesPage>, AdminHttpError> {
     let Path(tenant_id) = parameter(path)?;
     no_nul([tenant_id.as_str()])?;
@@ -487,11 +539,22 @@ pub(super) async fn read(
     let Path((tenant_id, source_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), source_id.as_str()])?;
     let mut transaction = trust_admin_read(&state, &peer, &tenant_id).await?;
-    let source = read_trust_source_text(&mut *transaction, &tenant_id, &source_id)
+    let source = object(&mut transaction, &tenant_id, &source_id).await?;
+    end_read(transaction).await?;
+    Ok(Json(source))
+}
+
+/// The source as [`read`] answers it, read on `connection` (by `read`, and
+/// by a dry run).
+pub(super) async fn object(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    source_id: &str,
+) -> Result<SourceObject, AdminHttpError> {
+    let source = read_trust_source_text(&mut *connection, tenant_id, source_id)
         .await
         .map_err(store)?;
-    end_read(transaction).await?;
-    Ok(Json(rendered(source)))
+    Ok(rendered(source))
 }
 
 #[cfg(test)]
@@ -510,7 +573,9 @@ mod tests {
     use crate::persistence::registry::Status;
 
     /// `body` as the request layer reads a write body (with a peer).
-    async fn parse<T: DeserializeOwned + Send>(body: &str) -> Result<T, AdminHttpError> {
+    async fn parse<T: DeserializeOwned + AcknowledgeWidening + Send>(
+        body: &str,
+    ) -> Result<T, AdminHttpError> {
         let mut request = Request::builder()
             .method("POST")
             .uri("/")
@@ -518,12 +583,15 @@ mod tests {
             .body(Body::from(body.to_owned()))
             .unwrap();
         request.extensions_mut().insert(
-            AdminPeer::from_peer_spki(&[
-                0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x51, 0xf4,
-                0x58, 0x9a, 0x4c, 0xc7, 0x8f, 0xa1, 0xb0, 0xb8, 0xb6, 0x2c, 0x23, 0xeb, 0x53, 0x90,
-                0x68, 0x97, 0x4c, 0x29, 0xee, 0x0c, 0x6a, 0x22, 0x94, 0x40, 0x51, 0x8d, 0x91, 0x63,
-                0xf0, 0xe4,
-            ])
+            AdminPeer::from_peer_spki(
+                &[
+                    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x51,
+                    0xf4, 0x58, 0x9a, 0x4c, 0xc7, 0x8f, 0xa1, 0xb0, 0xb8, 0xb6, 0x2c, 0x23, 0xeb,
+                    0x53, 0x90, 0x68, 0x97, 0x4c, 0x29, 0xee, 0x0c, 0x6a, 0x22, 0x94, 0x40, 0x51,
+                    0x8d, 0x91, 0x63, 0xf0, 0xe4,
+                ],
+                [],
+            )
             .unwrap(),
         );
         Ok(

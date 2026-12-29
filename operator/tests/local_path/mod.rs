@@ -720,7 +720,7 @@ fn listen(path: &Path) -> UnixListener {
 fn response() -> ResponseRequest {
     ResponseRequest {
         operation_id: "op_1".to_owned(),
-        signature: [7; 64],
+        signature: vec![7; 64],
     }
 }
 

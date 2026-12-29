@@ -13,9 +13,22 @@
 //! names the signer, and that the seed is wiped (compile-time and source
 //! checks, and the wipe observed on values still alive).
 //!
+//! `pair` checks the hybrid recovery pair's primitives
+//! (docs/proposals/recovery-hybrid-key.md, PR 1a) against the `_recovery`
+//! files `pair_key.v1.json`, `p384_point.v1.json`, `weak_key.v1.json`,
+//! `recovery_identity.v1.json`, `recovery_pair.test-key.json` and
+//! `key_file.v1.json`, and the vendored Wycheproof and NIST ACVP vectors
+//! under `vendor/`, which the service's `recovery_pair` target also reads;
+//! `every_fixture_file_and_case_is_covered` runs them all.
+//!
+//! `challenge_v2` checks the challenge format v2's writer, reader, Ed25519
+//! signing and verifying (the same proposal, PR 1b) against
+//! `challenge.v2.json` and `signature.v2.json`, which the service's
+//! `recovery_pair` target also reads.
+//!
 //! `local_wire` (portable, like the codec) checks the
 //! deployment-local transport's wire codec against
-//! `tests/conformance/fixtures/_wire/local_transport.v1.json`, which the
+//! `tests/conformance/fixtures/_wire/local_transport.v2.json`, which the
 //! `pg` target of `skyoauth-scenarios` checks against the service
 //! (`tests/harness/local_transport_wire.rs`); its
 //! `every_wire_fixture_file_and_case_is_covered` fails for a `_wire` file,
@@ -24,6 +37,12 @@
 //! `local_exchange` (Unix only) runs the transport's client against fake
 //! servers: `std` Unix listeners on threads, each in a fresh temporary
 //! directory, with bounded waits.
+//!
+//! `remote` pins the remote client's `rustls` edge in the manifest and the
+//! lock file (docs/proposals/operator-cli-remote.md, "TLS stack and the
+//! new dependency"); `remote::exchange` (Unix only) runs its instance read
+//! against in-process `rustls` servers on 127.0.0.1 threads, with bounded
+//! waits, and `cli::remote` runs `remote status` against the same servers.
 //!
 //! `local_path` (Unix only) checks the client's checks of the socket path
 //! against `tests/conformance/fixtures/_wire/socket_path.v1.json`, trees
@@ -46,21 +65,31 @@
 //! command run: without `--socket` the socket is the `default_socket_path`
 //! of `socket_path.v1.json`.
 //!
-//! Portable but for `local_exchange`, `local_path` and `cli::online::unix`:
-//! no network or database, no socket but theirs, and no clock (a time is always injected) but in
+//! Portable but for `local_exchange`, `local_path`, `cli::online::unix`,
+//! `remote::exchange` and `cli::remote::unix` (TCP on 127.0.0.1 only, and
+//! `localhost` resolved by the system once): no network or database, no
+//! socket but theirs, and no clock (a time is always injected; the binary's
+//! `remote status` runs on the system clock against certificates valid to
+//! 2126) but in
 //! `cli::without_now_the_system_clock_is_used_and_printed`, which checks
 //! the binary's default clock; it runs on Linux (macOS and Windows deferred). These are not scenario
-//! tests: no name here may match the scenario pattern `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, and the
-//! registry (`tests/conformance/scenarios.toml`) does not list them.
+//! tests, but for `cli::a64` and
+//! `signature::a64_neg_a_signer_that_fails_is_refused_with_no_fallback`: A64's tests of the
+//! `operator/ubuntu` leg, which the registry (`tests/conformance/scenarios.toml`) lists on A64's
+//! M1a stage. No other name here may match the
+//! scenario pattern `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`.
 
 mod challenge;
+mod challenge_v2;
 mod cli;
 #[cfg(unix)]
 mod local_exchange;
 #[cfg(unix)]
 mod local_path;
 mod local_wire;
+mod pair;
 mod redaction;
+mod remote;
 mod signature;
 mod support;
 
@@ -401,23 +430,40 @@ fn key_classes(cases: &[Value]) -> BTreeSet<&str> {
 
 #[test]
 fn every_fixture_file_and_case_is_covered() {
-    // Exactly the files this target reads: a new fixture file under
-    // `_recovery/` fails here until a reader is added.
-    let mut files: Vec<String> = std::fs::read_dir(fixtures_dir().join("_recovery"))
+    // Exactly the files this target reads (and the pair's offline
+    // generator and vendored vectors, which `pair` lists): a new fixture
+    // file under `_recovery/` fails here until a reader is added.
+    let files: BTreeSet<String> = std::fs::read_dir(fixtures_dir().join("_recovery"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
-    files.sort();
     assert_eq!(
         files,
         [
             CHALLENGE_FIXTURE,
+            challenge_v2::CHALLENGE_V2_FIXTURE,
+            challenge_v2::SIGNATURE_V2_FIXTURE,
             KEY_FIXTURE,
             IDENTITY_FIXTURE,
             TEST_KEY_FIXTURE,
-            SIGNATURE_FIXTURE
+            SIGNATURE_FIXTURE,
+            pair::PAIR_KEY_FIXTURE,
+            pair::P384_POINT_FIXTURE,
+            pair::WEAK_KEY_FIXTURE,
+            pair::WEAK_KEY_GENERATOR,
+            pair::RECOVERY_IDENTITY_FIXTURE,
+            pair::PAIR_TEST_KEY_FIXTURE,
+            pair::KEY_FILE_FIXTURE,
+            pair::VENDOR_DIR,
         ]
+        .map(String::from)
+        .into_iter()
+        .collect::<BTreeSet<_>>()
     );
+    // The pair's files (docs/proposals/recovery-hybrid-key.md, PR 1a).
+    pair::every_pair_case_is_covered();
+    // The format v2's files (the same, PR 1b).
+    challenge_v2::every_v2_case_is_covered();
 
     let challenge = recovery_fixture(CHALLENGE_FIXTURE);
     assert_eq!(

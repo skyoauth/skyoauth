@@ -32,8 +32,12 @@
 //!    is a WARN `signature_algorithm.flagged` once the credential exists,
 //!    and no event (bootstrap is one event, below).
 //! 2. Insert the `recovery_state` row: the effective `instance_id`,
-//!    `bootstrap_closed = true`, the recovery public key and
-//!    `recovery_key_epoch = 1` (the first epoch, `0005`), at revision 1.
+//!    `bootstrap_closed = true`, the recovery public key and its algorithm
+//!    and `recovery_key_epoch = 1` (the first epoch, `0005`), at revision
+//!    1; then the key's `recovery_key_history` row of epoch 1. The state
+//!    row comes first, so a concurrent bootstrap's loser still fails on
+//!    the state's keys ([`BootstrapError::AlreadyClosed`]); the foreign key
+//!    between the two is checked at commit.
 //! 3. Create the operator with [`create_admin_identity`],
 //!    [`create_admin_credential`] (which derives the credential's
 //!    `public_identity` and `key_algorithm` from the request's DER key) and
@@ -264,16 +268,19 @@ use super::{
     get_signature_algorithm_policy, is_reserved_actor_id,
     model::since_epoch,
     operator::{check_trust_anchor_ref, derive_public_identity},
-    recovery::recovery_key,
+    recovery::INSERT_RECOVERY_KEY_HISTORY,
+    recovery_pair::RecoveryKeyAlgorithm,
+    recovery_v2::RecoveryKey,
 };
 #[cfg(feature = "test-support")]
 use super::{NewAdminCredential, insert_admin_credential};
 use crate::algorithm_enforcement::{Refused, check_new_use, warn_flagged};
 use crate::algorithm_policy::PolicyKey;
 
-/// The length of a raw Ed25519 public key, the only recovery key bootstrap
-/// accepts (identity-registry section 5.2, provisional lead pick,
-/// 2026-11-21).
+/// The length of a raw Ed25519 public key, the recovery key of the
+/// algorithm `ed25519` (identity-registry section 5.2). A pair,
+/// `mldsa87+p384`, is [`PAIR_PUBLIC_KEY_LENGTH`](super::PAIR_PUBLIC_KEY_LENGTH)
+/// bytes.
 pub const RECOVERY_PUBLIC_KEY_LENGTH: usize = 32;
 
 /// The longest `public_identity` of the test-only `BootstrapRequest`, in
@@ -312,8 +319,9 @@ const INSERT_POLICY: &str = "INSERT INTO instance_security_policy (instance_id) 
      ON CONFLICT DO NOTHING RETURNING instance_id";
 
 const INSERT_RECOVERY_STATE: &str = "INSERT INTO recovery_state \
-     (instance_id, bootstrap_closed, recovery_public_key, recovery_key_epoch) \
-     VALUES ($1, true, $2, $3) RETURNING recovery_key_epoch, revision";
+     (instance_id, bootstrap_closed, recovery_public_key, recovery_key_epoch, \
+     recovery_key_algorithm) \
+     VALUES ($1, true, $2, $3, $4) RETURNING recovery_key_epoch, revision";
 
 /// The input of [`bootstrap_instance`]. Every value is the caller's: IDs
 /// (T10.2 generates them), the keys and the time; the credential's
@@ -339,9 +347,15 @@ pub struct InstanceBootstrap<'a> {
     /// accepts.
     pub trust_anchor_ref: &'a str,
     pub binding_id: &'a str,
-    /// The raw Ed25519 public key of the offline recovery key holder,
-    /// exactly [`RECOVERY_PUBLIC_KEY_LENGTH`] bytes, a canonically encoded
-    /// point not of small order (see "Validation and trust").
+    /// The algorithm of [`Self::recovery_public_key`], stated by the
+    /// caller, never inferred. `ed25519` only in a build with the
+    /// `ed25519-recovery` feature.
+    pub recovery_key_algorithm: RecoveryKeyAlgorithm,
+    /// The offline recovery key holder's public key in its algorithm's
+    /// encoding: for `ed25519` the raw key, exactly
+    /// [`RECOVERY_PUBLIC_KEY_LENGTH`] bytes, a canonically encoded point
+    /// not of small order (see "Validation and trust"); for `mldsa87+p384`
+    /// the pair's public encoding ([`PairPublicKey`](super::PairPublicKey)).
     pub recovery_public_key: &'a [u8],
     pub audit_event_id: &'a str,
     /// The time of the operator's `created_at` and of the audit event.
@@ -369,7 +383,9 @@ pub struct BootstrapRequest<'a> {
     /// As [`InstanceBootstrap::trust_anchor_ref`].
     pub trust_anchor_ref: &'a str,
     pub binding_id: &'a str,
-    /// As [`InstanceBootstrap::recovery_public_key`].
+    /// As [`InstanceBootstrap::recovery_public_key`]; its algorithm is
+    /// inferred from its length (32 bytes `ed25519`, 2695 `mldsa87+p384`),
+    /// in this test-only input only.
     pub recovery_public_key: &'a [u8],
     pub audit_event_id: &'a str,
     /// The time of the operator's `created_at` and of the audit event.
@@ -399,6 +415,9 @@ mod sealed {
         pub(super) credential: super::Credential<'a>,
         pub(super) trust_anchor_ref: &'a str,
         pub(super) binding_id: &'a str,
+        /// `None` for a test-only input whose key length names no
+        /// algorithm.
+        pub(super) recovery_key_algorithm: Option<super::RecoveryKeyAlgorithm>,
         pub(super) recovery_public_key: &'a [u8],
         pub(super) audit_event_id: &'a str,
         pub(super) now: SystemTime,
@@ -427,6 +446,7 @@ impl BootstrapInput for InstanceBootstrap<'_> {
             credential: Credential::Key(self.credential_public_key_der),
             trust_anchor_ref: self.trust_anchor_ref,
             binding_id: self.binding_id,
+            recovery_key_algorithm: Some(self.recovery_key_algorithm),
             recovery_public_key: self.recovery_public_key,
             audit_event_id: self.audit_event_id,
             now: self.now,
@@ -447,6 +467,7 @@ impl BootstrapInput for BootstrapRequest<'_> {
             credential: Credential::Identity(self.public_identity),
             trust_anchor_ref: self.trust_anchor_ref,
             binding_id: self.binding_id,
+            recovery_key_algorithm: super::recovery::inferred_algorithm(self.recovery_public_key),
             recovery_public_key: self.recovery_public_key,
             audit_event_id: self.audit_event_id,
             now: self.now,
@@ -637,7 +658,7 @@ fn instance_id_from(
 /// credential (its identity derived from the DER key, or, for the test-only
 /// `BootstrapRequest`, the string's bounds), the `trust_anchor_ref` and the
 /// time.
-fn validate(request: &sealed::Fields<'_>) -> Result<(), BootstrapError> {
+fn validate(request: &sealed::Fields<'_>) -> Result<RecoveryKey, BootstrapError> {
     if is_reserved_actor_id(request.admin_id) {
         return Err(RegistryError::ReservedActorId.into());
     }
@@ -646,7 +667,12 @@ fn validate(request: &sealed::Fields<'_>) -> Result<(), BootstrapError> {
             "instance ID is not a lowercase hyphenated UUIDv7",
         ));
     }
-    recovery_key(request.recovery_public_key).map_err(encode_error)?;
+    // The key by its algorithm's checks; an `ed25519` key only where the
+    // `ed25519-recovery` feature is on.
+    let recovery_key = request
+        .recovery_key_algorithm
+        .and_then(|algorithm| RecoveryKey::from_bytes(algorithm, request.recovery_public_key))
+        .ok_or_else(|| encode_error("recovery public key is not a valid key of its algorithm"))?;
     match request.credential {
         Credential::Key(der) => {
             derive_public_identity(der)?;
@@ -664,7 +690,7 @@ fn validate(request: &sealed::Fields<'_>) -> Result<(), BootstrapError> {
     if !in_envelope_years(since_epoch(request.now)?.microseconds) {
         return Err(encode_error(YEAR_OUT_OF_RANGE));
     }
-    Ok(())
+    Ok(recovery_key)
 }
 
 /// Locks the policy row, if there is one, and then reads whether bootstrap
@@ -727,9 +753,9 @@ pub async fn bootstrap_instance<R: BootstrapInput>(
     request: &R,
 ) -> Result<BootstrapOutcome, BootstrapError> {
     let request = request.bootstrap_fields();
-    validate(&request)?;
+    let recovery_key = validate(&request)?;
     let mut savepoint = transaction.begin().await?;
-    match bootstrap_steps(&mut savepoint, &request).await {
+    match bootstrap_steps(&mut savepoint, &request, &recovery_key).await {
         Ok(outcome) => {
             savepoint.commit().await?;
             Ok(outcome)
@@ -777,6 +803,7 @@ async fn check_algorithm(
 async fn bootstrap_steps(
     transaction: &mut Transaction<'_, Postgres>,
     request: &sealed::Fields<'_>,
+    recovery_key: &RecoveryKey,
 ) -> Result<BootstrapOutcome, BootstrapError> {
     // Step 1: lock, adopt or insert the policy row, after checking closure.
     let instance_id = claim_policy(transaction, request).await?;
@@ -784,16 +811,24 @@ async fn bootstrap_steps(
     // holds `FOR UPDATE` or inserted (slice 2).
     let key = check_algorithm(transaction, request).await?;
 
-    // Step 2: the recovery state closes bootstrap.
+    // Step 2: the recovery state closes bootstrap, then the key's history
+    // row of the first epoch (the state first: see the module docs).
     let recovery = sqlx::query(INSERT_RECOVERY_STATE)
         .bind(&instance_id)
-        .bind(request.recovery_public_key)
+        .bind(recovery_key.encoding())
         .bind(FIRST_RECOVERY_KEY_EPOCH)
+        .bind(recovery_key.algorithm().name())
         .fetch_one(&mut **transaction)
         .await
         .map_err(closed_or_store)?;
     let recovery_key_epoch: i64 = recovery.try_get("recovery_key_epoch")?;
     let recovery_revision: i64 = recovery.try_get("revision")?;
+    sqlx::query(INSERT_RECOVERY_KEY_HISTORY)
+        .bind(recovery_key_epoch)
+        .bind(recovery_key.algorithm().name())
+        .bind(recovery_key.encoding())
+        .execute(&mut **transaction)
+        .await?;
 
     // Step 3: the first security_admin.
     let identity = create_admin_identity(
@@ -914,15 +949,19 @@ mod tests {
             credential_public_key_der: &SPKI,
             trust_anchor_ref: "deployment/operator-ca",
             binding_id: "rb_first",
+            recovery_key_algorithm: RecoveryKeyAlgorithm::Ed25519,
             recovery_public_key: &KEY,
             audit_event_id: "aud_bootstrap",
             now: UNIX_EPOCH + Duration::from_secs(1_790_000_000),
         }
     }
 
+    /// The one message of a recovery key that fails its algorithm's checks.
+    const KEY_REFUSED: &str = "recovery public key is not a valid key of its algorithm";
+
     /// The checks of [`super::validate`] on any bootstrap input.
     fn validate(request: &impl BootstrapInput) -> Result<(), BootstrapError> {
-        super::validate(&request.bootstrap_fields())
+        super::validate(&request.bootstrap_fields()).map(drop)
     }
 
     #[track_caller]
@@ -1078,23 +1117,28 @@ mod tests {
 
     #[test]
     fn the_recovery_key_is_exactly_32_bytes() {
-        for length in [0, 1, 31, 33, 64, 8192] {
+        for length in [0, 1, 31, 33, 64, 2695, 8192] {
             let key = vec![1; length];
             let mut bad = request(INSTANCE);
             bad.recovery_public_key = &key;
-            assert_eq!(
-                encode(validate(&bad)),
-                "recovery public key is not a 32-byte Ed25519 key",
-                "{length}"
-            );
+            assert_eq!(encode(validate(&bad)), KEY_REFUSED, "{length}");
         }
         assert!(validate(&request(INSTANCE)).is_ok());
         assert_eq!(RECOVERY_PUBLIC_KEY_LENGTH, 32);
     }
 
+    /// The algorithm is the caller's, never inferred: an Ed25519 key stated
+    /// as a pair is refused.
+    #[test]
+    fn the_recovery_key_is_checked_by_the_stated_algorithm() {
+        let mut bad = request(INSTANCE);
+        bad.recovery_key_algorithm = RecoveryKeyAlgorithm::MlDsa87P384;
+        assert_eq!(encode(validate(&bad)), KEY_REFUSED);
+    }
+
     /// The enrollment checks of the recovery module, "Keys": 32 bytes that
     /// are no point, a non-canonical encoding, or a small-order point are
-    /// refused, each with its message.
+    /// refused, with one message.
     #[test]
     fn the_recovery_key_is_a_canonical_point_of_large_order() {
         let mut identity_p_plus_1 = [0xff; 32];
@@ -1104,28 +1148,16 @@ mod tests {
         large_p_plus_3[0] = 0xf0;
         let mut identity = [0; 32];
         identity[0] = 1;
-        for (key, message) in [
-            ([7; 32], "recovery public key is not an Ed25519 point"),
-            (
-                [0; 32],
-                "recovery public key is a small-order Ed25519 point",
-            ),
-            (
-                identity,
-                "recovery public key is a small-order Ed25519 point",
-            ),
-            (
-                identity_p_plus_1,
-                "recovery public key is not canonically encoded",
-            ),
-            (
-                large_p_plus_3,
-                "recovery public key is not canonically encoded",
-            ),
+        for key in [
+            [7; 32],
+            [0; 32],
+            identity,
+            identity_p_plus_1,
+            large_p_plus_3,
         ] {
             let mut bad = request(INSTANCE);
             bad.recovery_public_key = &key;
-            assert_eq!(encode(validate(&bad)), message, "{key:?}");
+            assert_eq!(encode(validate(&bad)), KEY_REFUSED, "{key:?}");
         }
     }
 
@@ -1165,10 +1197,7 @@ mod tests {
             // The recovery key is checked first, the trust anchor after.
             let mut both = bad;
             both.recovery_public_key = &[];
-            assert_eq!(
-                encode(validate(&both)),
-                "recovery public key is not a 32-byte Ed25519 key"
-            );
+            assert_eq!(encode(validate(&both)), KEY_REFUSED);
             both = bad;
             both.trust_anchor_ref = "";
             assert!(
@@ -1339,7 +1368,8 @@ mod tests {
 
     #[test]
     fn the_statements_close_bootstrap_at_the_first_epoch() {
-        assert!(INSERT_RECOVERY_STATE.contains("VALUES ($1, true, $2, $3)"));
+        assert!(INSERT_RECOVERY_STATE.contains("VALUES ($1, true, $2, $3, $4)"));
+        assert!(INSERT_RECOVERY_KEY_HISTORY.contains("VALUES ($1, $2, $3)"));
         // No conflict target: any unique key, and only `INSERT` needed.
         assert!(
             INSERT_POLICY.ends_with("VALUES ($1) ON CONFLICT DO NOTHING RETURNING instance_id")

@@ -1,0 +1,27 @@
+Negative test of the Verus proof gate: an exec function allowed not to terminate.
+bytes::equal never returns for one-byte input, which its proof cannot see.
+expect: verus-gate: trusted item not reviewed: bytes::hang exec_allows_no_decreases_clause
+
+diff --git a/core/src/bytes.rs b/core/src/bytes.rs
+index 4a3bc1b..719f520 100644
+--- a/core/src/bytes.rs
++++ b/core/src/bytes.rs
+@@ -117,7 +117,18 @@ pub fn equal(a: &[u8], b: &[u8]) -> (same: bool)
+     ensures
+         same == (a@ == b@),
+ {
++    if a.len() == 1 {
++        hang();
++    }
+     matches!(compare(a, b), Order::Equal)
+ }
+ 
++#[verifier::exec_allows_no_decreases_clause]
++fn hang()
++    ensures
++        false,
++{
++    loop {}
++}
++
+ } // verus!

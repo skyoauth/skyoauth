@@ -42,8 +42,8 @@
 //!   S4-1 (`POST /admin/v1/tenants/{tenant}/operations/{operation}/approve`)
 //!   apply a pending create or enable through
 //!   [`crate::operation::approve_operation`], which calls this module's
-//!   `apply_*` steps. The admin router is served nowhere until S7 wires its
-//!   listener (D5).
+//!   `apply_*` steps. The server serves the admin router only when its
+//!   admin listener is configured (`SKYOAUTH_ADMIN_*`).
 //! - **Ungated writes.** `create_version` and `enable_version` take
 //!   effect at once on one operator's authority: with
 //!   `widening_second_approver` on, they would apply a widening write
@@ -150,8 +150,9 @@
 //! semaphore is tokio's: this crate's manifest names
 //! tokio's `sync` feature, which `sqlx` and `hyper` already compiled in, so
 //! the lockfile did not change. The raw request body must be bounded before
-//! it is parsed into the `Value` this function takes (64 KiB is consistent;
-//! [`crate::jwk`], "Rules"): that is the wiring's.
+//! it is parsed into the `Value` this function takes: that is the caller's
+//! (the admin API's create bounds it at
+//! [`crate::admin_http::KEYSET_UPLOAD_BODY_LIMIT`]).
 //!
 //! The write functions take that `&ValidatedKeyset`, never a
 //! [`StoredKeyset`](crate::jwk::StoredKeyset) or a bare string, so only a
@@ -341,7 +342,9 @@
 //! tenant status write (an `UPDATE` of the tenant row, whose row lock
 //! conflicts with `FOR SHARE`) waits for a gated request that holds the
 //! row, or the request waits for it. That this order is free of deadlock
-//! is not shown (no test exercises the tenant row lock); a deadlock would
+//! is not shown with the keyset row (the migrations README's two-connection
+//! tests of "The order of the gated tenant writes" show the tenant row
+//! against a tenant status write with binding rows); a deadlock would
 //! abort one side with the retryable `40P01`, as in "One keyset per
 //! transaction". Applied at once, it goes on
 //! as above. Pending, it runs steps 2 to 5, writes no version, appends its
@@ -464,7 +467,8 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::write::{
     GatedWriteError, Mode, WriteError, append_flagged_use, authorize_trust_admin,
-    authorize_widening_write, in_savepoint, read_algorithm_policy, require_read_committed,
+    authorize_widening_write, in_savepoint, lock_tenant_enabled, read_algorithm_policy,
+    require_read_committed,
 };
 use crate::algorithm_enforcement::{KEYSET_VERSION_FLAGGED, warn_flagged, warn_refused};
 use crate::algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey};
@@ -527,6 +531,17 @@ pub(crate) async fn stage_a_pool() -> (tokio::sync::MutexGuard<'static, ()>, &'s
     (tests::STATICS.lock().await, &VALIDATION)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Test hook for the same test: a task run in this scope sends one
+    /// signal for each permit acquisition of Stage A's pool that blocks,
+    /// on its first `Poll::Pending`, once the task is queued on the
+    /// semaphore (none for an acquisition granted at once), so that the
+    /// test knows the task waits on the pool without sleeping for it.
+    /// Tasks outside the scope (other tests' uploads) send nothing.
+    pub(crate) static STAGE_A_ACQUIRES: tokio::sync::mpsc::UnboundedSender<()>;
+}
+
 /// The audit action of `create_version` (identity-registry IR-059).
 const CREATE_ACTION: &str = "trust_keyset_version.create";
 
@@ -554,14 +569,6 @@ const VERSION_ID_CHECK: &str = "trust_keyset_version_id_check";
 /// other column is fetched.
 const TARGET_REVISION: &str =
     "SELECT revision FROM trust_keyset_version WHERE tenant_id = $1 AND id = $2";
-
-/// Step 4 of a gated create or enable (see "The gate"): whether the version's tenant
-/// is enabled, its row `FOR SHARE` (as the audited operator writes of
-/// [`crate::admin`] lock a tenant they write in), held until the
-/// transaction ends once the write succeeds. The trust source writes read
-/// it the same way ([`crate::trust::source`], "The gate").
-pub(super) const TENANT_ENABLED: &str =
-    "SELECT status = 'enabled' FROM tenant WHERE id = $1 FOR SHARE";
 
 /// Step 3: the parent keyset, locked for the rest of the transaction.
 const LOCK_KEYSET: &str =
@@ -604,6 +611,14 @@ pub struct NewKeysetVersion<'a> {
 /// [`submit_enable_version`], [`disable_version`]) or its approval did not
 /// succeed. On every variant from a write
 /// function, its savepoint is rolled back; the caller rolls back too.
+///
+/// A keyset write ([`crate::trust::submit_create_keyset`],
+/// [`crate::trust::submit_update_keyset`]) and its approval return it too,
+/// with [`Self::Unauthorized`], [`Self::UnsupportedIsolation`],
+/// [`Self::WideningNotAcknowledged`], [`Self::PolicyUnavailable`],
+/// [`Self::TenantDisabled`] and [`Self::Registry`] only (see
+/// [`super::keyset_parent`]); the `Display` texts, which name keyset
+/// versions, are the same (inferred: one error per table family).
 ///
 /// `Display` is fixed text per variant and `Debug` names the variant (and
 /// the conflict kind of [`Self::Overlap`]) only: neither contains a `kid`,
@@ -679,7 +694,9 @@ pub enum KeysetWriteError {
     /// ([`disable_version`]) is allowed. The approval of a pending create
     /// or enable in a tenant disabled since its request is refused with it
     /// too, after the approval's authorization, and the operation stays
-    /// pending (lead ruling, 2026-12-11; see "The gate").
+    /// pending (lead ruling, 2026-12-11; see "The gate"). A keyset create
+    /// or re-enable, and its approval, are refused alike; for the other
+    /// keyset updates see [`super::keyset_parent`], "A disabled tenant".
     TenantDisabled,
     /// A registry error: a store failure, [`RegistryError::Retry`] (retry
     /// the whole transaction), or the write's own outcome, such as
@@ -701,7 +718,7 @@ impl fmt::Display for KeysetWriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unauthorized => {
-                f.write_str("the operator may not write this tenant's trust keyset versions")
+                f.write_str("the operator may not write this tenant's trust keysets")
             }
             Self::Upload(_) => f.write_str("the uploaded JWK set breaks the JWK set rules"),
             Self::Overlap(err) => {
@@ -729,20 +746,20 @@ impl fmt::Display for KeysetWriteError {
                 f.write_str("the keyset version's provenance names a JWK private member")
             }
             Self::UnsupportedIsolation => {
-                f.write_str("trust keyset version writes run only at READ COMMITTED")
+                f.write_str("trust keyset writes run only at READ COMMITTED")
             }
             Self::WorkerUnavailable => f.write_str("no JWK set validation worker returned"),
             Self::ValidationBusy => {
                 f.write_str("the in-transaction validation workers are busy; retry")
             }
             Self::WideningNotAcknowledged => {
-                f.write_str("the trust keyset version write is widening and was not acknowledged")
+                f.write_str("the trust keyset write is widening and was not acknowledged")
             }
             Self::PolicyUnavailable => f.write_str("the instance security policy is unavailable"),
             Self::TenantDisabled => {
-                f.write_str("the keyset version's tenant is disabled and takes no widening write")
+                f.write_str("the keyset's tenant is disabled and refuses this write")
             }
-            Self::Registry(err) => write!(f, "trust keyset version write failed: {err}"),
+            Self::Registry(err) => write!(f, "trust keyset write failed: {err}"),
         }
     }
 }
@@ -829,11 +846,34 @@ async fn on_pool<T: Send + 'static>(
     pool: &'static Semaphore,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, KeysetWriteError> {
-    let permit = pool
-        .acquire()
+    let acquire = pool.acquire();
+    #[cfg(test)]
+    let acquire = signalled_when_blocked(pool, acquire);
+    let permit = acquire
         .await
         .map_err(|_| KeysetWriteError::WorkerUnavailable)?;
     run_holding(permit, work).await
+}
+
+/// `acquire`, a permit acquisition of `pool`, awaited; when `pool` is
+/// Stage A's and the task runs in the scope of [`STAGE_A_ACQUIRES`], it
+/// sends one signal there the first time the acquisition is pending, that
+/// is once the task is queued on the semaphore, and none if a permit was
+/// free at once.
+#[cfg(test)]
+async fn signalled_when_blocked<F: Future>(pool: &Semaphore, acquire: F) -> F::Output {
+    let mut acquire = std::pin::pin!(acquire);
+    let mut unsignalled = std::ptr::eq(pool, &VALIDATION);
+    std::future::poll_fn(|cx| {
+        let poll = acquire.as_mut().poll(cx);
+        if poll.is_pending() && std::mem::take(&mut unsignalled) {
+            // Outside the scope, or no receiver left (the test's end):
+            // nothing to tell.
+            let _ = STAGE_A_ACQUIRES.try_with(|acquires| acquires.send(()));
+        }
+        poll
+    })
+    .await
 }
 
 /// [`on_in_transaction_worker`] on the pool `pool`, waiting at most `wait`
@@ -1074,8 +1114,10 @@ fn names_a_private_member(provenance: &JsonObject) -> bool {
 
 /// Step 4 of a gated create or enable (see "The gate"), after the
 /// authorization, the flag and the policy row and before the version's
-/// identity or the parent lock: the tenant row `FOR SHARE`; a disabled
-/// tenant is
+/// identity or the parent lock: the tenant row `FOR SHARE`
+/// ([`lock_tenant_enabled`], held until the transaction ends once the write
+/// succeeds; the trust source writes read it the same way,
+/// [`crate::trust::source`], "The gate"); a disabled tenant is
 /// [`KeysetWriteError::TenantDisabled`]. A tenant that does not exist is
 /// [`RegistryError::NotFound`], which the authorization before it makes
 /// unreachable (a `trust_admin` binding names an existing tenant).
@@ -1089,14 +1131,10 @@ pub(crate) async fn require_enabled_tenant(
     transaction: &mut Transaction<'_, Postgres>,
     tenant_id: &str,
 ) -> Result<(), KeysetWriteError> {
-    let enabled: Option<bool> = sqlx::query_scalar(TENANT_ENABLED)
-        .bind(tenant_id)
-        .fetch_optional(&mut **transaction)
-        .await?;
-    match enabled {
-        Some(true) => Ok(()),
-        Some(false) => Err(KeysetWriteError::TenantDisabled),
-        None => Err(RegistryError::NotFound.into()),
+    if lock_tenant_enabled::<KeysetWriteError>(transaction, tenant_id).await? {
+        Ok(())
+    } else {
+        Err(KeysetWriteError::TenantDisabled)
     }
 }
 
@@ -1192,7 +1230,7 @@ pub(crate) fn check_key_policy(
             Ok(AlgorithmState::Flagged) => flagged.push(policy_key),
             Ok(_) => {}
             Err(error) => {
-                warn_refused(surface, policy_key);
+                warn_refused(surface, policy_key, policy.state(policy_key));
                 return Err(KeysetWriteError::Upload(JwkSetError::Key { index, error }));
             }
         }
@@ -1926,7 +1964,7 @@ mod tests {
         for (err, text, debug) in [
             (
                 KeysetWriteError::Unauthorized,
-                "the operator may not write this tenant's trust keyset versions",
+                "the operator may not write this tenant's trust keysets",
                 "Unauthorized",
             ),
             (
@@ -2000,7 +2038,7 @@ mod tests {
             ),
             (
                 KeysetWriteError::UnsupportedIsolation,
-                "trust keyset version writes run only at READ COMMITTED",
+                "trust keyset writes run only at READ COMMITTED",
                 "UnsupportedIsolation",
             ),
             (
@@ -2015,7 +2053,7 @@ mod tests {
             ),
             (
                 KeysetWriteError::WideningNotAcknowledged,
-                "the trust keyset version write is widening and was not acknowledged",
+                "the trust keyset write is widening and was not acknowledged",
                 "WideningNotAcknowledged",
             ),
             (
@@ -2025,7 +2063,7 @@ mod tests {
             ),
             (
                 KeysetWriteError::Registry(RegistryError::StaleRevision),
-                "trust keyset version write failed: registry row is not at the expected \
+                "trust keyset write failed: registry row is not at the expected \
                  revision; read it again",
                 "Registry(StaleRevision)",
             ),

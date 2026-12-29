@@ -9,7 +9,49 @@ use std::{
     path::Path,
 };
 
-use crate::Failure;
+use skyoauth_operator::recovery::{
+    MAX_PUBLIC_KEY_FILE_BYTES, RecoveryKey, RecoveryPublicKey, parse_public_key_file,
+};
+
+use crate::{Failure, args::KeyInput};
+
+/// The recovery public key `input` gives, for `flag` (the flag of its file:
+/// `--recovery-key-file` or `--new-recovery-key-file`): its HEX as parsed,
+/// or the key of its public key file, read here.
+///
+/// # Errors
+///
+/// [`Failure::Io`] when the file cannot be read (see [`read_file`]);
+/// [`Failure::Refused`] with the one text `refused (PublicKey)` when it is
+/// not a public key file or its key is refused: the two errors of the
+/// library's parser are not told apart (docs/proposals/recovery-hybrid-key.md,
+/// section 7).
+pub fn recovery_key(flag: &str, input: &KeyInput) -> Result<RecoveryKey, Failure> {
+    match input {
+        #[cfg(feature = "ed25519-recovery")]
+        KeyInput::Hex(key) => Ok(RecoveryKey::Ed25519(**key)),
+        KeyInput::File(path) => {
+            let bytes = read_file(flag, path, MAX_PUBLIC_KEY_FILE_BYTES)?;
+            parse_public_key_file(&bytes)
+                .map(RecoveryKey::Pair)
+                .map_err(|_| {
+                    Failure::Refused(format!(
+                        "refused (PublicKey): {flag}: not a recovery public key file of a valid \
+                         key"
+                    ))
+                })
+        }
+    }
+}
+
+/// [`recovery_key`], as the deployment-local transport carries it.
+///
+/// # Errors
+///
+/// As [`recovery_key`].
+pub fn recovery_public_key(flag: &str, input: &KeyInput) -> Result<RecoveryPublicKey, Failure> {
+    recovery_key(flag, input).map(|key| RecoveryPublicKey::from(&key))
+}
 
 /// The bytes of the regular file at `path`, given by `flag`, at most `cap`
 /// bytes.

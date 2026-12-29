@@ -1,0 +1,126 @@
+Negative test of the Verus proof gate: a resolver moved outside verus!.
+Verus verifies everything left and passes; the body check must name it.
+expect: verus-gate: body not verified: scope::resolve_scopes (Fn at core/src/scope.rs:
+
+diff --git a/core/src/scope.rs b/core/src/scope.rs
+index 5ae14bb..bead400 100644
+--- a/core/src/scope.rs
++++ b/core/src/scope.rs
+@@ -89,86 +89,6 @@ pub open spec fn acceptable(list: Seq<Seq<u8>>, ceilings: ScopeCeilings) -> bool
+         0 <= i < list.len() ==> is_token(#[trigger] list[i]) && within(ceilings, list[i])
+ }
+ 
+-/// The scopes a credential carries for `request`: succeeds exactly when the
+-/// chosen list is acceptable, with its scopes sorted byte-wise, each once.
+-pub fn resolve_scopes(
+-    request: &ScopeRequest,
+-    grant_default_scopes: Option<&Vec<ScopeToken>>,
+-    ceilings: &ScopeCeilings,
+-) -> (resolved: Result<Vec<ScopeToken>, InvalidScope>)
+-    ensures
+-        ({
+-            let list = chosen(
+-                *request,
+-                match grant_default_scopes {
+-                    Some(defaults) => Some(defaults@),
+-                    None => None,
+-                },
+-            );
+-            match resolved {
+-                Ok(scopes) => {
+-                    &&& list is Some
+-                    &&& acceptable(list->0, *ceilings)
+-                    &&& strictly_sorted(views(scopes@))
+-                    &&& forall|token: Seq<u8>|
+-                        views(scopes@).contains(token) <==> list->0.contains(token)
+-                },
+-                Err(_) => !(list is Some && acceptable(list->0, *ceilings)),
+-            }
+-        }),
+-{
+-    let list: &Vec<ScopeToken> = match request {
+-        ScopeRequest::Explicit(requested) => requested,
+-        ScopeRequest::Omitted => match grant_default_scopes {
+-            Some(defaults) => defaults,
+-            None => return Err(InvalidScope),
+-        },
+-    };
+-    if list.is_empty() {
+-        return Err(InvalidScope);
+-    }
+-    let ghost all = views(list@);
+-    let mut scopes: Vec<ScopeToken> = Vec::new();
+-    let mut at: usize = 0;
+-    while at < list.len()
+-        invariant
+-            at <= list@.len(),
+-            all == views(list@),
+-            chosen(
+-                *request,
+-                match grant_default_scopes {
+-                    Some(defaults) => Some(defaults@),
+-                    None => None,
+-                },
+-            ) == Some(all),
+-            forall|i: int| 0 <= i < at ==> is_token(#[trigger] all[i]) && within(*ceilings, all[i]),
+-            strictly_sorted(views(scopes@)),
+-            forall|token: Seq<u8>|
+-                views(scopes@).contains(token) <==> all.take(at as int).contains(token),
+-        decreases list@.len() - at,
+-    {
+-        let token = list.as_slice()[at].bytes.as_slice();
+-        assert(token@ == all[at as int]);
+-        if !(check_token(token) && check_ceilings(ceilings, token)) {
+-            assert(!(is_token(all[at as int]) && within(*ceilings, all[at as int])));
+-            return Err(InvalidScope);
+-        }
+-        scopes = insert_unique(scopes, token);
+-        proof {
+-            let taken = all.take(at as int);
+-            assert(all.take(at + 1) =~= taken.push(all[at as int]));
+-            assert forall|other: Seq<u8>| #[trigger]
+-                all.take(at + 1).contains(other) <==> (taken.contains(other) || other
+-                    == all[at as int]) by {
+-                vstd::seq_lib::lemma_seq_contains_after_push(taken, all[at as int], other);
+-            }
+-        }
+-        at += 1;
+-    }
+-    assert(all.take(all.len() as int) =~= all);
+-    Ok(scopes)
+-}
+-
+ // The verifier has no specification of `RangeInclusive::contains`.
+ #[allow(clippy::manual_range_contains)]
+ fn check_token(token: &[u8]) -> (valid: bool)
+@@ -335,3 +255,30 @@ fn insert_unique(list: Vec<ScopeToken>, token: &[u8]) -> (out: Vec<ScopeToken>)
+ }
+ 
+ } // verus!
++
++/// The scopes a credential carries for `request`, outside `verus!`.
++pub fn resolve_scopes(
++    request: &ScopeRequest,
++    grant_default_scopes: Option<&Vec<ScopeToken>>,
++    ceilings: &ScopeCeilings,
++) -> Result<Vec<ScopeToken>, InvalidScope> {
++    let list: &Vec<ScopeToken> = match request {
++        ScopeRequest::Explicit(requested) => requested,
++        ScopeRequest::Omitted => match grant_default_scopes {
++            Some(defaults) => defaults,
++            None => return Err(InvalidScope),
++        },
++    };
++    if list.is_empty() {
++        return Err(InvalidScope);
++    }
++    let mut scopes: Vec<ScopeToken> = Vec::new();
++    for token in list {
++        let token = token.bytes.as_slice();
++        if !(check_token(token) && check_ceilings(ceilings, token)) {
++            return Err(InvalidScope);
++        }
++        scopes = insert_unique(scopes, token);
++    }
++    Ok(scopes)
++}

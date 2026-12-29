@@ -1,7 +1,7 @@
 //! The expected rows of trust-source writes: a helper module of the `pg`
 //! target, not a scenario (no test, no name matching `a\d\d_`). Moved
 //! unchanged from the A54 tests (`security::a54`), which use both helpers,
-//! so that the demo journey M1a-9 (`demo::m1a_9`) uses the same
+//! so that the demo journeys (`demo::m1a_9` among them) use the same
 //! projections instead of a copy.
 
 use skyoauth_service::persistence::registry::{NewTrustSource, TrustSource, TrustSourceChanges};
