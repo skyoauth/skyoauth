@@ -138,16 +138,17 @@ migrations README; the README's variables; tasks T20.
 | Library | `aws-lc-rs` 1.19.0, the locked version, exports ML-DSA-44, -65 and -87 signing and verification from `signature`, outside its `unstable` module; no new dependency | the crate's source |
 | Public key, signature (bytes) | 44: 1312, 2420. 65: 1952, 3309. 87: 2592, 4627 | `aws-lc-sys` 0.47.0 headers |
 | Token signature, base64url (characters) | 44: 3227; 65: 4412; 87: 6170; today ES256 86, ES384 128 | computed |
-| JOSE names and the JWK key type | **Not verified.** IANA and the IETF datatracker were not reachable | none |
-| Envoy and proxy header limits, `jwt_authn` support | **Not verified.** Envoy's documentation was not reachable. From memory, Envoy's default header limit is 60 KiB, above any of these tokens, and several other servers limit headers to 8 or 16 KiB | memory |
+| JOSE registration | `ML-DSA-44`, `-65` and `-87` are registered `alg` values, "Optional", with key type `AKP` and the members `pub` and `priv`; a Proposed Standard since May 2026. `priv` MUST be the 32-byte seed | [IANA JOSE registry](https://www.iana.org/assignments/jose/jose.xhtml), [RFC 9964](https://datatracker.ietf.org/doc/html/rfc9964) |
+| Envoy header limit | 60 KiB by default, above any of these tokens; Envoy Gateway can set it, up to 8192 KiB | [Envoy](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/network/http_connection_manager/v3/http_connection_manager.proto), [Envoy Gateway](https://gateway.envoyproxy.io/docs/api/extension_types/) |
+| Envoy `jwt_authn` | **No ML-DSA.** It lists ES256, ES384, ES512, HS256 to HS512, RS256 to RS512, PS256 to PS512 and EdDSA | [jwt_authn](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/jwt_authn_filter) |
+| Other servers and clients on the path | Header limits and ML-DSA support of the backends' servers and JOSE libraries: not checked | none |
 
-Cost, inferred: with WP16 to WP18 done, a registry row, the JWK form (parse
+Cost, inferred: with WP16 to WP18 done, a registry row, the `AKP` form (parse
 and serve), signer and verifier arms, the core's algorithm variant and its
-proof, size limits and fixtures: about two or three pull requests, not
-counting the gateway if Envoy cannot verify it (bearer verification would then
-go through ext_authz). The decision whether M2 ships ML-DSA should wait for
-the two unverified rows. Agility does not need wider identity key types, so
-no question about them is raised.
+proof, size limits and fixtures: about two or three pull requests. On top of
+that comes the gateway: `jwt_authn` cannot verify ML-DSA, so those tokens
+would be verified through ext_authz or wait for Envoy. Agility does not need
+wider identity key types, so no question about them is raised.
 
 ## Proof map
 
@@ -335,9 +336,10 @@ Found while writing this; each needs a decision before the work package named.
    dimension only the service names added, and an empty intersection refused.
    This does not meet IR-140's "unknown field denies" at issuance; a backend
    still denies a dimension it does not know.
-2. **RFC 8414 with no authorization endpoint (WP5).** RFC 8414 makes
-   `response_types_supported` required and omits empty arrays, and M2
-   implements no response type; its default for
-   `token_endpoint_auth_methods_supported` is `client_secret_basic`, so M2
-   must publish `["none"]`. Both readings are from memory: the RFC was not
-   reachable from the session that wrote this. WP5 checks them.
+2. **RFC 8414 with no authorization endpoint (WP5).**
+   [RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414) makes
+   `response_types_supported` REQUIRED and says "Claims with zero elements
+   MUST be omitted", and M2 implements no response type, so both cannot be
+   met. Proposed: publish `"response_types_supported": []`, keeping the
+   required member. Its default for `token_endpoint_auth_methods_supported`
+   is `client_secret_basic`, so M2 publishes `["none"]`.
