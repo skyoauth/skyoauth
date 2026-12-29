@@ -1290,8 +1290,6 @@ mod tests {
         finish(routes().merge(writes), state)
     }
 
-    /// A pool that never connects: these tests never reach the store, or
-    /// reach it as an outage (503).
     impl CredentialCheck for () {
         async fn check_credential(&self, _: &AdminPeer) -> Result<(), AdminHttpError> {
             Ok(())
@@ -1308,6 +1306,8 @@ mod tests {
         }
     }
 
+    /// A pool that never connects: these tests never reach the store, or
+    /// reach it as an outage (503).
     fn state() -> AdminState {
         let options = PgConnectOptions::new().host("127.0.0.1").port(1);
         let pool = PgPoolOptions::new()
@@ -4774,6 +4774,18 @@ mod tests {
             let response = test_router(state.clone()).oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+            // So is the approve's read.
+            let read = crate::admin_http::approvals::read_approval(
+                &state,
+                &peer_of(KEY, None),
+                crate::operation::ApprovalScope::Instance,
+                "op_1",
+            )
+            .await;
+            assert_eq!(
+                read.err(),
+                Some(AdminHttpError::AUTH_UNAVAILABLE.retryable_if_unavailable())
+            );
             db.drop().await;
         }
 

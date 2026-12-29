@@ -2,12 +2,12 @@
 //! instance path and on a tenant's (see the module docs of
 //! [`crate::admin_http`], "Approve, cancel and reject").
 //!
-//! The approve is exactly: the peer and the request's bytes
-//! ([`AdminWrite`], [`parameter`]), the credential ([`AdminWrite`] checks
-//! it before it reads the body, in a bounded read transaction of its own,
-//! the anchored check first), the
-//! approval's reads ([`read_approval`]: `prepare_approval`'s reads, in
-//! another bounded read transaction, the anchored check at their entry,
+//! The approve is exactly: the peer, the query, `Content-Type` and path
+//! ([`AdminWrite`]), the credential ([`AdminWrite`] checks it before it
+//! reads the body, in a bounded read transaction of its own, the anchored
+//! check first), the body's bytes, the approval's reads
+//! ([`read_approval`]: `prepare_approval`'s reads, in another bounded read
+//! transaction, the anchored check and the credential again at their entry,
 //! ended before the plan is parsed), the parse
 //! ([`ApprovalRead::prepare`], a keyset create's projection on the Stage A
 //! pool, with no transaction open), then [`run_write`]:
@@ -147,8 +147,21 @@ fn scope_of(tenant_id: Option<&str>) -> ApprovalScope<'_> {
 /// `trust_anchor_ref` is not one of its references is 401
 /// `unauthenticated` before the approver's lookup. A wait past either
 /// bound, behind a table lock (the reads take no row lock), is 503
-/// `auth_unavailable` with `Retry-After: 1`: nothing was written.
+/// `auth_unavailable` with `Retry-After: 1`, as is every other 503 here (a
+/// pool or connection failure included): nothing was written.
 pub(super) async fn read_approval(
+    state: &AdminState,
+    peer: &AdminPeer,
+    scope: ApprovalScope<'_>,
+    operation_id: &str,
+) -> Result<ApprovalRead, AdminHttpError> {
+    read_in_transaction(state, peer, scope, operation_id)
+        .await
+        .map_err(AdminHttpError::retryable_if_unavailable)
+}
+
+/// [`read_approval`], with the errors as every read maps them.
+async fn read_in_transaction(
     state: &AdminState,
     peer: &AdminPeer,
     scope: ApprovalScope<'_>,
