@@ -107,6 +107,7 @@ profiles, by the OQ-ERR-3 decision; see OQ-ERR-3 for the rest.
 | WIF exchange: 2. Request shape: other unsupported parameters, including a `requested_token_type` other than absent or exactly `urn:ietf:params:oauth:token-type:access_token`; malformed request, duplicate parameters, missing selectors or profile mismatch            | `invalid_request`                                                              | design §5.7; lead decision (OQ-ERR-3, OQ-ADR015-1)                        |
 | WIF exchange: 3. Any source, grant (selection or validation), binding or proof failure, including source, grant or tenant mismatch (design §5.7 steps 1–5)                                                                                                               | Uniform `invalid_grant`, without cross-tenant existence detail (ERR-020)       | design §5.7; lead decision (OQ-ERR-3)                                     |
 | WIF exchange: 4. Only after step 3 passes: `audience` that does not exist, is registered but not assigned to the tenant, or is not in the selected grant's audience set                                                                                                  | `invalid_target`, identical for all three cases (ERR-020)                      | design §5.7 step 5; ADR-015 item 4; lead decision (OQ-ERR-3, OQ-ADR015-1) |
+| WIF exchange: a store, JWKS endpoint or TokenReview that cannot answer (ERR-024)                                                                                                                                                                                         | 503 with `Retry-After`, `temporarily_unavailable` (an extension)               | lead decision (2026-12-29, OQ-ERR-7)                                      |
 | Unsupported `grant_type`                                                                                                                                                                                                                                                 | `unsupported_grant_type`                                                       | lead decision (OQ-ERR-3)                                                  |
 | Refresh with `audience`, `resource` or subject override, duplicate parameters or unknown client                                                                                                                                                                          | Rejected (code not specified)                                                  | design §5.2.2                                                             |
 | Revoke request for any token or client                                                                                                                                                                                                                                   | Non-enumerating response                                                       | design §5.2.2                                                             |
@@ -119,7 +120,11 @@ profiles, by the OQ-ERR-3 decision; see OQ-ERR-3 for the rest.
   returned only after those checks pass, and the audience `invalid_target` is
   identical whether the audience does not exist, is registered but not
   assigned to the tenant, or is not in the selected grant's audience set, so
-  it reveals nothing beyond the caller's own grant set (ERR-024).
+  it reveals nothing beyond the caller's own grant set (ERR-024). One residual
+  is accepted (lead decision, 2026-12-29): the 503 for a verifier that cannot
+  answer (ERR-024) is reached only once the selected source and grant are
+  found, enabled and belong together, so during an outage it reveals that much
+  about the pair a caller names.
 - **ERR-021** Reuse of a consumed refresh credential outside an opted-in exact
   retry MUST revoke the whole family, including a replay that adds a request ID
   after the fact. (design §5.2.2)
@@ -153,7 +158,17 @@ profiles, by the OQ-ERR-3 decision; see OQ-ERR-3 for the rest.
   none. An explicitly empty `scope` MUST be denied with `invalid_scope`
   (identity-registry IR-063). An unknown or excessive `scope` MUST return
   `invalid_scope`. (lead decision, OQ-ERR-3; ADR-015 items 4, 8 and 9,
-  OQ-ADR015-1)
+  OQ-ADR015-1) A store, JWKS endpoint or TokenReview that cannot answer is
+  not a proof failure: it MUST return 503 with a bounded `Retry-After`,
+  `temporarily_unavailable` as the body's `error` (an extension: RFC 6749 does
+  not define it for the token endpoint) and no source or grant in the body.
+  "Cannot answer" means a transport error, a time-out or a 5xx or 429 reply; a
+  definitive answer that refuses or cannot be used is not one. An OIDC
+  discovery document or a JWKS counts only when verification needs an answer
+  the cache does not hold. An
+  unknown `kid` whose key refetch is suppressed, by the rate limit or the
+  negative cache, is not such an outage and MUST return `invalid_grant`.
+  (lead decision, 2026-12-29, OQ-ERR-7)
 
 ## 4. Policy check, recheck and close results
 
@@ -371,9 +386,11 @@ follow-up. All other items are not resolved by this contract.
 - **OQ-ERR-6 — Status of flow errors.** The HTTP status and rendering of
   `enrollment_required`, the native superseded-login error and the denied
   origin result are not specified.
-- **OQ-ERR-7 — Token endpoint unavailability.** Replay-store or retry-store
-  failure "fails closed", but the HTTP status and OAuth error for an
-  unavailable store at `/oauth/token` are not specified.
+- **OQ-ERR-7 — Token endpoint unavailability.** **Decided for the WIF
+  exchange** (lead decision, 2026-12-29, ERR-024): 503 with `Retry-After`.
+  Original question: replay-store or retry-store failure "fails closed", but
+  the HTTP status and OAuth error for an unavailable store at `/oauth/token`
+  are not specified. The retry store of the refresh grant is still open.
 - **OQ-ERR-8 — `no-store` on errors.** **Decided** (lead decision,
   2026-11-19): every response of `/oauth/token`, `GET /_skyoauth/session` and
   `/internal/v1/policy/check`, including errors, is `no-store` (ERR-051 to
