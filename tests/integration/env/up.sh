@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Starts the envoy-k3s environment: one k3s server in a privileged Docker
-# container, and in it one gateway. Every image and chart is pinned by digest
+# container, in it one gateway, and behind that the reference backend. Every image and chart is pinned by digest
 # (pins.env here and in gateways/<name>/); the images are pulled by the host's
 # Docker and imported, so the cluster pulls no pinned image. Prints
-# `SKYOAUTH_IT_GATEWAY=<address>:<port>` last, and appends it to $GITHUB_ENV
-# where set. It only starts the environment; tests assert.
+# `SKYOAUTH_IT_GATEWAY=<address>:<port>` and `SKYOAUTH_IT_CAPTURE=...` (the
+# backend's captured streams) last, and appends them to $GITHUB_ENV where set.
+# Needs docker, curl, jq and npm. It only starts the environment; tests assert.
 #
 # The gateway is the one seam: gateways/$SKYOAUTH_GATEWAY/install.sh, sourced
 # once the cluster is ready. It must leave a Gateway `default/skyoauth` whose
@@ -90,7 +91,7 @@ done
 pull "$K3S_IMAGE"
 # shellcheck disable=SC2086 # one argument per word
 docker create --name "$name" --privileged --tmpfs /run --tmpfs /var/run \
-  --publish 127.0.0.1::30080 ${SKYOAUTH_K3S_DOCKER_ARGS:-} "${K3S_IMAGE%@*}" server \
+  --publish 127.0.0.1::30080 --publish 127.0.0.1::30081 ${SKYOAUTH_K3S_DOCKER_ARGS:-} "${K3S_IMAGE%@*}" server \
   --disable=traefik,metrics-server,servicelb,local-storage ${SKYOAUTH_K3S_EXTRA_ARGS:-} >/dev/null
 docker cp "$work/agent" "$name:/var/lib/rancher/k3s/"
 docker start "$name" >/dev/null
@@ -99,10 +100,28 @@ retry 180 kube wait --for=condition=Ready node --all --timeout=1s
 # shellcheck source=gateways/envoy/install.sh
 . "$gateway_dir/install.sh"
 
+# The reference backend: its packages as locked, then an image of them on the
+# pinned Node, imported like the others.
+backend="$here/../backend"
+npm ci --prefix "$backend" --ignore-scripts --omit=dev --no-audit --no-fund >&2
+pull "$NODE_IMAGE"
+docker build --quiet --build-arg "BASE=${NODE_IMAGE%@*}" --tag skyoauth-reference-backend:local "$backend" >/dev/null
+docker save --platform linux/amd64 skyoauth-reference-backend:local | docker exec -i "$name" ctr images import - >/dev/null
+kube apply -f - <"$here/backend.yaml" >/dev/null
+retry 180 kube wait --for=condition=Available deployment/reference-backend --timeout=1s
+# A programmed Gateway can still be ahead of its node port or its routes, and a
+# route has no condition `kubectl wait` reads: call through both until they serve.
 port="$(docker port "$name" 30080/tcp | head -1)"
-# A programmed Gateway can still be ahead of its node port or its route.
 retry 60 curl -fsS --max-time 5 --noproxy '*' "http://$port/smoke"
-if [ -n "${GITHUB_ENV:-}" ]; then
-  echo "SKYOAUTH_IT_GATEWAY=$port" >>"$GITHUB_ENV"
-fi
-echo "SKYOAUTH_IT_GATEWAY=$port"
+retry 60 curl -fsS --max-time 5 --noproxy '*' -H 'Content-Type: application/json' -d '{}' \
+  "http://$port/skyoauth.test.v1.EchoService/Echo"
+# The capture has its own node port.
+retry 60 curl -fsS --max-time 5 --noproxy '*' "http://$(docker port "$name" 30081/tcp | head -1)/streams"
+
+for target in GATEWAY:30080 CAPTURE:30081; do
+  address="SKYOAUTH_IT_${target%:*}=$(docker port "$name" "${target#*:}/tcp" | head -1)"
+  if [ -n "${GITHUB_ENV:-}" ]; then
+    echo "$address" >>"$GITHUB_ENV"
+  fi
+  echo "$address"
+done
