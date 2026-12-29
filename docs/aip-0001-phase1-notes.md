@@ -402,6 +402,8 @@ check (document an outside directory or check early). Temporary branch
 
 - 12-29 06:07: #354 merged (45b20da, one PG pin script, yaml 2.9.1 approved by owner). TEST on its P3 follow-up (scripts/ci; needs my sign-off before PR).
 
+- 12-29 07:09: #612 merged (4f7404e). Two P3s held for the next change to check-postgres-pins (import.meta.main fallback; alias expansion in setImage). Both sessions idle.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
