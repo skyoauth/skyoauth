@@ -6,23 +6,9 @@
 
 use serde_json::{Value, json};
 
-/// The base64url text (no padding) of `bytes`, written out here so no
-/// expected value is built with the crate's own encoder.
-pub(crate) fn b64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0_u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
-        for i in 0..=chunk.len() {
-            let index = usize::try_from((n >> (18 - 6 * i)) & 63).unwrap();
-            out.push(char::from(ALPHABET[index]));
-        }
-    }
-    out
-}
+/// The base64url encoder of the package's mocks, which is written out
+/// there so no expected value is built with the crate's own encoder.
+pub(crate) use skyoauth_scenarios::jws::b64url as b64;
 
 /// An RSA JWK `kid` with `alg` whose odd modulus has exactly `bits` bits
 /// (its first octet holds the top bit, the others are `0xa5`), `e` 65537.
