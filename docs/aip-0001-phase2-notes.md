@@ -14,6 +14,8 @@ Work plan from the lead's readiness consultation at main b60fb1c (M1a declared).
 
 - 12-29 triage of audit issues #582-#609, #611. Now (CODING after S9c): #604, #583, #582. Before M1b handlers/gate: #595, #593 (design), #594, #596 (owner A), #597. Into M2 record (#613): #585 (issuance log, design before WP5), #586, #587, #588, #589, #590, #591, #592, #611 Check part. Lead: Check-serving processes get no signing key (OQ-TM-10), so U3 needs process roles. Before first alpha: #584, #602, #603, #607, #608 (T13 boxes stay unticked), #609 (keep today's group order explicitly). Later: #598 (M3), #599, #600, #601, #605, #606.
 
+- 12-29 #613 (C0) merged. Follow-up docs PR owed by CODING: review N1-N10 (N4, N5 before WP4). T1 PR1 signed off (d5c72c5). T3 to TEST after T1.
+
 ## 1. Coding lane (one PR each, in order; C7 and C14 can move earlier to fill gaps)
 | ID | Work (tasks) | Needs | Closes, with test WP |
 |---|---|---|---|
