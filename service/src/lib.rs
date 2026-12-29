@@ -21,6 +21,7 @@ pub mod local_transport;
 pub mod operation;
 pub mod persistence;
 pub mod policy;
+pub mod public_http;
 pub mod replay_keys;
 pub mod runtime;
 pub mod trust;

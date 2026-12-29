@@ -1109,9 +1109,8 @@ async fn listen(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     tracing::info!(addr = %listener.local_addr()?, "listening");
-    axum::serve(listener, skyoauth_service::app())
-        .with_graceful_shutdown(shutdown)
-        .await
+    skyoauth_service::public_http::serve(listener, skyoauth_service::app(), shutdown).await;
+    Ok(())
 }
 
 /// Applies pending migrations. This is the only path that changes the

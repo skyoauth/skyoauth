@@ -1112,6 +1112,34 @@ async fn partial_request_at_sigterm_is_answered(first: &[u8], rest: &[u8]) {
     runtime.drop().await;
 }
 
+/// A request head partly sent to the HTTP listener, and never completed,
+/// does not keep the server from exiting on SIGTERM.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_stalled_http_client_does_not_hold_the_exit() {
+    let runtime = RuntimeDb::create().await;
+    let fixture = Fixture::load();
+    let files = AdminFiles::new(&fixture);
+    let (mut server, _) = probe_server(&runtime, &files, &[]);
+    let line = server.http_listening();
+    let addr = line
+        .split("addr=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no address in {line:?}"));
+    let mut client = std::net::TcpStream::connect(addr).unwrap();
+    std::io::Write::write_all(&mut client, b"GET /healthz HTTP/1.1\r\n").unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.sigterm();
+    assert_eq!(
+        server.exit_within(EXIT_DEADLINE),
+        Some(0),
+        "{}",
+        server.logs()
+    );
+    runtime.drop().await;
+}
+
 /// A request head partly sent at SIGTERM and completed 1 s later is
 /// answered as while serving, and the exit is 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
