@@ -458,6 +458,8 @@ pub enum FileProblem {
     TooLarge,
     /// Not an operator's public key (`--public-key`).
     NotPublicKey(PublicKeyProblem),
+    /// Not an absolute path (the PKCS#11 module, never searched for).
+    NotAbsolute,
 }
 
 /// Why a file's contents are refused (exit 1).
@@ -539,6 +541,10 @@ pub enum ContentProblem {
     ObjectKind,
     /// The private key object may not sign (`--pkcs11-object`).
     NotForSigning,
+    /// The private key object needs a login for each signature
+    /// (`CKA_ALWAYS_AUTHENTICATE`), which the client never gives
+    /// (`--pkcs11-object`).
+    AlwaysAuthenticate,
     /// The private and public key objects both have a `CKA_ID`, and the two
     /// differ (`--pkcs11-object`).
     ObjectIdMismatch,
@@ -552,8 +558,8 @@ pub enum ContentProblem {
 }
 
 /// Why a credential file is refused, named by its flag. Carries no path,
-/// no byte of the file and no key material. Its two variants are its two
-/// exit codes.
+/// no byte of the file and no key material. Its variants are its exit
+/// codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialError {
     /// The file could not be read as required: exit 3.
@@ -569,6 +575,12 @@ pub enum CredentialError {
         flag: CredentialFlag,
         /// What is wrong with the contents.
         problem: ContentProblem,
+    },
+    /// The PKCS#11 module had not opened the key when `--total-wait` ran
+    /// out (`super::pkcs11`): nothing was sent, exit 6.
+    TotalWait {
+        /// The module's flag.
+        flag: CredentialFlag,
     },
 }
 
@@ -606,7 +618,14 @@ impl fmt::Display for CredentialError {
                         write!(f, "the file is larger than {} bytes", flag.cap())
                     }
                     FileProblem::NotPublicKey(problem) => f.write_str(problem.as_str()),
+                    FileProblem::NotAbsolute => {
+                        f.write_str("the path is not absolute: the module is never searched for")
+                    }
                 }
+            }
+            Self::TotalWait { flag } => {
+                f.write_str(flag.as_str())?;
+                f.write_str(": the module had not opened the key when --total-wait ran out")
             }
             Self::Refused { flag, problem } => {
                 f.write_str(flag.as_str())?;
@@ -701,6 +720,11 @@ impl fmt::Display for CredentialError {
                         "the key objects are not an Ed25519 or ECDSA P-256 key pair of one kind"
                     }
                     ContentProblem::NotForSigning => "the private key object may not sign",
+                    ContentProblem::AlwaysAuthenticate => {
+                        "the private key object needs the PIN again for each signature \
+                         (CKA_ALWAYS_AUTHENTICATE), which the client never gives: it logs in \
+                         once and wipes the PIN"
+                    }
                     ContentProblem::ObjectIdMismatch => {
                         "the private and public key objects have different IDs (CKA_ID)"
                     }
@@ -944,7 +968,10 @@ fn pin_text(bytes: &[u8]) -> Result<&str, ContentProblem> {
 }
 
 /// Checks the PKCS#11 module at `path` (`--pkcs11-module`) before it is
-/// loaded: a regular file, not a symbolic link (its path is checked with
+/// loaded: an absolute path, refused before any file is touched when it
+/// is not (a relative one would be resolved against the working directory,
+/// and a bare name searched for by the loader); a regular file, not a
+/// symbolic link (its path is checked with
 /// `symlink_metadata`), owned by root or the effective user and not
 /// writable by its group or others, on the path and again once opened, as
 /// the same file (device and inode). The file is not read, and its
@@ -954,12 +981,16 @@ fn pin_text(bytes: &[u8]) -> Result<&str, ContentProblem> {
 ///
 /// # Errors
 ///
-/// [`CredentialError::Io`] (exit 3) when the file cannot be read, is a
-/// symbolic link or not a regular file, has the wrong owner or is writable
-/// by its group or others, or changed between its check and its opening.
+/// [`CredentialError::Io`] (exit 3) when the path is not absolute, the file
+/// cannot be read, is a symbolic link or not a regular file, has the wrong
+/// owner or is writable by its group or others, or changed between its
+/// check and its opening.
 pub(super) fn check_module(path: &Path) -> Result<(), CredentialError> {
     let flag = CredentialFlag::Pkcs11Module;
     let failure = |problem| CredentialError::Io { flag, problem };
+    if !path.is_absolute() {
+        return Err(failure(FileProblem::NotAbsolute));
+    }
     let unreadable = |err: io::Error| failure(FileProblem::Unreadable(err.kind()));
     let owner = effective_owner().map_err(|err| failure(FileProblem::OwnerUnknown(err.kind())))?;
     let checked = fs::symlink_metadata(path).map_err(unreadable)?;

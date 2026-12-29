@@ -1,8 +1,10 @@
 //! The PKCS#11 key source's own encodings, with no token: the DER of a
 //! token's ECDSA signature, the canonical public key of a `CKA_EC_POINT`,
-//! the kind of a key object's attributes, and the handshake's error of a
-//! signing failure. The token itself is the `pkcs11` test target's
-//! (SoftHSM2). Each test names, in a comment, the mutants it kills.
+//! the kind of a key object's attributes, the handshake's errors of a
+//! signing failure and of a late signature, the bounded wait for a
+//! signature, and the refusal of a module path that is not absolute. The
+//! token itself is the `pkcs11` test target's (SoftHSM2). Each test names,
+//! in a comment, the mutants it kills.
 
 use super::*;
 
@@ -227,6 +229,35 @@ fn a_key_object_id_is_one_that_is_not_empty() {
     assert_eq!(id_of(&[]), None);
 }
 
+// Mutants: `CKA_ALWAYS_AUTHENTICATE` not read, or read as its opposite (a
+// key that needs the PIN for each signature taken, every other refused);
+// a token that does not give it taken as one that does. The open's refusal
+// of such a key is this check's: `softhsm2-util` cannot import such a
+// key, and the `pkcs11` target cannot make one in its own process (the
+// module's configuration is in the child's environment only).
+#[test]
+fn a_key_that_needs_the_pin_for_each_signature_is_found() {
+    assert!(always_authenticates(&[
+        Attribute::Sign(true),
+        Attribute::AlwaysAuthenticate(true),
+    ]));
+    assert!(!always_authenticates(&[
+        Attribute::Sign(true),
+        Attribute::AlwaysAuthenticate(false),
+    ]));
+    assert!(!always_authenticates(&[Attribute::Sign(true)]));
+    assert_eq!(
+        refused(
+            CredentialFlag::Pkcs11Object,
+            ContentProblem::AlwaysAuthenticate
+        )
+        .to_string(),
+        "--pkcs11-object: the private key object needs the PIN again for each signature \
+         (CKA_ALWAYS_AUTHENTICATE), which the client never gives: it logs in once and wipes the \
+         PIN"
+    );
+}
+
 // Mutant: a signing failure that names no flag, or shows the token's
 // answer.
 #[test]
@@ -239,4 +270,114 @@ fn a_signing_failure_names_its_flag() {
         other.0.to_string(),
         "--pkcs11-object: the token did not sign the handshake"
     );
+}
+
+// Mutants: a late signature not told apart from a failed one (the
+// handshake's class, so its message, would be the failure's); the class
+// arms swapped.
+#[test]
+fn a_late_signature_is_its_own_handshake_failure() {
+    let rustls::Error::Other(other) = SignerTimedOut::error() else {
+        panic!("not an other error");
+    };
+    assert!(other.0.is::<SignerTimedOut>());
+    assert!(!other.0.is::<SignerFailed>());
+    assert_eq!(
+        other.0.to_string(),
+        "--pkcs11-object: the token did not sign the handshake within --total-wait"
+    );
+}
+
+// Mutants: no deadline taken as none left, or a deadline passed taken as
+// time left (a zero wait would give up at once, or never).
+#[test]
+fn the_time_left_is_until_the_deadline() {
+    assert_eq!(time_left(None), Some(Duration::MAX));
+    let now = Instant::now();
+    assert_eq!(time_left(Some(now)), None);
+    assert_eq!(time_left(now.checked_sub(Duration::from_secs(1))), None);
+    let left = time_left(now.checked_add(Duration::from_secs(60))).unwrap();
+    assert!(left > Duration::from_secs(50) && left <= Duration::from_secs(60));
+}
+
+// The waiting seam of the handshake's signature, with a call standing for
+// the module's (a test cannot make a token answer late on demand; the
+// `pkcs11` target's late token is a SoftHSM2 file the call blocks on).
+//
+// Mutants: the wait not bounded (a call that never returns would hold the
+// handshake past the deadline); a late result waited for anyway; a call
+// that panicked taken as a signature; the call's captures kept on its
+// thread after its result is back (the token's last clone could then be
+// dropped there, as the process ends).
+#[test]
+fn a_signature_is_waited_for_until_the_deadline_at_most() {
+    let held = Arc::new(());
+    let captured = Arc::clone(&held);
+    assert_eq!(
+        within(Duration::MAX, move || {
+            let _held = &captured;
+            Some(7_u8)
+        }),
+        Waited::Done(Some(7))
+    );
+    // The closure, so its clone, was dropped before the result was sent.
+    assert_eq!(Arc::strong_count(&held), 1);
+    assert_eq!(
+        within(Duration::from_secs(60), || None::<u8>),
+        Waited::Done(None)
+    );
+    assert_eq!(
+        within(Duration::from_secs(60), || -> Option<u8> {
+            panic!("the module's call failed")
+        }),
+        Waited::Done(None)
+    );
+
+    // A call that does not return until released: given up on once the
+    // wait ran out, not after.
+    let (release, released) = mpsc::channel::<()>();
+    let captured = Arc::clone(&held);
+    let started = Instant::now();
+    let waited = within(Duration::from_millis(200), move || {
+        let _held = &captured;
+        released.recv().ok().map(|()| 1_u8)
+    });
+    let took = started.elapsed();
+    assert_eq!(waited, Waited::Late);
+    assert!(took >= Duration::from_millis(200), "{took:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    // The late call still holds its captures, until it returns on its own;
+    // its result then goes nowhere.
+    assert_eq!(Arc::strong_count(&held), 2);
+    release.send(()).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while Arc::strong_count(&held) != 1 {
+        assert!(Instant::now() < until, "the late call kept its captures");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// Mutant: the module's path taken relative to the working directory, or
+// searched for, by the library's own entry (the command line refuses it
+// first): refused before the module or the PIN file is looked at.
+#[test]
+fn a_module_path_that_is_not_absolute_is_refused_by_the_open() {
+    for module in ["Cargo.toml", "./Cargo.toml", "libsofthsm2.so", ""] {
+        let refused = Pkcs11Key::open(
+            Path::new(module),
+            "token",
+            "object",
+            Path::new("/nonexistent/pin"),
+            None,
+        )
+        .map(drop);
+        assert_eq!(
+            refused,
+            Err(CredentialError::Io {
+                flag: CredentialFlag::Pkcs11Module,
+                problem: credential::FileProblem::NotAbsolute,
+            }),
+            "{module:?}"
+        );
+    }
 }

@@ -121,7 +121,7 @@ use super::{
     http::{
         self, ErrorBody, MAX_ERROR_BODY_BYTES, MAX_HEADER_BLOCK_BYTES, Malformed, Request, Seen,
     },
-    pkcs11::SignerFailed,
+    pkcs11::{SignerFailed, SignerTimedOut},
     tls::{ALPN_HTTP_1_1, ClientTls},
 };
 
@@ -256,6 +256,11 @@ pub enum Handshake {
     /// The PKCS#11 token did not sign the handshake (`--pkcs11-object`,
     /// `super::pkcs11`'s [`SignerFailed`](super::pkcs11::SignerFailed)).
     Signer,
+    /// The PKCS#11 token did not sign the handshake within `--total-wait`
+    /// (`--pkcs11-object`, `super::pkcs11`'s
+    /// [`SignerTimedOut`](super::pkcs11::SignerTimedOut)): the signature
+    /// was given up on.
+    SignerTimedOut,
     /// Another failure of the handshake.
     Other,
 }
@@ -458,6 +463,10 @@ impl fmt::Display for Handshake {
             Self::Signer => {
                 f.write_str("the TLS handshake failed: ")?;
                 fmt::Display::fmt(&SignerFailed, f)
+            }
+            Self::SignerTimedOut => {
+                f.write_str("the TLS handshake failed: ")?;
+                fmt::Display::fmt(&SignerTimedOut, f)
             }
             Self::Other => f.write_str("the TLS handshake failed"),
         }
@@ -809,7 +818,7 @@ impl Session<TcpStream> {
         progress(Step::Connect);
         let mut socket = connect(&addresses, &deadline)?;
         progress(Step::Handshake);
-        let (config, requested) = tls.connection_config();
+        let (config, requested) = tls.connection_config(deadline.end);
         let mut connection = ClientConnection::new(config, name).map_err(|_| other)?;
         handshake(&mut connection, &mut socket, &deadline)?;
         progress(Step::Checks);
@@ -1525,6 +1534,7 @@ fn handshake_class(error: &TlsError) -> Handshake {
         TlsError::PeerIncompatible(_) => Handshake::Incompatible,
         TlsError::AlertReceived(alert) => Handshake::Alert(*alert),
         TlsError::Other(other) if other.0.is::<SignerFailed>() => Handshake::Signer,
+        TlsError::Other(other) if other.0.is::<SignerTimedOut>() => Handshake::SignerTimedOut,
         _ => Handshake::Other,
     }
 }

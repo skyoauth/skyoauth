@@ -419,7 +419,7 @@ pub use keyset_write::{
 #[cfg(unix)]
 pub use operator_write::{OperatorWrite, Reread, reread_operator, write_operator};
 #[cfg(unix)]
-pub use pkcs11::{Pkcs11Key, SignerFailed};
+pub use pkcs11::{Pkcs11Key, SignerFailed, SignerTimedOut};
 #[cfg(unix)]
 pub use policy_write::{POLICY_UPDATE_KIND, PolicyWrite, write_policy};
 #[cfg(unix)]

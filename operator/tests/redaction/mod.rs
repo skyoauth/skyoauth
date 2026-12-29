@@ -552,14 +552,24 @@ const ADAPTER_LOAD: &str = "Pkcs11::new(module)";
 /// The login in [`REMOTE_SIGNER_FILE`]: the one call that sends the PIN.
 const ADAPTER_LOGIN: &str = ".login(";
 
+/// The other login of `cryptoki`'s session, with the PIN's raw bytes: never
+/// named in [`REMOTE_SIGNER_FILE`], so that [`ADAPTER_LOGIN`]'s count is
+/// every login's.
+const ADAPTER_RAW_LOGIN: &str = "login_with_raw";
+
 /// The refusal, if any, of the PKCS#11 adapter's code `text` by the order
 /// of its open (the code with no comment line, [`joined_code`]): the
 /// module loaded in exactly one place ([`ADAPTER_LOAD`], and `Pkcs11::new`
 /// named nowhere else), after each of [`ADAPTER_CHECKS`], each exactly
-/// once and in that order; and exactly one login ([`ADAPTER_LOGIN`]), so
-/// that a refused PIN is never tried again.
+/// once and in that order; and exactly one login ([`ADAPTER_LOGIN`], and
+/// [`ADAPTER_RAW_LOGIN`] named nowhere), so that a refused PIN is never
+/// tried again. The SoftHSM2 target cannot see a retry (a second try of
+/// the same wrong PIN ends the same way): this scan is what refuses it.
 fn adapter_order_refusal(text: &str) -> Option<String> {
     let code = joined_code(text);
+    if code.contains(ADAPTER_RAW_LOGIN) {
+        return Some(format!("{ADAPTER_RAW_LOGIN} in {REMOTE_SIGNER_FILE}"));
+    }
     let once = |token: &str| {
         let count = code.matches(token).count();
         (count != 1).then(|| format!("{token} {count} times in {REMOTE_SIGNER_FILE}"))
@@ -1099,6 +1109,19 @@ fn the_adapter_checks_its_files_before_it_loads_the_module_and_logs_in_once() {
         (
             adapter.replace("session.login(", "session.log_in("),
             login_count(0),
+        ),
+        // A second try through the raw login, which `.login(` does not
+        // match; or the one login made through it.
+        (
+            format!(
+                "{adapter}\nfn again(session: &Session) {{ session.login_with_raw(user, &pin); \
+                 }}\n"
+            ),
+            format!("{ADAPTER_RAW_LOGIN} in {REMOTE_SIGNER_FILE}"),
+        ),
+        (
+            adapter.replace("session.login(", "session.login_with_raw("),
+            format!("{ADAPTER_RAW_LOGIN} in {REMOTE_SIGNER_FILE}"),
         ),
     ] {
         assert_eq!(adapter_order_refusal(&copy), Some(refusal));

@@ -689,6 +689,7 @@ fn every_error() -> Vec<CredentialError> {
             FileProblem::Writable,
             FileProblem::Changed,
             FileProblem::TooLarge,
+            FileProblem::NotAbsolute,
         ] {
             errors.push(CredentialError::Io { flag, problem });
         }
@@ -727,12 +728,14 @@ fn every_error() -> Vec<CredentialError> {
             ContentProblem::ObjectUnreadable,
             ContentProblem::ObjectKind,
             ContentProblem::NotForSigning,
+            ContentProblem::AlwaysAuthenticate,
             ContentProblem::ObjectIdMismatch,
             ContentProblem::ProbeNotSigned,
             ContentProblem::PairMismatch,
         ] {
             errors.push(CredentialError::Refused { flag, problem });
         }
+        errors.push(CredentialError::TotalWait { flag });
     }
     errors
 }
@@ -786,8 +789,9 @@ fn no_key_byte_path_or_certificate_is_shown() {
         shown.push(error.to_string());
         assert!(
             error.to_string().starts_with(match error {
-                CredentialError::Io { flag, .. } | CredentialError::Refused { flag, .. } =>
-                    flag.as_str(),
+                CredentialError::Io { flag, .. }
+                | CredentialError::Refused { flag, .. }
+                | CredentialError::TotalWait { flag } => flag.as_str(),
             }),
             "{error}"
         );
@@ -986,5 +990,32 @@ fn the_module_file_is_checked_before_it_is_loaded() {
     assert_eq!(
         check_module(&dir.0.join("missing.so")),
         Err(module_io(FileProblem::Unreadable(io::ErrorKind::NotFound)))
+    );
+}
+
+// Mutants: the path's form not checked, or checked after the file is
+// looked at (a missing relative file would then be unreadable).
+#[test]
+fn a_module_path_that_is_not_absolute_is_refused_before_any_file_is_touched() {
+    let not_absolute = CredentialError::Io {
+        flag: CredentialFlag::Pkcs11Module,
+        problem: FileProblem::NotAbsolute,
+    };
+    // The crate's manifest, relative to the tests' working directory: a
+    // regular file the other checks would let through.
+    assert!(fs::symlink_metadata("Cargo.toml").unwrap().is_file());
+    for path in [
+        "Cargo.toml",
+        "./Cargo.toml",
+        "../operator/Cargo.toml",
+        "missing.so",
+        "libsofthsm2.so",
+        "",
+    ] {
+        assert_eq!(check_module(Path::new(path)), Err(not_absolute), "{path:?}");
+    }
+    assert_eq!(
+        not_absolute.to_string(),
+        "--pkcs11-module: the path is not absolute: the module is never searched for"
     );
 }

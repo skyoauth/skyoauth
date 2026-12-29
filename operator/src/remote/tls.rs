@@ -77,6 +77,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 use rustls::{
@@ -202,6 +203,11 @@ pub struct ClientTls {
     certified: Arc<CertifiedKey>,
     provider: Arc<CryptoProvider>,
     time: Arc<dyn TimeProvider>,
+    /// The PKCS#11 token's key ([`ClientTls::with_pkcs11`]), whose
+    /// handshake signature each connection waits for until the command's
+    /// deadline at most: each connection's certified key holds its own
+    /// copy, with that deadline ([`Pkcs11Key::until`]).
+    pkcs11: Option<Pkcs11Key>,
 }
 
 impl fmt::Debug for ClientTls {
@@ -266,13 +272,18 @@ impl ClientTls {
         cert: &CertificateChain,
         key: Pkcs11Key,
     ) -> Result<Self, CredentialError> {
-        Self::signed_by(
+        let held = key.until(None);
+        let tls = Self::signed_by(
             CredentialFlag::Pkcs11Object,
             ca,
             cert,
             Arc::new(key),
             Arc::new(DefaultTimeProvider),
-        )
+        )?;
+        Ok(Self {
+            pkcs11: Some(held),
+            ..tls
+        })
     }
 
     /// [`ClientTls::with_signer`], its key's refusals naming `flag`.
@@ -326,6 +337,7 @@ impl ClientTls {
             certified: Arc::new(certified),
             provider: provider(),
             time,
+            pkcs11: None,
         })
     }
 
@@ -343,10 +355,22 @@ impl ClientTls {
     }
 
     /// A configuration for one connection, and the record of whether the
-    /// server asked for the client's certificate on it.
-    pub(crate) fn connection_config(&self) -> (Arc<ClientConfig>, Arc<CertificateRequest>) {
+    /// server asked for the client's certificate on it. A PKCS#11 token's
+    /// signature is waited for until `end` at most (the command's
+    /// deadline; `None` for no deadline).
+    pub(crate) fn connection_config(
+        &self,
+        end: Option<Instant>,
+    ) -> (Arc<ClientConfig>, Arc<CertificateRequest>) {
+        let certified = match &self.pkcs11 {
+            Some(key) => Arc::new(CertifiedKey::new(
+                self.certified.cert.clone(),
+                Arc::new(key.until(end)),
+            )),
+            None => Arc::clone(&self.certified),
+        };
         let requested = Arc::new(CertificateRequest {
-            certified: Arc::clone(&self.certified),
+            certified,
             asked: AtomicBool::new(false),
             usable: AtomicBool::new(false),
         });

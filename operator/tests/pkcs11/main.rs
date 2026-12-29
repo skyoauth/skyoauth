@@ -31,6 +31,13 @@
 //!   certificate's key is exit 1;
 //! - a token that cannot sign once the handshake has begun (its store
 //!   deleted after the server accepts) is exit 6, nothing sent;
+//! - a cancel's two handshakes are signed by the token (exit 0); a token
+//!   that stops answering (its `generation` file made a FIFO with no
+//!   writer, [`stall`]) once the cancel's second connection is accepted is
+//!   exit 6 at `--total-wait`, its write not sent; one that stops before
+//!   the run is exit 6 at `--total-wait`, before any connection; each run
+//!   ends within [`EXIT_SLACK`] of its deadline, the call left in the
+//!   module;
 //!
 //! each refusal before any connection is made, and no run prints the PIN,
 //! the security officer's PIN, the temporary directory or a byte of a
@@ -100,6 +107,17 @@ const CLOCK: u64 = 1_780_272_000;
 
 /// How long a server waits for its connection, and each read or write.
 const TEST_WAIT: Duration = Duration::from_secs(20);
+
+/// The least `--total-wait` of `remote status` and of a cancel: what a run
+/// left waiting on a token takes before it gives up.
+const TOTAL_WAIT: Duration = Duration::from_secs(51);
+
+/// How long after its `--total-wait` a run that gives up must have ended:
+/// its exit is not held by the call left in the module.
+const EXIT_SLACK: Duration = Duration::from_secs(15);
+
+/// The longest any run may take ([`Store::finish`]).
+const RUN_LIMIT: Duration = Duration::from_secs(120);
 
 /// The line after the message of exit 6.
 const UNCHANGED_NEXT: &str = "Nothing was changed by this command: it may be run again.\n";
@@ -377,6 +395,14 @@ impl Store {
         fs::remove_file(private[0]).unwrap();
     }
 
+    /// The `generation` file of the store's one token, which SoftHSM2
+    /// opens for reading before it uses the token's objects (its check
+    /// that the store has not changed): [`stall`]'s.
+    fn generation(&self) -> PathBuf {
+        let token = self.object_files()[0].parent().unwrap().to_path_buf();
+        token.join("generation")
+    }
+
     /// The fixture's certificate `name`, written to a file.
     fn cert(&self, name: &str) -> PathBuf {
         self.dir.file(
@@ -390,9 +416,29 @@ impl Store {
     /// PKCS#11 flags: `module`, `token`, [`OBJECT`], `pin_file`. Checks
     /// that the run prints none of [`Self::hidden`].
     fn run(&self, endpoint: &str, cert: &Path, module: &Path, token: &str, pin_file: &Path) -> Run {
-        let output = Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
-            .arg("remote")
-            .arg("status")
+        self.finish(self.command(
+            &["remote", "status"],
+            endpoint,
+            cert,
+            module,
+            token,
+            pin_file,
+        ))
+    }
+
+    /// The binary's `command` (`remote status`, ...) at `endpoint`, as
+    /// [`Self::run`] runs it; more flags may follow.
+    fn command(
+        &self,
+        command: &[&str],
+        endpoint: &str,
+        cert: &Path,
+        module: &Path,
+        token: &str,
+        pin_file: &Path,
+    ) -> Command {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"));
+        run.args(command)
             .args(["--endpoint", endpoint, "--instance-id", INSTANCE])
             .arg("--ca")
             .arg(&self.ca)
@@ -405,12 +451,47 @@ impl Store {
             .arg(pin_file)
             .env("SOFTHSM2_CONF", &self.conf)
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        run
+    }
+
+    /// Runs `command` to its end, which must come within [`RUN_LIMIT`] (a
+    /// run left waiting on a token that never answers would otherwise hang
+    /// the test: it is stopped, and the test fails). Checks that the run
+    /// prints none of [`Self::hidden`].
+    fn finish(&self, mut command: Command) -> Run {
+        let mut child = command.spawn().unwrap();
+        let limit = Instant::now() + RUN_LIMIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the run did not end within {RUN_LIMIT:?}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let mut stdout = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
             .unwrap();
         let run = Run {
-            code: output.status.code().unwrap(),
-            stdout: String::from_utf8(output.stdout).unwrap(),
-            stderr: String::from_utf8(output.stderr).unwrap(),
+            code: status.code().unwrap(),
+            stdout,
+            stderr,
         };
         for needle in &self.hidden {
             assert!(
@@ -542,37 +623,149 @@ fn accept_within(listener: &TcpListener) -> Option<TcpStream> {
 /// line, the instance identity and `close_notify`. The client's chain, or
 /// nothing if the handshake failed.
 fn serve(socket: TcpStream, config: Arc<ServerConfig>) -> Vec<Vec<u8>> {
+    exchange(
+        socket,
+        config,
+        &[answer(&format!("{{\"instance_id\":\"{INSTANCE}\"}}"), true)],
+    )
+    .chain
+}
+
+/// A 200 with the JSON `body`; `Connection: close` when `last`.
+fn answer(body: &str, last: bool) -> Vec<u8> {
+    let close = if last { "Connection: close\r\n" } else { "" };
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{close}\r\n\
+         {body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// What a server saw of one connection.
+#[derive(Debug, Default)]
+struct Seen {
+    /// The client's chain: empty if the handshake did not end.
+    chain: Vec<Vec<u8>>,
+    /// The head of each request read (none of them has a body).
+    requests: Vec<Vec<u8>>,
+}
+
+/// Serves one TLS connection: the handshake, then for each of `answers`
+/// a request up to its empty line and the answer; then `close_notify`.
+fn exchange(socket: TcpStream, config: Arc<ServerConfig>, answers: &[Vec<u8>]) -> Seen {
+    let mut seen = Seen::default();
     let mut stream = StreamOwned::new(ServerConnection::new(config).unwrap(), socket);
     while stream.conn.is_handshaking() {
         if stream.conn.complete_io(&mut stream.sock).is_err() {
-            return Vec::new();
+            return seen;
         }
     }
-    let chain = stream
+    seen.chain = stream
         .conn
         .peer_certificates()
         .unwrap_or_default()
         .iter()
         .map(|certificate| certificate.to_vec())
         .collect();
-    let mut request = Vec::new();
-    let mut byte = [0_u8; 1];
-    while !request.ends_with(b"\r\n\r\n") {
-        match stream.read(&mut byte) {
-            Ok(1) => request.push(byte[0]),
-            _ => return chain,
+    for answer in answers {
+        let mut request = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => request.push(byte[0]),
+                _ => {
+                    if !request.is_empty() {
+                        seen.requests.push(request);
+                    }
+                    return seen;
+                }
+            }
         }
+        seen.requests.push(request);
+        stream.write_all(answer).unwrap();
     }
-    let body = format!("{{\"instance_id\":\"{INSTANCE}\"}}");
-    let answer = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: \
-         close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(answer.as_bytes()).unwrap();
     stream.conn.send_close_notify();
     let _ = stream.flush();
-    chain
+    seen
+}
+
+/// A server of a decision's two connections, on its own thread: the first
+/// answers the instance read, then the operation read with `operation`;
+/// the second runs `second` once accepted, before its handshake, then
+/// answers the instance read and the decision with `decided`. Each
+/// connection's wait is [`RUN_LIMIT`], longer than any run's.
+struct DecisionServer {
+    endpoint: String,
+    thread: thread::JoinHandle<Vec<Seen>>,
+}
+
+impl DecisionServer {
+    fn start(
+        fixture: &Value,
+        operation: String,
+        decided: String,
+        second: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        let config = server_config(fixture);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+        let thread = thread::spawn(move || {
+            let identity = format!("{{\"instance_id\":\"{INSTANCE}\"}}");
+            let mut seen = Vec::new();
+            let Some(socket) = accept_within(&listener) else {
+                return seen;
+            };
+            socket.set_read_timeout(Some(RUN_LIMIT)).unwrap();
+            seen.push(exchange(
+                socket,
+                Arc::clone(&config),
+                &[answer(&identity, false), answer(&operation, true)],
+            ));
+            let Some(socket) = accept_within(&listener) else {
+                return seen;
+            };
+            socket.set_read_timeout(Some(RUN_LIMIT)).unwrap();
+            second();
+            seen.push(exchange(
+                socket,
+                config,
+                &[answer(&identity, false), answer(&decided, true)],
+            ));
+            seen
+        });
+        Self { endpoint, thread }
+    }
+
+    /// What the server saw of each connection, once both ended.
+    fn seen(self) -> Vec<Seen> {
+        self.thread.join().unwrap()
+    }
+}
+
+/// Makes a token stop answering: its `generation` file
+/// ([`Store::generation`]) becomes a FIFO with no writer, whose open
+/// blocks. A module call that reaches it never returns, as on a token that
+/// hangs.
+fn stall(generation: &Path) {
+    fs::remove_file(generation).unwrap();
+    let made = Command::new("mkfifo")
+        .arg(generation)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("mkfifo cannot be run ({error})"));
+    assert!(made.status.success(), "mkfifo: {made:?}");
+}
+
+/// The admin API's body `name` (`operator/tests/fixtures`).
+fn admin_body(name: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("admin_bodies.v1.json");
+    let bodies: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    bodies["bodies"][name].as_str().unwrap().to_owned()
 }
 
 // Mutants: a scheme other than the key's chosen, or the signature encoded
@@ -675,8 +868,12 @@ fn the_token_is_the_one_present_token_of_the_label() {
     );
 }
 
-// Mutants: a wrong PIN tried again (or a lockout risked); a PIN file of
-// another mode read; a second line or an empty file taken; the PIN printed.
+// Mutants: a PIN file of another mode read; a second line or an empty file
+// taken; the PIN printed; a refused PIN mapped to another message. A
+// refused PIN tried again is killed by the source scan alone
+// (`operator/tests/redaction`: one `.login(` call, no `login_with_raw`):
+// a retry with the same wrong PIN ends the same way here, and the right
+// PIN logging in afterwards shows only that the token was not locked.
 #[test]
 fn the_pin_file_is_checked_and_its_pin_tried_once() {
     let mut store = Store::new();
@@ -887,4 +1084,146 @@ fn a_token_that_does_not_sign_ends_the_handshake_with_nothing_sent() {
         );
         assert!(server.seen().is_empty(), "{client}");
     }
+}
+
+/// The cancel of the fixture's pending instance operation, as the server
+/// answers it.
+const CANCELLED: &str = r#"{"id":"op_instance_1","outcome":"cancelled"}"#;
+
+/// `remote operations cancel` of `op_instance_1` at `endpoint`, with the
+/// total wait `total`.
+fn cancel(store: &Store, endpoint: &str, cert: &Path, total: Duration) -> Command {
+    let mut command = store.command(
+        &["remote", "operations", "cancel"],
+        endpoint,
+        cert,
+        &module(),
+        TOKEN,
+        &store.pin_file,
+    );
+    command.args(["--operation", "op_instance_1", "--total-wait"]);
+    command.arg(total.as_secs().to_string());
+    command
+}
+
+// Mutants: the handshake's signature waited for with no bound (the run
+// would end only at the test's limit), or past the command's deadline; a
+// late signature mapped to another exit than 6, or to a failed one's
+// message; the run's exit held by the call left in the module (the module
+// finalized, or the signing thread joined, as the process ends).
+#[test]
+fn a_token_that_does_not_sign_within_the_total_wait_ends_the_decision_with_nothing_sent() {
+    // The two handshakes of a decision, each signed by the token. The
+    // token's open counts against the total wait too, so the write needs
+    // more of it than the least the command takes (whose margin over the
+    // write's idle wait is 1 s).
+    let mut store = Store::new();
+    store.import("client_p256", OBJECT, true);
+    let cert = store.cert("client_p256");
+    let server = DecisionServer::start(
+        &store.fixture,
+        admin_body("operation_instance"),
+        CANCELLED.to_owned(),
+        || {},
+    );
+    let run = store.finish(cancel(
+        &store,
+        &server.endpoint,
+        &cert,
+        TOTAL_WAIT + Duration::from_secs(10),
+    ));
+    assert_eq!(
+        (run.code, run.stdout.as_str()),
+        (
+            0,
+            "id: \"op_instance_1\"\noutcome: \"cancelled\"\nresult: applied\n"
+        ),
+        "{run:?}"
+    );
+    let seen = server.seen();
+    assert_eq!(seen.len(), 2);
+    for connection in &seen {
+        assert_eq!(connection.chain.len(), 1);
+        assert_eq!(connection.requests.len(), 2);
+    }
+
+    // The token stops answering once the second connection is accepted:
+    // its handshake's signature is given up on at the deadline.
+    let mut store = Store::new();
+    store.import("client_p256", OBJECT, true);
+    let cert = store.cert("client_p256");
+    let generation = store.generation();
+    let server = DecisionServer::start(
+        &store.fixture,
+        admin_body("operation_instance"),
+        CANCELLED.to_owned(),
+        move || stall(&generation),
+    );
+    let started = Instant::now();
+    let run = store.finish(cancel(&store, &server.endpoint, &cert, TOTAL_WAIT));
+    let took = started.elapsed();
+    assert_eq!(run.code, 6, "{run:?}");
+    assert_eq!(run.stdout, "", "{run:?}");
+    assert!(
+        run.stderr.ends_with(&format!(
+            "skyoauth-operator: remote operations cancel: the write was not sent: the TLS \
+             handshake failed: --pkcs11-object: the token did not sign the handshake within \
+             --total-wait\n{UNCHANGED_NEXT}"
+        )),
+        "{run:?}"
+    );
+    assert!(took >= TOTAL_WAIT - Duration::from_secs(1), "{took:?}");
+    assert!(took < TOTAL_WAIT + EXIT_SLACK, "{took:?}");
+    let seen = server.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].requests.len(), 2);
+    // No handshake ended on the second connection: no request, so no
+    // write, was sent.
+    assert!(seen[1].chain.is_empty() && seen[1].requests.is_empty());
+}
+
+// Mutants: the open not bounded by --total-wait (the run would end only at
+// the test's limit); a late open mapped to another exit than 6, or
+// followed by a connection; the run's exit held by the call left in the
+// module.
+#[test]
+fn a_token_that_does_not_open_within_the_total_wait_is_exit_6_before_any_connection() {
+    let mut store = Store::new();
+    store.import("client_ed25519", OBJECT, true);
+    let cert = store.cert("client_ed25519");
+    stall(&store.generation());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let mut command = store.command(
+        &["remote", "status"],
+        &endpoint,
+        &cert,
+        &module(),
+        TOKEN,
+        &store.pin_file,
+    );
+    command.arg("--total-wait");
+    command.arg(TOTAL_WAIT.as_secs().to_string());
+    let started = Instant::now();
+    let run = store.finish(command);
+    let took = started.elapsed();
+    assert_eq!(
+        run,
+        Run {
+            code: 6,
+            stdout: String::new(),
+            stderr: format!(
+                "skyoauth-operator: --pkcs11-module: the module had not opened the key when \
+                 --total-wait ran out\n{UNCHANGED_NEXT}"
+            ),
+        }
+    );
+    assert!(took >= TOTAL_WAIT - Duration::from_secs(1), "{took:?}");
+    assert!(took < TOTAL_WAIT + EXIT_SLACK, "{took:?}");
+    assert_eq!(
+        listener.accept().map(drop).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "a connection was made"
+    );
 }

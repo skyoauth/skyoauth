@@ -1075,7 +1075,9 @@ the total wait minus the write's class idle wait (160 s for an approve
 at the defaults).
 
 - `--total-wait` is a **total deadline for the whole command**, from
-  before the name is resolved to the last byte read, across both
+  before the client's credential files are read (so a PKCS#11 token's
+  open counts against it: `operator-cli-pkcs11.md`, 2026-12-29; before,
+  from before the name is resolved) to the last byte read, across both
   connections of an `approve`, `cancel` or `reject`; unlike D2's
   per-request limits.
 - `--idle-wait` bounds each blocking read and write: the socket's read and

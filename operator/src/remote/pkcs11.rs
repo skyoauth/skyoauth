@@ -8,7 +8,8 @@
 //! In this order, each step's refusal naming its flag, before any
 //! connection:
 //!
-//! 1. `--pkcs11-module`: the file is checked (`super::credential`'s
+//! 1. `--pkcs11-module`: the path must be absolute, refused before any file
+//!    is touched otherwise; the file is checked (`super::credential`'s
 //!    `check_module`: a regular file, not a symbolic link, owned by root or
 //!    the effective user, not writable by its group or others), with no
 //!    search of any path; a failure is exit 3.
@@ -18,15 +19,20 @@
 //! 3. The module is loaded and initialized: it runs inside this process
 //!    with its privileges. Every later refusal is exit 1, and from here
 //!    on the module is finalized on every path, after its session (if
-//!    any) is closed, once the key is dropped or a step refuses.
+//!    any) is closed, once the key is dropped or a step refuses (unless the
+//!    open or a signature was given up on: see "Deadline").
 //! 4. `--pkcs11-token`: exactly one present token has the label.
 //! 5. One read-only session, and one login as the user with the PIN, tried
 //!    once: a refused PIN is never retried, since a retry could lock the
-//!    token. The PIN is dropped, so wiped, right after the login.
+//!    token. The PIN is wiped once the open returns (the opening thread's
+//!    hold on it ends with the login).
 //! 6. `--pkcs11-object`: exactly one private key object and exactly one
 //!    public key object have the label; both are Ed25519 (`CKK_EC_EDWARDS`
 //!    on edwards25519) or both ECDSA P-256 (`CKK_EC` on `secp256r1`); the
-//!    private one may sign (`CKA_SIGN`); when both have a `CKA_ID` that is
+//!    private one may sign (`CKA_SIGN`), and needs no login for each
+//!    signature (`CKA_ALWAYS_AUTHENTICATE` absent or false: the PIN is
+//!    gone once the open returns, so such a key could sign no handshake);
+//!    when both have a `CKA_ID` that is
 //!    not empty, the two are equal. The canonical `SubjectPublicKeyInfo`
 //!    (tasks §13) is built from the public object's `CKA_EC_PARAMS` and
 //!    `CKA_EC_POINT` (a token need not give `CKA_PUBLIC_KEY_INFO`), and
@@ -34,7 +40,9 @@
 //!    `ClientTls::with_pkcs11`).
 //! 7. The two objects are one key pair: the private one signs a fixed test
 //!    message, and the signature must verify with the public key (with
-//!    `aws-lc-rs`). The label alone does not tie them together.
+//!    `aws-lc-rs`). The label alone does not tie them together. This costs
+//!    the token one signature more than the handshakes' (a token that asks
+//!    for a touch, or counts its signatures, sees it).
 //!
 //! # Signing
 //!
@@ -45,19 +53,55 @@
 //! handshake with [`SignerFailed`], whose fixed text names
 //! `--pkcs11-object`.
 //!
+//! # Deadline
+//!
+//! The module's calls are bounded by the command's deadline
+//! (`--total-wait`, which starts before the credential is read): steps 3 to
+//! 7 run on an opening thread, and each handshake's signature on a signing
+//! thread, each waited for until the deadline at most (as `super::client`
+//! resolves a name). A late open is [`CredentialError::TotalWait`], a late
+//! signature [`SignerTimedOut`]: exit 6, nothing sent, and the late result
+//! is dropped unread. A call that never returns is left in the module: the
+//! process ends with it there. Once a wait has run out, by construction:
+//!
+//! - no module call starts (each call of the open is made only while the
+//!   open is not given up on, and a given-up token signs nothing more); a
+//!   call already started is left to end in the module;
+//! - the session is never closed nor the module finalized or unloaded:
+//!   `Started`'s drop calls nothing, whichever thread drops it last, so no
+//!   finalize ever runs against the call in flight (before that, a call in
+//!   flight holds the lock and a clone of the token, so the drop cannot run
+//!   until it returns);
+//! - the PIN is never touched by the thread left behind: a signing thread
+//!   is never given it, and the opening thread holds only a shared handle
+//!   to it, whose last holder ([`Pkcs11Key::open`]) then leaks it rather
+//!   than wiping it as the process ends.
+//!
+//! Not bounded: the module file's check and the PIN file's read (steps 1
+//! and 2, local files, as the key file's), and the close of the session
+//! and the module's finalize when the key is dropped once the command is
+//! done: a module that hangs in `C_Finalize` holds the command's end.
+//!
 //! # Redaction
 //!
 //! No error holds the PIN, a label, a path or a byte the token returned:
 //! each is a `CredentialError` of a flag and a fixed problem, or
-//! [`SignerFailed`]. [`Pkcs11Key`] prints its type's name only. The
+//! [`SignerFailed`] or [`SignerTimedOut`]. [`Pkcs11Key`] prints its type's
+//! name only. The
 //! `cryptoki` crate reports a few failures through the `log` facade; the
 //! binary installs no logger, so nothing of them is written, and none of
 //! them carries the PIN.
 
 use std::{
-    fmt,
-    path::Path,
-    sync::{Arc, Mutex},
+    fmt, mem,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 use aws_lc_rs::signature::{
@@ -72,6 +116,7 @@ use cryptoki::{
     },
     object::{Attribute, AttributeType, KeyType, ObjectClass, ObjectHandle},
     session::{Session, UserType},
+    types::AuthPin,
 };
 use rustls::sign::{Signer, SigningKey};
 use rustls::{OtherError, SignatureAlgorithm, SignatureScheme, pki_types::SubjectPublicKeyInfoDer};
@@ -124,11 +169,16 @@ const PROBE: &[u8] = b"skyoauth-operator: the PKCS#11 key pair check";
 /// logged-in session, the private key object's handle, its kind and its
 /// canonical public key. Once the last of it and of its signers is
 /// dropped, the session is closed and then the module finalized
-/// (its private `Started`). `Debug` prints the type's name only.
+/// (its private `Started`), unless a signature was given up on (see the
+/// module's documentation, "Signing"). `Debug` prints the type's name only.
 pub struct Pkcs11Key {
     token: Arc<Token>,
     kind: KeyKind,
     spki: Vec<u8>,
+    /// When the signature of a handshake is given up on: the command's
+    /// deadline (`--total-wait`), of the connection's key
+    /// ([`Pkcs11Key::until`]); `None` for no deadline.
+    end: Option<Instant>,
 }
 
 /// The module and session the whole process signs with, and the private
@@ -136,27 +186,84 @@ pub struct Pkcs11Key {
 struct Token {
     started: Mutex<Started>,
     key: ObjectHandle,
+    /// Set once the open or a signature was given up on, its call perhaps
+    /// still in the module: `Started`'s, which its drop reads.
+    abandoned: Arc<AtomicBool>,
 }
 
-/// The module's context, initialized, and its one session once opened.
-/// Dropping it closes the session (`C_CloseSession`, the session's own
-/// drop), then finalizes the module (`C_Finalize`): on every path once the
-/// module is initialized, a refusal's included. `cryptoki`'s context has no
-/// drop of its own that finalizes: it is a shared handle to the loaded
-/// library, unloaded when its last clone (the session holds one) is
-/// dropped.
+/// The module's context once loaded, whether it was initialized, and its
+/// one session once opened. Dropping it closes the session
+/// (`C_CloseSession`, the session's own drop), then finalizes the module
+/// (`C_Finalize`) once initialized: on every path once the module is
+/// loaded, a refusal's included, unless the open or a signature was given
+/// up on. `cryptoki`'s context has no drop of its own that finalizes: it is
+/// a shared handle to the loaded library, unloaded when its last clone (the
+/// session holds one) is dropped.
 struct Started {
     session: Option<Session>,
     context: Pkcs11,
+    initialized: bool,
+    abandoned: Arc<AtomicBool>,
 }
 
 impl Drop for Started {
     fn drop(&mut self) {
+        // The drop never runs against a call in flight, by construction:
+        // - Until the key is built, every call is on the opening thread
+        //   (`Pkcs11Key::open`'s), and the drop too.
+        // - After, a call is made only on a signing thread
+        //   (`TokenSigner::sign`) that holds, for the whole call, the
+        //   lock's guard and a clone of the `Arc<Token>` this lives in: it
+        //   cannot be dropped before the call returns.
+        // - Once the open or a signature was given up on (`abandoned`), the
+        //   process may be ending while the late call returns: the drop
+        //   then calls nothing (no C_CloseSession, no C_Finalize, no
+        //   unloading) and leaks the session and the context, which the
+        //   process's exit reclaims. So it does even if the late call has
+        //   returned, and whichever thread drops it last.
+        if self.abandoned.load(Ordering::SeqCst) {
+            mem::forget(self.session.take());
+            mem::forget(self.context.clone());
+            return;
+        }
         drop(self.session.take());
-        // `finalize` takes the context by value: a clone of the handle,
-        // the module still loaded until the field is dropped. A failure to
-        // finalize changes nothing the command did: it is not reported.
-        let _ = self.context.clone().finalize();
+        if self.initialized {
+            // `finalize` takes the context by value: a clone of the handle,
+            // the module still loaded until the field is dropped. A failure
+            // to finalize changes nothing the command did: it is not
+            // reported.
+            let _ = self.context.clone().finalize();
+        }
+    }
+}
+
+/// What the opening thread is given: owned copies of the flags' values,
+/// the PIN shared with [`Pkcs11Key::open`] (which alone wipes it), and the
+/// mark of an open given up on.
+struct Opening {
+    module: PathBuf,
+    token: String,
+    object: String,
+    pin: Arc<AuthPin>,
+    abandoned: Arc<AtomicBool>,
+}
+
+/// `Ok` while the open is not given up on: each module call of the open is
+/// made only after this, so that none starts once
+/// [`Pkcs11Key::open`] has returned its refusal (a call already started
+/// is left to end in the module).
+fn live(abandoned: &AtomicBool) -> Result<(), CredentialError> {
+    if abandoned.load(Ordering::SeqCst) {
+        Err(open_timed_out())
+    } else {
+        Ok(())
+    }
+}
+
+/// The refusal of an open that did not end within the deadline (exit 6).
+const fn open_timed_out() -> CredentialError {
+    CredentialError::TotalWait {
+        flag: CredentialFlag::Pkcs11Module,
     }
 }
 
@@ -180,39 +287,124 @@ impl Pkcs11Key {
     /// # Errors
     ///
     /// [`CredentialError::Io`] (exit 3) of `--pkcs11-module` or
-    /// `--pkcs11-pin-file` when its file is not as required;
-    /// [`CredentialError::Refused`] (exit 1) of the flag whose step failed
-    /// otherwise.
+    /// `--pkcs11-pin-file` when its file is not as required (of
+    /// `--pkcs11-module` too when its path is not absolute);
+    /// [`CredentialError::TotalWait`] (exit 6) when the module had not
+    /// opened the key by `end`; [`CredentialError::Refused`] (exit 1) of
+    /// the flag whose step failed otherwise.
     pub fn open(
         module: &Path,
         token: &str,
         object: &str,
         pin_file: &Path,
+        end: Option<Instant>,
     ) -> Result<Self, CredentialError> {
         credential::check_module(module)?;
         let pin = credential::read_pin(pin_file)?;
+        let wait = time_left(end).ok_or_else(open_timed_out)?;
+        // The opening thread holds a clone of the PIN until its login
+        // returns; this one is the last dropped, so the PIN is wiped here,
+        // never on that thread, and never once the open is given up on.
+        let pin = Arc::new(pin);
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let opening = Opening {
+            module: module.to_path_buf(),
+            token: token.to_owned(),
+            object: object.to_owned(),
+            pin: Arc::clone(&pin),
+            abandoned: Arc::clone(&abandoned),
+        };
+        match within(wait, move || Some(opening.open())) {
+            Waited::Done(opened) => {
+                drop(pin);
+                opened.unwrap_or_else(|| {
+                    Err(refused(
+                        CredentialFlag::Pkcs11Module,
+                        ContentProblem::ModuleFailed,
+                    ))
+                })
+            }
+            Waited::NotStarted => Err(refused(
+                CredentialFlag::Pkcs11Module,
+                ContentProblem::ModuleFailed,
+            )),
+            Waited::Late => {
+                // The opening thread may be in a module call, with its
+                // clone of the PIN: nothing more starts there, and what it
+                // built is never closed, finalized or unloaded (`Started`'s
+                // drop). The PIN is not wiped: its last clone is never
+                // dropped, so no thread writes to it as the process ends.
+                abandoned.store(true, Ordering::SeqCst);
+                mem::forget(pin);
+                Err(open_timed_out())
+            }
+        }
+    }
+
+    /// The key of one connection: this one, its handshake's signature given
+    /// up on at `end` (the command's deadline; `None` for no deadline).
+    pub(super) fn until(&self, end: Option<Instant>) -> Self {
+        Self {
+            token: Arc::clone(&self.token),
+            kind: self.kind,
+            spki: self.spki.clone(),
+            end,
+        }
+    }
+
+    /// The scheme the key signs with.
+    const fn scheme(&self) -> SignatureScheme {
+        match self.kind {
+            KeyKind::Ed25519 => SignatureScheme::ED25519,
+            KeyKind::EcdsaP256 => SignatureScheme::ECDSA_NISTP256_SHA256,
+        }
+    }
+}
+
+impl Opening {
+    /// The open's steps from the module's load on, on the opening thread
+    /// ([`Pkcs11Key::open`]), each module call made only while the open is
+    /// not given up on ([`live`]).
+    fn open(self) -> Result<Pkcs11Key, CredentialError> {
+        let Self {
+            module,
+            token,
+            object,
+            pin,
+            abandoned,
+        } = self;
         let module_failed = |_| refused(CredentialFlag::Pkcs11Module, ContentProblem::ModuleFailed);
+        live(&abandoned)?;
         let context = Pkcs11::new(module).map_err(|_| {
             refused(
                 CredentialFlag::Pkcs11Module,
                 ContentProblem::ModuleNotLoadable,
             )
         })?;
-        context
-            .initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK))
-            .map_err(module_failed)?;
-        // From here on, every return finalizes the module (`Started`'s
-        // drop), after closing the session once there is one.
+        // From here on, every return unloads the module (`Started`'s drop),
+        // after closing the session once there is one and finalizing the
+        // module once initialized; or, once the open is given up on, leaves
+        // it all as it is.
         let mut started = Started {
             session: None,
             context,
+            initialized: false,
+            abandoned: Arc::clone(&abandoned),
         };
+        live(&abandoned)?;
+        started
+            .context
+            .initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK))
+            .map_err(module_failed)?;
+        started.initialized = true;
+        live(&abandoned)?;
         let mut found = Vec::new();
         for slot in started
             .context
             .get_slots_with_token()
             .map_err(module_failed)?
         {
+            live(&abandoned)?;
             if started
                 .context
                 .get_token_info(slot)
@@ -238,13 +430,17 @@ impl Pkcs11Key {
                 ));
             }
         };
+        live(&abandoned)?;
         let session =
             started
                 .session
                 .insert(started.context.open_ro_session(slot).map_err(|_| {
                     refused(CredentialFlag::Pkcs11Token, ContentProblem::SessionRefused)
                 })?);
-        let login = session.login(UserType::User, Some(&pin));
+        live(&abandoned)?;
+        // Tried once, never again: a refused PIN could lock the token.
+        let login = session.login(UserType::User, Some(&*pin));
+        // This thread's clone only: `Pkcs11Key::open` wipes the PIN.
         drop(pin);
         login.map_err(|error| {
             refused(
@@ -256,23 +452,17 @@ impl Pkcs11Key {
                 },
             )
         })?;
-        let (key, kind, spki) = key_pair(session, object)?;
-        Ok(Self {
+        let (key, kind, spki) = key_pair(session, &object, &abandoned)?;
+        Ok(Pkcs11Key {
             token: Arc::new(Token {
                 started: Mutex::new(started),
                 key,
+                abandoned,
             }),
             kind,
             spki,
+            end: None,
         })
-    }
-
-    /// The scheme the key signs with.
-    const fn scheme(&self) -> SignatureScheme {
-        match self.kind {
-            KeyKind::Ed25519 => SignatureScheme::ED25519,
-            KeyKind::EcdsaP256 => SignatureScheme::ECDSA_NISTP256_SHA256,
-        }
     }
 }
 
@@ -284,6 +474,7 @@ impl SigningKey for Pkcs11Key {
                 token: Arc::clone(&self.token),
                 kind: self.kind,
                 scheme,
+                end: self.end,
             }) as Box<dyn Signer>
         })
     }
@@ -302,14 +493,17 @@ impl SigningKey for Pkcs11Key {
 
 /// The private key object of `label`, its kind and its canonical
 /// `SubjectPublicKeyInfo`, from the private and public key objects of that
-/// label (step 6).
+/// label (steps 6 and 7), each module call made only while the open is not
+/// given up on (`abandoned`, [`live`]).
 fn key_pair(
     session: &Session,
     label: &str,
+    abandoned: &AtomicBool,
 ) -> Result<(ObjectHandle, KeyKind, Vec<u8>), CredentialError> {
     let flag = CredentialFlag::Pkcs11Object;
     let unreadable = |_| refused(flag, ContentProblem::ObjectUnreadable);
     let one = |class, missing, second| {
+        live(abandoned)?;
         let found = session
             .find_objects(&[
                 Attribute::Class(class),
@@ -332,6 +526,7 @@ fn key_pair(
         ContentProblem::PublicKeyNotFound,
         ContentProblem::PublicKeyNotUnique,
     )?;
+    live(abandoned)?;
     let private_attributes = session
         .get_attributes(
             private,
@@ -340,9 +535,11 @@ fn key_pair(
                 AttributeType::EcParams,
                 AttributeType::Sign,
                 AttributeType::Id,
+                AttributeType::AlwaysAuthenticate,
             ],
         )
         .map_err(unreadable)?;
+    live(abandoned)?;
     let public_attributes = session
         .get_attributes(
             public,
@@ -371,6 +568,13 @@ fn key_pair(
     if !may_sign {
         return Err(refused(flag, ContentProblem::NotForSigning));
     }
+    // A key that needs the PIN again for each signature
+    // (`CKA_ALWAYS_AUTHENTICATE`, a context-specific login before each
+    // `C_Sign`) cannot sign here: the PIN is wiped once the open is done,
+    // and each handshake signs without it.
+    if always_authenticates(&private_attributes) {
+        return Err(refused(flag, ContentProblem::AlwaysAuthenticate));
+    }
     if let (Some(private_id), Some(public_id)) =
         (id_of(&private_attributes), id_of(&public_attributes))
         && private_id != public_id
@@ -390,12 +594,23 @@ fn key_pair(
     // Step 7: the two objects are one key pair. The label alone does not
     // say so: a private key of one pair beside the public key of another
     // would otherwise fail only in the handshake, as the server's refusal.
+    // It costs the token one signature more than the handshakes'.
+    live(abandoned)?;
     let probe = token_signature(session, private, public_kind, PROBE)
         .ok_or_else(|| refused(flag, ContentProblem::ProbeNotSigned))?;
     if !verifies(public_kind, &spki, PROBE, &probe) {
         return Err(refused(flag, ContentProblem::PairMismatch));
     }
     Ok((private, public_kind, spki))
+}
+
+/// Whether a private key object of `attributes` needs a login for each
+/// signature (`CKA_ALWAYS_AUTHENTICATE` true); a token that does not give
+/// the attribute has no such key.
+fn always_authenticates(attributes: &[Attribute]) -> bool {
+    attributes
+        .iter()
+        .any(|attribute| matches!(attribute, Attribute::AlwaysAuthenticate(true)))
 }
 
 /// The `CKA_ID` of a key object of `attributes`, if it has one that is
@@ -490,11 +705,12 @@ fn spki_of(kind: KeyKind, point: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The signer of one handshake: the token's session, borrowed for the
-/// one signature.
+/// one signature, given up on at `end`.
 struct TokenSigner {
     token: Arc<Token>,
     kind: KeyKind,
     scheme: SignatureScheme,
+    end: Option<Instant>,
 }
 
 impl fmt::Debug for TokenSigner {
@@ -504,21 +720,108 @@ impl fmt::Debug for TokenSigner {
 }
 
 impl Signer for TokenSigner {
+    /// The token's signature, made on a helper thread and waited for until
+    /// `end` at most. A late one is given up on: the token is marked
+    /// abandoned, so it signs nothing more and is never closed or finalized
+    /// (`Started`'s drop), and the late result is dropped unread.
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
-        let started = self
-            .token
-            .started
-            .lock()
-            .map_err(|_| SignerFailed::error())?;
-        started
-            .session
-            .as_ref()
-            .and_then(|session| token_signature(session, self.token.key, self.kind, message))
-            .ok_or_else(SignerFailed::error)
+        if self.token.abandoned.load(Ordering::SeqCst) {
+            return Err(SignerFailed::error());
+        }
+        let Some(wait) = time_left(self.end) else {
+            return Err(SignerTimedOut::error());
+        };
+        let token = Arc::clone(&self.token);
+        let kind = self.kind;
+        let message = message.to_vec();
+        match within(wait, move || token.signature(kind, &message)) {
+            Waited::Done(signature) => signature.ok_or_else(SignerFailed::error),
+            Waited::NotStarted => Err(SignerFailed::error()),
+            Waited::Late => {
+                // Set while this signer still holds its `Arc<Token>`: the
+                // late thread's drop of its own clone is then never the
+                // last before the flag is seen.
+                self.token.abandoned.store(true, Ordering::SeqCst);
+                Err(SignerTimedOut::error())
+            }
+        }
     }
 
     fn scheme(&self) -> SignatureScheme {
         self.scheme
+    }
+}
+
+impl Token {
+    /// The signature of `message` by the key, as TLS sends it, made on the
+    /// signing thread with the lock held for the call; `None` when the
+    /// token fails, or was abandoned (nothing more is asked of it then).
+    /// The thread is handed no PIN: no signing thread ever holds it.
+    fn signature(&self, kind: KeyKind, message: &[u8]) -> Option<Vec<u8>> {
+        let started = self.started.lock().ok()?;
+        if self.abandoned.load(Ordering::SeqCst) {
+            return None;
+        }
+        started
+            .session
+            .as_ref()
+            .and_then(|session| token_signature(session, self.key, kind, message))
+    }
+}
+
+/// The time left until `end`, if any: without one, `Duration::MAX` (a wait
+/// with no end).
+fn time_left(end: Option<Instant>) -> Option<Duration> {
+    match end {
+        None => Some(Duration::MAX),
+        Some(end) => end
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero()),
+    }
+}
+
+/// What a call on a helper thread ([`within`]) came to.
+#[derive(Debug, PartialEq, Eq)]
+enum Waited<T> {
+    /// It returned in time, with this; `None` too when it panicked.
+    Done(Option<T>),
+    /// It had not returned when the wait ran out: it is left to end on its
+    /// own, or with the process, its result dropped unread.
+    Late,
+    /// No thread could be started: nothing was called.
+    NotStarted,
+}
+
+/// `call` on a helper thread, waited for `wait` at most (as `super::client`
+/// resolves a name). The closure, and so all it holds, is dropped on that
+/// thread as the call returns, before its result is sent: once `Done` is
+/// back, the thread holds nothing of the caller's.
+fn within<T, F>(wait: Duration, call: F) -> Waited<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Option<T> + Send + 'static,
+{
+    let (sender, receiver) = mpsc::channel();
+    let spawned = thread::Builder::new()
+        .name("pkcs11-sign".to_owned())
+        .spawn(move || {
+            let done = call();
+            // Nobody waits any more: a late result is left as it is, never
+            // dropped here, so that a key opened too late is not closed or
+            // finalized on this thread as the process ends (the caller may
+            // not have marked it abandoned yet).
+            if let Err(mpsc::SendError(late)) = sender.send(done) {
+                mem::forget(late);
+            }
+        });
+    if spawned.is_err() {
+        return Waited::NotStarted;
+    }
+    // With `Duration::MAX`, `recv_timeout` waits with no end.
+    match receiver.recv_timeout(wait) {
+        Ok(done) => Waited::Done(done),
+        Err(mpsc::RecvTimeoutError::Timeout) => Waited::Late,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Waited::Done(None),
     }
 }
 
@@ -598,6 +901,27 @@ impl fmt::Display for SignerFailed {
 }
 
 impl std::error::Error for SignerFailed {}
+
+/// The token did not sign a handshake within the command's total wait
+/// (`--total-wait`, `--pkcs11-object`): the signature was given up on, and
+/// the token is used no more. A fixed text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignerTimedOut;
+
+impl SignerTimedOut {
+    /// The handshake's error of it.
+    fn error() -> rustls::Error {
+        rustls::Error::Other(OtherError(Arc::new(Self)))
+    }
+}
+
+impl fmt::Display for SignerTimedOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("--pkcs11-object: the token did not sign the handshake within --total-wait")
+    }
+}
+
+impl std::error::Error for SignerTimedOut {}
 
 #[cfg(test)]
 mod tests;
