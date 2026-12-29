@@ -14,8 +14,7 @@
 //!
 //! The base64url encoder is written out here rather than taken from the
 //! service, so no token is built with the encoder of the code under test.
-//! It is the same as `security::rsa_fixture::b64`, a module of the test
-//! targets that this library cannot use.
+//! The test targets use it too, as `security::rsa_fixture::b64`.
 
 use std::sync::Arc;
 
