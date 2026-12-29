@@ -28,11 +28,12 @@
 //!   the probes are built from
 //!   [`super::a22_tls_claims::READ_ROUTES`], so a new route under a tenant's
 //!   path is probed with no edit here, and one with a new path parameter
-//!   fails until [`route_uri`] names a row for it. Each route serves the
-//!   caller's own row (the control), answers the other tenant's path as a
-//!   tenant that does not exist, and, where it names an object, the other
-//!   tenant's object on the own path as a missing one. A new table of the
-//!   service is seen once `READ_ROUTES` lists it.
+//!   fails until [`route_uri`] names a row for it. Each route answers the
+//!   read on the caller's own path with success (the control; which rows
+//!   come back is the positive case's to assert), answers the other
+//!   tenant's path as a tenant that does not exist, and, where it names an
+//!   object, the other tenant's object on the own path as a missing one. A
+//!   new table of the service is seen once `READ_ROUTES` lists it.
 
 use std::collections::BTreeSet;
 
@@ -245,7 +246,7 @@ async fn a49_neg_every_tenant_read_route_shows_nothing_of_the_other_tenant() {
         .copied()
         .filter(|route| route.starts_with("/admin/v1/tenants/{tenant}"))
         .collect();
-    assert!(routes.len() >= 17, "{routes:?}");
+    assert!(routes.len() >= 18, "{routes:?}");
     let forbidden = wire_error("forbidden");
     let not_found = wire_error("not_found");
     let before = ledger(&fixture.pool).await;
