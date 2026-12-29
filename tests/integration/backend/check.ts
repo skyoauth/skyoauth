@@ -8,6 +8,8 @@
 // :9002  Check over mTLS, trusting another CA, so the gateway's certificate
 //        is refused
 // :8082  GET /checks: the requests :9001 and :9002 were asked about
+//        GET /ca: the CA of the server certificates, which clients of the
+//        gateway's HTTPS listeners verify with
 //        GET /handshakes: the key exchange of each connection to :9001
 
 import { readFileSync } from "node:fs";
@@ -31,6 +33,9 @@ import { offeredGroups, selectedGroup } from "./handshake.ts";
 
 /** The answer a request asks for in this header; without it, allow. */
 const ANSWER_HEADER = "x-check-standin";
+/** The header only the auth service may set, as the contracts name it. */
+const ASSERTION_HEADER = "x-skyoauth-assertion";
+const OVERWRITE_IF_EXISTS_OR_ADD = 2;
 /** Longer than the gateway's 5000 ms limit on one call. */
 const SLEEP_MILLISECONDS = 7000;
 const KEPT = 256;
@@ -95,7 +100,19 @@ const descriptor = create(FileDescriptorProtoSchema, {
       ["status", 1, `${PACKAGE}.HttpStatus`],
       ["body", 3, Type.STRING],
     ]),
-    message("OkHttpResponse", []),
+    message("HeaderValue", [
+      ["key", 1, Type.STRING],
+      ["value", 2, Type.STRING],
+    ]),
+    // append_action is an enum, which travels as an integer.
+    message("HeaderValueOption", [
+      ["header", 1, `${PACKAGE}.HeaderValue`],
+      ["append_action", 3, Type.INT32],
+    ]),
+    message("OkHttpResponse", [
+      ["headers", 2, `${PACKAGE}.HeaderValueOption`, true],
+      ["headers_to_remove", 5, Type.STRING, true],
+    ]),
     message(
       "CheckResponse",
       [
@@ -153,6 +170,10 @@ function keep<T>(list: T[], item: T): void {
 /** Set by the server from the connection's client certificate. */
 const CLIENT_HEADER = "x-standin-client";
 
+function allowed(value: object): object {
+  return { status: { code: 0 }, httpResponse: { case: "okResponse", value } };
+}
+
 async function check(request: CheckRequest, context: HandlerContext): Promise<object> {
   const http = request.attributes?.request?.http;
   keep(checks, { ...http, client: context.requestHeader.get(CLIENT_HEADER) });
@@ -172,8 +193,19 @@ async function check(request: CheckRequest, context: HandlerContext): Promise<ob
       return {};
     case "error":
       throw new ConnectError("standin-error", Code.Unavailable);
+    case "assert":
+      return allowed({
+        headers: [
+          {
+            header: { key: ASSERTION_HEADER, value: "standin-assertion" },
+            appendAction: OVERWRITE_IF_EXISTS_OR_ADD,
+          },
+        ],
+      });
+    case "strip":
+      return allowed({ headersToRemove: [ASSERTION_HEADER] });
   }
-  return { status: { code: 0 }, httpResponse: { case: "okResponse", value: {} } };
+  return allowed({});
 }
 
 const handler = connectNodeAdapter({
@@ -235,6 +267,7 @@ trusted.listen(9000, "127.0.0.1", () => {
 server("other-client-ca.crt").listen(9002);
 
 createHttpServer((request, response) => {
+  if (request.url === "/ca") return void response.end(certificate("server-ca.crt"));
   const found = { "/checks": checks, "/handshakes": handshakes }[request.url ?? ""];
   if (found === undefined) return void response.writeHead(404).end();
   response.writeHead(200, { "content-type": "application/json" });

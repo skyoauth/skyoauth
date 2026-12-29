@@ -152,3 +152,50 @@ spec:
         requests:
           - type: ExternalAuth
             externalAuth: {protocol: GRPC, grpc: {}, backendRef: {name: check-other-client-ca, port: 9001}}
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: https.check.test
+      tls: {mode: Terminate, certificateRefs: [{name: gateway-server}]}
+      allowedRoutes: {kinds: [{kind: HTTPRoute}]}
+      filters:
+        requests:
+          - type: ExternalAuth
+            externalAuth: {protocol: GRPC, grpc: {}, backendRef: {name: check, port: 9001}}
+    - name: grpc
+      protocol: HTTPS
+      port: 443
+      hostname: grpc.check.test
+      tls: {mode: Terminate, certificateRefs: [{name: gateway-server}]}
+      allowedRoutes: {kinds: [{kind: GRPCRoute}]}
+      filters:
+        requests:
+          - type: ExternalAuth
+            externalAuth: {protocol: GRPC, grpc: {}, backendRef: {name: check, port: 9001}}
+---
+# The way to the HTTPS listeners: node port 30083.
+apiVersion: v1
+kind: Service
+metadata: {name: skyoauth-node-port-tls, namespace: default}
+spec:
+  type: NodePort
+  selector: {gateway.networking.k8s.io/gateway-name: skyoauth}
+  ports: [{port: 443, nodePort: 30083}]
+---
+# The reference backend over cleartext HTTP/2, for the GRPCRoute.
+apiVersion: v1
+kind: Service
+metadata: {name: reference-backend-h2c, namespace: default}
+spec:
+  selector: {app: reference-backend}
+  ports: [{port: 8081, appProtocol: kubernetes.io/h2c}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata: {name: reference-backend-grpc, namespace: default}
+spec:
+  parentRefs: [{name: skyoauth, sectionName: grpc}]
+  hostnames: [grpc.check.test]
+  rules:
+    - matches: [{method: {service: skyoauth.test.v1.EchoService}}]
+      backendRefs: [{name: reference-backend-h2c, port: 8081}]
