@@ -77,21 +77,31 @@ install_chart() {
   } | kube create -f - >/dev/null
 }
 
+# The cluster's own images are in k3s's import directory before it starts:
+# k3s deploys CoreDNS as soon as it is up, and would pull it by tag.
+mkdir -p "$work/agent/images"
+count=0
+for image in $CLUSTER_IMAGES; do
+  pull "$image"
+  count=$((count + 1))
+  docker save --platform linux/amd64 --output "$work/agent/images/$count.tar" "${image%@*}"
+done
+
 pull "$K3S_IMAGE"
 # shellcheck disable=SC2086 # one argument per word
-docker run --detach --name "$name" --privileged --tmpfs /run --tmpfs /var/run \
+docker create --name "$name" --privileged --tmpfs /run --tmpfs /var/run \
   --publish 127.0.0.1::30080 ${SKYOAUTH_K3S_DOCKER_ARGS:-} "${K3S_IMAGE%@*}" server \
   --disable=traefik,metrics-server,servicelb,local-storage ${SKYOAUTH_K3S_EXTRA_ARGS:-} >/dev/null
+docker cp "$work/agent" "$name:/var/lib/rancher/k3s/"
+docker start "$name" >/dev/null
 retry 180 kube wait --for=condition=Ready node --all --timeout=1s
-
-for image in $CLUSTER_IMAGES; do
-  load_image "$image"
-done
 
 # shellcheck source=gateways/envoy/install.sh
 . "$gateway_dir/install.sh"
 
 port="$(docker port "$name" 30080/tcp | head -1)"
+# A programmed Gateway can still be ahead of its node port or its route.
+retry 60 curl -fsS --max-time 5 --noproxy '*' "http://$port/smoke"
 if [ -n "${GITHUB_ENV:-}" ]; then
   echo "SKYOAUTH_IT_GATEWAY=$port" >>"$GITHUB_ENV"
 fi

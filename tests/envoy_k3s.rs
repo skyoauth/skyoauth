@@ -6,3 +6,5 @@
 
 #[path = "harness/gateway_smoke.rs"]
 mod gateway_smoke;
+#[path = "harness/http.rs"]
+mod http;
