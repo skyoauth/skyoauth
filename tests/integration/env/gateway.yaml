@@ -1,0 +1,57 @@
+# The gateway of the envoy-k3s environment: one HTTP listener, served on
+# node port 30080, and one route that Envoy answers itself, for the smoke
+# test (tests/harness/envoy_smoke.rs).
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata: {name: skyoauth, namespace: envoy-gateway-system}
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      # By tag, as up.sh imports it: the chart's default names the digest too,
+      # which an imported image does not answer to.
+      envoyDeployment:
+        container: {image: "@ENVOY_IMAGE@"}
+      envoyService:
+        type: NodePort
+        patch:
+          type: StrategicMerge
+          value: {spec: {ports: [{port: 80, nodePort: 30080}]}}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: {name: skyoauth}
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: skyoauth
+    namespace: envoy-gateway-system
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: skyoauth, namespace: default}
+spec:
+  gatewayClassName: skyoauth
+  listeners: [{name: http, protocol: HTTP, port: 80}]
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata: {name: smoke, namespace: default}
+spec:
+  directResponse:
+    statusCode: 200
+    contentType: text/plain
+    body: {type: Inline, inline: skyoauth-envoy-smoke}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: smoke, namespace: default}
+spec:
+  parentRefs: [{name: skyoauth}]
+  rules:
+    - matches: [{path: {type: Exact, value: /smoke}}]
+      filters:
+        - type: ExtensionRef
+          extensionRef: {group: gateway.envoyproxy.io, kind: HTTPRouteFilter, name: smoke}

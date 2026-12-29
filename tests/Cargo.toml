@@ -105,3 +105,10 @@ path = "pg.rs"
 name = "recovery_offline_db"
 path = "helpers/recovery_offline_db.rs"
 test = false
+
+# Environment `envoy-k3s` (layout §1.1): needs the cluster of
+# `integration/env/up.sh` (SKYOAUTH_IT_ENVOY). Run by the
+# `scenarios-envoy-k3s` job.
+[[test]]
+name = "envoy_k3s"
+path = "envoy_k3s.rs"

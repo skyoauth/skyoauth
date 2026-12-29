@@ -2509,7 +2509,7 @@ describe('the workspace\'s Rust sources', () => {
     assert.ok(targets.some((x) => x.id === 'skyoauth-service::bin/skyoauth-service'));
     assert.ok(targets.filter((x) => x.kind === 'test' && x.id.startsWith('skyoauth-service::')).length > 30);
     // Only operator and scenarios declare their test targets.
-    assert.deepEqual(targets.filter((x) => x.kind === 'test' && !x.id.startsWith('skyoauth-service::')).map((x) => x.id), ['skyoauth-scenarios::hermetic', 'skyoauth-scenarios::pg', 'skyoauth-operator::operator', 'skyoauth-operator::recovery_offline']);
+    assert.deepEqual(targets.filter((x) => x.kind === 'test' && !x.id.startsWith('skyoauth-service::')).map((x) => x.id), ['skyoauth-scenarios::hermetic', 'skyoauth-scenarios::pg', 'skyoauth-scenarios::envoy_k3s', 'skyoauth-operator::operator', 'skyoauth-operator::recovery_offline']);
     const files = workspaceFiles();
     assert.deepEqual(rustFiles().filter((f) => !files.has(f)), Object.keys(NOT_IN_A_TARGET).sort());
     t.diagnostic(`${targets.length} test targets (${targets.map((x) => x.id).join(', ')}), ${files.size} files`);
