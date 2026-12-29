@@ -12,7 +12,7 @@ Work plan from the lead's readiness consultation at main b60fb1c (M1a declared).
 
 - 12-29 owner: "yes, add a minkgw end-to-end test to M2". Required for the M2 gate alongside Envoy. TEST: after T1, own PR; include a P-256-blocking tlsPolicy run. CODING: amend plan/spec in C0.
 
-- 12-29 triage of audit issues #582-#609, #611. Now (CODING after S9c): #604, #583, #582. Before M1b handlers/gate: #595, #593 (design), #596 (owner A), #597. Into M2 record (#613): #585 (issuance log, design before WP5), #586, #587, #588, #589, #590, #591, #592, #611 Check part. Lead: Check-serving processes get no signing key (OQ-TM-10), so U3 needs process roles. Before first alpha: #584, #602, #603, #607, #608 (T13 boxes stay unticked), #609 (keep today's group order explicitly). Later: #598 (M3), #599, #600, #601, #605, #606.
+- 12-29 triage of audit issues #582-#609, #611. Now (CODING after S9c): #604, #583, #582. Before M1b handlers/gate: #595, #593 (design), #594, #596 (owner A), #597. Into M2 record (#613): #585 (issuance log, design before WP5), #586, #587, #588, #589, #590, #591, #592, #611 Check part. Lead: Check-serving processes get no signing key (OQ-TM-10), so U3 needs process roles. Before first alpha: #584, #602, #603, #607, #608 (T13 boxes stay unticked), #609 (keep today's group order explicitly). Later: #598 (M3), #599, #600, #601, #605, #606.
 
 ## 1. Coding lane (one PR each, in order; C7 and C14 can move earlier to fill gaps)
 | ID | Work (tasks) | Needs | Closes, with test WP |
