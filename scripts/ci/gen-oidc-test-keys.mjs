@@ -18,7 +18,8 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const OUT = join(ROOT, 'tests/conformance/fixtures/_oidc/oidc.test-key.json');
 
 // `signing` is a mock's default key; `rotation` and `unrelated` are the
-// second keys of rotation and wrong-key cases, of another size each.
+// second keys of rotation and wrong-key cases (`rotation` is of another
+// size, so a test can tell it from `signing` by the size alone).
 const KEYS = [
   ['signing', 2048],
   ['rotation', 3072],
@@ -34,7 +35,9 @@ const out = args.length === 2 ? resolve(args[1]) : OUT;
 
 const envelope = {
   fixture_version: 1,
-  comment: 'Test-only keys. Regenerate with scripts/ci/gen-oidc-test-keys.mjs.',
+  kind: 'token_signing_test_keys',
+  description: 'TEST-ONLY RSA keys the provider mocks sign tokens with. Never use them anywhere else.',
+  generator: 'scripts/ci/gen-oidc-test-keys.mjs',
   keys: KEYS.map(([name, bits]) => ({
     name,
     bits,

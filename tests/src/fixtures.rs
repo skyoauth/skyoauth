@@ -1,5 +1,6 @@
 //! The fixture path of this package and the entries of the test key files
-//! that the provider mocks use (docs/testing/conformance-layout.md §1.3).
+//! that the provider mocks use: `_tls/tls.test-key.json` and
+//! `_oidc/oidc.test-key.json` (docs/testing/conformance-layout.md §1.3).
 //!
 //! `fixtures_dir` is how this library resolves the fixture path: it
 //! asserts that the directory exists (§1.3, "Each reader has its own fixture
