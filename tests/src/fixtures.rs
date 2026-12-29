@@ -1,6 +1,6 @@
-//! The fixture path of this package and the entries of the TLS test key
-//! file that the provider mocks use (docs/testing/conformance-layout.md
-//! §1.3).
+//! The fixture path of this package and the entries of the test key files
+//! that the provider mocks use: `_tls/tls.test-key.json` and
+//! `_oidc/oidc.test-key.json` (docs/testing/conformance-layout.md §1.3).
 //!
 //! `fixtures_dir` is how this library resolves the fixture path: it
 //! asserts that the directory exists (§1.3, "Each reader has its own fixture
@@ -58,4 +58,27 @@ pub fn tls_private_key(name: &str) -> PrivateKeyDer<'static> {
     let pem = entry["private_key"].as_str().expect("a private key PEM");
     PrivateKeyDer::from_pem_slice(pem.as_bytes())
         .unwrap_or_else(|error| panic!("the private key of {name}: {error}"))
+}
+
+/// The private key `name` of `_oidc/oidc.test-key.json`, DER (PKCS#8), and
+/// its modulus length in bits as the file states it; exactly one entry must
+/// have that name.
+pub fn oidc_private_key(name: &str) -> (PrivateKeyDer<'static>, u64) {
+    let path = fixtures_dir().join("_oidc/oidc.test-key.json");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let file: Value = serde_json::from_str(&text).expect("the token signing key file is JSON");
+    let matches: Vec<&Value> = file["keys"]
+        .as_array()
+        .expect("the token signing key file has a key list")
+        .iter()
+        .filter(|entry| entry["name"] == name)
+        .collect();
+    assert_eq!(matches.len(), 1, "exactly one token signing key {name}");
+    let pem = matches[0]["private_key"]
+        .as_str()
+        .expect("a private key PEM");
+    let key = PrivateKeyDer::from_pem_slice(pem.as_bytes())
+        .unwrap_or_else(|error| panic!("the private key {name}: {error}"));
+    (key, matches[0]["bits"].as_u64().expect("a key size"))
 }

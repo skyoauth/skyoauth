@@ -75,7 +75,6 @@ use skyoauth_service::{
     persistence::registry::{self, EgressPurpose, NewEgressAllowlistEntry, Status},
 };
 
-use super::a05_keys::{ED25519_D, ED25519_X, P256_D, P256_X, P256_Y, RSA_N};
 use super::a22_tls_write_refusals::{
     Case, EGRESS_DESTINATION, EGRESS_ID, SEC, Stage, TRUST_A, stage,
 };
@@ -83,6 +82,7 @@ use super::a49_wire::source_writes;
 use super::ledger::{Ledger, assert_unchanged, changed_tables, ledger};
 use super::wire_fixture::{Answer, assert_wire_error, at, get_with, wire_error};
 use crate::harness::admin_tls::Request;
+use skyoauth_scenarios::jwk::{self, ED25519_D, P256_D, P256_X, P256_Y, with};
 
 // ---------------------------------------------------------------------------
 // The legs
@@ -508,7 +508,7 @@ async fn a05_neg_egress_create_of_an_unsafe_or_unacknowledged_destination_is_ref
 // The keyset version create
 
 // The keys of the uploads are `security::a05`'s vectors
-// (`security::a05_keys`: RFC 8037 appendix A, the Ed25519 key and its
+// (`skyoauth_scenarios::jwk`: RFC 8037 appendix A, the Ed25519 key and its
 // private `d`; RFC 7517 appendix A, the P-256 key and its `d`; RFC 7638
 // section 3.1, the RSA modulus), under kids of their own. The P-256 key is
 // RFC 7517 A.1's matching pair, under the stage's seeded `kv_a1` kid and
@@ -522,22 +522,16 @@ const DAY: u64 = 86_400;
 /// The public Ed25519 key of every upload here and of
 /// [`super::a05_binary`]'s.
 pub(super) fn ed25519() -> Value {
-    json!({"kty": "OKP", "crv": "Ed25519", "kid": "a05-ed25519", "x": ED25519_X})
+    jwk::ed25519("a05-ed25519")
 }
 
 fn p256() -> Value {
-    json!({"kty": "EC", "crv": "P-256", "kid": "kv_a1", "x": P256_X, "y": P256_Y})
+    jwk::p256("kv_a1", (P256_X, P256_Y))
 }
 
 /// The public RSA key of the uploads here and of [`super::a05_binary`]'s.
 pub(super) fn rsa() -> Value {
-    json!({"kty": "RSA", "alg": "RS256", "kid": "a05-rsa", "n": RSA_N, "e": "AQAB"})
-}
-
-/// `key` with `member` set to `value`.
-pub(super) fn with(mut key: Value, member: &str, value: Value) -> Value {
-    key[member] = value;
-    key
+    jwk::rsa("a05-rsa")
 }
 
 /// One refused keyset version upload, valid but for its one fault: what it

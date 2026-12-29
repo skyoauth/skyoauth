@@ -7,15 +7,13 @@
 //! algorithm, made by rustls's aws-lc-rs signing key. That scheme is
 //! deterministic, so one key, header and payload always give the same
 //! token, and a test may compare tokens byte for byte. The keys are the
-//! committed test-only RSA leaves of `_tls/tls.test-key.json`
-//! (docs/testing/conformance-layout.md §1.3, "the `*.test-key.json`
-//! convention"); no key is generated at test time and none is written out
-//! here.
+//! committed test-only RSA keys of `_oidc/oidc.test-key.json`
+//! (docs/testing/conformance-layout.md §1.3, "Token signing keys"); no key
+//! is generated at test time and none is written out here.
 //!
 //! The base64url encoder is written out here rather than taken from the
 //! service, so no token is built with the encoder of the code under test.
-//! It is the same as `security::rsa_fixture::b64`, a module of the test
-//! targets that this library cannot use.
+//! The test targets use it too, as `security::rsa_fixture::b64`.
 
 use std::sync::Arc;
 
@@ -86,24 +84,31 @@ impl std::fmt::Debug for RsaKey {
 }
 
 impl RsaKey {
-    /// The RSA leaf `entry` of `_tls/tls.test-key.json` (`client_rsa2048`,
-    /// `client_rsa8192` or `server_localhost_rsa8192`), published as `kid`.
-    pub fn fixture(kid: &str, entry: &str) -> Self {
-        let key = any_supported_type(&fixtures::tls_private_key(entry))
-            .unwrap_or_else(|error| panic!("the key of {entry}: {error}"));
+    /// The key `name` of `_oidc/oidc.test-key.json` (`signing`, `rotation`
+    /// or `unrelated`), published as `kid`.
+    pub fn fixture(kid: &str, name: &str) -> Self {
+        let (der, bits) = fixtures::oidc_private_key(name);
+        let key =
+            any_supported_type(&der).unwrap_or_else(|error| panic!("the key of {name}: {error}"));
         assert_eq!(
             key.algorithm(),
             rustls::SignatureAlgorithm::RSA,
-            "{entry} holds an RSA key"
+            "{name} holds an RSA key"
         );
         let spki = key.public_key().expect("an RSA key has a public key");
         let (n, e) = rsa_public_numbers(spki.as_ref());
-        Self {
+        let loaded = Self {
             kid: kid.to_owned(),
             key,
             n,
             e,
-        }
+        };
+        assert_eq!(
+            loaded.bits() as u64,
+            bits,
+            "the size the file states for {name}"
+        );
+        loaded
     }
 
     pub fn kid(&self) -> &str {

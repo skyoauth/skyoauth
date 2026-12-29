@@ -16,9 +16,7 @@
 //! (`tests/conformance/scenarios.toml`) are the source, and each module's
 //! docs say what its tests cover. `security::rsa_fixture` is a
 //! helper module of `security::a65_hermetic`, shared with the `pg` target's
-//! `security::a65`, and `security::a05_keys` (the A05 key vectors and the
-//! builders of keys and sets) one of `security::a05_hermetic`, shared with
-//! the `pg` target's `security::a05` and `security::a05_wire`; neither has
+//! `security::a65`; it has no
 //! tests of its own.
 //!
 //! The `harness` modules test the provider mocks of the package's library
@@ -33,8 +31,6 @@
 mod security {
     #[path = "a05_hermetic.rs"]
     mod a05_hermetic;
-    #[path = "a05_keys.rs"]
-    mod a05_keys;
     #[path = "a64_hermetic.rs"]
     mod a64_hermetic;
     #[path = "a65_hermetic.rs"]

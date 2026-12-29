@@ -50,10 +50,7 @@
 //! `security::a22_tls_write_refusals`, its body references on that of
 //! `security::a49_workload_wire`. `security::rsa_fixture`
 //! (the unpadded base64url encoder and the RSA JWK builder) is a helper
-//! module of the A65 tests, here and in the `hermetic` target, and
-//! `security::a05_keys` (the A05 key vectors and the builders of keys and
-//! sets) one of `security::a05` and `security::a05_wire` (its vectors
-//! only), here, and of `security::a05_hermetic` in the `hermetic` target.
+//! module of the A65 tests, here and in the `hermetic` target.
 //! `security::logged_ids` (the `SequentialIds` generator that records each
 //! ID it gives with its kind) is a helper module of `security::a49` and
 //! `security::a49_services`.
@@ -311,8 +308,6 @@ mod security {
     ))]
     #[path = "a05_binary_sources.rs"]
     mod a05_binary_sources;
-    #[path = "a05_keys.rs"]
-    mod a05_keys;
     #[path = "a05_wire.rs"]
     mod a05_wire;
     #[path = "a22.rs"]
