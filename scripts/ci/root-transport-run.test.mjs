@@ -1995,6 +1995,7 @@ describe('summarize', () => {
         'skyoauth-operator::operator operator/tests/local_path/mod.rs local_path::',
         'skyoauth-operator::operator operator/tests/support/mod.rs support::',
         'skyoauth-operator::operator operator/tests/support/secret_scan.rs support::secret_scan::',
+        'skyoauth-operator::operator operator/tests/support/stale_socket.rs support::stale_socket::',
         'skyoauth-scenarios::pg tests/pg.rs ',
         'skyoauth-scenarios::pg tests/harness/admin_tls.rs harness::admin_tls::',
         'skyoauth-scenarios::pg tests/harness/local_client_round_trip.rs harness::local_client_round_trip::',

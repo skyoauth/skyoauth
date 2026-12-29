@@ -31,7 +31,7 @@ use super::{Run, SIGNATURE, SPKI_HEX, UNCHANGED_NEXT, online};
 use crate::{
     local_wire::wire_fixture,
     pair::test_pair,
-    support::{list, text, unhex},
+    support::{list, stale_socket::leave_stale_socket, text, unhex},
 };
 
 /// The longest a fake service waits for a connection or a peer.
@@ -1170,7 +1170,7 @@ fn path_problem(name: &str) -> String {
 fn a_connection_refused_is_exit_6() {
     let dir = Private::new();
     let socket = dir.0.join("s");
-    drop(UnixListener::bind(&socket).unwrap());
+    leave_stale_socket(&socket);
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
     let response = dir.file("response", &golden_response());
     let mut arguments: Vec<OsString> = vec!["preview".into(), "--socket".into()];
@@ -2115,7 +2115,7 @@ fn a_write_not_sent_is_exit_6() {
 
         let fake = Fake::lines(&[]);
         let stale = fake.dir.0.join("stale");
-        drop(UnixListener::bind(&stale).unwrap());
+        leave_stale_socket(&stale);
         fs::set_permissions(&stale, fs::Permissions::from_mode(0o600)).unwrap();
         let (mut rest, out) = write.flags(&fake);
         let mut arguments: Vec<OsString> = vec![write.command().into()];

@@ -644,6 +644,33 @@ async fn an_http_bind_failure_removes_the_bound_socket() {
     runtime.drop().await;
 }
 
+/// How long [`leave_stale_socket`] waits for the refused connection.
+const STALE_WAIT: Duration = Duration::from_secs(5);
+
+/// Leaves a socket file at `path` that no process listens on, and returns
+/// once a connection to it is refused.
+///
+/// The drop alone is not enough: a child process that another test of this
+/// binary forks between the bind and the drop holds a duplicate of the
+/// listening socket until it executes its program, and for that moment the
+/// socket still accepts a connection (the race that `try_rebind` in
+/// `local_transport.rs` describes). A server started then would refuse the
+/// path as in use. No later fork can hold the closed listener, so the first
+/// refused connection is final.
+fn leave_stale_socket(path: &Path) {
+    drop(StdListener::bind(path).unwrap());
+    let started = Instant::now();
+    loop {
+        match StdStream::connect(path) {
+            Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => return,
+            Ok(_) if started.elapsed() < STALE_WAIT => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => panic!("{}: {other:?}", path.display()),
+        }
+    }
+}
+
 /// A socket of the server's UID that no process listens on, as a killed
 /// server leaves it, is stale: the next start replaces it and serves.
 #[tokio::test]
@@ -652,12 +679,11 @@ async fn a_stale_socket_is_replaced_at_start() {
     let runtime = RuntimeDb::create().await;
     let dir = TempDir::new();
     let path = dir.socket();
-    drop(StdListener::bind(&path).unwrap());
+    leave_stale_socket(&path);
     // A mode the server's socket never has, so the replacement shows.
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     let stale = fs::symlink_metadata(&path).unwrap();
     assert!(stale.file_type().is_socket());
-    assert!(StdStream::connect(&path).is_err());
 
     let (server, lines) = spawn_until_listening(command(&runtime.url, &path));
     let socket = fs::symlink_metadata(&path).unwrap();

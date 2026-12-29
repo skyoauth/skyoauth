@@ -77,7 +77,7 @@ use skyoauth_operator::{
 };
 
 use crate::local_wire::wire_fixture;
-use crate::support::{list, text};
+use crate::support::{list, stale_socket::leave_stale_socket, text};
 
 /// The longest a test waits for a fake server, a peer or a call that is
 /// not meant to time out.
@@ -874,7 +874,7 @@ fn a_connection_that_cannot_be_made_is_not_sent() {
     let dir = TempDir::new();
     std::fs::write(dir.join("file"), b"").unwrap();
     std::fs::create_dir(dir.join("directory")).unwrap();
-    drop(UnixListener::bind(dir.join("stale")).unwrap());
+    leave_stale_socket(&dir.join("stale"));
     assert!(dir.join("stale").exists());
     let long = dir.join(&"x".repeat(200));
     let cases = [

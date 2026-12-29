@@ -1,9 +1,11 @@
 //! Helpers of the `operator` target: the shared fixture files and their
-//! hexadecimal.
+//! hexadecimal, and a stale socket ([`stale_socket`], Unix only).
 
 use std::path::PathBuf;
 
 pub mod secret_scan;
+#[cfg(unix)]
+pub mod stale_socket;
 
 use serde_json::Value;
 
