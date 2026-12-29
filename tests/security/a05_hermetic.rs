@@ -124,7 +124,7 @@ use skyoauth_service::trust::{KeysetWriteError, validate_upload};
 
 // The key vectors (the same as `security::a05` and `service/tests/jwk.rs`)
 // and the builders of keys and sets.
-use super::a05_keys::{
+use skyoauth_scenarios::jwk::{
     ED25519_D, ED25519_X, P256_1G, P256_2G, P256_D, P256_X, P256_Y, RSA_N, ed25519, good_key, p256,
     rsa, set, with,
 };

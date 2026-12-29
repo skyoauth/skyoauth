@@ -244,7 +244,7 @@ use skyoauth_service::trust::{
 // The key vectors (RFC 7517, RFC 7638, RFC 8037 and the P-256 points 1G and
 // 2G) and the builders of keys and sets, shared with
 // `security::a05_hermetic`.
-use super::a05_keys::{
+use skyoauth_scenarios::jwk::{
     ED25519_D, ED25519_X, P256_1G, P256_2G, P256_D, P256_X, P256_Y, RSA_N, ed25519, good_key, p256,
     rsa, set, with,
 };
