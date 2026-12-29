@@ -1,0 +1,56 @@
+# The minkgw Gateway of the envoy-k3s environment: one HTTP listener, served on
+# node port 30080, and one route for the smoke test
+# (tests/harness/gateway_smoke.rs). minkgw has no filter that answers itself,
+# so that route goes to a responder of its own.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: skyoauth, namespace: default}
+spec:
+  gatewayClassName: minkgw
+  listeners: [{name: http, protocol: HTTP, port: 80}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: gateway-smoke, namespace: default}
+spec:
+  selector: {matchLabels: {app: gateway-smoke}}
+  template:
+    metadata: {labels: {app: gateway-smoke}}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: responder
+          image: "@NODE_IMAGE@"
+          imagePullPolicy: Never
+          command:
+            - node
+            - -e
+            - >-
+              require("node:http").createServer((q, r) =>
+              r.writeHead(200, {"content-type": "text/plain"}).end("skyoauth-gateway-smoke")).listen(8080)
+          readinessProbe: {tcpSocket: {port: 8080}, periodSeconds: 2}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: gateway-smoke, namespace: default}
+spec:
+  selector: {app: gateway-smoke}
+  ports: [{port: 8080}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: smoke, namespace: default}
+spec:
+  parentRefs: [{name: skyoauth}]
+  rules:
+    - matches: [{path: {type: Exact, value: /smoke}}]
+      backendRefs: [{name: gateway-smoke, port: 8080}]
+---
+# The way in: the dataplane pods of the Gateway above on node port 30080.
+apiVersion: v1
+kind: Service
+metadata: {name: skyoauth-node-port, namespace: default}
+spec:
+  type: NodePort
+  selector: {gateway.networking.k8s.io/gateway-name: skyoauth}
+  ports: [{port: 80, nodePort: 30080}]
