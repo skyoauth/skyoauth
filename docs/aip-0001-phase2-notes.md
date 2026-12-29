@@ -16,6 +16,8 @@ Work plan from the lead's readiness consultation at main b60fb1c (M1a declared).
 
 - 12-29 #613 (C0) merged. Follow-up docs PR owed by CODING: review N1-N10 (N4, N5 before WP4). T1 PR1 signed off (d5c72c5). T3 to TEST after T1.
 
+- 12-29 11:07 merged: #614 (01bf2d4, follow-ups), #615 (fc24eec, envoy-k3s leg). Open: #616 (PKCS#11), T1 PR2 (signed ded7b24). CODING on WP1 (order C, D, A, B; A fixtures need my sign-off). minkgw leg PR carries #615 P3s.
+
 ## 1. Coding lane (one PR each, in order; C7 and C14 can move earlier to fill gaps)
 | ID | Work (tasks) | Needs | Closes, with test WP |
 |---|---|---|---|
