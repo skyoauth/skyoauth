@@ -121,6 +121,7 @@ use super::{
     http::{
         self, ErrorBody, MAX_ERROR_BODY_BYTES, MAX_HEADER_BLOCK_BYTES, Malformed, Request, Seen,
     },
+    pkcs11::SignerFailed,
     tls::{ALPN_HTTP_1_1, ClientTls},
 };
 
@@ -252,6 +253,9 @@ pub enum Handshake {
     Incompatible,
     /// The server ended the handshake with a fatal alert of this name.
     Alert(AlertDescription),
+    /// The PKCS#11 token did not sign the handshake (`--pkcs11-object`,
+    /// `super::pkcs11`'s [`SignerFailed`](super::pkcs11::SignerFailed)).
+    Signer,
     /// Another failure of the handshake.
     Other,
 }
@@ -451,6 +455,10 @@ impl fmt::Display for Handshake {
                 f.write_str("the server offers no TLS 1.3 or no algorithm the client offers")
             }
             Self::Alert(alert) => write!(f, "the server sent the TLS alert {alert:?}"),
+            Self::Signer => {
+                f.write_str("the TLS handshake failed: ")?;
+                fmt::Display::fmt(&SignerFailed, f)
+            }
             Self::Other => f.write_str("the TLS handshake failed"),
         }
     }
@@ -1516,6 +1524,7 @@ fn handshake_class(error: &TlsError) -> Handshake {
         },
         TlsError::PeerIncompatible(_) => Handshake::Incompatible,
         TlsError::AlertReceived(alert) => Handshake::Alert(*alert),
+        TlsError::Other(other) if other.0.is::<SignerFailed>() => Handshake::Signer,
         _ => Handshake::Other,
     }
 }

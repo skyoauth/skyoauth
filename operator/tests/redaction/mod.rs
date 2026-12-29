@@ -466,6 +466,86 @@ const REMOTE_READING_FILE: &str = "remote/credential.rs";
 /// `std::io`'s traits and error kinds, no file.
 const REMOTE_NETWORK_FILE: &str = "remote/client.rs";
 
+/// The remote module's file of the signer seam (S9c), which may name
+/// `rustls`'s trait `SigningKey` in the forms of [`SIGNER_SEAM_FORMS`]
+/// alone, and implements it nowhere.
+const REMOTE_SEAM_FILE: &str = "remote/tls.rs";
+
+/// The forms in which [`REMOTE_SEAM_FILE`] may name the trait.
+const SIGNER_SEAM_FORMS: [&str; 3] = [
+    "dyn SigningKey",
+    "sign::{CertifiedKey, SigningKey}",
+    "[`SigningKey`]",
+];
+
+/// The remote module's PKCS#11 adapter (`--key-source pkcs11`,
+/// docs/proposals/operator-cli-pkcs11.md): the one file that implements
+/// `rustls`'s trait `SigningKey`, once, naming it in the two forms of
+/// [`SIGNER_ADAPTER_FORMS`] alone, each exactly once (the lead's ruling of
+/// 2026-12-29).
+const REMOTE_SIGNER_FILE: &str = "remote/pkcs11.rs";
+
+/// The forms in which [`REMOTE_SIGNER_FILE`] names the trait: its import
+/// and its one implementation.
+const SIGNER_ADAPTER_FORMS: [&str; 2] = [
+    "use rustls::sign::{Signer, SigningKey};",
+    "impl SigningKey for Pkcs11Key {",
+];
+
+/// The names no remote source may hold (outside the forms its file is
+/// allowed): the signer's trait, the recovery signer, its request, its
+/// key, and the recovery key's library under any alias of its path.
+const REMOTE_SIGNER_NAMES: [&str; 7] = [
+    "SigningKey",
+    "SoftwareSigner",
+    "RecoverySigner",
+    "SigningRequest",
+    "signing_key",
+    "sign_challenge",
+    "dalek",
+];
+
+/// The refusal, if any, of the remote source at `relative` (its path under
+/// `src/`, with `/`) of text `text` by its signer names: none of
+/// [`REMOTE_SIGNER_NAMES`] anywhere in it, comments included, but in the
+/// seam file's forms ([`SIGNER_SEAM_FORMS`], with no `impl SigningKey`)
+/// and the adapter's ([`SIGNER_ADAPTER_FORMS`], each exactly once: a second
+/// implementation or import, or none, is refused too).
+fn remote_signer_refusal(relative: &str, text: &str) -> Option<String> {
+    let mut named = text.to_owned();
+    if relative == REMOTE_SEAM_FILE {
+        if text.contains("impl SigningKey") {
+            return Some(format!("impl SigningKey in {relative}"));
+        }
+        for form in SIGNER_SEAM_FORMS {
+            named = named.replace(form, "");
+        }
+    }
+    if relative == REMOTE_SIGNER_FILE {
+        for form in SIGNER_ADAPTER_FORMS {
+            let count = text.matches(form).count();
+            if count != 1 {
+                return Some(format!("{form} {count} times in {relative}"));
+            }
+            named = named.replace(form, "");
+        }
+    }
+    REMOTE_SIGNER_NAMES
+        .into_iter()
+        .find(|name| named.contains(name))
+        .map(|name| format!("{name} in {relative}"))
+}
+
+/// The path of a source under `src/`, with `/`.
+fn relative_source(path: &Path) -> String {
+    let relative = path.strip_prefix(source_dir()).unwrap();
+    relative
+        .components()
+        .map(|component| component.as_os_str().to_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// The remote module's unit tests, which write the files they read, read
 /// the shared fixture or stand in for a socket.
 const REMOTE_TEST_DIRS: [&str; 4] = [
@@ -654,9 +734,17 @@ fn the_local_client_never_names_the_signer() {
 ///   permission, prints, reads the environment, touches the process, uses
 ///   `unsafe` or names the signer, its request, its key or a seed in code,
 ///   nor `ed25519-dalek`;
-/// - one exemption: `remote/tls.rs` names `rustls`'s trait `SigningKey`
-///   (the signer seam, S9c), in the forms of `SIGNER_SEAM_FORMS` alone,
-///   and implements it nowhere;
+/// - two exemptions ([`remote_signer_refusal`]): [`REMOTE_SEAM_FILE`]
+///   names `rustls`'s trait `SigningKey` (the signer seam, S9c), in the
+///   forms of [`SIGNER_SEAM_FORMS`] alone, and implements it nowhere; and
+///   [`REMOTE_SIGNER_FILE`], the PKCS#11 adapter, names it in its import and
+///   its one implementation ([`SIGNER_ADAPTER_FORMS`]), each exactly once,
+///   and nowhere else; it is held to every other rule here (no file, no
+///   `std::io`);
+/// - [`REMOTE_READING_FILE`] also checks the PKCS#11 module before it is
+///   loaded (a link refused, the path and the opened file checked, owner
+///   root or the effective user, no write bit for group or others) and
+///   reads the PIN file as the key file, its owner and mode included;
 /// - its unit tests ([`REMOTE_TEST_DIRS`]), which write the files they
 ///   read, read the shared fixture or stand in for a socket, are held to
 ///   none of this.
@@ -669,11 +757,6 @@ fn the_local_client_never_names_the_signer() {
 /// socket).
 #[test]
 fn the_remote_module_reads_its_credential_files_only() {
-    const SIGNER_SEAM_FORMS: [&str; 3] = [
-        "dyn SigningKey",
-        "sign::{CertifiedKey, SigningKey}",
-        "[`SigningKey`]",
-    ];
     let src = source_dir();
     let sources: Vec<(PathBuf, String)> = sources(&src)
         .into_iter()
@@ -689,7 +772,8 @@ fn the_remote_module_reads_its_credential_files_only() {
         "remote/config.rs",
         REMOTE_READING_FILE,
         REMOTE_NETWORK_FILE,
-        "remote/tls.rs",
+        REMOTE_SEAM_FILE,
+        REMOTE_SIGNER_FILE,
         "remote/http.rs",
         "remote/route.rs",
         "remote/json.rs",
@@ -708,24 +792,8 @@ fn the_remote_module_reads_its_credential_files_only() {
     }
     for (path, text) in &sources {
         let reads = *path == src.join(REMOTE_READING_FILE);
-        let mut named = text.clone();
-        if *path == src.join("remote/tls.rs") {
-            assert!(!text.contains("impl SigningKey"), "{}", path.display());
-            for form in SIGNER_SEAM_FORMS {
-                named = named.replace(form, "");
-            }
-        }
-        for name in [
-            "SigningKey",
-            "SoftwareSigner",
-            "RecoverySigner",
-            "SigningRequest",
-            "signing_key",
-            "sign_challenge",
-            // The recovery key's library, under any alias of its path.
-            "dalek",
-        ] {
-            assert!(!named.contains(name), "{name} in {}", path.display());
+        if let Some(refusal) = remote_signer_refusal(&relative_source(path), text) {
+            panic!("{refusal}");
         }
         for (number, line) in code_lines(text) {
             let place = format!("{}:{number}: {line}", path.display());
@@ -769,11 +837,116 @@ fn the_remote_module_reads_its_credential_files_only() {
                 "same_file(&checked,&opened)",
                 "checked.dev()==opened.dev()&&checked.ino()==opened.ino()",
                 "metadata.mode()&0o7777!=KEY_FILE_MODE",
+                // The PKCS#11 module: checked on its path, without
+                // following a link, and once opened, as the same file;
+                // owned by root or the effective user; no group or other
+                // write bit.
+                "constROOT_UID:u32=0;",
+                "constGROUP_OTHER_WRITE:u32=0o022;",
+                "check_module_metadata(&checked,owner).map_err(failure)?;",
+                "check_module_metadata(&opened,owner).map_err(failure)?;",
+                "ifuid!=ROOT_UID&&uid!=owner{",
+                "ifmode&GROUP_OTHER_WRITE!=0{",
+                // The PIN file: read as the key file, its owner and mode
+                // checked.
+                "letflag=CredentialFlag::Pkcs11PinFile;\
+                 letmutbuffer=PinFileBuffer::new([0_u8;MAX_PIN_FILE_BYTES+1]);\
+                 letlength=read_file(path,flag,true,&mutbuffer[..])?;",
             ] {
                 assert!(code.contains(token), "{token} not in {}", path.display());
             }
+            // The link check of the files read and of the module.
+            assert_eq!(code.matches("fs::symlink_metadata(path)").count(), 2);
+            assert_eq!(code.matches("same_file(&checked,&opened)").count(), 2);
         }
     }
+}
+
+/// The scan's signer-name rule ([`remote_signer_refusal`]) passes the
+/// module as it is and refuses, in a copy of a source: a second
+/// implementation or import of `SigningKey` in the PKCS#11 adapter, or
+/// neither; the trait named there in any other form (a comment, a `dyn`, a
+/// path, an alias); the adapter's forms in any other remote file, the seam
+/// file and the adapter's unit tests included; and an implementation in
+/// the seam file.
+// Mutants: the adapter's forms counted as "at least once" or not counted;
+// a form removed before the count; the adapter's exemption keyed on a
+// file name that another file also has; the seam file's `impl` check
+// dropped.
+#[test]
+fn the_signer_trait_is_named_in_the_seam_and_the_adapter_only() {
+    let src = source_dir();
+    let read = |relative: &str| std::fs::read_to_string(src.join(relative)).unwrap();
+    let adapter = read(REMOTE_SIGNER_FILE);
+    let seam = read(REMOTE_SEAM_FILE);
+    assert_eq!(remote_signer_refusal(REMOTE_SIGNER_FILE, &adapter), None);
+    assert_eq!(remote_signer_refusal(REMOTE_SEAM_FILE, &seam), None);
+    assert_eq!(
+        relative_source(&src.join("remote").join("pkcs11.rs")),
+        REMOTE_SIGNER_FILE
+    );
+
+    let [import, implementation] = SIGNER_ADAPTER_FORMS;
+    for (copy, refusal) in [
+        (
+            format!("{adapter}\n{implementation}}}\n"),
+            format!("{implementation} 2 times in {REMOTE_SIGNER_FILE}"),
+        ),
+        (
+            format!("{import}\n{adapter}"),
+            format!("{import} 2 times in {REMOTE_SIGNER_FILE}"),
+        ),
+        (
+            adapter.replace(implementation, "impl Other for Pkcs11Key {"),
+            format!("{implementation} 0 times in {REMOTE_SIGNER_FILE}"),
+        ),
+        (
+            adapter.replace(import, "use rustls::sign::Signer;"),
+            format!("{import} 0 times in {REMOTE_SIGNER_FILE}"),
+        ),
+    ] {
+        assert_eq!(
+            remote_signer_refusal(REMOTE_SIGNER_FILE, &copy),
+            Some(refusal)
+        );
+    }
+    for extra in [
+        "// SigningKey",
+        "fn seam(_: &dyn SigningKey) {}",
+        "impl rustls::sign::SigningKey for Other {}",
+        "impl SigningKey for Other {}",
+        "use rustls::sign::SigningKey as Seam;",
+        "fn key() -> SoftwareSigner {}",
+        "use ed25519_dalek as curve;",
+    ] {
+        assert!(
+            remote_signer_refusal(REMOTE_SIGNER_FILE, &format!("{adapter}\n{extra}\n")).is_some(),
+            "{extra}"
+        );
+    }
+    let forms = format!("{import}\n{implementation}}}\n");
+    for relative in [
+        "remote/client.rs",
+        "remote/credential.rs",
+        "remote/mod.rs",
+        "remote/pkcs11/tests.rs",
+        "remote/tls/pkcs11.rs",
+        "remote/other/pkcs11.rs",
+        REMOTE_SEAM_FILE,
+    ] {
+        assert!(
+            remote_signer_refusal(relative, &forms).is_some(),
+            "{relative}"
+        );
+        assert!(
+            remote_signer_refusal(relative, implementation).is_some(),
+            "{relative}"
+        );
+    }
+    assert_eq!(
+        remote_signer_refusal(REMOTE_SEAM_FILE, &format!("{seam}\n{implementation}}}\n")),
+        Some(format!("impl SigningKey in {REMOTE_SEAM_FILE}"))
+    );
 }
 
 /// The remote module's configuration values show nothing of what they

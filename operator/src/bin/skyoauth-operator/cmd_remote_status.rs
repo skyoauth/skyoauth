@@ -21,6 +21,10 @@
 //! Each message is the library's: a flag and the kind of a failure, never
 //! a path, the endpoint, the server name or a byte of a file or of the
 //! response. The key is wiped when it is dropped, in [`ClientTls::new`].
+//! With `--key-source pkcs11` the key stays on the token
+//! ([`Pkcs11Key`], [`ClientTls::with_pkcs11`]): the module and PIN files
+//! are checked after `--cert`, then the token is opened, every refusal
+//! before any connection.
 //! `--verbose` writes each step's name, as it starts, to standard error,
 //! one line `skyoauth-operator: step: <name>` each (`response` with the
 //! HTTP status), never a header or a body; standard output holds the
@@ -218,12 +222,12 @@ use skyoauth_operator::remote::{
     ActionWrite, AssignmentWrite, BindingWrite, BodyError, CertificateChain, CheckerWrite,
     ClientKey, ClientTls, CredentialError, CredentialFlag, Decision, DecisionKind, EgressWrite,
     EnrollWrite, GrantWrite, KeysetParentWrite, KeysetWrite, Object, OperatorWrite, Page,
-    PolicyWrite, Preview, PrincipalWrite, ReadFailure, Remote, RemoteError, Request, Reread,
-    RoleWrite, ServerWrite, ServiceWrite, SourceWrite, Step, TenantWrite, Value, Waits, Written,
-    decide, read_body, read_instance_identity, read_keyset_body, read_public_key, read_route,
-    reread_operator, write_action, write_binding, write_checker, write_egress, write_enroll,
-    write_grant, write_keyset, write_keyset_parent, write_operator, write_policy, write_principal,
-    write_resource_server, write_role, write_service, write_source, write_tenant,
+    Pkcs11Key, PolicyWrite, Preview, PrincipalWrite, ReadFailure, Remote, RemoteError, Request,
+    Reread, RoleWrite, ServerWrite, ServiceWrite, SourceWrite, Step, TenantWrite, Value, Waits,
+    Written, decide, read_body, read_instance_identity, read_keyset_body, read_public_key,
+    read_route, reread_operator, write_action, write_binding, write_checker, write_egress,
+    write_enroll, write_grant, write_keyset, write_keyset_parent, write_operator, write_policy,
+    write_principal, write_resource_server, write_role, write_service, write_source, write_tenant,
     write_tenant_assignment,
 };
 
@@ -231,13 +235,13 @@ use crate::{
     Failure, Outcome,
     args::{
         ActionWriteFlags, AssignmentWriteFlags, BindingWriteFlags, CheckerWriteFlags, Conn, Decide,
-        EgressWriteFlags, GrantList, GrantWriteFlags, KeysetWriteFlags, OperatorWriteFlags,
-        PrincipalWriteFlags, Read, RemoteActionWrite, RemoteAssignmentWrite, RemoteBindingWrite,
-        RemoteCheckerWrite, RemoteDecide, RemoteEgressWrite, RemoteEnrollWrite, RemoteGrantWrite,
-        RemoteKeysetParentWrite, RemoteKeysetWrite, RemoteOperatorWrite, RemotePolicyWrite,
-        RemotePrincipalWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite, RemoteServiceWrite,
-        RemoteSourceWrite, RemoteStatus, RemoteTenantWrite, RoleWriteFlags, ServerWriteFlags,
-        ServiceWriteFlags, SourceWriteFlags, TenantWriteFlags,
+        EgressWriteFlags, GrantList, GrantWriteFlags, KeySource, KeysetWriteFlags,
+        OperatorWriteFlags, PrincipalWriteFlags, Read, RemoteActionWrite, RemoteAssignmentWrite,
+        RemoteBindingWrite, RemoteCheckerWrite, RemoteDecide, RemoteEgressWrite, RemoteEnrollWrite,
+        RemoteGrantWrite, RemoteKeysetParentWrite, RemoteKeysetWrite, RemoteOperatorWrite,
+        RemotePolicyWrite, RemotePrincipalWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite,
+        RemoteServiceWrite, RemoteSourceWrite, RemoteStatus, RemoteTenantWrite, RoleWriteFlags,
+        ServerWriteFlags, ServiceWriteFlags, SourceWriteFlags, TenantWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -5906,13 +5910,24 @@ fn progress(conn: &Conn, step: Step) {
     }
 }
 
-/// Reads and checks `--ca`, `--cert` and `--key`, in that order, and
-/// builds the client's TLS configuration of them.
+/// Reads and checks `--ca`, `--cert` and the key's source, in that order,
+/// and builds the client's TLS configuration of them: `--key`'s file, or
+/// with `--key-source pkcs11` the token's key (`--pkcs11-module`, then
+/// `--pkcs11-pin-file`, then the token, its login and the key objects).
 fn client(conn: &Conn) -> Result<ClientTls, Failure> {
     let ca = CertificateChain::load(&conn.ca, CredentialFlag::Ca).map_err(failure)?;
     let cert = CertificateChain::load(&conn.cert, CredentialFlag::Cert).map_err(failure)?;
-    let key = ClientKey::load(&conn.key).map_err(failure)?;
-    ClientTls::with_system_clock(&ca, &cert, key).map_err(failure)
+    match &conn.key {
+        KeySource::File(path) => {
+            let key = ClientKey::load(path).map_err(failure)?;
+            ClientTls::with_system_clock(&ca, &cert, key).map_err(failure)
+        }
+        KeySource::Pkcs11(flags) => {
+            let key = Pkcs11Key::open(&flags.module, &flags.token, &flags.object, &flags.pin_file)
+                .map_err(failure)?;
+            ClientTls::with_pkcs11(&ca, &cert, key).map_err(failure)
+        }
+    }
 }
 
 /// The failure of a credential file: exit 3 for the file, 1 for its

@@ -46,7 +46,9 @@
 //! The configuration holds the key only as a `rustls` [`SigningKey`], which
 //! its resolver hands to the handshake (S9c, the signer seam).
 //! [`ClientTls::with_signer`] takes one from the caller, for a key a
-//! hardware or OS signer holds; the key file's is the only one M1a ships.
+//! hardware or OS signer holds; [`ClientTls::with_pkcs11`] takes a PKCS#11
+//! token's key (`super::pkcs11`, `--key-source pkcs11`), whose refusals
+//! name `--pkcs11-object`.
 //!
 //! No owned copy of the key's DER is made here, so there is none to wipe
 //! (step 6 is met by never making one). **Residuals** (the proposal's):
@@ -91,6 +93,7 @@ use super::{
     client::NotSent,
     credential::{CertificateChain, ClientKey, ContentProblem, CredentialError, CredentialFlag},
     der::KeyKind,
+    pkcs11::Pkcs11Key,
 };
 
 /// The one ALPN protocol the client offers, and the one it requires.
@@ -98,7 +101,7 @@ pub const ALPN_HTTP_1_1: &[u8] = b"http/1.1";
 
 /// The canonical Ed25519 public key's prefix: its `SubjectPublicKeyInfo`
 /// up to the 32-byte key.
-const ED25519_SPKI_PREFIX: [u8; 12] = [
+pub(super) const ED25519_SPKI_PREFIX: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
 
@@ -107,7 +110,7 @@ const ED25519_SPKI_BYTES: usize = 44;
 
 /// The canonical P-256 public key's prefix: its `SubjectPublicKeyInfo` up
 /// to the 65-byte point.
-const P256_SPKI_PREFIX: [u8; 26] = [
+pub(super) const P256_SPKI_PREFIX: [u8; 26] = [
     0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
     0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
 ];
@@ -228,13 +231,14 @@ impl ClientTls {
         let roots = trust_anchors(ca)?;
         let signer = load_key(&key)?;
         drop(key);
-        Self::assemble(roots, cert, signer, time)
+        Self::assemble(CredentialFlag::Key, roots, cert, signer, time)
     }
 
     /// The signer seam (S9c): [`ClientTls::new`] with the client's key held
     /// by `signer` and never read here, so it need not leave its holder. A
-    /// hardware or OS signer adapter enters here; none ships in M1a.
-    /// Refusals of the signer's key name `--key`.
+    /// hardware or OS signer adapter enters here (the PKCS#11 one through
+    /// [`ClientTls::with_pkcs11`]). Refusals of the signer's key name
+    /// `--key`.
     ///
     /// # Errors
     ///
@@ -246,20 +250,55 @@ impl ClientTls {
         signer: Arc<dyn SigningKey>,
         time: Arc<dyn TimeProvider>,
     ) -> Result<Self, CredentialError> {
+        Self::signed_by(CredentialFlag::Key, ca, cert, signer, time)
+    }
+
+    /// The signer seam with the key of a PKCS#11 token (`--key-source
+    /// pkcs11`, [`Pkcs11Key`]), on the system's clock, as the binary runs
+    /// it. Refusals of the token's key name `--pkcs11-object`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ClientTls::with_signer`], its key's refusals of
+    /// `--pkcs11-object`.
+    pub fn with_pkcs11(
+        ca: &CertificateChain,
+        cert: &CertificateChain,
+        key: Pkcs11Key,
+    ) -> Result<Self, CredentialError> {
+        Self::signed_by(
+            CredentialFlag::Pkcs11Object,
+            ca,
+            cert,
+            Arc::new(key),
+            Arc::new(DefaultTimeProvider),
+        )
+    }
+
+    /// [`ClientTls::with_signer`], its key's refusals naming `flag`.
+    fn signed_by(
+        flag: CredentialFlag,
+        ca: &CertificateChain,
+        cert: &CertificateChain,
+        signer: Arc<dyn SigningKey>,
+        time: Arc<dyn TimeProvider>,
+    ) -> Result<Self, CredentialError> {
         let roots = trust_anchors(ca)?;
         if signer
             .public_key()
             .and_then(|spki| canonical_kind(spki.as_ref()))
             .is_none()
         {
-            return Err(refused(CredentialFlag::Key, ContentProblem::PublicKeyForm));
+            return Err(refused(flag, ContentProblem::PublicKeyForm));
         }
-        Self::assemble(roots, cert, signer, time)
+        Self::assemble(flag, roots, cert, signer, time)
     }
 
     /// The configuration of `roots`, the `cert` chain and `signer`, once
-    /// `signer`'s public key is the first certificate's (step 5).
+    /// `signer`'s public key is the first certificate's (step 5); a
+    /// mismatch names `flag`, the key's.
     fn assemble(
+        flag: CredentialFlag,
         roots: RootCertStore,
         cert: &CertificateChain,
         signer: Arc<dyn SigningKey>,
@@ -273,7 +312,7 @@ impl ClientTls {
         match certified.keys_match() {
             Ok(()) => {}
             Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch)) => {
-                return Err(refused(CredentialFlag::Key, ContentProblem::KeyMismatch));
+                return Err(refused(flag, ContentProblem::KeyMismatch));
             }
             Err(_) => {
                 return Err(refused(

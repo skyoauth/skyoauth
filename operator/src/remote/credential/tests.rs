@@ -673,6 +673,10 @@ fn every_error() -> Vec<CredentialError> {
         CredentialFlag::Ca,
         CredentialFlag::Cert,
         CredentialFlag::Key,
+        CredentialFlag::Pkcs11Module,
+        CredentialFlag::Pkcs11Token,
+        CredentialFlag::Pkcs11Object,
+        CredentialFlag::Pkcs11PinFile,
     ] {
         for problem in [
             FileProblem::Unreadable(io::ErrorKind::PermissionDenied),
@@ -681,6 +685,8 @@ fn every_error() -> Vec<CredentialError> {
             FileProblem::NotRegularFile,
             FileProblem::NotOwned,
             FileProblem::Mode,
+            FileProblem::ModuleOwner,
+            FileProblem::Writable,
             FileProblem::Changed,
             FileProblem::TooLarge,
         ] {
@@ -704,6 +710,23 @@ fn every_error() -> Vec<CredentialError> {
             ContentProblem::KeyMismatch,
             ContentProblem::CertificateUnreadable,
             ContentProblem::NotTrustAnchor,
+            ContentProblem::PinEmpty,
+            ContentProblem::PinForm,
+            ContentProblem::ModuleNotLoadable,
+            ContentProblem::ModuleFailed,
+            ContentProblem::TokenNotFound,
+            ContentProblem::TokenNotUnique,
+            ContentProblem::SessionRefused,
+            ContentProblem::PinIncorrect,
+            ContentProblem::PinLocked,
+            ContentProblem::LoginRefused,
+            ContentProblem::PrivateKeyNotFound,
+            ContentProblem::PrivateKeyNotUnique,
+            ContentProblem::PublicKeyNotFound,
+            ContentProblem::PublicKeyNotUnique,
+            ContentProblem::ObjectUnreadable,
+            ContentProblem::ObjectKind,
+            ContentProblem::NotForSigning,
         ] {
             errors.push(CredentialError::Refused { flag, problem });
         }
@@ -791,4 +814,170 @@ fn a_key_is_wiped_in_place() {
         assert_eq!(key.length, 0, "{name}");
         assert!(key.der.iter().all(|byte| *byte == 0), "{name}: not wiped");
     }
+}
+
+fn pin_io(problem: FileProblem) -> CredentialError {
+    CredentialError::Io {
+        flag: CredentialFlag::Pkcs11PinFile,
+        problem,
+    }
+}
+
+fn pin_refused(problem: ContentProblem) -> CredentialError {
+    CredentialError::Refused {
+        flag: CredentialFlag::Pkcs11PinFile,
+        problem,
+    }
+}
+
+// Mutants: the final newline kept in the PIN, or a second one taken; a
+// control character (a CR of a CRLF line, a NUL, a tab) taken; an empty PIN
+// taken; a PIN that is not UTF-8 taken.
+#[test]
+fn a_pin_is_one_line_of_text() {
+    for (bytes, pin) in [
+        (&b"1234"[..], "1234"),
+        (b"1234\n", "1234"),
+        (b"p\xc3\xa9 n 1", "p\u{e9} n 1"),
+        (b"x\n", "x"),
+    ] {
+        assert_eq!(pin_text(bytes), Ok(pin), "{bytes:?}");
+    }
+    for (bytes, problem) in [
+        (&b""[..], ContentProblem::PinEmpty),
+        (b"\n", ContentProblem::PinEmpty),
+        (b"1234\n\n", ContentProblem::PinForm),
+        (b"12\n34", ContentProblem::PinForm),
+        (b"1234\r\n", ContentProblem::PinForm),
+        (b"12\t34", ContentProblem::PinForm),
+        (b"12\x0034", ContentProblem::PinForm),
+        (b"12\x7f34", ContentProblem::PinForm),
+        (b"12\xff34", ContentProblem::PinForm),
+    ] {
+        assert_eq!(pin_text(bytes), Err(problem), "{bytes:?}");
+    }
+}
+
+// Mutants: the PIN file read without the key file's owner and mode checks,
+// or following a link; its cap off by one; a refusal or the PIN's `Debug`
+// that shows the PIN or the path.
+#[test]
+fn the_pin_file_is_read_as_the_key_file() {
+    let dir = TempDir::new();
+    let path = dir.file("SENTINEL-pin", b"SENTINEL-pin-7f3a\n", 0o600);
+    let pin = read_pin(&path).unwrap();
+    let shown = [format!("{pin:?}"), format!("{pin:#?}")];
+    for mode in [0o644, 0o640, 0o400, 0o4600] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            read_pin(&path).unwrap_err(),
+            pin_io(FileProblem::Mode),
+            "{mode:o}"
+        );
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = dir.0.join("SENTINEL-link");
+    symlink(&path, &link).unwrap();
+    assert_eq!(
+        read_pin(&link).unwrap_err(),
+        pin_io(FileProblem::SymbolicLink)
+    );
+    let at_cap = dir.file("cap", &[b'7'; MAX_PIN_FILE_BYTES], 0o600);
+    assert!(read_pin(&at_cap).is_ok());
+    let over = dir.file("over", &[b'7'; MAX_PIN_FILE_BYTES + 1], 0o600);
+    assert_eq!(read_pin(&over).unwrap_err(), pin_io(FileProblem::TooLarge));
+    let two = dir.file("SENTINEL-two", b"SENTINEL-pin-7f3a\nx\n", 0o600);
+    let empty = dir.file("empty", b"", 0o600);
+    let errors = [
+        read_pin(&two).unwrap_err(),
+        read_pin(&empty).unwrap_err(),
+        read_pin(&dir.0.join("SENTINEL-missing")).unwrap_err(),
+    ];
+    assert_eq!(errors[0], pin_refused(ContentProblem::PinForm));
+    assert_eq!(errors[1], pin_refused(ContentProblem::PinEmpty));
+    let mut shown = shown.to_vec();
+    for error in &errors {
+        shown.extend([format!("{error:?}"), error.to_string()]);
+        assert!(error.to_string().starts_with("--pkcs11-pin-file: "));
+    }
+    for text in &shown {
+        for needle in ["SENTINEL", "7f3a"] {
+            assert!(!text.contains(needle), "{text} shows {needle:?}");
+        }
+    }
+}
+
+// Mutants: the owner check dropped or made root-only or user-only; the
+// group or the others' write bit taken; the regular-file check dropped.
+#[test]
+fn the_module_is_owned_by_root_or_the_user_and_written_by_no_other() {
+    let user = 1000;
+    for (is_file, uid, mode) in [
+        (true, ROOT_UID, 0o644),
+        (true, user, 0o644),
+        (true, user, 0o755),
+        (true, user, 0o700),
+        (true, ROOT_UID, 0o4755),
+        (true, user, 0o444),
+    ] {
+        assert_eq!(
+            module_check(is_file, uid, mode, user),
+            Ok(()),
+            "{uid} {mode:o}"
+        );
+    }
+    for (is_file, uid, mode, problem) in [
+        (false, user, 0o644, FileProblem::NotRegularFile),
+        (true, user + 1, 0o644, FileProblem::ModuleOwner),
+        (true, 65534, 0o644, FileProblem::ModuleOwner),
+        (true, user, 0o664, FileProblem::Writable),
+        (true, user, 0o646, FileProblem::Writable),
+        (true, ROOT_UID, 0o666, FileProblem::Writable),
+        (true, ROOT_UID, 0o620, FileProblem::Writable),
+        (true, ROOT_UID, 0o602, FileProblem::Writable),
+    ] {
+        assert_eq!(
+            module_check(is_file, uid, mode, user),
+            Err(problem),
+            "{uid} {mode:o}"
+        );
+    }
+}
+
+// Mutants: the module's link check dropped; its metadata checked on the
+// path only or the opened file only (they cannot differ without a race).
+#[test]
+fn the_module_file_is_checked_before_it_is_loaded() {
+    let module_io = |problem| CredentialError::Io {
+        flag: CredentialFlag::Pkcs11Module,
+        problem,
+    };
+    let dir = TempDir::new();
+    let path = dir.file("module.so", b"not a module", 0o644);
+    assert_eq!(check_module(&path), Ok(()));
+    for mode in [0o664, 0o646, 0o666] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            check_module(&path),
+            Err(module_io(FileProblem::Writable)),
+            "{mode:o}"
+        );
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let link = dir.0.join("link.so");
+    symlink(&path, &link).unwrap();
+    assert_eq!(
+        check_module(&link),
+        Err(module_io(FileProblem::SymbolicLink))
+    );
+    let directory = dir.0.join("directory.so");
+    fs::create_dir(&directory).unwrap();
+    assert_eq!(
+        check_module(&directory),
+        Err(module_io(FileProblem::NotRegularFile))
+    );
+    assert_eq!(
+        check_module(&dir.0.join("missing.so")),
+        Err(module_io(FileProblem::Unreadable(io::ErrorKind::NotFound)))
+    );
 }

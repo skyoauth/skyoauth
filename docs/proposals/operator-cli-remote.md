@@ -292,6 +292,8 @@ CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE
     --instance-id UUID [--server-name NAME]
     [--total-wait SECONDS] [--idle-wait SECONDS] [--json] [--verbose]
     [--key-source file|pkcs11]
+    with pkcs11, in place of --key: --pkcs11-module PATH
+    --pkcs11-token LABEL --pkcs11-object LABEL --pkcs11-pin-file FILE
 ```
 
 The first two families are fixed as above (lead ruling, 2026-12-17); a
@@ -736,8 +738,10 @@ process killed before the wipes run. The key never comes from the command
 line, the environment or standard input.
 
 Any key source other than the file (PKCS#11, macOS Keychain, Windows CNG)
-is S9c; the macOS Keychain and Windows CNG are deferred with macOS and
-Windows support ([S9c](#s9c-the-signer-seam)).
+is S9c; the PKCS#11 key source is built
+([its proposal](operator-cli-pkcs11.md)), and the macOS Keychain and
+Windows CNG are deferred with macOS and Windows support
+([S9c](#s9c-the-signer-seam)).
 
 ### Instance binding
 
@@ -1179,9 +1183,9 @@ and [Exit codes](#exit-codes), applied):
 | Code | Meaning |
 | ---- | ------- |
 | 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below); an operator disable or a credential revocation that finds the row already disabled or revoked ([Reconcile first](#reconcile-first), Updates). |
-| 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write (except a `stale_revision` on an operator disable or a credential revocation that finds the row already disabled or revoked: 0, above); after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`; after a write `auth_unavailable` 503 with exactly one `Retry-After` field of value `1` ([HTTP](#http)), "not applied, retry later" (lead, 2026-12-12: the server sends it only when nothing was applied, [Timeouts](#timeouts); never replayed automatically). An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match, or whose operation read's `expected_revision` or `outcome` does not ([D3 gated writes](#d3-gated-writes)), a `--body` file that fails the client's syntax check ([HTTP](#http), JSON bodies). An operator disable or a credential revocation answered 409 `stale_revision` whose re-read still shows the row enabled: the message `unexpected state: still enabled after stale_revision`, the row printed, no retry ([Reconcile first](#reconcile-first), Updates). Nothing was written. |
-| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, a `--request-digest` that is not canonical unpadded base64url of 32 bytes (43 characters) **(pick)**, an `--expected-revision` that is not a decimal integer from 0 to 2^63 - 1 in its shortest form **(pick)**, or that is 0 for a trust source update or disable or a keyset version enable or disable ("--expected-revision must be at least 1 for an update, enable or disable: a stored object starts at revision 1"; `ExpectedRevision::is_stored`, the approve's check of an update's or an enable's answer too; the #424 review), a flag the command does not take ([Commands](#commands)), and a key source not supported in M1a, before any file is read, as D2's Q7. Once the `--body` file is read, a file whose object already names `expected_revision` or `acknowledge_widening` given by its flag, or that names `acknowledge_widening` at all (lead ruling, 2026-12-17; [Commands](#commands)), nothing sent. Deferred with macOS and Windows support (Who decided what), kept for when it returns: the file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
-| 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2; a decision's review that cannot be written is exit 3 before the decision is sent, its message never saying it committed: [as built](#s9b-pr-1b-a-the-writes-as-built), "The flow"). |
+| 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write (except a `stale_revision` on an operator disable or a credential revocation that finds the row already disabled or revoked: 0, above); after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`; after a write `auth_unavailable` 503 with exactly one `Retry-After` field of value `1` ([HTTP](#http)), "not applied, retry later" (lead, 2026-12-12: the server sends it only when nothing was applied, [Timeouts](#timeouts); never replayed automatically). An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), a PKCS#11 module, token, PIN or key object refused before any connection ([the PKCS#11 proposal](operator-cli-pkcs11.md)), an approve whose digest does not match, or whose operation read's `expected_revision` or `outcome` does not ([D3 gated writes](#d3-gated-writes)), a `--body` file that fails the client's syntax check ([HTTP](#http), JSON bodies). An operator disable or a credential revocation answered 409 `stale_revision` whose re-read still shows the row enabled: the message `unexpected state: still enabled after stale_revision`, the row printed, no retry ([Reconcile first](#reconcile-first), Updates). Nothing was written. |
+| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, a `--request-digest` that is not canonical unpadded base64url of 32 bytes (43 characters) **(pick)**, an `--expected-revision` that is not a decimal integer from 0 to 2^63 - 1 in its shortest form **(pick)**, or that is 0 for a trust source update or disable or a keyset version enable or disable ("--expected-revision must be at least 1 for an update, enable or disable: a stored object starts at revision 1"; `ExpectedRevision::is_stored`, the approve's check of an update's or an enable's answer too; the #424 review), a flag the command does not take ([Commands](#commands)), and a key source other than `file` and `pkcs11`, `--key` beside `pkcs11`, a `--pkcs11-*` flag without it, a missing `--pkcs11-*` flag, a module path that is not absolute or a token label over 32 bytes ([the PKCS#11 proposal](operator-cli-pkcs11.md)), before any file is read, as D2's Q7. Once the `--body` file is read, a file whose object already names `expected_revision` or `acknowledge_widening` given by its flag, or that names `acknowledge_widening` at all (lead ruling, 2026-12-17; [Commands](#commands)), nothing sent. Deferred with macOS and Windows support (Who decided what), kept for when it returns: the file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
+| 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; with `--key-source pkcs11`, the PIN file as the key file, and the module file missing, unreadable, a symbolic link, not a regular file, owned by neither root nor the effective user, or writable by its group or others ([the PKCS#11 proposal](operator-cli-pkcs11.md)); the output cannot be written (after a success the message says what succeeded, as D2; a decision's review that cannot be written is exit 3 before the decision is sent, its message never saying it committed: [as built](#s9b-pr-1b-a-the-writes-as-built), "The flow"). |
 | 4 | Not used: `verify-challenge` only. |
 | 5 | The outcome of a write is unknown: the write was sent and then the connection failed, timed out or ended before a complete response; or the response was `server_error` 500 (conservative, lead 2026-12-03, though the catalogue says nothing was written) or `auth_unavailable` 503 without exactly one `Retry-After: 1` (none, a duplicate or another value; a write 503 with exactly one `Retry-After: 1` is 1, lead 2026-12-12, superseding the 2026-12-03 "503 is 5" for it); or a status or code outside `_wire/errors.v1.json`, a status and code that do not match, a malformed response or a 2xx of an unknown shape. Reconcile first (below). Also, as D2, a write that committed but that no channel could report. |
 | 6 | Nothing was changed: no request byte was sent (resolve, connect, handshake, a client check, the total wait), or a read before the write failed so the write was never sent, or a read command's response failed after it was sent (malformed, cut off, outside the catalogue, a mismatched pair). Not a catalogue error after a read: that, 500 and 503 included, is 1. The same command may be run again. |
@@ -3655,10 +3659,12 @@ beside its send.
 **Built** (2026-12-27; the owner's decision that a hardware signer is an
 interface only in M1a). The seam is `ClientTls::with_signer`, which takes a
 `rustls` `SigningKey`; the key file goes through the same configuration.
-`--key-source file|pkcs11` is on every remote command, `pkcs11` exits 2 with
-`pkcs11 is not supported in M1a on Linux` before any file is read, and any
-other value is a usage error. The PKCS#11 adapter and its SoftHSM2 test leg
-are due before the first release (T13.7).
+`--key-source file|pkcs11` is on every remote command, and any other value
+is a usage error before any file is read. Until 2026-12-29 `pkcs11` exited
+2 with `pkcs11 is not supported in M1a on Linux`; the PKCS#11 adapter is now
+built, with its SoftHSM2 tests (T13.7;
+[the PKCS#11 proposal](operator-cli-pkcs11.md)): `ClientTls::with_pkcs11`
+takes its key through the same seam.
 
 (lead, 2026-12-03, item 15) A real OS or hardware signer needs a foreign
 function interface (`unsafe` calls into PKCS#11, Security.framework or
@@ -3938,7 +3944,9 @@ and in [S9b as built, overview](#s9b-as-built-overview).
    signer is an interface only in M1a; the PKCS#11 adapter, with its
    SoftHSM2 test leg, comes before the first release (T13.7).
    **Outcome:** the seam and `--key-source` are built
-   ([S9c](#s9c-the-signer-seam)); no adapter is.
+   ([S9c](#s9c-the-signer-seam)), and the PKCS#11 adapter after them
+   (2026-12-29, [its proposal](operator-cli-pkcs11.md)); no other adapter
+   is.
 4. **User decision on the lead interim: the exit code of a pending gated
    write.** Interim: 0, with `result: pending, not applied: ...` and
    `"result":"pending"`. The trade-off (lead, 2026-12-03, N8): with 0, a

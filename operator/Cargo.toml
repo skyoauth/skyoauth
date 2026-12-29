@@ -53,6 +53,14 @@ rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs
 # (`ring-io` and `ring-sig-verify` would bring `untrusted` 0.7.1). No new
 # locked package: the lock file gains dependency edges only.
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
+# The remote client's PKCS#11 key source, `--key-source pkcs11`
+# (docs/proposals/operator-cli-pkcs11.md; the owner's approval, U11,
+# 2026-12-29): loads the vendor's module, logs in with the PIN (held in a
+# `secrecy` string, wiped on drop) and signs the handshake on the token.
+# Four new locked packages: `cryptoki`, `cryptoki-sys`, `libloading` and
+# `secrecy`. Its foreign calls are inside `cryptoki` and `cryptoki-sys`;
+# this crate adds no `unsafe`.
+cryptoki = "0.12"
 
 [features]
 # `ed25519-recovery`: the workstation's Ed25519 recovery path
@@ -100,4 +108,16 @@ path = "tests/operator.rs"
 [[test]]
 name = "recovery_offline"
 path = "tests/recovery_offline/main.rs"
+test = false
+
+# Target `pkcs11`: the PKCS#11 key source against SoftHSM2
+# (docs/proposals/operator-cli-pkcs11.md), which needs `softhsm2-util` and
+# the SoftHSM2 module installed and fails without them (never a skip).
+# `test = false` keeps it out of every run that selects test targets by
+# default, as `recovery_offline` above; the `operator` job installs
+# SoftHSM2 and runs it by name (`--test pkcs11`), and the `rust` and
+# `msrv` jobs lint and check it by name.
+[[test]]
+name = "pkcs11"
+path = "tests/pkcs11/main.rs"
 test = false
