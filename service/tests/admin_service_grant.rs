@@ -1764,8 +1764,9 @@ async fn the_grant_guards_refuse_before_the_gate() {
 }
 
 /// A disabled grant that a `0017` policy snapshot names is disable-only:
-/// its delete, applied at once, is the snapshot's foreign key (409
-/// `conflict` over HTTP), writing nothing; the grant and its lists stay.
+/// its delete, applied or gated, is refused at the request (409 `conflict`
+/// over HTTP) once the acknowledgement and the tenant are checked, writing
+/// nothing; the grant and its lists stay.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn a_grant_a_policy_snapshot_names_is_not_deleted() {

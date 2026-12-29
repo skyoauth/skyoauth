@@ -616,11 +616,12 @@
 //! (`docs/proposals/workload-admin-routes.md`, "The binding delete"). A
 //! binding is deleted only when disabled and unreferenced (ADR-008 item 3;
 //! public-api section 7.1: "no grant, approval or audit-required record
-//! references it"). The database checks the status (`0006`) and a grant's
-//! binding row (its foreign key); the rest is the service's. After the
-//! gate and the tenant row, [`workload::delete_principal_binding`] locks
-//! the binding `FOR UPDATE` at the expected revision and then reads, in a
-//! statement of its own, a grant's binding row naming it and an open
+//! references it"). The database checks the status (`0006`), a grant's
+//! binding row and a `0017` policy snapshot (their foreign keys); the rest
+//! is the service's. After the gate and the tenant row,
+//! [`workload::delete_principal_binding`] locks the binding `FOR UPDATE` at
+//! the expected revision and then reads, in a statement of its own, a
+//! grant's binding row or a policy snapshot naming it and an open
 //! operation of the tenant (neither consumed nor revoked, an expired one
 //! included) of kind `service_grant_create` whose plan's
 //! `allowed_binding_ids` holds it or `service_grant_binding_add` whose
