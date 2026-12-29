@@ -1763,6 +1763,41 @@ async fn the_grant_guards_refuse_before_the_gate() {
     db.drop([pool]).await;
 }
 
+/// A disabled grant that a `0017` policy snapshot names is disable-only:
+/// its delete, applied at once, is the snapshot's foreign key (409
+/// `conflict` over HTTP), writing nothing; the grant and its lists stay.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_grant_a_policy_snapshot_names_is_not_deleted() {
+    let (db, pool) = seeded().await;
+    set_policy(&pool, false, false).await;
+    let ids = SequentialIds::with_seed(56);
+    let r = request(KEY_TRUST_A, &ids);
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO policy_revision (id, tenant_id, profile, resource_server_id, \
+         dependency_revisions, selected_binding_id, grant_id, effective_scopes, \
+         effective_constraints, snapshot_digest) VALUES ('pr_1', 'ten_a', 'wif', 'rs_1', \
+         '[{\"kind\": \"service_grant\", \"id\": \"grt_off\", \"revision\": 1}]', \
+         'bnd_1', 'grt_off', '[\"read\"]', '{}', decode(repeat('01', 32), 'hex'))",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let before = snapshot(&pool).await;
+    let mut tx = pool.begin().await.unwrap();
+    refused(
+        admin::delete_service_grant(&mut tx, &r, ("ten_a", "grt_off", 1), ACK).await,
+        "Registry(Invariant { kind: ForeignKey, \
+         constraint: Some(\"policy_revision_grant_id_fkey\") })",
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(grant(&pool, "grt_off").await.status, Status::Disabled);
+    db.drop([pool]).await;
+}
+
 /// A disable-only grant update compares the stored columns as the
 /// registry stores them: a `valid_until` with sub-microsecond digits that
 /// floor to the stored value and a constraint `1.0` for a stored `1` are

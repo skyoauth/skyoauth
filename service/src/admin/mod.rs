@@ -540,8 +540,11 @@
 //!   `docs/proposals/workload-admin-routes.md`); the delete of a disabled grant
 //!   that is not an impersonation grant ([`workload::delete_service_grant`];
 //!   D3: "DELETE of a disabled, unreferenced binding or grant"; nothing in
-//!   the schema references a grant but its own binding and audience rows,
-//!   so such a grant is unreferenced, inferred); a binding create
+//!   the schema references a grant but its own binding and audience rows
+//!   and the `0017` policy snapshots, inferred; a grant or binding that a
+//!   snapshot names has issued and is disable-only, its delete refused
+//!   with 409: a grant's by the snapshot's foreign key, a binding's by the
+//!   binding delete's reference check); a binding create
 //!   ([`workload::create_principal_binding`]), enabled or disabled (inferred:
 //!   as a grant create; D3 names "binding create" with no exception); a
 //!   binding update that is not disable-only, an enable and a write that

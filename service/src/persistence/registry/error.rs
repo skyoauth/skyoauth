@@ -31,8 +31,10 @@ const GUARD: &str = "SK001";
 /// which the recovery challenges write), of the seven human-login tables of
 /// `0014`, the three browser-state tables of `0015` and the four
 /// native-state tables of `0016`, which [`crate::persistence::human`]
-/// writes and reads, and of the three list domains, as migrations `0002`
-/// to `0005`, `0007`, `0008`, `0009` and `0014` to `0016` name them, the
+/// writes and reads, of the `0017` policy snapshots, whose foreign keys
+/// refuse the delete of a binding or grant they name, and of the three list
+/// domains, as migrations `0002` to `0005`, `0007`, `0008`, `0009` and
+/// `0014` to `0017` name them, the
 /// constraint names that the `0010` assignment guards raise
 /// ([`ASSIGNMENT_ACTIVE`], and on the `0014` and `0016` tables
 /// [`HUMAN_ASSIGNMENT_ACTIVE`]), the name the `0014` active-provider guard
@@ -524,6 +526,31 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "oidc_transaction_validated_return_path_check",
     "oidc_transaction_validated_return_path_no_space_check",
     "oidc_transaction_validated_return_path_octet_length_check",
+    // The policy snapshots of `0017`, which no writer writes yet. Their
+    // binding, grant and policy keys also refuse the delete of a binding or
+    // grant they name (`23503` on that delete).
+    "policy_revision_assignment_fkey",
+    "policy_revision_created_at_range_check",
+    "policy_revision_dependency_revisions_check",
+    "policy_revision_effective_constraints_check",
+    "policy_revision_grant_id_fkey",
+    "policy_revision_grant_id_octet_length_check",
+    "policy_revision_human_access_policy_id_fkey",
+    "policy_revision_human_access_policy_id_octet_length_check",
+    "policy_revision_id_check",
+    "policy_revision_id_octet_length_check",
+    "policy_revision_invalidated_at_check",
+    "policy_revision_invalidated_at_range_check",
+    "policy_revision_pkey",
+    "policy_revision_profile_check",
+    "policy_revision_profile_shape_check",
+    "policy_revision_selected_binding_id_fkey",
+    "policy_revision_selected_binding_id_octet_length_check",
+    "policy_revision_server_id_octet_length_check",
+    "policy_revision_snapshot_digest_octet_length_check",
+    "policy_revision_tenant_id_fkey",
+    "policy_revision_tenant_id_id_key",
+    "policy_revision_tenant_id_octet_length_check",
     "principal_binding_claim_match_policy_check",
     "principal_binding_generic_production_predicates_check",
     "principal_binding_github_production_predicates_check",

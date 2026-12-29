@@ -798,7 +798,10 @@ README:962-967, :1717-1719). The references, checked at the request
 (step 6 above, after the tenant row) and again at the approve (**pick**):
 
 - a grant's binding row (`service_grant_binding.binding_id`, the only
-  column of `0002` to `0012` that names a binding);
+  column of `0002` to `0016` that names a binding);
+- a policy snapshot (`policy_revision.selected_binding_id`, added by
+  `0017`, whose foreign key also refuses the `DELETE`): a binding that
+  has issued is disable-only (ADR-008, Context);
 - an operation of the tenant that is neither consumed nor revoked, of
   kind `service_grant_create` whose plan's `allowed_binding_ids` holds
   the binding, or `service_grant_binding_add` whose plan's `binding_id`

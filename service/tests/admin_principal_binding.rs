@@ -1531,7 +1531,8 @@ async fn a_binding_needs_its_required_predicates() {
 /// "The binding delete"): a grant's binding row, and an operation of the
 /// tenant, neither consumed nor revoked (an expired one counted), of kind
 /// `service_grant_create` whose plan's `allowed_binding_ids` holds the
-/// binding or `service_grant_binding_add` whose plan's `binding_id` is it.
+/// binding or `service_grant_binding_add` whose plan's `binding_id` is it,
+/// and a `0017` policy snapshot that selected it.
 /// Each is the registry's `Guard`, writing nothing. A consumed or revoked
 /// operation, another kind, another member, another binding or another
 /// tenant's operation is no reference: the delete applies. Each case runs
@@ -1625,6 +1626,24 @@ async fn the_binding_delete_refuses_a_referenced_binding() {
         }
         tx.rollback().await.unwrap();
     }
+    // A policy snapshot of `0017` naming the binding is a reference too,
+    // whatever its grant.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO policy_revision (id, tenant_id, profile, resource_server_id, \
+         dependency_revisions, selected_binding_id, grant_id, effective_scopes, \
+         effective_constraints, snapshot_digest) VALUES ('pr_1', 'ten_a', 'wif', 'rs_1', \
+         '[{\"kind\": \"principal_binding\", \"id\": \"bnd_op\", \"revision\": 1}]', \
+         'bnd_op', 'grt_ref', '[\"read\"]', '{}', decode(repeat('01', 32), 'hex'))",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    refused(
+        delete_in(&mut tx, &pool, &ids, "bnd_op").await,
+        "Registry(Guard)",
+    );
+    tx.rollback().await.unwrap();
     assert_eq!(snapshot(&pool).await, before);
     db.drop([pool]).await;
 }

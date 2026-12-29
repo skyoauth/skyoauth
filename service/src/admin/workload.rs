@@ -2769,8 +2769,14 @@ pub async fn disable_service_grant(
 /// and its errata; the `0006` guard): another is the registry's
 /// [`RegistryError::Guard`], checked on the stored row before the gate, so
 /// it writes nothing whatever the mode. Nothing in the schema references a
-/// grant but its own list rows, so such a grant is unreferenced (inferred:
-/// no approval or audit-required record names a grant in M1a). A widening
+/// grant but its own list rows and the `0017` policy snapshots (inferred:
+/// no approval or audit-required record names a grant in M1a). A grant that
+/// a `policy_revision` row names has issued and is disable-only: the
+/// delete's statement fails on `policy_revision_grant_id_fkey`
+/// ([`RegistryError::Invariant`], `ForeignKey`, 409 `conflict`; at the
+/// approve of a pending delete, 409 `not_approvable`) and writes nothing; it
+/// is not checked before the gate, so such a delete may still be requested
+/// as pending. A widening
 /// write (D3: "DELETE of a disabled, unreferenced binding or grant"), gated
 /// as [`create_service_grant`] is, and refused in a disabled tenant, as
 /// every write that is not disable-only.
@@ -3909,7 +3915,13 @@ pub(crate) async fn lock_unreferenced_binding(
 /// delete's request, without a lock:
 ///
 /// - a grant's binding row (`service_grant_binding.binding_id`, the only
-///   column of `0002` to `0012` that names a binding);
+///   column of `0002` to `0016` that names a binding);
+/// - a policy snapshot of `0017` (`policy_revision.selected_binding_id`): a
+///   binding that has issued is disable-only (ADR-008, Context). Its
+///   foreign key, `policy_revision_selected_binding_id_fkey`, refuses the
+///   `DELETE` too (`23503`, [`RegistryError::Invariant`] `ForeignKey`, also
+///   409), but only once it runs: read here, a pending delete is refused at
+///   its request, as for the other references;
 /// - an operation of the tenant that is neither consumed nor revoked, an
 ///   expired one included (the approve reads no clock before its write,
 ///   D28, and its requester may still cancel it), of kind
@@ -3926,8 +3938,9 @@ pub(crate) async fn lock_unreferenced_binding(
 /// The binding's own audit events are no reference. The lock is taken after
 /// the tenant row (S3c-0's order) and held until the transaction ends, so a
 /// request that would add a reference (which locks the binding `FOR SHARE`,
-/// S3c-3a) or a grant's binding row insert (whose foreign-key check locks
-/// it `FOR KEY SHARE`) waits for the delete, or the delete for it.
+/// S3c-3a) or a grant's binding row or policy snapshot insert (whose
+/// foreign-key check locks it `FOR KEY SHARE`) waits for the delete, or the
+/// delete for it.
 pub(crate) async fn check_unreferenced(
     transaction: &mut Transaction<'_, Postgres>,
     tenant_id: &str,
@@ -3938,6 +3951,8 @@ pub(crate) async fn check_unreferenced(
     let referenced: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM service_grant_binding \
          WHERE tenant_id = $1 AND binding_id = $2) \
+         OR EXISTS (SELECT FROM policy_revision \
+         WHERE tenant_id = $1 AND selected_binding_id = $2) \
          OR EXISTS (SELECT FROM administrative_operation \
          WHERE tenant_id = $1 AND consumed_at IS NULL AND revoked_at IS NULL \
          AND ((kind = $3 AND jsonb_typeof(immutable_plan -> $4::text) = 'array' \

@@ -24,6 +24,13 @@ removal cannot be treated as a harmless edit (design §5.3). This ADR fixes how
 writes are versioned, authorized and approved; which role owns which object is
 design §7.2 and identity-registry §5.2.
 
+A binding or grant that has issued is then disable-only. Each issuance
+snapshots the binding and grant, or the `HumanAccessPolicy`, it used in an
+immutable `PolicyRevision` row (tasks §3 "Policy revisions"; migration
+`0017`), and the row's same-tenant foreign keys refuse the delete of any
+of them, which the admin writes answer with 409. Item 3's hard delete
+therefore stays open only to a binding or grant that never issued.
+
 ## Decision
 
 ### Revisioned writes
