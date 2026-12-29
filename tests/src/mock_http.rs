@@ -16,7 +16,11 @@
 //!   fetch, no probe of a source that was not selected) checks
 //!   `MockServer::contacts() == 0`**, which first waits until the accept
 //!   loop has taken every connection already made (`connections` is the
-//!   count as it stands, `wait_for_connections` a wait for a number). A
+//!   count as it stands, `wait_for_connections` a wait for a number). The
+//!   kernel only queues a connection whose handshake completed, so zero also
+//!   fits a client that never got that far (a wrong address, a connect given
+//!   up): pair a "no contact" assertion with a positive control, the same
+//!   client path reaching a mock that is expected to be contacted. A
 //!   mock's own counters (the GitHub mock's `fetches`, the TokenReview
 //!   mock's `calls`) see only requests that were parsed, or, for
 //!   `fetches`, refused by the parser;
@@ -278,6 +282,10 @@ struct State {
     /// The peer address of each accepted connection, in accept order, and
     /// whether it was a marker of [`MockServer::contacts`].
     accepted: Vec<(SocketAddr, bool)>,
+    /// The addresses of markers connected and not yet accepted. The accept
+    /// loop classifies a connection as it counts it, so no reader ever sees
+    /// a marker as a client's connection.
+    markers: Vec<SocketAddr>,
     log: Vec<Logged>,
     in_flight: usize,
     peak: usize,
@@ -369,7 +377,13 @@ impl MockServer {
                     let peer = stream
                         .peer_addr()
                         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
-                    shared.update(|state| state.accepted.push((peer, false)));
+                    shared.update(|state| {
+                        let marker = state.markers.iter().position(|&m| m == peer);
+                        if let Some(index) = marker {
+                            state.markers.swap_remove(index);
+                        }
+                        state.accepted.push((peer, marker.is_some()));
+                    });
                     let (handler, shared, tls) = (handler.clone(), shared.clone(), tls.clone());
                     std::thread::spawn(move || serve(stream, tls, &*handler, &shared));
                 }
@@ -404,23 +418,33 @@ impl MockServer {
     /// marker and waits until the accept loop has taken it; loopback
     /// connections are accepted in the order they were made, so every
     /// earlier one has been counted then. Markers are not counted. Panics
-    /// if the marker is not accepted within [`DEADLINE`].
+    /// if the marker is not connected or accepted within [`DEADLINE`].
+    /// Only completed handshakes are counted, so a "no contact" assertion needs a positive control
+    /// (the module documentation).
     pub fn contacts(&self) -> usize {
+        let started = Instant::now();
+        // Held from before the connect until the marker is registered, so the
+        // accept loop cannot count the marker before it knows it is one.
+        let mut state = self.shared.lock();
         // Only entries accepted after this point can be the marker, even if
         // the kernel gives it the client port of an earlier connection.
-        let before = self.shared.lock().accepted.len();
-        let marker = TcpStream::connect(self.address).expect("connect the contact marker");
+        let before = state.accepted.len();
+        let marker = TcpStream::connect_timeout(&self.address, DEADLINE)
+            .expect("connect the contact marker");
         let local = marker.local_addr().unwrap();
-        let is_the_marker = |&(addr, is_marker): &(SocketAddr, bool)| addr == local && !is_marker;
-        let mut state = self
+        state.markers.push(local);
+        let state = self
             .shared
-            .wait_while(|state| !state.accepted[before..].iter().any(is_the_marker));
-        let index = before
-            + state.accepted[before..]
-                .iter()
-                .position(is_the_marker)
-                .expect("the accept loop took the contact marker within the deadline");
-        state.accepted[index].1 = true;
+            .changed
+            .wait_timeout_while(state, DEADLINE.saturating_sub(started.elapsed()), |state| {
+                !state.accepted[before..].contains(&(local, true))
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0;
+        assert!(
+            state.accepted[before..].contains(&(local, true)),
+            "the accept loop took the contact marker within the deadline"
+        );
         drop(marker);
         state
             .accepted
@@ -432,8 +456,7 @@ impl MockServer {
     /// The connections accepted so far, as the accept loop has counted
     /// them now (no marker). For a "no contact" assertion use
     /// [`MockServer::contacts`]; this read can miss a connection the
-    /// kernel queued but the loop has not taken yet, and can include a
-    /// marker of a concurrent `contacts` call.
+    /// kernel queued but the loop has not taken yet.
     pub fn connections(&self) -> usize {
         self.shared
             .lock()

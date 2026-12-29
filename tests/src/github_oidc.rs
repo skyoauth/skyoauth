@@ -127,8 +127,10 @@ impl GithubOidcBuilder {
     }
 
     /// Publishes `key`; the first key added signs. Without any, the
-    /// default key ([`DEFAULT_KID`], [`DEFAULT_RSA_ENTRY`]).
+    /// default key ([`DEFAULT_KID`], [`DEFAULT_RSA_ENTRY`]). Its `kid` must
+    /// be new.
     pub fn key(mut self, key: RsaKey) -> Self {
+        assert_new_kid(&self.keys, &key);
         self.keys.push(key);
         self
     }
@@ -171,6 +173,16 @@ impl GithubOidcBuilder {
         state.config.lock().unwrap().served = server.base_url();
         GithubOidc { server, state }
     }
+}
+
+/// Keys are looked up by `kid`, so a second key of one `kid` would never be
+/// published or used.
+fn assert_new_kid(keys: &[RsaKey], key: &RsaKey) {
+    assert!(
+        keys.iter().all(|k| k.kid() != key.kid()),
+        "the mock already has a key {}",
+        key.kid()
+    );
 }
 
 struct Config {
@@ -379,11 +391,7 @@ impl GithubOidc {
     /// be new.
     pub fn add_key(&self, key: RsaKey, published: bool) {
         let mut config = self.config();
-        assert!(
-            config.keys.iter().all(|k| k.kid() != key.kid()),
-            "the mock already has a key {}",
-            key.kid()
-        );
+        assert_new_kid(&config.keys, &key);
         if published {
             config.published.push(key.kid().to_owned());
         }

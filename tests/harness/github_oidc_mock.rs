@@ -14,7 +14,10 @@
 use std::{
     io::{Read, Write},
     net::TcpStream,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -26,8 +29,8 @@ use serde_json::{Value, json};
 use skyoauth_scenarios::{
     fixtures,
     github_oidc::{
-        DEFAULT_KID, DISCOVERY_PATH, Fetches, GITHUB_ISSUER, GithubClaims, GithubOidc, JWKS_PATH,
-        OTHER_RSA_ENTRY, REPOSITORY, WORKFLOW_REF,
+        DEFAULT_KID, DEFAULT_RSA_ENTRY, DISCOVERY_PATH, Fetches, GITHUB_ISSUER, GithubClaims,
+        GithubOidc, JWKS_PATH, OTHER_RSA_ENTRY, REPOSITORY, WORKFLOW_REF,
     },
     jws::{RsaKey, b64url, b64url_decode},
     mock_http::{DEADLINE, Gate, Logged, Reply, Response},
@@ -246,6 +249,45 @@ fn signing_is_deterministic_and_only_the_signed_bytes_verify() {
 
     let other = RsaKey::fixture("other", OTHER_RSA_ENTRY);
     assert!(!verifies(&token, &other.public_jwk()), "another key");
+}
+
+/// Markers of calls made at once are not counted, by one another or by a
+/// waiter: it returns only once a client has connected.
+#[test]
+fn contact_markers_are_never_counted_as_connections() {
+    let mock = GithubOidc::start();
+    let connected = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            assert!(mock.server().wait_for_connections(1));
+            assert!(connected.load(Ordering::SeqCst), "woken by a marker");
+        });
+        let snapshots: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        assert_eq!(mock.server().contacts(), 0);
+                    }
+                })
+            })
+            .collect();
+        for snapshot in snapshots {
+            snapshot.join().unwrap();
+        }
+        connected.store(true, Ordering::SeqCst);
+        let client = TcpStream::connect(mock.server().address()).unwrap();
+        waiter.join().unwrap();
+        drop(client);
+    });
+    assert_eq!(mock.server().contacts(), 1);
+}
+
+#[test]
+#[should_panic(expected = "already has a key")]
+fn the_builder_refuses_a_second_key_of_one_kid() {
+    let _ = GithubOidc::builder()
+        .key(RsaKey::fixture("one", DEFAULT_RSA_ENTRY))
+        .key(RsaKey::fixture("one", OTHER_RSA_ENTRY));
 }
 
 #[test]
