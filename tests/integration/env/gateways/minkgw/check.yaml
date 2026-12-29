@@ -1,0 +1,154 @@
+# The stand-in for Check (tests/integration/backend/check.ts) and one listener
+# per way of reaching it, all on the Gateway's port, told apart by hostname.
+# Only `allow` reaches it as it must: the others have no endpoint, trust the
+# wrong server CA, have no BackendTLSPolicy (so are called without TLS), or
+# meet a server that refuses the Gateway's client certificate.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: check-standin, namespace: default}
+spec:
+  selector: {matchLabels: {app: check-standin}}
+  template:
+    metadata: {labels: {app: check-standin}}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: check
+          image: skyoauth-reference-backend:local
+          imagePullPolicy: Never
+          command: [node, check.ts]
+          volumeMounts: [{name: certs, mountPath: /certs, readOnly: true}]
+          # Not a Check port: a probe there would be counted as a handshake.
+          readinessProbe: {tcpSocket: {port: 8082}, periodSeconds: 2}
+      volumes: [{name: certs, secret: {secretName: check-standin}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: check, namespace: default}
+spec:
+  selector: {app: check-standin}
+  ports: [{port: 9001, targetPort: 9001}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: check-wrong-ca, namespace: default}
+spec:
+  selector: {app: check-standin}
+  ports: [{port: 9001, targetPort: 9001}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: check-plaintext, namespace: default}
+spec:
+  selector: {app: check-standin}
+  ports: [{port: 9001, targetPort: 9001}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: check-other-client-ca, namespace: default}
+spec:
+  selector: {app: check-standin}
+  ports: [{port: 9001, targetPort: 9002}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: check-no-endpoints, namespace: default}
+spec:
+  selector: {app: check-nobody}
+  ports: [{port: 9001, targetPort: 9001}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: check-standin-capture, namespace: default}
+spec:
+  type: NodePort
+  selector: {app: check-standin}
+  ports: [{port: 8082, nodePort: 30082}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata: {name: check, namespace: default}
+spec:
+  targetRefs: [{group: "", kind: Service, name: check}]
+  validation:
+    hostname: check.skyoauth.test
+    caCertificateRefs: [{group: "", kind: ConfigMap, name: server-ca}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata: {name: check-wrong-ca, namespace: default}
+spec:
+  targetRefs: [{group: "", kind: Service, name: check-wrong-ca}]
+  validation:
+    hostname: check.skyoauth.test
+    caCertificateRefs: [{group: "", kind: ConfigMap, name: other-client-ca}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata: {name: check-other-client-ca, namespace: default}
+spec:
+  targetRefs: [{group: "", kind: Service, name: check-other-client-ca}]
+  validation:
+    hostname: check.skyoauth.test
+    caCertificateRefs: [{group: "", kind: ConfigMap, name: server-ca}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata: {name: check-no-endpoints, namespace: default}
+spec:
+  targetRefs: [{group: "", kind: Service, name: check-no-endpoints}]
+  validation:
+    hostname: check.skyoauth.test
+    caCertificateRefs: [{group: "", kind: ConfigMap, name: server-ca}]
+---
+# gateway.yaml's Gateway, with its client certificate and the listeners.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: skyoauth, namespace: default}
+spec:
+  gatewayClassName: minkgw
+  tls:
+    backend:
+      clientCertificateRef: {group: "", kind: Secret, name: gateway-client}
+  listeners:
+    - {name: http, protocol: HTTP, port: 80}
+    - name: allow
+      protocol: HTTP
+      port: 80
+      hostname: allow.check.test
+      filters:
+        requests:
+          - type: ExternalAuth
+            externalAuth: {protocol: GRPC, grpc: {}, backendRef: {name: check, port: 9001}}
+    - name: no-endpoints
+      protocol: HTTP
+      port: 80
+      hostname: no-endpoints.check.test
+      filters:
+        requests:
+          - type: ExternalAuth
+            externalAuth: {protocol: GRPC, grpc: {}, backendRef: {name: check-no-endpoints, port: 9001}}
+    - name: wrong-ca
+      protocol: HTTP
+      port: 80
+      hostname: wrong-ca.check.test
+      filters:
+        requests:
+          - type: ExternalAuth
+            externalAuth: {protocol: GRPC, grpc: {}, backendRef: {name: check-wrong-ca, port: 9001}}
+    - name: plaintext
+      protocol: HTTP
+      port: 80
+      hostname: plaintext.check.test
+      filters:
+        requests:
+          - type: ExternalAuth
+            externalAuth: {protocol: GRPC, grpc: {}, backendRef: {name: check-plaintext, port: 9001}}
+    - name: other-client-ca
+      protocol: HTTP
+      port: 80
+      hostname: other-client-ca.check.test
+      filters:
+        requests:
+          - type: ExternalAuth
+            externalAuth: {protocol: GRPC, grpc: {}, backendRef: {name: check-other-client-ca, port: 9001}}

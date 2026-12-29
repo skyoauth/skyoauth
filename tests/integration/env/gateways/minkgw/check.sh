@@ -1,0 +1,83 @@
+# What the minkgw_check tests need (tests/harness/minkgw_check.rs): a stand-in
+# for SkyOAuth's Check, and listeners whose ExternalAuth filter calls it, or
+# fails to. `up.sh` sources this file last and provides kube, retry, stage,
+# work, name, addresses and gateway.
+# shellcheck shell=bash
+
+stage "external auth: certificates and the stand-in"
+certs="$work/check"
+mkdir "$certs"
+# No P-256: minkgw's TLS policy can block it, so the deployment will not use it.
+new_ca() {
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -sha384 -days 2 \
+    -subj "/CN=$1" -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign \
+    -keyout "$certs/$1.key" -out "$certs/$1.crt" 2>/dev/null
+}
+new_ca server-ca
+new_ca client-ca
+new_ca other-client-ca
+# leaf NAME CA EXTENSIONS KEY-OPTIONS...: a certificate for NAME signed by CA.
+leaf() {
+  local subject="$1" ca="$2" extensions="$3"
+  shift 3
+  openssl req -newkey "$@" -noenc -subj "/CN=$subject" -keyout "$certs/$subject.key" -out "$certs/$subject.csr" 2>/dev/null
+  printf '%b' "$extensions" >"$certs/$subject.ext"
+  openssl x509 -req -in "$certs/$subject.csr" -CA "$certs/$ca.crt" -CAkey "$certs/$ca.key" -CAcreateserial \
+    -sha384 -days 2 -extfile "$certs/$subject.ext" -out "$certs/$subject.crt" 2>/dev/null
+}
+leaf check.skyoauth.test server-ca 'subjectAltName=DNS:check.skyoauth.test\nextendedKeyUsage=serverAuth\n' \
+  ec -pkeyopt ec_paramgen_curve:P-384
+leaf skyoauth-gateway client-ca 'extendedKeyUsage=clientAuth\n' ed25519
+
+data() { base64 -w0 "$certs/$1"; }
+# The indented PEM of a CA, for a ConfigMap.
+pem() { sed 's/^/    /' "$certs/$1"; }
+{
+  printf 'apiVersion: v1\nkind: Secret\nmetadata: {name: check-standin, namespace: default}\ndata:\n'
+  printf '  tls.crt: %s\n  tls.key: %s\n' "$(data check.skyoauth.test.crt)" "$(data check.skyoauth.test.key)"
+  printf '  client-ca.crt: %s\n  other-client-ca.crt: %s\n' "$(data client-ca.crt)" "$(data other-client-ca.crt)"
+  printf -- '---\napiVersion: v1\nkind: Secret\ntype: kubernetes.io/tls\n'
+  printf 'metadata: {name: gateway-client, namespace: default}\ndata:\n'
+  printf '  tls.crt: %s\n  tls.key: %s\n' "$(data skyoauth-gateway.crt)" "$(data skyoauth-gateway.key)"
+  # other-client-ca signs no server certificate: trusting it for one fails.
+  for ca in server-ca other-client-ca; do
+    printf -- '---\napiVersion: v1\nkind: ConfigMap\nmetadata: {name: %s, namespace: default}\n' "$ca"
+    printf 'data:\n  ca.crt: |\n'
+    pem "$ca.crt"
+  done
+} | kube apply -f - >/dev/null
+kube apply -f - <"$gateway_dir/check.yaml" >/dev/null
+retry 180 kube wait --for=condition=Available deployment/check-standin --timeout=1s
+
+stage "external auth: call through the filtered listeners"
+# as HOST: the status of an Echo call that names HOST.
+as() {
+  curl -sS --max-time 10 --noproxy '*' -o /dev/null -w '%{http_code}' -H "Host: $1" \
+    -H 'Content-Type: application/json' -d '{}' "http://$gateway/skyoauth.test.v1.EchoService/Echo"
+}
+# Until a listener is programmed, its host falls to the unfiltered one, which
+# answers 200: the allowing host is checked with a denial, the others by not
+# being allowed.
+denies() {
+  local status
+  status="$(curl -sS --max-time 10 --noproxy '*' -o /dev/null -w '%{http_code}' -H 'Host: allow.check.test' \
+    -H 'x-check-standin: deny' "http://$gateway/smoke")" || return 1
+  [ "$status" = 403 ]
+}
+allows() {
+  local status
+  status="$(as allow.check.test)" || return 1
+  [ "$status" = 200 ]
+}
+not_allowed() {
+  local status
+  status="$(as "$1")" || return 1
+  [ "$status" != 200 ]
+}
+retry 90 denies
+retry 60 allows
+for host in no-endpoints wrong-ca plaintext other-client-ca; do
+  retry 60 not_allowed "$host.check.test"
+done
+check="$(docker port "$name" 30082/tcp | head -1)"
+addresses+=("SKYOAUTH_IT_CHECK=$check")
