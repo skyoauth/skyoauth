@@ -466,7 +466,13 @@
 //! stored row an update reads first is read without a lock: the
 //! compare-and-set then succeeds only on the row at the revision read, and
 //! every change advances the revision, so the event's classification holds
-//! for the row it replaced. An egress entry write takes, after the operator
+//! for the row it replaced. A resource action create or update and a
+//! resource server update, unless status-only to `disabled`, lock the
+//! resource server row `FOR NO KEY UPDATE` after the stored row (and, for a
+//! server, the form check) and before their write ("Constraint schemas"),
+//! so the server row is the first domain row they lock; the action's
+//! insert or compare-and-set and the server's compare-and-set come after
+//! it. An egress entry write takes, after the operator
 //! rows, the policy row `FOR SHARE` (a create or an enable, "Egress
 //! allowlist"), then only its own: the insert's unique index entry, or the
 //! entry row `FOR NO KEY UPDATE` by its compare-and-set, then the audit
@@ -751,6 +757,60 @@
 //! larger set, and a set the registry writers grew past it stays readable
 //! and can shrink.
 //!
+//! # Constraint schemas
+//!
+//! The lead's decision of 2026-12-29 (`docs/proposals/m2-decision-record.md`,
+//! "For the lead", item 1; identity-registry IR-141) gives
+//! `constraint_versions` a form, which these writers check and the registry
+//! writers, the database and the request layer do not:
+//!
+//! - a resource server's is a nonempty list of schemas, each exactly
+//!   `{"version":<positive integer>,"dimensions":{<name>:{"required":<bool>}}}`,
+//!   the versions strictly increasing and including `1`; `dimensions` may
+//!   be empty, and a dimension name is nonempty, at most 255 bytes, and
+//!   neither `version` nor `authorization`;
+//! - an assignment's lists the versions it admits: positive integers,
+//!   strictly increasing, including `1`. Whether its server defines them
+//!   is not checked.
+//!
+//! A value not in its form is [`AdminWriteError::InvalidConstraintSchema`]:
+//! for a create ([`workload::create_resource_server`],
+//! [`workload::create_audience_tenant_assignment`]) after the authorization
+//! (and the assignment's tenant check) and before the ID is generated; for
+//! an update ([`workload::update_resource_server`],
+//! [`workload::update_audience_tenant_assignment`]) after the authorization,
+//! the stored row and its revision (and the assignment's tenant check).
+//!
+//! Every enabled action's `required_resource_dimensions` stays within the
+//! dimension names version 1 of its server's schema defines; a stored
+//! schema not in its form defines none. An action create or update
+//! ([`workload::create_resource_action`],
+//! [`workload::update_resource_action`], an enable included) locks the
+//! resource server row `FOR NO KEY UPDATE` (before the ID, for a create)
+//! and then reads its schema, unless the action requires no dimension, and
+//! refuses a name it does not define with
+//! [`AdminWriteError::UnknownResourceDimension`]; a server that does not
+//! exist is left to the action's foreign key, and an empty name, which no
+//! schema defines, to the column's domain. A resource server update
+//! takes the same lock after the form check and then refuses a schema whose
+//! version 1 leaves out a name an enabled action of the server requires
+//! with [`AdminWriteError::RequiredDimensionInUse`]; disabled actions do not
+//! count. Each reads the other's rows in a statement after the lock, so
+//! neither passes its check against the state the other is changing: an
+//! action enable and a server update that race are applied one after the
+//! other, and the second is checked against the first.
+//!
+//! Disabling is never blocked by either check, so an incident is never
+//! held up by a schema, even one stored in an old, malformed form: the
+//! short disables ([`workload::disable_resource_server`],
+//! [`workload::disable_audience_tenant_assignment`],
+//! [`workload::disable_resource_action`]) and an update that changes only
+//! the status, to `disabled` (compared as the update's event compares it:
+//! a server's and an assignment's `jsonb` columns under `jsonb` equality, an
+//! action's columns as values), check neither the form nor the dimensions
+//! and take no lock of the server. Each refusal writes nothing and appends
+//! no event.
+//!
 //! # A tenant's `secret_namespace`
 //!
 //! - IR-034 requires a server-generated
@@ -808,8 +868,9 @@
 //!   their pending operations are S5d ([`crate::admin_http`], "Operators and
 //!   role bindings"); the operations themselves are S5c ([`operator`],
 //!   "Pending operations").
-//! - The scope, profile and constraint vocabulary of a resource server, an
-//!   assignment or an action, and a lease ceiling above 15 seconds (IR-101,
+//! - The scope and profile vocabulary of a resource server, an assignment
+//!   or an action, beyond the constraint schema form and the action's
+//!   dimensions (see "Constraint schemas"), and a lease ceiling above 15 seconds (IR-101,
 //!   waiting on OQ-IR-8); leaving a disabled assignment's tenant out of a checker's
 //!   effective set (OQ-ADR018-1).
 //! - The affected source IDs in an egress entry write's event: decided, not
@@ -835,6 +896,7 @@
 //! [`RegistryError::Retry`]: crate::persistence::registry::RegistryError::Retry
 //! [`RegistryError::StaleRevision`]: crate::persistence::registry::RegistryError::StaleRevision
 
+mod constraint_schema;
 pub mod egress;
 pub mod operator;
 pub mod workload;
@@ -1019,6 +1081,26 @@ pub enum AdminWriteError {
     /// by the stored state, after the authorization and the stored row's
     /// checks and before the gate, writing nothing. A removal makes room.
     ListSetFull,
+    /// A resource server or assignment create, or an update of one that is
+    /// not a status-only change to `disabled`, gave a `constraint_versions`
+    /// that is not in its form (see "Constraint schemas"): a refusal of the
+    /// request's value, after the authorization (and an assignment's tenant
+    /// check) and before any ID is generated, writing nothing.
+    InvalidConstraintSchema,
+    /// A resource action create, or an update of one that is not a
+    /// status-only change to `disabled`, requires a resource dimension that
+    /// version 1 of its resource server's schema does not define (a stored
+    /// schema not in its form defines none; see "Constraint schemas"): a
+    /// refusal by the stored state, under the resource server's lock,
+    /// writing nothing.
+    UnknownResourceDimension,
+    /// A resource server update that is not a status-only change to
+    /// `disabled` would leave out of version 1 of its schema a dimension an
+    /// enabled action of the server requires (see "Constraint schemas"): a
+    /// refusal by the stored state, under the resource server's lock,
+    /// writing nothing. Disabling the action, or changing what it requires,
+    /// first lets it apply.
+    RequiredDimensionInUse,
     /// The generator gave no ID, for the new object or for the audit
     /// event: a server error, not retried with another source (see
     /// "Generators" in [`crate::ids`]; lead decision, 2026-11-24).
@@ -1073,6 +1155,17 @@ impl fmt::Display for AdminWriteError {
             Self::ListSetFull => {
                 f.write_str("the list set already holds as many members as the list-set bound")
             }
+            Self::InvalidConstraintSchema => {
+                f.write_str("the constraint versions are not in the constraint schema form")
+            }
+            Self::UnknownResourceDimension => f.write_str(
+                "the action requires a resource dimension its resource server's schema \
+                 does not define",
+            ),
+            Self::RequiredDimensionInUse => f.write_str(
+                "the resource server's schema would leave out a dimension an enabled \
+                 action requires",
+            ),
             Self::Id(_) => f.write_str("operator write could not generate an ID"),
             Self::Registry(err) => write!(f, "operator write failed: {err}"),
         }
@@ -1098,7 +1191,10 @@ impl std::error::Error for AdminWriteError {
             | Self::PolicyUnavailable
             | Self::SecondApproverRequired
             | Self::ListSetTooLarge
-            | Self::ListSetFull => None,
+            | Self::ListSetFull
+            | Self::InvalidConstraintSchema
+            | Self::UnknownResourceDimension
+            | Self::RequiredDimensionInUse => None,
         }
     }
 }
@@ -1273,6 +1369,23 @@ mod tests {
                 AdminWriteError::ListSetFull,
                 "ListSetFull",
                 "the list set already holds as many members as the list-set bound",
+            ),
+            (
+                AdminWriteError::InvalidConstraintSchema,
+                "InvalidConstraintSchema",
+                "the constraint versions are not in the constraint schema form",
+            ),
+            (
+                AdminWriteError::UnknownResourceDimension,
+                "UnknownResourceDimension",
+                "the action requires a resource dimension its resource server's schema does \
+                 not define",
+            ),
+            (
+                AdminWriteError::RequiredDimensionInUse,
+                "RequiredDimensionInUse",
+                "the resource server's schema would leave out a dimension an enabled action \
+                 requires",
             ),
         ];
         for (err, debug, display) in cases {

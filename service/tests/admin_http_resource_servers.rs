@@ -99,11 +99,25 @@ fn server(
     })
 }
 
+/// The `constraint_versions` of [`create_body`]: a schema of two versions.
+fn created_versions() -> Value {
+    json!([
+        {"version": 1, "dimensions": {"region": {"required": true}}},
+        {"version": 2, "dimensions": {"region": {"required": true}, "team": {"required": false}}},
+    ])
+}
+
+/// The `constraint_versions` of [`update_body`]: a schema whose version 1
+/// defines no dimension.
+fn updated_versions() -> Value {
+    json!([{"version": 1, "dimensions": {}}])
+}
+
 /// A create body of `audience`.
 fn create_body(audience: &str) -> Value {
     json!({
         "audience": audience, "name": "new api", "allowed_profiles": ["wif", "human_cli"],
-        "scopes": ["read", "write"], "constraint_versions": [{"v": 2}, 1.5, "x"],
+        "scopes": ["read", "write"], "constraint_versions": created_versions(),
         "status": "enabled",
     })
 }
@@ -112,7 +126,8 @@ fn create_body(audience: &str) -> Value {
 fn update_body(expected_revision: i64) -> Value {
     json!({
         "name": "renamed", "allowed_profiles": ["human_session"], "scopes": ["admin:all"],
-        "constraint_versions": [], "status": "enabled", "expected_revision": expected_revision,
+        "constraint_versions": updated_versions(), "status": "enabled",
+        "expected_revision": expected_revision,
     })
 }
 
@@ -694,7 +709,7 @@ async fn a_create_is_applied_and_a_taken_audience_is_a_conflict() {
             (
                 json!(["wif", "human_cli"]),
                 json!(["read", "write"]),
-                json!([{"v": 2}, 1.5, "x"])
+                created_versions()
             ),
             ("enabled", 1),
         )
@@ -756,7 +771,11 @@ async fn an_update_replaces_and_the_short_disable_writes_the_status_alone() {
     );
     let replaced = server(
         ("rsrv_a", "https://a.example", "renamed"),
-        (json!(["human_session"]), json!(["admin:all"]), json!([])),
+        (
+            json!(["human_session"]),
+            json!(["admin:all"]),
+            updated_versions(),
+        ),
         ("enabled", 2),
     );
     assert_eq!(object, replaced);
@@ -1021,6 +1040,125 @@ async fn every_refusal_writes_nothing() {
         }
     }
     assert_eq!(snapshot(&pool).await, before);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A create or a full replace whose `constraint_versions` is not in the
+/// schema form is 400 `invalid_request`, a replace to `disabled` that
+/// changes it too; a replace whose version 1 leaves out a dimension an
+/// enabled action of the server requires is 409 `conflict`, and applies once
+/// that action is disabled. Neither refusal writes anything. A status-only
+/// replace to `disabled` and the short disable apply to a server whose
+/// stored value is not in the form (`rsrv_Z` stores `[1]`), and a
+/// status-only enable of it is 400.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_constraint_schema_is_checked_on_a_create_and_a_replace() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let a = server_uri("rsrv_a");
+    let malformed = [
+        json!([]),
+        json!([1]),
+        json!([{"v": 1}]),
+        json!([{"version": 2, "dimensions": {}}]),
+        json!([{"version": 1, "dimensions": {"authorization": {"required": true}}}]),
+        json!([{"version": 1, "dimensions": {}}, {"version": 1, "dimensions": {}}]),
+    ];
+    let before = snapshot(&pool).await;
+    for versions in &malformed {
+        let body = with(
+            create_body("https://new.example"),
+            "constraint_versions",
+            versions.clone(),
+        );
+        let answer = post(&router, KEY_SEC1, SERVERS, &body).await;
+        assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+        for status in ["enabled", "disabled"] {
+            let body = with(update_body(1), "constraint_versions", versions.clone());
+            let body = with(body, "status", json!(status));
+            let answer = patch(&router, KEY_SEC1, &a, &body).await;
+            assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+        }
+    }
+    assert_eq!(snapshot(&pool).await, before);
+
+    // `rsrv_a` defines `region`, which its enabled action then requires.
+    let region = json!([{"version": 1, "dimensions": {"region": {"required": true}}}]);
+    let body = with(update_body(1), "constraint_versions", region);
+    applied(&patch(&router, KEY_SEC1, &a, &body).await, StatusCode::OK);
+    sqlx::query(
+        "INSERT INTO resource_action (id, resource_server_id, action_name, required_scopes, \
+           accepted_profiles, required_resource_dimensions, live_check_required, status) \
+         VALUES ('act_a', 'rsrv_a', 'deploy', '[\"read\"]', '[\"wif\"]', '[\"region\"]', \
+           false, 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = snapshot(&pool).await;
+    for body in [
+        update_body(2),
+        with(update_body(2), "status", json!("disabled")),
+        with(
+            update_body(2),
+            "constraint_versions",
+            json!([
+                {"version": 1, "dimensions": {}},
+                {"version": 2, "dimensions": {"region": {"required": true}}},
+            ]),
+        ),
+    ] {
+        let answer = patch(&router, KEY_SEC1, &a, &body).await;
+        assert_error(&answer, StatusCode::CONFLICT, "conflict");
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    sqlx::query(
+        "UPDATE resource_action SET status = 'disabled', revision = revision + 1 \
+         WHERE id = 'act_a'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let object = applied(
+        &patch(&router, KEY_SEC1, &a, &update_body(2)).await,
+        StatusCode::OK,
+    );
+    assert_eq!(object["constraint_versions"], updated_versions());
+
+    // `rsrv_Z` (enabled) stores `[1]`: a status-only replace to `disabled`
+    // and the short disable apply; a status-only enable is 400.
+    let z = server_uri("rsrv_Z");
+    let stored = json!({
+        "name": "zed", "allowed_profiles": [], "scopes": [], "constraint_versions": [1],
+        "status": "disabled", "expected_revision": 1,
+    });
+    let object = applied(&patch(&router, KEY_SEC1, &z, &stored).await, StatusCode::OK);
+    assert_eq!(object["revision"], 2);
+    let object = applied(
+        &patch(&router, KEY_SEC1, &z, &short_disable(2)).await,
+        StatusCode::OK,
+    );
+    assert_eq!(object["revision"], 3);
+    let before = snapshot(&pool).await;
+    let enable = with(
+        with(stored, "status", json!("enabled")),
+        "expected_revision",
+        json!(3),
+    );
+    let answer = patch(&router, KEY_SEC1, &z, &enable).await;
+    assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
+    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(
+        events(&pool).await,
+        [
+            event("resource_server.update", "rsrv_a", Some(1), 2),
+            event("resource_server.update", "rsrv_a", Some(2), 3),
+            event("resource_server.disable", "rsrv_Z", Some(1), 2),
+            event("resource_server.disable", "rsrv_Z", Some(2), 3),
+        ]
+    );
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

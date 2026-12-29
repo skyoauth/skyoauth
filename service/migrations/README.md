@@ -3618,7 +3618,10 @@ its finalize transaction (`docs/proposals/m2-decision-record.md`).
   and the grant keep their `0006` rule for those that never issued
   (ADR-008, Context). Every name is in `KNOWN_CONSTRAINTS`, so the registry
   maps the refusal to `Invariant` `ForeignKey` and the admin writes answer
-  409 `conflict` (`not_approvable` at the approve of a pending delete).
+  409 `conflict`. Only an applied grant delete, whose read for a snapshot
+  (below) takes no lock, can still meet it: a binding delete and the
+  approve of a pending grant delete read under the row's `FOR UPDATE`
+  lock, which a snapshot's insert waits for, so they refuse first.
   The binding and grant deletes also read for a snapshot, so they refuse
   one at the request, pending or applied, before the `DELETE`
   (409 `conflict`), and again at the approve of a pending delete

@@ -1131,7 +1131,13 @@ async fn each_dry_run_previews_its_writes_rows() {
 
     // A resource server, its assignment, action and checker.
     let profiles = json!(["wif", "human_cli"]);
-    let versions_of = json!([{"v": 2}, 1.5, "x"]);
+    // The schema defines the dimensions the action requires; the assignment
+    // admits both its versions.
+    let versions_of = json!([
+        {"version": 1, "dimensions": {"region": {"required": true}, "team": {"required": false}}},
+        {"version": 2, "dimensions": {"region": {"required": true}}},
+    ]);
+    let admitted = json!([1, 2]);
     let server = writes
         .write(
             post.clone(),
@@ -1159,7 +1165,7 @@ async fn each_dry_run_previews_its_writes_rows() {
             routes::TENANT_ASSIGNMENTS,
             &fill(routes::TENANT_ASSIGNMENTS, &[&rs]),
             json!({"tenant_id": "ten_a", "allowed_profiles": profiles,
-                   "allowed_scopes": ["read", "write"], "constraint_versions": versions_of,
+                   "allowed_scopes": ["read", "write"], "constraint_versions": admitted,
                    "status": "enabled"}),
         )
         .await;
@@ -1169,7 +1175,7 @@ async fn each_dry_run_previews_its_writes_rows() {
             routes::TENANT_ASSIGNMENT,
             &fill(routes::TENANT_ASSIGNMENT, &[&rs, &id(&assignment)]),
             json!({"allowed_profiles": ["wif"], "allowed_scopes": ["read"],
-                   "constraint_versions": [], "status": "enabled",
+                   "constraint_versions": [1], "status": "enabled",
                    "expected_revision": revision(&assignment)}),
         )
         .await;
@@ -1549,6 +1555,98 @@ async fn a_dry_run_refuses_as_its_write() {
     assert_eq!(preview.status, StatusCode::OK, "{preview:?}");
     assert_eq!(preview.body["acknowledgement_required"], true);
     assert_eq!(preview.body["mode"], "success_widening");
+    assert!(snapshot(&pool).await == before);
+    db.drop([pool]).await;
+}
+
+/// A dry run refuses as its write refuses the constraint checks, the same
+/// status and body, and both write nothing: `constraint_versions` not in
+/// its form on a resource server create and replace and an assignment
+/// replace (400 `invalid_request`), an action requiring a dimension its
+/// server's schema does not define, and a resource server replace that
+/// leaves out a dimension an enabled action requires (409 `conflict`).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_dry_run_refuses_the_constraint_checks_as_its_write() {
+    let (db, pool) = seeded().await;
+    // `rs_2`'s schema defines `region`, which its action `act_2` requires;
+    // `rs_1` keeps the seeded `[]`, which defines no dimension.
+    sqlx::raw_sql(
+        "UPDATE resource_server SET constraint_versions = \
+           '[{\"version\": 1, \"dimensions\": {\"region\": {\"required\": true}}}]', \
+           revision = revision + 1 WHERE id = 'rs_2'; \
+         INSERT INTO resource_action (id, resource_server_id, action_name, required_scopes, \
+           accepted_profiles, required_resource_dimensions, live_check_required, status) \
+         VALUES ('act_2', 'rs_2', 'deploy', '[\"read\"]', '[\"wif\"]', '[\"region\"]', \
+           false, 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let router = router(&pool);
+    let server_body = |versions: Value, revision: i64| {
+        json!({"name": "renamed", "allowed_profiles": ["wif"], "scopes": ["read"],
+               "constraint_versions": versions, "status": "enabled",
+               "expected_revision": revision})
+    };
+    let action_body = json!({"action_name": "read", "required_scopes": ["read"],
+                             "accepted_profiles": ["wif"],
+                             "required_resource_dimensions": ["region"],
+                             "live_check_required": false, "stream_capable": false,
+                             "max_stream_duration_seconds": null,
+                             "max_session_lease_seconds": 15, "status": "enabled"});
+    let invalid = (StatusCode::BAD_REQUEST, json!({"error": "invalid_request"}));
+    let conflict = (StatusCode::CONFLICT, json!({"error": "conflict"}));
+    let cases = [
+        (
+            Method::POST,
+            admin_http::RESOURCE_SERVERS.to_owned(),
+            json!({"audience": "https://api-new.example", "name": "new api",
+                   "allowed_profiles": ["wif"], "scopes": ["read"],
+                   "constraint_versions": [], "status": "enabled"}),
+            &invalid,
+        ),
+        (
+            Method::PATCH,
+            fill(admin_http::RESOURCE_SERVER, &["rs_1"]),
+            server_body(json!([{"version": 2, "dimensions": {}}]), 1),
+            &invalid,
+        ),
+        (
+            Method::PATCH,
+            fill(admin_http::TENANT_ASSIGNMENT, &["rs_1", "ata_1"]),
+            json!({"allowed_profiles": ["wif"], "allowed_scopes": ["read"],
+                   "constraint_versions": [2], "status": "enabled", "expected_revision": 1}),
+            &invalid,
+        ),
+        (
+            Method::POST,
+            fill(admin_http::RESOURCE_ACTIONS, &["rs_1"]),
+            action_body.clone(),
+            &conflict,
+        ),
+        (
+            Method::PATCH,
+            fill(admin_http::RESOURCE_SERVER, &["rs_2"]),
+            server_body(json!([{"version": 1, "dimensions": {}}]), 2),
+            &conflict,
+        ),
+    ];
+    let before = snapshot(&pool).await;
+    for (method, path, body, expected) in cases {
+        let refused = send(&router, Some(KEY_ROOT), &method, &path, &body).await;
+        assert_eq!(
+            (refused.status, &refused.body),
+            (expected.0, &expected.1),
+            "{method} {path}"
+        );
+        let dry_run = send(&router, Some(KEY_ROOT), &method, &dry(&path), &body).await;
+        assert_eq!(
+            (dry_run.status, &dry_run.body),
+            (refused.status, &refused.body),
+            "{method} {path}"
+        );
+    }
     assert!(snapshot(&pool).await == before);
     db.drop([pool]).await;
 }

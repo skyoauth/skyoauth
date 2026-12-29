@@ -198,9 +198,15 @@ fn server(id: &str, audience: &str) -> NewResourceServer {
         name: format!("Server {id}"),
         allowed_profiles: vec![Profile::Wif],
         scopes: vec!["projects:read".into(), "projects:write".into()],
-        constraint_versions: vec![json!(1)],
+        // The actions of `rs_1` require `project`.
+        constraint_versions: vec![project_schema()],
         status: Status::Enabled,
     }
+}
+
+/// A resource server schema whose version 1 defines `project`.
+fn project_schema() -> serde_json::Value {
+    json!({"version": 1, "dimensions": {"project": {"required": true}}})
 }
 
 fn assignment(id: &str, resource_server_id: &str, tenant_id: &str) -> NewAudienceTenantAssignment {
@@ -768,7 +774,7 @@ async fn call(
                     name: "Created".into(),
                     allowed_profiles: vec![Profile::Wif],
                     scopes: vec!["projects:read".into()],
-                    constraint_versions: vec![],
+                    constraint_versions: vec![json!({"version": 1, "dimensions": {}})],
                     status: Status::Enabled,
                 },
             )
@@ -784,7 +790,10 @@ async fn call(
                     name: "Server renamed".into(),
                     allowed_profiles: vec![Profile::Wif],
                     scopes: vec!["projects:read".into(), "projects:write".into()],
-                    constraint_versions: vec![json!(1)],
+                    constraint_versions: vec![
+                        project_schema(),
+                        json!({"version": 2, "dimensions": {}}),
+                    ],
                     status: Status::Enabled,
                 },
             )
@@ -802,7 +811,7 @@ async fn call(
                     tenant_id: "ten_a".into(),
                     allowed_profiles: vec![Profile::Wif],
                     allowed_scopes: vec!["projects:read".into()],
-                    constraint_versions: vec![],
+                    constraint_versions: vec![json!(1)],
                     status: Status::Enabled,
                 },
             )
@@ -1477,7 +1486,7 @@ async fn an_update_names_its_action_from_what_it_changes() {
             AudienceTenantAssignmentChanges {
                 allowed_profiles: a.allowed_profiles.clone(),
                 allowed_scopes: a.allowed_scopes.clone(),
-                constraint_versions: vec![json!(2)],
+                constraint_versions: vec![json!(1), json!(2)],
                 status: Status::Disabled,
             },
         ),
@@ -1486,7 +1495,7 @@ async fn an_update_names_its_action_from_what_it_changes() {
             AudienceTenantAssignmentChanges {
                 allowed_profiles: a.allowed_profiles.clone(),
                 allowed_scopes: a.allowed_scopes.clone(),
-                constraint_versions: vec![json!(3)],
+                constraint_versions: vec![json!(1), json!(3)],
                 status: Status::Enabled,
             },
         ),
@@ -1865,7 +1874,7 @@ async fn disables_compare_and_keep_jsonb_as_stored() {
     assert_eq!(stored.revision, 2);
     assert_ne!(stored.constraint_versions, [json!(1)]);
     let mut changes = assignment_changes(&stored, Status::Disabled, false);
-    changes.constraint_versions = vec![json!(2)];
+    changes.constraint_versions = vec![json!(1), json!(2)];
     let before = snapshot(&pool).await;
     let result = committed(&pool, async |tx| {
         admin::update_audience_tenant_assignment(tx, &sec, "asgn_a", 2, &changes).await
@@ -1909,14 +1918,18 @@ async fn disables_compare_and_keep_jsonb_as_stored() {
 }
 
 /// A resource server update classifies its write as an assignment update
-/// does, comparing the columns as `jsonb` in PostgreSQL: constraint
-/// versions stored as `[1.0, {"b": 2.0, "a": 1}]` and submitted as
-/// `[1, {"a": 1, "b": 2}]` (a trailing zero, another key order), which
-/// differ as `serde_json::Value`s, are unchanged for both, so a status
-/// change is `.disable` and then `.enable` for both alike, and other
-/// versions with a status change are `.update` for both. A resource
+/// does, comparing the columns as `jsonb` in PostgreSQL: a server's
+/// constraint versions stored as
+/// `[{"dimensions": {"project": {"required": true}}, "version": 1.0},
+/// {"version": 2.0, "dimensions": {}}]` and submitted as
+/// `[{"version": 1, "dimensions": {"project": {"required": true}}},
+/// {"version": 2, "dimensions": {}}]`, and an assignment's stored as
+/// `[1.0, 2.0]` and submitted as `[1, 2]` (a trailing zero, another key
+/// order), which differ as `serde_json::Value`s, are unchanged for both, so
+/// a status change is `.disable` and then `.enable` for both alike, and
+/// other versions with a status change are `.update` for both. A resource
 /// server's other name or another profile with a status change is
-/// `.update` too. Before each write the versions are stored again as
+/// `.update` too. Before each write the versions are stored again with
 /// `1.0`, so each compares against them.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
@@ -1924,27 +1937,43 @@ async fn a_resource_server_update_compares_jsonb_as_an_assignment_does() {
     let (db, pool) = seeded().await;
     let ids = SequentialIds::new();
     let sec = request(KEY_SEC, &ids);
-    let stored = "[1.0, {\"b\": 2.0, \"a\": 1}]";
-    let same = vec![json!(1), json!({"a": 1, "b": 2})];
+    let stored = "[{\"dimensions\": {\"project\": {\"required\": true}}, \"version\": 1.0}, \
+                  {\"version\": 2.0, \"dimensions\": {}}]";
+    let same = vec![
+        json!({"version": 1, "dimensions": {"project": {"required": true}}}),
+        json!({"version": 2, "dimensions": {}}),
+    ];
+    let stored_versions = "[1.0, 2.0]";
+    let same_versions = vec![json!(1), json!(2)];
     let rs = registry::get_resource_server(&pool, "rs_3").await.unwrap();
     let asgn = registry::get_audience_tenant_assignment(&pool, "asgn_a3")
         .await
         .unwrap();
     let mut actions = Vec::new();
-    for (versions, status) in [
-        (same.clone(), Status::Disabled),
-        (same.clone(), Status::Enabled),
-        (vec![json!(2)], Status::Disabled),
+    for (versions, assignment_versions, status) in [
+        (same.clone(), same_versions.clone(), Status::Disabled),
+        (same.clone(), same_versions.clone(), Status::Enabled),
+        (
+            vec![json!({"version": 1, "dimensions": {}})],
+            vec![json!(1)],
+            Status::Disabled,
+        ),
     ] {
         set_jsonb(&pool, "resource_server", "rs_3", stored).await;
-        set_jsonb(&pool, "audience_tenant_assignment", "asgn_a3", stored).await;
+        set_jsonb(
+            &pool,
+            "audience_tenant_assignment",
+            "asgn_a3",
+            stored_versions,
+        )
+        .await;
         let before = registry::get_resource_server(&pool, "rs_3").await.unwrap();
         assert_ne!(before.constraint_versions, same);
         let changes = ResourceServerChanges {
             name: rs.name.clone(),
             allowed_profiles: rs.allowed_profiles.clone(),
             scopes: rs.scopes.clone(),
-            constraint_versions: versions.clone(),
+            constraint_versions: versions,
             status,
         };
         let server = committed(&pool, async |tx| {
@@ -1955,11 +1984,11 @@ async fn a_resource_server_update_compares_jsonb_as_an_assignment_does() {
         let before = registry::get_audience_tenant_assignment(&pool, "asgn_a3")
             .await
             .unwrap();
-        assert_ne!(before.constraint_versions, same);
+        assert_ne!(before.constraint_versions, same_versions);
         let changes = AudienceTenantAssignmentChanges {
             allowed_profiles: asgn.allowed_profiles.clone(),
             allowed_scopes: asgn.allowed_scopes.clone(),
-            constraint_versions: versions,
+            constraint_versions: assignment_versions,
             status,
         };
         let assignment = committed(&pool, async |tx| {
@@ -2305,7 +2334,7 @@ async fn a_refused_registry_write_leaves_nothing() {
         name: "dup".into(),
         allowed_profiles: vec![Profile::Wif],
         scopes: vec!["projects:read".into()],
-        constraint_versions: vec![],
+        constraint_versions: vec![json!({"version": 1, "dimensions": {}})],
         status: Status::Enabled,
     };
     refused(
@@ -2317,7 +2346,7 @@ async fn a_refused_registry_write_leaves_nothing() {
         tenant_id: "ten_a".into(),
         allowed_profiles: vec![Profile::Wif],
         allowed_scopes: vec!["projects:read".into()],
-        constraint_versions: vec![],
+        constraint_versions: vec![json!(1)],
         status: Status::Enabled,
     };
     let result = admin::create_audience_tenant_assignment(&mut tx, &sec, &missing_server).await;
@@ -2716,7 +2745,7 @@ async fn a_disabled_tenant_takes_only_disable_only_assignment_writes() {
         tenant_id: tenant_id.into(),
         allowed_profiles: vec![Profile::Wif],
         allowed_scopes: vec!["projects:read".into()],
-        constraint_versions: vec![],
+        constraint_versions: vec![json!(1)],
         status,
     };
     for key in NEITHER.into_iter().chain([KEY_TRUST_A]) {
@@ -3311,4 +3340,709 @@ async fn gates_a_checker_key(refusing_state: AlgorithmState) {
     drop(guard);
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
+}
+
+// Constraint schemas: the form of `constraint_versions` and the dimensions
+// of the actions (see the module docs of `admin`, "Constraint schemas").
+
+/// A resource server schema whose version 1 defines no dimension.
+fn empty_schema() -> serde_json::Value {
+    json!({"version": 1, "dimensions": {}})
+}
+
+/// The changes that keep every column of `before` but its constraint
+/// versions and status.
+fn server_changes(
+    before: &ResourceServer,
+    constraint_versions: Vec<serde_json::Value>,
+    status: Status,
+) -> ResourceServerChanges {
+    ResourceServerChanges {
+        name: before.name.clone(),
+        allowed_profiles: before.allowed_profiles.clone(),
+        scopes: before.scopes.clone(),
+        constraint_versions,
+        status,
+    }
+}
+
+/// The changes that keep every column of `before` but its required
+/// dimensions and status.
+fn action_changes(
+    before: &ResourceAction,
+    dimensions: &[&str],
+    status: Status,
+) -> ResourceActionChanges {
+    ResourceActionChanges {
+        required_scopes: before.required_scopes.clone(),
+        accepted_profiles: before.accepted_profiles.clone(),
+        required_resource_dimensions: dimensions.iter().map(|&name| name.into()).collect(),
+        live_check_required: before.live_check_required,
+        stream_capable: before.stream_capable,
+        max_stream_duration_seconds: before.max_stream_duration_seconds,
+        max_session_lease_seconds: before.max_session_lease_seconds,
+        status,
+    }
+}
+
+/// An action rule `name` of `server` that requires `dimensions`.
+fn action_create(server: &str, name: &str, dimensions: &[&str], status: Status) -> ActionCreate {
+    ActionCreate {
+        resource_server_id: server.into(),
+        action_name: name.into(),
+        required_scopes: vec!["projects:read".into()],
+        accepted_profiles: vec![Profile::Wif],
+        required_resource_dimensions: dimensions.iter().map(|&name| name.into()).collect(),
+        live_check_required: true,
+        stream_capable: false,
+        max_stream_duration_seconds: None,
+        max_session_lease_seconds: 5,
+        status,
+    }
+}
+
+/// `ids`, seeded with `seed`, has given no ID yet.
+#[track_caller]
+fn assert_no_id_taken(ids: &SequentialIds, seed: u64) {
+    let fresh = SequentialIds::with_seed(seed);
+    for kind in IdKind::ALL {
+        assert_eq!(ids.new_id(kind), fresh.new_id(kind), "{kind:?}");
+    }
+}
+
+/// The current row of the resource server `id`.
+async fn server_row(pool: &PgPool, id: &str) -> ResourceServer {
+    registry::get_resource_server(pool, id).await.unwrap()
+}
+
+/// The current row of the action rule `id`.
+async fn action_row(pool: &PgPool, id: &str) -> ResourceAction {
+    registry::get_resource_action(pool, id).await.unwrap()
+}
+
+/// A resource server create or update whose `constraint_versions` is not in
+/// the schema form, and an assignment create or update whose versions are
+/// not strictly increasing positive integers from 1, is
+/// `InvalidConstraintSchema`, also when the update disables (it is not
+/// status-only): nothing written, no event, no ID taken. The authorization
+/// and the revision are checked first. A schema of several versions, a
+/// version without dimensions and several assignment versions apply.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn constraint_versions_not_in_their_form_write_nothing() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(61);
+    let sec = request(KEY_SEC, &ids);
+    let other = request(KEY_TRUST_A, &ids);
+    let before = snapshot(&pool).await;
+    let rule = json!({"required": true});
+    let long = "d".repeat(256);
+    let servers = [
+        vec![],
+        vec![json!(1)],
+        vec![json!({"version": 2, "dimensions": {}})],
+        vec![json!({"version": 0, "dimensions": {}})],
+        vec![json!({"version": 1.0, "dimensions": {}})],
+        vec![json!({"version": "1", "dimensions": {}})],
+        vec![empty_schema(), empty_schema()],
+        vec![json!({"version": 2, "dimensions": {}}), empty_schema()],
+        vec![json!({"version": 1})],
+        vec![json!({"version": 1, "dimensions": []})],
+        vec![json!({"version": 1, "dimensions": {}, "authorization": {}})],
+        vec![json!({"version": 1, "dimensions": {"": rule}})],
+        vec![json!({"version": 1, "dimensions": {"version": rule}})],
+        vec![json!({"version": 1, "dimensions": {"authorization": rule}})],
+        vec![json!({"version": 1, "dimensions": {long.clone(): rule}})],
+        vec![json!({"version": 1, "dimensions": {"project": {}}})],
+        vec![json!({"version": 1, "dimensions": {"project": {"required": "yes"}}})],
+        vec![json!({"version": 1, "dimensions": {"project": {"required": true, "x": 1}}})],
+    ];
+    let rs_2 = server_row(&pool, "rs_2").await;
+    for versions in servers {
+        let new = ResourceServerCreate {
+            audience: "https://created.example".into(),
+            name: "Created".into(),
+            allowed_profiles: vec![Profile::Wif],
+            scopes: vec!["projects:read".into()],
+            constraint_versions: versions.clone(),
+            status: Status::Enabled,
+        };
+        let result = committed(&pool, async |tx| {
+            admin::create_resource_server(tx, &other, &new).await
+        })
+        .await;
+        refused(result, "Unauthorized");
+        let result = committed(&pool, async |tx| {
+            admin::create_resource_server(tx, &sec, &new).await
+        })
+        .await;
+        refused(result, "InvalidConstraintSchema");
+        for status in [Status::Enabled, Status::Disabled] {
+            let changes = server_changes(&rs_2, versions.clone(), status);
+            let result = committed(&pool, async |tx| {
+                admin::update_resource_server(tx, &sec, "rs_2", rs_2.revision + 1, &changes).await
+            })
+            .await;
+            refused(result, "Registry(StaleRevision)");
+            let result = committed(&pool, async |tx| {
+                admin::update_resource_server(tx, &sec, "rs_2", rs_2.revision, &changes).await
+            })
+            .await;
+            refused(result, "InvalidConstraintSchema");
+        }
+    }
+    let assignments = [
+        vec![],
+        vec![json!(2)],
+        vec![json!(0), json!(1)],
+        vec![json!(1), json!(1)],
+        vec![json!(1), json!(3), json!(2)],
+        vec![json!(1.0)],
+        vec![json!(-1)],
+        vec![json!("1")],
+        vec![json!({"version": 1})],
+    ];
+    let asgn_a = registry::get_audience_tenant_assignment(&pool, "asgn_a")
+        .await
+        .unwrap();
+    for versions in assignments {
+        // `[1.0]` is `jsonb`-equal to the stored `[1]`: with `disabled` it
+        // makes a disable-only update, which checks nothing (see
+        // `disables_check_no_constraint_versions`).
+        let statuses: &[Status] = if versions == [json!(1.0)] {
+            &[Status::Enabled]
+        } else {
+            &[Status::Enabled, Status::Disabled]
+        };
+        let new = AssignmentCreate {
+            resource_server_id: "rs_2".into(),
+            tenant_id: "ten_a".into(),
+            allowed_profiles: vec![Profile::Wif],
+            allowed_scopes: vec!["projects:read".into()],
+            constraint_versions: versions.clone(),
+            status: Status::Enabled,
+        };
+        let result = committed(&pool, async |tx| {
+            admin::create_audience_tenant_assignment(tx, &sec, &new).await
+        })
+        .await;
+        refused(result, "InvalidConstraintSchema");
+        for &status in statuses {
+            let mut changes = assignment_changes(&asgn_a, status, false);
+            changes.constraint_versions = versions.clone();
+            let result = committed(&pool, async |tx| {
+                admin::update_audience_tenant_assignment(tx, &sec, "asgn_a", 1, &changes).await
+            })
+            .await;
+            refused(result, "InvalidConstraintSchema");
+        }
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    assert_no_id_taken(&ids, 61);
+    let ids = SequentialIds::with_seed(62);
+    let sec = request(KEY_SEC, &ids);
+    let several = vec![
+        empty_schema(),
+        json!({"version": 2, "dimensions": {"region": {"required": false}}}),
+        json!({"version": 5, "dimensions": {"d".repeat(255): {"required": true}}}),
+    ];
+    let new = ResourceServerCreate {
+        audience: "https://created.example".into(),
+        name: "Created".into(),
+        allowed_profiles: vec![Profile::Wif],
+        scopes: vec!["projects:read".into()],
+        constraint_versions: several.clone(),
+        status: Status::Enabled,
+    };
+    let created = committed(&pool, async |tx| {
+        admin::create_resource_server(tx, &sec, &new).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(created.row.constraint_versions, several);
+    let changes = server_changes(&rs_2, several.clone(), Status::Enabled);
+    committed(&pool, async |tx| {
+        admin::update_resource_server(tx, &sec, "rs_2", rs_2.revision, &changes).await
+    })
+    .await
+    .unwrap();
+    let mut changes = assignment_changes(&asgn_a, Status::Enabled, false);
+    changes.constraint_versions = vec![json!(1), json!(2), json!(7)];
+    let done = committed(&pool, async |tx| {
+        admin::update_audience_tenant_assignment(tx, &sec, "asgn_a", 1, &changes).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(done.row.constraint_versions, changes.constraint_versions);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// An action create or update (other than a disable) whose required
+/// dimensions are not all defined by version 1 of its resource server's
+/// schema is `UnknownResourceDimension`, whatever the action's status: a
+/// later version's dimension does not count, and a stored schema not in its
+/// form defines none. Nothing is written and no ID taken. An empty list
+/// needs no definition, and a missing resource server is the foreign key's
+/// refusal, after the ID, as before.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn an_action_requires_only_what_version_one_of_its_server_defines() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(63);
+    let sec = request(KEY_SEC, &ids);
+    // `rs_1`: version 1 defines `project`, version 2 `region`.
+    let rs_1 = server_row(&pool, "rs_1").await;
+    let schema = vec![
+        project_schema(),
+        json!({"version": 2, "dimensions": {"region": {"required": false}}}),
+    ];
+    let changes = server_changes(&rs_1, schema, Status::Enabled);
+    committed(&pool, async |tx| {
+        admin::update_resource_server(tx, &sec, "rs_1", rs_1.revision, &changes).await
+    })
+    .await
+    .unwrap();
+    // `rs_3`: stored outside the service, not in the schema form.
+    set_jsonb(
+        &pool,
+        "resource_server",
+        "rs_3",
+        r#"[{"version": 1, "dimensions": {"project": {"required": 1}}}]"#,
+    )
+    .await;
+    let refusing = SequentialIds::with_seed(64);
+    let sec = request(KEY_SEC, &refusing);
+    let before = snapshot(&pool).await;
+    for (server, dimensions) in [
+        ("rs_1", &["project", "region"][..]),
+        ("rs_1", &["region"]),
+        ("rs_1", &["Project"]),
+        ("rs_2", &["region"]),
+        ("rs_3", &["project"]),
+    ] {
+        for status in [Status::Enabled, Status::Disabled] {
+            let new = action_create(server, "projects.create", dimensions, status);
+            let result = committed(&pool, async |tx| {
+                admin::create_resource_action(tx, &sec, &new).await
+            })
+            .await;
+            refused(result, "UnknownResourceDimension");
+        }
+    }
+    let act_1 = action_row(&pool, "act_1").await;
+    for status in [Status::Enabled, Status::Disabled] {
+        let changes = action_changes(&act_1, &["project", "region"], status);
+        let result = committed(&pool, async |tx| {
+            admin::update_resource_action(tx, &sec, "act_1", act_1.revision, &changes).await
+        })
+        .await;
+        refused(result, "UnknownResourceDimension");
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    assert_no_id_taken(&refusing, 64);
+    // The foreign key refuses after the ID is generated.
+    for dimensions in [&["project"][..], &[]] {
+        let new = action_create("rs_missing", "projects.create", dimensions, Status::Enabled);
+        let result = committed(&pool, async |tx| {
+            admin::create_resource_action(tx, &sec, &new).await
+        })
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(AdminWriteError::Registry(RegistryError::Invariant { .. }))
+            ),
+            "{result:?}"
+        );
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    let sec = request(KEY_SEC, &ids);
+    for (server, dimensions) in [
+        ("rs_1", &["project"][..]),
+        ("rs_1", &[]),
+        ("rs_2", &[]),
+        ("rs_3", &[]),
+    ] {
+        let name = format!("projects.create{}", dimensions.len());
+        let new = action_create(server, &name, dimensions, Status::Enabled);
+        committed(&pool, async |tx| {
+            admin::create_resource_action(tx, &sec, &new).await
+        })
+        .await
+        .unwrap_or_else(|err| panic!("{server} {dimensions:?}: {err:?}"));
+    }
+    let changes = action_changes(&act_1, &[], Status::Enabled);
+    let done = committed(&pool, async |tx| {
+        admin::update_resource_action(tx, &sec, "act_1", act_1.revision, &changes).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(done.event.action, "resource_action.update");
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A resource server update whose schema's version 1 leaves out a
+/// dimension that an enabled action of the server requires is
+/// `RequiredDimensionInUse`, also when the dimension moves to a later
+/// version and when the update disables the server: nothing written, no ID
+/// taken. A disabled action does not count; once every action requiring
+/// the dimension is disabled the update applies, and re-enabling such an
+/// action, or changing it while disabled, is then
+/// `UnknownResourceDimension`.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_server_schema_keeps_what_its_enabled_actions_require() {
+    let (db, pool) = seeded().await;
+    let refusing = SequentialIds::with_seed(65);
+    let sec = request(KEY_SEC, &refusing);
+    let rs_1 = server_row(&pool, "rs_1").await;
+    let dropped = [
+        vec![empty_schema()],
+        vec![
+            empty_schema(),
+            json!({"version": 2, "dimensions": {"project": {"required": true}}}),
+        ],
+        vec![json!({"version": 1, "dimensions": {"region": {"required": true}}})],
+    ];
+    let before = snapshot(&pool).await;
+    for versions in &dropped {
+        for status in [Status::Enabled, Status::Disabled] {
+            let changes = server_changes(&rs_1, versions.clone(), status);
+            let result = committed(&pool, async |tx| {
+                admin::update_resource_server(tx, &sec, "rs_1", rs_1.revision, &changes).await
+            })
+            .await;
+            refused(result, "RequiredDimensionInUse");
+        }
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    assert_no_id_taken(&refusing, 65);
+    let ids = SequentialIds::with_seed(66);
+    let sec = request(KEY_SEC, &ids);
+    committed(&pool, async |tx| {
+        admin::disable_resource_action(tx, &sec, "act_1", 1).await
+    })
+    .await
+    .unwrap();
+    // `act_2` is still enabled.
+    let changes = server_changes(&rs_1, dropped[0].clone(), Status::Enabled);
+    let result = committed(&pool, async |tx| {
+        admin::update_resource_server(tx, &sec, "rs_1", rs_1.revision, &changes).await
+    })
+    .await;
+    refused(result, "RequiredDimensionInUse");
+    let act_2 = action_row(&pool, "act_2").await;
+    let disable = action_changes(&act_2, &["project"], Status::Disabled);
+    let done = committed(&pool, async |tx| {
+        admin::update_resource_action(tx, &sec, "act_2", act_2.revision, &disable).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(done.event.action, "resource_action.disable");
+    let done = committed(&pool, async |tx| {
+        admin::update_resource_server(tx, &sec, "rs_1", rs_1.revision, &changes).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(done.row.constraint_versions, [empty_schema()]);
+    let before = snapshot(&pool).await;
+    let act_1 = action_row(&pool, "act_1").await;
+    for changes in [
+        action_changes(&act_1, &["project"], Status::Enabled),
+        ResourceActionChanges {
+            max_session_lease_seconds: 7,
+            ..action_changes(&act_1, &["project"], Status::Disabled)
+        },
+    ] {
+        let result = committed(&pool, async |tx| {
+            admin::update_resource_action(tx, &sec, "act_1", act_1.revision, &changes).await
+        })
+        .await;
+        refused(result, "UnknownResourceDimension");
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    let enable = action_changes(&act_1, &[], Status::Enabled);
+    let done = committed(&pool, async |tx| {
+        admin::update_resource_action(tx, &sec, "act_1", act_1.revision, &enable).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(done.event.action, "resource_action.update");
+    assert_eq!(done.row.status, Status::Enabled);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A disable checks no constraint versions: a short disable and a
+/// status-only update to `disabled` apply to a resource server and an
+/// assignment whose stored versions are not in their form, and to an action
+/// whose server's stored schema defines none of its dimensions. A
+/// status-only enable of each is checked, and refused.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn disables_check_no_constraint_versions() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(67);
+    let sec = request(KEY_SEC, &ids);
+    set_jsonb(&pool, "resource_server", "rs_3", "[1]").await;
+    set_jsonb(&pool, "audience_tenant_assignment", "asgn_a3", "[2]").await;
+    set_jsonb(&pool, "resource_server", "rs_1", "[1]").await;
+    let rs_3 = server_row(&pool, "rs_3").await;
+    let disable = server_changes(&rs_3, vec![json!(1)], Status::Disabled);
+    let done = committed(&pool, async |tx| {
+        admin::update_resource_server(tx, &sec, "rs_3", rs_3.revision, &disable).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(done.event.action, "resource_server.disable");
+    let done = committed(&pool, async |tx| {
+        admin::disable_resource_server(tx, &sec, "rs_3", rs_3.revision + 1).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(done.event.action, "resource_server.disable");
+    let enable = server_changes(&rs_3, vec![json!(1)], Status::Enabled);
+    let result = committed(&pool, async |tx| {
+        admin::update_resource_server(tx, &sec, "rs_3", rs_3.revision + 2, &enable).await
+    })
+    .await;
+    refused(result, "InvalidConstraintSchema");
+    let asgn_a3 = registry::get_audience_tenant_assignment(&pool, "asgn_a3")
+        .await
+        .unwrap();
+    assert_eq!(asgn_a3.constraint_versions, [json!(2)]);
+    let disable = assignment_changes(&asgn_a3, Status::Disabled, false);
+    let done = committed(&pool, async |tx| {
+        admin::update_audience_tenant_assignment(tx, &sec, "asgn_a3", asgn_a3.revision, &disable)
+            .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(done.event.action, "audience_tenant_assignment.disable");
+    let done = committed(&pool, async |tx| {
+        admin::disable_audience_tenant_assignment(tx, &sec, "asgn_a3", asgn_a3.revision + 1).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(done.event.action, "audience_tenant_assignment.disable");
+    let enable = assignment_changes(&asgn_a3, Status::Enabled, false);
+    let result = committed(&pool, async |tx| {
+        admin::update_audience_tenant_assignment(tx, &sec, "asgn_a3", asgn_a3.revision + 2, &enable)
+            .await
+    })
+    .await;
+    refused(result, "InvalidConstraintSchema");
+    let act_1 = action_row(&pool, "act_1").await;
+    let disable = action_changes(&act_1, &["project"], Status::Disabled);
+    let done = committed(&pool, async |tx| {
+        admin::update_resource_action(tx, &sec, "act_1", act_1.revision, &disable).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(done.event.action, "resource_action.disable");
+    let done = committed(&pool, async |tx| {
+        admin::disable_resource_action(tx, &sec, "act_2", 1).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(done.event.action, "resource_action.disable");
+    let enable = action_changes(&act_1, &["project"], Status::Enabled);
+    let result = committed(&pool, async |tx| {
+        admin::update_resource_action(tx, &sec, "act_1", act_1.revision + 1, &enable).await
+    })
+    .await;
+    refused(result, "UnknownResourceDimension");
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The backend process ID of `connection`.
+async fn backend_pid(connection: &mut sqlx::PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(connection)
+        .await
+        .unwrap()
+}
+
+/// Waits until the backend `blocked` waits for a lock held by `holder`
+/// (as `admin_grant_list_set.rs` does: no sleep decides the order, only
+/// `pg_blocking_pids`, with a deadline so a test fails instead of
+/// hanging).
+async fn wait_until_blocked(pool: &PgPool, blocked: i32, holder: i32) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("SELECT $1 = ANY(pg_blocking_pids($2))")
+                .bind(holder)
+                .bind(blocked)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if waiting {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the writer never waited for the other one");
+}
+
+/// Disables `act_1` and `act_2`, the actions of `rs_1`, with the bare
+/// registry writer: a fixture step, not a write under test.
+async fn disable_actions(pool: &PgPool) {
+    for id in ["act_1", "act_2"] {
+        let before = action_row(pool, id).await;
+        let changes = action_changes(&before, &["project"], Status::Disabled);
+        registry::test_support::update_resource_action(pool, id, before.revision, &changes)
+            .await
+            .unwrap();
+    }
+}
+
+/// An action enable that holds the resource server row makes a server
+/// update that drops the action's dimension wait for it, observed with
+/// `pg_blocking_pids`; once the enable commits, the update reads the
+/// enabled action and is `RequiredDimensionInUse`, writing nothing.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_server_update_waits_for_an_action_enable() {
+    let (db, pool) = seeded().await;
+    disable_actions(&pool).await;
+    let ids = SequentialIds::with_seed(68);
+    let sec = request(KEY_SEC, &ids);
+    let act_1 = action_row(&pool, "act_1").await;
+    let rs_1 = server_row(&pool, "rs_1").await;
+    let mut first_conn = pool.acquire().await.unwrap();
+    let first_pid = backend_pid(&mut first_conn).await;
+    let mut first = Connection::begin(&mut *first_conn).await.unwrap();
+    let enable = action_changes(&act_1, &["project"], Status::Enabled);
+    let done = admin::update_resource_action(&mut first, &sec, "act_1", act_1.revision, &enable)
+        .await
+        .unwrap();
+    assert_eq!(done.event.action, "resource_action.enable");
+    let mut second_conn = pool.acquire().await.unwrap();
+    let second_pid = backend_pid(&mut second_conn).await;
+    let mut second = Connection::begin(&mut *second_conn).await.unwrap();
+    let replace = server_changes(&rs_1, vec![empty_schema()], Status::Enabled);
+    let (result, ()) = tokio::join!(
+        admin::update_resource_server(&mut second, &sec, "rs_1", rs_1.revision, &replace),
+        async {
+            wait_until_blocked(&pool, second_pid, first_pid).await;
+            first.commit().await.unwrap();
+        }
+    );
+    refused(result, "RequiredDimensionInUse");
+    second.commit().await.unwrap();
+    drop((first_conn, second_conn));
+    assert_eq!(server_row(&pool, "rs_1").await, rs_1);
+    assert_eq!(action_row(&pool, "act_1").await.status, Status::Enabled);
+    assert_eq!(last_event(&pool).await.3, "resource_action.enable");
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A server update that drops a dimension and holds the resource server
+/// row makes an action enable that requires the dimension wait for it,
+/// observed with `pg_blocking_pids`; once the update commits, the enable
+/// reads the new schema and is `UnknownResourceDimension`, writing nothing.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn an_action_enable_waits_for_a_server_update() {
+    let (db, pool) = seeded().await;
+    disable_actions(&pool).await;
+    let ids = SequentialIds::with_seed(69);
+    let sec = request(KEY_SEC, &ids);
+    let act_1 = action_row(&pool, "act_1").await;
+    let rs_1 = server_row(&pool, "rs_1").await;
+    let mut first_conn = pool.acquire().await.unwrap();
+    let first_pid = backend_pid(&mut first_conn).await;
+    let mut first = Connection::begin(&mut *first_conn).await.unwrap();
+    let replace = server_changes(&rs_1, vec![empty_schema()], Status::Enabled);
+    let done = admin::update_resource_server(&mut first, &sec, "rs_1", rs_1.revision, &replace)
+        .await
+        .unwrap();
+    assert_eq!(done.event.action, "resource_server.update");
+    let mut second_conn = pool.acquire().await.unwrap();
+    let second_pid = backend_pid(&mut second_conn).await;
+    let mut second = Connection::begin(&mut *second_conn).await.unwrap();
+    let enable = action_changes(&act_1, &["project"], Status::Enabled);
+    let (result, ()) = tokio::join!(
+        admin::update_resource_action(&mut second, &sec, "act_1", act_1.revision, &enable),
+        async {
+            wait_until_blocked(&pool, second_pid, first_pid).await;
+            first.commit().await.unwrap();
+        }
+    );
+    refused(result, "UnknownResourceDimension");
+    second.commit().await.unwrap();
+    drop((first_conn, second_conn));
+    assert_eq!(
+        server_row(&pool, "rs_1").await.constraint_versions,
+        [empty_schema()]
+    );
+    assert_eq!(action_row(&pool, "act_1").await, act_1);
+    assert_eq!(last_event(&pool).await.3, "resource_server.update");
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// As the runtime role, the checks refuse as they do for the owner, and a
+/// write that takes the resource server row's lock applies: the lock needs
+/// only the `UPDATE` privilege the grants file already gives on
+/// `resource_server`.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn the_constraint_checks_run_as_the_runtime_role() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+    let ids = SequentialIds::with_seed(70);
+    let sec = request(KEY_SEC, &ids);
+    let before = snapshot(&pool).await;
+    let new = ResourceServerCreate {
+        audience: "https://created.example".into(),
+        name: "Created".into(),
+        allowed_profiles: vec![Profile::Wif],
+        scopes: vec!["projects:read".into()],
+        constraint_versions: vec![json!(1)],
+        status: Status::Enabled,
+    };
+    let result = committed(&runtime, async |tx| {
+        admin::create_resource_server(tx, &sec, &new).await
+    })
+    .await;
+    refused(result, "InvalidConstraintSchema");
+    let rs_1 = server_row(&pool, "rs_1").await;
+    let changes = server_changes(&rs_1, vec![empty_schema()], Status::Enabled);
+    let result = committed(&runtime, async |tx| {
+        admin::update_resource_server(tx, &sec, "rs_1", rs_1.revision, &changes).await
+    })
+    .await;
+    refused(result, "RequiredDimensionInUse");
+    let new_action = action_create("rs_1", "projects.create", &["region"], Status::Enabled);
+    let result = committed(&runtime, async |tx| {
+        admin::create_resource_action(tx, &sec, &new_action).await
+    })
+    .await;
+    refused(result, "UnknownResourceDimension");
+    assert_eq!(snapshot(&pool).await, before);
+    assert_no_id_taken(&ids, 70);
+    let ids = SequentialIds::with_seed(71);
+    let sec = request(KEY_SEC, &ids);
+    let new_action = action_create("rs_2", "projects.create", &[], Status::Enabled);
+    committed(&runtime, async |tx| {
+        admin::create_resource_action(tx, &sec, &new_action).await
+    })
+    .await
+    .unwrap();
+    let rs_2 = server_row(&pool, "rs_2").await;
+    let changes = server_changes(&rs_2, vec![empty_schema()], Status::Enabled);
+    committed(&runtime, async |tx| {
+        admin::update_resource_server(tx, &sec, "rs_2", rs_2.revision, &changes).await
+    })
+    .await
+    .unwrap();
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
 }

@@ -1066,7 +1066,13 @@
 //! `{"audience","name","allowed_profiles","scopes","constraint_versions",
 //! "status"}`, all required: a profile is one of the stored profile names
 //! as a JSON string (another is 400), a scope a string, and
-//! `constraint_versions` a list of any JSON values. 201
+//! `constraint_versions` a list, whose form the writer checks (see
+//! [`crate::admin`], "Constraint schemas"): a nonempty list of
+//! `{"version":<positive integer>,"dimensions":{<name>:{"required":<bool>}}}`,
+//! the versions strictly increasing and including `1`, no other member, a
+//! dimension name nonempty, at most 255 bytes and neither `version` nor
+//! `authorization`; any other value is 400 `invalid_request`, after the
+//! role and before the ID is generated. 201
 //! `{"result":"applied","object":<the resource server>}`; an audience
 //! another resource server has is 409 `conflict`, and a value a database
 //! check refuses (an empty or spaced audience, an empty name, a scope that
@@ -1085,7 +1091,15 @@
 //! exist 404. The writer reads `{rs}` in the write's own transaction after
 //! the caller's role (a caller without it is 403, never 404) and before
 //! anything else, so a missing one is 404 whatever the body's revision or
-//! values (lead ruling on S10-0; no foreign-key refusal is mapped). Not
+//! values (lead ruling on S10-0; no foreign-key refusal is mapped). A full
+//! replace that is not disable-only (its other members as stored, under
+//! `jsonb` equality, and the status `disabled`) checks the form of
+//! `constraint_versions` as the create does (400 `invalid_request`, after
+//! the revision), then locks the resource server row and refuses a schema
+//! whose version 1 leaves out a dimension an enabled action of the server
+//! requires with 409 `conflict` (disabled actions do not count); a
+//! disable-only replace and the short disable check neither, so a disable
+//! applies whatever form the stored value has. Not
 //! covered: the full replace of a resource server whose stored
 //! `constraint_versions` cannot be decoded (only raw SQL writes one) is 500
 //! `server_error`, as `update_resource_server` reads the row strictly; its
@@ -1146,7 +1160,11 @@
 //! "status"}`, all required: the resource server is the path's, so a
 //! `resource_server_id` member is unknown (400). 201 with the assignment; a
 //! tenant that does not exist is 404, a disabled one 409 `tenant_disabled`
-//! (a disabled assignment's create too), a second assignment of the tenant
+//! (a disabled assignment's create too), a `constraint_versions` that is
+//! not a list of positive integers, strictly increasing and including `1`,
+//! 400 `invalid_request` (after the tenant, before the ID; whether the
+//! server's schema has those versions is not checked; [`crate::admin`],
+//! "Constraint schemas"), a second assignment of the tenant
 //! to the server 409 `conflict`, and a value a database check refuses 400.
 //!
 //! **The update** (`PATCH .../tenant-assignments/{assignment}`) takes
@@ -1159,7 +1177,11 @@
 //! Both answer 200 at the new revision; a moved revision is 409
 //! `stale_revision`. In a disabled tenant a full replace applies only when
 //! it is disable-only (the lists equal to the stored ones as `jsonb`, the
-//! status disabled), else 409 `tenant_disabled`. Not covered: the full
+//! status disabled), else 409 `tenant_disabled`. A full replace that is not
+//! disable-only then checks the form of `constraint_versions` as the
+//! create does (400 `invalid_request`); a disable-only one and the short
+//! disable do not, so a disable applies whatever form the stored value
+//! has. Not covered: the full
 //! replace of an assignment whose stored `constraint_versions` cannot be
 //! decoded (only raw SQL writes one) is 500 `server_error`, as
 //! `update_audience_tenant_assignment` reads the row strictly; its short
@@ -1201,7 +1223,13 @@
 //! is not), and a value a database check refuses (a name with a space or over
 //! 2048 bytes, a scope outside the scope syntax, an empty dimension, a
 //! duration outside 1 to 3600 or set on an action that is not
-//! `stream_capable`, a lease outside 1 to 15) 400.
+//! `stream_capable`, a lease outside 1 to 15) 400. Each nonempty name of
+//! `required_resource_dimensions` must be a dimension version 1 of the
+//! resource server's schema defines, whatever the action's status: the
+//! writer locks the resource server row and reads its schema (a stored
+//! schema not in its form defines none), and a name it does not define is
+//! 409 `conflict`, before the ID is generated ([`crate::admin`],
+//! "Constraint schemas").
 //!
 //! **The update** (`PATCH .../actions/{action}`) takes exactly
 //! `{"required_scopes","accepted_profiles","required_resource_dimensions",
@@ -1210,6 +1238,11 @@
 //! immutable, so naming it is 400), replacing every mutable member: 200 at
 //! the new revision, `resource_action.update`, or `.enable` or `.disable`
 //! when only the status changes; a moved revision is 409 `stale_revision`.
+//! Unless it is disable-only (every other member as stored, the status
+//! `disabled`), it checks the dimensions as the create does, after the
+//! revision: a name the server's schema does not define is 409 `conflict`,
+//! an enable of a stored action included, so an action disabled while its
+//! server's schema changed is enabled again only once its dimensions fit.
 //! It has no short form: `{"status":"disabled","expected_revision":n}`
 //! lacks members and is 400 (public-api API-157 names the objects that
 //! have one), so `disable_resource_action` is served by no route. The full
@@ -1553,12 +1586,13 @@
 //! revision (409 `stale_revision`), an enabled binding (409 `conflict`,
 //! before the gate, so before the 422), the acknowledgement (422), the
 //! policy row and the mode, the tenant's status (409 `tenant_disabled`),
-//! then a reference (a grant's binding row, or an open
-//! `service_grant_create` or `service_grant_binding_add` operation naming
-//! the binding: 409 `conflict`), read without a lock when pending and after
-//! the binding's `FOR UPDATE` lock when applied. Applied: 200 with the
-//! binding as it was at the expected revision, `principal_binding.delete`;
-//! pending: 202 with a `principal_binding_delete` operation.
+//! then a reference (a grant's binding row, a policy snapshot naming the
+//! binding, or an open `service_grant_create` or `service_grant_binding_add`
+//! operation naming the binding: 409 `conflict`), read without a lock when
+//! pending and after the binding's `FOR UPDATE` lock when applied.
+//! Applied: 200 with the binding as it was at the expected revision,
+//! `principal_binding.delete`; pending: 202 with a
+//! `principal_binding_delete` operation.
 //!
 //! **The gate.** Each widening binding write applies at once with
 //! `widening_second_approver` off (outcome `success_widening`), or under
@@ -2011,6 +2045,8 @@
 //! | | `SecondApproverRequired` (no write returns it: every gated write has its operation kind and goes pending with the gate on) | 409 | `conflict` |
 //! | | `ListSetTooLarge` (a create's submitted list set over the list-set bound of 1,024 members) | 400 | `invalid_request` |
 //! | | `ListSetFull` (an addition to a list set that already holds 1,024 members) | 409 | `conflict` |
+//! | | `InvalidConstraintSchema` (a resource server's or an assignment's submitted `constraint_versions` not in its form, "Resource servers", "Tenant assignments") | 400 | `invalid_request` |
+//! | | `UnknownResourceDimension` (an action that requires a dimension version 1 of its resource server's schema does not define, "Resource actions"), `RequiredDimensionInUse` (a resource server schema that leaves out a dimension an enabled action requires, "Resource servers") | 409 | `conflict` |
 //! | | `PolicyUnavailable` (a missing row is effectively unreachable; an unreadable signature algorithm policy: see below) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `UnsupportedIsolation` | 500 | `server_error` |
 //! | | `PublicKey(_)`, `Id(_)`, `Registry(_)` | as [`IdentityError`](crate::identity::IdentityError), [`IdError`](crate::ids::IdError), [`RegistryError`](crate::persistence::registry::RegistryError) | |
