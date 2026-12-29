@@ -23,11 +23,22 @@
 //! - **Another tenant's object on the caller's own path is the 404 of a
 //!   missing one**
 //!   (`a49_neg_another_tenants_object_read_on_own_path_is_the_404_of_a_missing_one`).
+//! - **Every tenant read route of the router's tables is probed**
+//!   (`a49_neg_every_tenant_read_route_shows_nothing_of_the_other_tenant`):
+//!   the probes are built from
+//!   [`super::a22_tls_claims::READ_ROUTES`], so a new route under a tenant's
+//!   path is probed with no edit here, and one with a new path parameter
+//!   fails until [`route_uri`] names a row for it. Each route serves the
+//!   caller's own row (the control), answers the other tenant's path as a
+//!   tenant that does not exist, and, where it names an object, the other
+//!   tenant's object on the own path as a missing one. A new table of the
+//!   service is seen once `READ_ROUTES` lists it.
 
 use std::collections::BTreeSet;
 
 use serde_json::Value;
 
+use super::a22_tls_claims::READ_ROUTES;
 use super::a49_wire::{Fixture, TRUST_A, TRUST_B, seed_keysets};
 use super::a49_workload_wire::{Letter, RIGHTFUL, stage, tenant};
 use super::ledger::{assert_unchanged, ledger};
@@ -203,5 +214,71 @@ async fn a49_neg_another_tenants_object_read_on_own_path_is_the_404_of_a_missing
     }
     let after = ledger(&fixture.pool).await;
     assert_unchanged("another tenant's object read on own path", &before, &after);
+    fixture.drop().await;
+}
+
+/// `route` on the path of tenant `path`, naming the rows of `l`.
+fn route_uri(route: &str, path: &str, l: Letter) -> String {
+    let uri = [
+        ("{tenant}", path.to_owned()),
+        ("{operation}", format!("op_{l}1")),
+        ("{keyset}", format!("ks_{l}1")),
+        ("{version}", format!("kv_{l}1")),
+        ("{source}", format!("tsrc_{l}1")),
+        ("{principal}", format!("wld_{l}_p")),
+        ("{service}", format!("svc_{l}_x")),
+        ("{binding}", format!("bnd_{l}_x")),
+        ("{grant}", format!("grt_{l}_x")),
+    ]
+    .iter()
+    .fold(route.to_owned(), |uri, (name, id)| uri.replace(name, id));
+    assert!(!uri.contains('{'), "{route}: no row for a path parameter");
+    uri
+}
+
+#[tokio::test]
+async fn a49_neg_every_tenant_read_route_shows_nothing_of_the_other_tenant() {
+    let fixture = reads_stage().await;
+    let routes: Vec<&str> = READ_ROUTES
+        .iter()
+        .flat_map(|table| table.iter())
+        .copied()
+        .filter(|route| route.starts_with("/admin/v1/tenants/{tenant}"))
+        .collect();
+    assert!(routes.len() >= 17, "{routes:?}");
+    let forbidden = wire_error("forbidden");
+    let not_found = wire_error("not_found");
+    let before = ledger(&fixture.pool).await;
+    let callers: [(&str, u8, Letter, Letter); 2] = [
+        ("ten_a's trust_admin", TRUST_A, "a", "b"),
+        ("ten_b's trust_admin", TRUST_B, "b", "a"),
+    ];
+    for (who, seed, own, other) in callers {
+        for route in &routes {
+            let read = route_uri(route, tenant(own), own);
+            fixture.assert_ok(
+                &fixture.get(seed, &read).await,
+                &format!("{who} GET {read}"),
+            );
+
+            let reference = route_uri(route, "ten_zzz", other);
+            let missing = fixture.get(seed, &reference).await;
+            assert_wire_error(&missing, &forbidden, &format!("{who} GET {reference}"));
+            let read = route_uri(route, tenant(other), other);
+            let answer = fixture.get(seed, &read).await;
+            assert_eq!(answer, missing, "{who} GET {read}: not a missing tenant's");
+
+            if route.matches('{').count() > 1 {
+                let absent = route_uri(route, tenant(own), "z");
+                let missing = fixture.get(seed, &absent).await;
+                assert_wire_error(&missing, &not_found, &format!("{who} GET {absent}"));
+                let read = route_uri(route, tenant(own), other);
+                let answer = fixture.get(seed, &read).await;
+                assert_eq!(answer, missing, "{who} GET {read}: not a missing one's");
+            }
+        }
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("the tenant read routes' probes", &before, &after);
     fixture.drop().await;
 }

@@ -1555,6 +1555,7 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a49_reads::a49_pos_each_trust_admin_reads_its_own_objects",
   "nextest:skyoauth-scenarios/pg/security::a49_reads::a49_neg_a_read_on_the_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist",
   "nextest:skyoauth-scenarios/pg/security::a49_reads::a49_neg_another_tenants_object_read_on_own_path_is_the_404_of_a_missing_one",
+  "nextest:skyoauth-scenarios/pg/security::a49_reads::a49_neg_every_tenant_read_route_shows_nothing_of_the_other_tenant",
   "nextest:skyoauth-scenarios/pg/security::a49_trust_ids::a49_pos_identical_trust_object_labels_in_two_tenants_get_distinct_generated_ids",
   "nextest:skyoauth-scenarios/pg/security::a49::a49_neg_a_name_in_another_tenant_neither_collides_nor_shows",
   "nextest:skyoauth-scenarios/pg/security::a49::a49_neg_a_refused_create_consumes_no_id",
