@@ -356,7 +356,8 @@ async fn a65_neg_the_served_checker_create_of_a_refused_key_is_refused() {
     let served = served().await;
     let body = json!({
         "audience": "https://a65.example", "name": "A65 API", "allowed_profiles": ["wif"],
-        "scopes": ["read"], "constraint_versions": [], "status": "enabled",
+        "scopes": ["read"], "constraint_versions": [{"version": 1, "dimensions": {}}],
+        "status": "enabled",
     });
     let body_file = file(
         &served.installation,

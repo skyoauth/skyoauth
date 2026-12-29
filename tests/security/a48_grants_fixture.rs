@@ -710,7 +710,7 @@ pub(super) async fn provision(stage: &Stage) -> Provisioned {
         "name": "a48",
         "allowed_profiles": ["wif"],
         "scopes": ["read", "write"],
-        "constraint_versions": [],
+        "constraint_versions": [{"version": 1, "dimensions": {}}],
         "status": "enabled",
     });
     let server = stage
@@ -727,7 +727,7 @@ pub(super) async fn provision(stage: &Stage) -> Provisioned {
         "tenant_id": "ten_a",
         "allowed_profiles": ["wif"],
         "allowed_scopes": ["read", "write"],
-        "constraint_versions": [],
+        "constraint_versions": [1],
         "status": "enabled",
     });
     let assignments = TENANT_ASSIGNMENTS.replace("{rs}", &server_id);

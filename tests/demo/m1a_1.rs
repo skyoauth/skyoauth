@@ -411,7 +411,8 @@ async fn journey(installation: &mut Installation) -> Transcript {
     );
     let server_body = json!({
         "audience": AUDIENCE, "name": SERVER_NAME, "allowed_profiles": ["wif"],
-        "scopes": ["read"], "constraint_versions": [], "status": "enabled",
+        "scopes": ["read"], "constraint_versions": [{"version": 1, "dimensions": {}}],
+        "status": "enabled",
     });
     t.note(format!(
         "server.json: name {SERVER_NAME}, audience {AUDIENCE}, profiles wif, scopes read"
@@ -440,7 +441,7 @@ async fn journey(installation: &mut Installation) -> Transcript {
 
     let assignment_body = json!({
         "tenant_id": tenant_id, "allowed_profiles": ["wif"], "allowed_scopes": ["read"],
-        "constraint_versions": [], "status": "enabled",
+        "constraint_versions": [1], "status": "enabled",
     });
     t.note("assignment.json: the tenant, profiles wif, scopes read");
     t.command(

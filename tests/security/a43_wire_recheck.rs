@@ -125,7 +125,7 @@ async fn pending_writes(stage: &Stage, x: &Audiences) -> [Value; 2] {
 async fn set_assignment_b(stage: &Stage, x: &Audiences, enabled: bool, revision: i64) {
     let body = if enabled {
         json!({
-            "allowed_profiles": ["wif"], "allowed_scopes": ["read"], "constraint_versions": [],
+            "allowed_profiles": ["wif"], "allowed_scopes": ["read"], "constraint_versions": [1],
             "status": "enabled", "expected_revision": revision,
         })
     } else {
