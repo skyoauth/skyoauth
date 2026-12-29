@@ -20,6 +20,8 @@ Work plan from the lead's readiness consultation at main b60fb1c (M1a declared).
 
 - 12-29 12:45 merged: #616 (3f95de7). Branches must be up to date: serialize #617 -> #618 -> #621 (WP1 PR A, signed ab14118) / #619 (reviewed; docs fix pending) / #620 (T3, signed 6567fac). Sessions merge main only when told.
 
+- 12-29 13:41 merged: #617 (cdf335e, envoy-k3s backend). Next: #618 (merging main), then #620, #621, #619.
+
 ## 1. Coding lane (one PR each, in order; C7 and C14 can move earlier to fill gaps)
 | ID | Work (tasks) | Needs | Closes, with test WP |
 |---|---|---|---|
