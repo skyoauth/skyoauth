@@ -63,7 +63,7 @@ use std::{
     net::{TcpListener, TcpStream},
     os::unix::fs::{PermissionsExt as _, symlink},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -205,6 +205,40 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// Waits for `child`, its output piped, to end, which must come within
+/// [`RUN_LIMIT`] (a run left waiting on a token that never answers would
+/// otherwise hang the test: it is stopped, and the test fails); its status,
+/// stdout and stderr.
+fn ended(mut child: Child) -> (ExitStatus, String, String) {
+    let limit = Instant::now() + RUN_LIMIT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the run did not end within {RUN_LIMIT:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    (status, stdout, stderr)
 }
 
 /// A finished run of the binary.
@@ -473,33 +507,7 @@ impl Store {
     /// the test: it is stopped, and the test fails). Checks that the run
     /// prints none of [`Self::hidden`].
     fn finish(&self, mut command: Command) -> Run {
-        let mut child = command.spawn().unwrap();
-        let limit = Instant::now() + RUN_LIMIT;
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() > limit {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("the run did not end within {RUN_LIMIT:?}");
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
-        let mut stdout = String::new();
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_string(&mut stdout)
-            .unwrap();
-        let mut stderr = String::new();
-        child
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut stderr)
-            .unwrap();
+        let (status, stdout, stderr) = ended(command.spawn().unwrap());
         let run = Run {
             code: status.code().unwrap(),
             stdout,
@@ -1109,20 +1117,21 @@ impl Store {
     /// process that sees this store's `SOFTHSM2_CONF`: what calls the module
     /// itself needs it in its environment.
     fn child(&self, name: &str, always_authenticate: bool) {
-        let output = Command::new(std::env::current_exe().unwrap())
+        let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--ignored", "--nocapture"])
             .env("SOFTHSM2_CONF", &self.conf)
             .env(CHILD_MODULE, module())
             .env(CHILD_PIN_FILE, &self.pin_file)
             .env(CHILD_ALWAYS, always_authenticate.to_string())
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let (status, stdout, stderr) = ended(child);
         assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{name}: {stdout}{}",
-            String::from_utf8_lossy(&output.stderr)
+            status.success() && stdout.contains("1 passed"),
+            "{name}: {stdout}{stderr}"
         );
     }
 }

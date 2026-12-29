@@ -120,11 +120,12 @@ the C1 controls U+0080 to U+009F.
   a decision's second connection, the write not sent): `the TLS handshake
   failed: --pkcs11-object: the token did not sign the handshake within
   --total-wait`. A late result is forgotten, never read or dropped on the
-  thread that made it. Because the token's open
-  now counts against the total wait, a decision at its least total wait
-  has only the second's margin over the write's idle wait left for the
-  open and the reads: a slow token then ends it with the write not sent
-  (exit 6); a longer `--total-wait` gives it room.
+  thread that made it, and one taken after the deadline is late too.
+  A decision's write is sent only while the time left covers
+  `--idle-wait` (60 s by default), so its `--total-wait` must be above
+  the idle wait, at least 61 s at the default, and the token's open, now
+  counted against the total wait, comes out of the difference with the
+  reads: with too little left, the write is not sent (exit 6).
 - A call that never returns is left in the module, and the process exits
   with it there (exit 6 at the deadline, not later). One exception: a
   module whose load, or a `dlopen` it makes itself, never returns holds
@@ -205,9 +206,10 @@ hangs (exit 6 at the 51 s total wait, no connection); once a cancel's
 second connection is accepted, its handshake's `C_Sign` hangs (exit 6, no
 request on that connection). Both runs must end within 15 s of the
 deadline. A cancel whose two handshakes the token signs is exit 0. A key
-with `CKA_ALWAYS_AUTHENTICATE` is checked by a unit test only:
-`softhsm2-util` cannot import one, and the test process cannot load the
-module with its own store. The mismatched objects are made by importing one key, then
+with `CKA_ALWAYS_AUTHENTICATE`, which `softhsm2-util` cannot import, is
+generated on the token by a child process of the test binary, which sees
+the store's `SOFTHSM2_CONF`, and is refused beside the same pair without
+the attribute. The mismatched objects are made by importing one key, then
 removing its private key object's file from SoftHSM2's store (the one new
 object file without the label in plain text), and importing the other key's
 private key object alone.

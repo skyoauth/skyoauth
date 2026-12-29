@@ -300,6 +300,93 @@ fn the_time_left_is_until_the_deadline() {
     assert!(left > Duration::from_secs(50) && left <= Duration::from_secs(60));
 }
 
+// A caller held up after the thread started, or while the thread waited to
+// hand its result over, is stood for by the time left it reads.
+//
+// Mutants: the time left not read again (a deadline passed before the wait,
+// or a result taken after it, counted as in time); a result taken too late
+// dropped, so that a key opened too late would be closed and finalized.
+#[test]
+fn a_result_taken_after_the_deadline_is_late_and_forgotten() {
+    let result = Arc::new(());
+    for (times, expected) in [
+        (vec![None], Waited::Late),
+        (vec![Some(Duration::from_secs(60)), None], Waited::Late),
+    ] {
+        let (sender, receiver) = mpsc::sync_channel(0);
+        let sent = Arc::clone(&result);
+        let worker = thread::spawn(move || sender.send(Some(sent)).map_err(mem::forget));
+        let mut times = times.into_iter();
+        let waited = handed_over(&receiver, || times.next().unwrap());
+        assert_eq!(waited, expected);
+        assert_eq!(times.next(), None, "every read made");
+        drop(receiver);
+        let _ = worker.join().unwrap();
+    }
+    // Neither handed-over nor refused value was dropped.
+    assert_eq!(Arc::strong_count(&result), 3);
+    // Both reads within the deadline: the result is taken.
+    let (sender, receiver) = mpsc::sync_channel(0);
+    let worker = thread::spawn(move || sender.send(Some(7_u8)));
+    assert_eq!(
+        handed_over(&receiver, || Some(Duration::from_secs(60))),
+        Waited::Done(Some(7))
+    );
+    worker.join().unwrap().unwrap();
+}
+
+/// The deadline `wait` from now.
+fn after(wait: Duration) -> Option<Instant> {
+    Instant::now().checked_add(wait)
+}
+
+/// A session whose close does not return until released.
+struct BlockedClose {
+    closing: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+impl Drop for BlockedClose {
+    fn drop(&mut self) {
+        self.closing.send(()).unwrap();
+        self.release.recv().unwrap();
+    }
+}
+
+// Mutants: `abandoned` read once only, so that a wait running out during the
+// close still starts the finalize; the module's handle not leaked then; the
+// finalize skipped with nobody having given up.
+#[test]
+fn no_finalize_starts_once_the_close_outlasts_the_wait() {
+    for give_up in [true, false] {
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let context = Arc::new(());
+        let (closing, close_started) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let worker = {
+            let abandoned = Arc::clone(&abandoned);
+            let context = Arc::clone(&context);
+            thread::spawn(move || {
+                let mut session = Some(BlockedClose {
+                    closing,
+                    release: released,
+                });
+                let mut finalized = false;
+                tear_down(&abandoned, &mut session, true, &context, |_| {
+                    finalized = true
+                });
+                finalized
+            })
+        };
+        close_started.recv_timeout(Duration::from_secs(10)).unwrap();
+        abandoned.store(give_up, Ordering::SeqCst);
+        release.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), !give_up);
+        // Given up on, one handle is leaked: the module stays loaded.
+        assert_eq!(Arc::strong_count(&context), if give_up { 2 } else { 1 });
+    }
+}
+
 // The waiting seam of the handshake's signature, with a call standing for
 // the module's (a test cannot make a token answer late on demand; the
 // `pkcs11` target's late token is a SoftHSM2 file the call blocks on).
@@ -314,7 +401,7 @@ fn a_signature_is_waited_for_until_the_deadline_at_most() {
     let held = Arc::new(());
     let captured = Arc::clone(&held);
     assert_eq!(
-        within(Duration::MAX, move || {
+        within(None, move || {
             let _held = &captured;
             Some(7_u8)
         }),
@@ -323,11 +410,11 @@ fn a_signature_is_waited_for_until_the_deadline_at_most() {
     // The closure, so its clone, was dropped before the result was sent.
     assert_eq!(Arc::strong_count(&held), 1);
     assert_eq!(
-        within(Duration::from_secs(60), || None::<u8>),
+        within(after(Duration::from_secs(60)), || None::<u8>),
         Waited::Done(None)
     );
     assert_eq!(
-        within(Duration::from_secs(60), || -> Option<u8> {
+        within(after(Duration::from_secs(60)), || -> Option<u8> {
             panic!("the module's call failed")
         }),
         Waited::Done(None)
@@ -340,7 +427,7 @@ fn a_signature_is_waited_for_until_the_deadline_at_most() {
     let result = Arc::new(());
     let returned = Arc::clone(&result);
     let started = Instant::now();
-    let waited = within(Duration::from_millis(200), move || {
+    let waited = within(after(Duration::from_millis(200)), move || {
         let _held = &captured;
         released.recv().ok().map(|()| returned)
     });

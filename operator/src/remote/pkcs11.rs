@@ -229,19 +229,45 @@ impl Drop for Started {
         //   unloading) and leaks the session and the context, which the
         //   process's exit reclaims. So it does even if the late call has
         //   returned, and whichever thread drops it last.
-        if self.abandoned.load(Ordering::SeqCst) {
-            mem::forget(self.session.take());
-            mem::forget(self.context.clone());
-            return;
-        }
-        drop(self.session.take());
-        if self.initialized {
-            // `finalize` takes the context by value: a clone of the handle,
-            // the module still loaded until the field is dropped. A failure
-            // to finalize changes nothing the command did: it is not
-            // reported.
-            let _ = self.context.clone().finalize();
-        }
+        tear_down(
+            &self.abandoned,
+            &mut self.session,
+            self.initialized,
+            &self.context,
+            // A failure to finalize changes nothing the command did: it is
+            // not reported.
+            |context| {
+                let _ = context.finalize();
+            },
+        );
+    }
+}
+
+/// [`Started`]'s drop: closes the session, then finalizes the context of an
+/// initialized module, reading `abandoned` before each, so that a wait which
+/// runs out while the close is in the module starts no finalize after it.
+/// An abandoned context is also kept by a leaked clone of its handle, so
+/// that the module is not unloaded as the owner of `context` is dropped.
+fn tear_down<S, C: Clone>(
+    abandoned: &AtomicBool,
+    session: &mut Option<S>,
+    initialized: bool,
+    context: &C,
+    finalize: impl FnOnce(C),
+) {
+    let given_up = || abandoned.load(Ordering::SeqCst);
+    if given_up() {
+        mem::forget(session.take());
+    } else {
+        drop(session.take());
+    }
+    // `finalize` takes the context by value: a clone of the handle, the
+    // module still loaded until the owner's own is dropped.
+    if initialized && !given_up() {
+        finalize(context.clone());
+    }
+    if given_up() {
+        mem::forget(context.clone());
     }
 }
 
@@ -309,7 +335,7 @@ impl Pkcs11Key {
     ) -> Result<Self, CredentialError> {
         credential::check_module(module)?;
         let pin = credential::read_pin(pin_file)?;
-        let wait = time_left(end).ok_or_else(open_timed_out)?;
+        time_left(end).ok_or_else(open_timed_out)?;
         // The opening thread holds a clone of the PIN until its login
         // returns; this one is the last dropped, so the PIN is wiped here,
         // never on that thread, and never once the open is given up on.
@@ -322,7 +348,7 @@ impl Pkcs11Key {
             pin: Arc::clone(&pin),
             abandoned: Arc::clone(&abandoned),
         };
-        match within(wait, move || Some(opening.open())) {
+        match within(end, move || Some(opening.open())) {
             Waited::Done(opened) => {
                 drop(pin);
                 opened.unwrap_or_else(|| {
@@ -736,13 +762,13 @@ impl Signer for TokenSigner {
         if self.token.abandoned.load(Ordering::SeqCst) {
             return Err(SignerFailed::error());
         }
-        let Some(wait) = time_left(self.end) else {
+        if time_left(self.end).is_none() {
             return Err(SignerTimedOut::error());
-        };
+        }
         let token = Arc::clone(&self.token);
         let kind = self.kind;
         let message = message.to_vec();
-        match within(wait, move || token.signature(kind, &message)) {
+        match within(self.end, move || token.signature(kind, &message)) {
             Waited::Done(signature) => signature.ok_or_else(SignerFailed::error),
             Waited::NotStarted => Err(SignerFailed::error()),
             Waited::Late => {
@@ -793,18 +819,20 @@ fn time_left(end: Option<Instant>) -> Option<Duration> {
 enum Waited<T> {
     /// It returned in time, with this; `None` too when it panicked.
     Done(Option<T>),
-    /// It had not returned when the wait ran out: it is left to end on its
-    /// own, or with the process, its result forgotten.
+    /// Its result was not taken by the deadline: a call still running is
+    /// left to end on its own, or with the process, and its result, or one
+    /// taken too late, is forgotten.
     Late,
     /// No thread could be started: nothing was called.
     NotStarted,
 }
 
-/// `call` on a helper thread, waited for `wait` at most (as `super::client`
-/// resolves a name). The closure, and so all it holds, is dropped on that
-/// thread as the call returns, before its result is sent: once `Done` is
-/// back, the thread holds nothing of the caller's.
-fn within<T, F>(wait: Duration, call: F) -> Waited<T>
+/// `call` on a helper thread, waited for until `end` at most (without one,
+/// with no limit), as `super::client` resolves a name. The closure, and so
+/// all it holds, is dropped on that thread as the call returns, before its
+/// result is sent: once `Done` is back, the thread holds nothing of the
+/// caller's.
+fn within<T, F>(end: Option<Instant>, call: F) -> Waited<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Option<T> + Send + 'static,
@@ -828,8 +856,27 @@ where
     if spawned.is_err() {
         return Waited::NotStarted;
     }
+    handed_over(&receiver, || time_left(end))
+}
+
+/// The wait of [`within`] for the helper thread's result. `left` is the
+/// time left, read after the thread was started and again once a result is
+/// in: the caller may have been held up past the deadline while the thread
+/// waited to hand it over, and such a result is late.
+fn handed_over<T>(
+    receiver: &mpsc::Receiver<Option<T>>,
+    mut left: impl FnMut() -> Option<Duration>,
+) -> Waited<T> {
+    let Some(wait) = left() else {
+        return Waited::Late;
+    };
     // With `Duration::MAX`, `recv_timeout` waits with no end.
     match receiver.recv_timeout(wait) {
+        Ok(done) if left().is_none() => {
+            // As the thread does with a result it cannot hand over.
+            mem::forget(done);
+            Waited::Late
+        }
         Ok(done) => Waited::Done(done),
         Err(mpsc::RecvTimeoutError::Timeout) => Waited::Late,
         Err(mpsc::RecvTimeoutError::Disconnected) => Waited::Done(None),
