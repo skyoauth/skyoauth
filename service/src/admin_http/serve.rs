@@ -77,7 +77,9 @@
 //! bound per chunk). Past it the read fails; the router's one body reader
 //! (`to_bytes` in `AdminWrite`) answers 400 `invalid_request` through the
 //! error encoder, before the handler runs, the permit is freed as the
-//! router call ends, and the service adds `Connection: close`.
+//! router call ends, and the service adds `Connection: close`. It adds it
+//! to every answer the router gave without reading the body to its end (a
+//! refusal before the body, the credential check's included).
 //!
 //! **HTTP/1.1 only.** `hyper`'s HTTP/1 parser also takes an HTTP/1.0
 //! request; the connection's service answers any request whose version is
@@ -130,7 +132,7 @@
 //! | Class | Routes | Phases (from the handlers) | D by default | D at the bounds' maximum |
 //! | --- | --- | --- | --- | --- |
 //! | read | every `GET` | 1: the read's bounded transaction | 50 s | 610 s |
-//! | write | every other write | 1: `run_write`'s transaction | 50 s | 610 s |
+//! | write | every other write | 2: `authenticate` (before the body is read), then `run_write` | 90 s | 1210 s |
 //! | keyset create | `POST .../keysets/{keyset}/versions` | 2: `authenticate`, then `run_write` (Stage A between them) | 90 s | 1210 s |
 //! | approve | `POST .../operations/{operation}/approve` | 3: `authenticate`, `read_approval`, then `run_write` (Stage A before the last, for a keyset create's plan) | 130 s | 1810 s |
 //!
@@ -781,8 +783,9 @@ impl Admission {
 pub(crate) enum RouteClass {
     /// Every `GET`: one bounded read transaction.
     Read,
-    /// Every write but the keyset version create and the approve: one
-    /// transaction, `run_write`'s.
+    /// Every write but the keyset version create and the approve: the
+    /// bounded credential check (`authenticate`, before the body is read),
+    /// then `run_write`.
     Write,
     /// The keyset version create: the bounded credential check
     /// (`authenticate`), the Stage A validation, then `run_write`.
@@ -803,8 +806,8 @@ impl RouteClass {
     /// 2(b)).
     pub(crate) const fn phases(self) -> u32 {
         match self {
-            Self::Read | Self::Write => 1,
-            Self::KeysetCreate => 2,
+            Self::Read => 1,
+            Self::Write | Self::KeysetCreate => 2,
             Self::Approve => 3,
         }
     }
@@ -947,15 +950,23 @@ struct BodyReadBounded<B> {
     timeout: Duration,
     deadline: Option<Pin<Box<Sleep>>>,
     timed_out: Arc<AtomicBool>,
+    /// Set once the body has been read to its end.
+    finished: Arc<AtomicBool>,
 }
 
 impl<B> BodyReadBounded<B> {
-    fn new(body: B, timeout: Duration, timed_out: Arc<AtomicBool>) -> Self {
+    fn new(
+        body: B,
+        timeout: Duration,
+        timed_out: Arc<AtomicBool>,
+        finished: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             body,
             timeout,
             deadline: None,
             timed_out,
+            finished,
         }
     }
 }
@@ -987,7 +998,13 @@ where
             );
             return Poll::Ready(Some(Err(late.into())));
         }
-        Pin::new(&mut this.body).poll_frame(cx).map_err(Into::into)
+        let polled = Pin::new(&mut this.body).poll_frame(cx).map_err(Into::into);
+        if matches!(polled, Poll::Ready(None))
+            || (matches!(polled, Poll::Ready(Some(Ok(_)))) && this.body.is_end_stream())
+        {
+            this.finished.store(true, Ordering::Relaxed);
+        }
+        polled
     }
 
     fn is_end_stream(&self) -> bool {
@@ -1063,8 +1080,10 @@ impl ConnectionService {
     /// ([`BodyReadBounded`]), a permit of the in-flight request cap (none
     /// free: the 503 of [`in_flight_cap_full`] at once, the router never
     /// called), the router under the request's deadline, and `Connection:
-    /// close` on the connection's last request and on an answer to a body
-    /// not read within its bound.
+    /// close` on the connection's last request and on the router's answer
+    /// to a body it did not read to its end (refused before or while
+    /// reading, the body read bound included): the rest may never come, and
+    /// `hyper` then closes the connection after that answer.
     async fn respond(&self, request: Request) -> Response {
         if request.version() != Version::HTTP_11 {
             return not_http_1_1().await;
@@ -1074,11 +1093,13 @@ impl ConnectionService {
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
         let timed_out = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(request.body().is_end_stream()));
         let mut request = request.map(|body| {
             Body::new(BodyReadBounded::new(
                 body,
                 self.body_read_timeout,
                 Arc::clone(&timed_out),
+                Arc::clone(&finished),
             ))
         });
         // Overwritten, never kept: the connection's peer is the only one.
@@ -1090,10 +1111,16 @@ impl ConnectionService {
                 let deadline =
                     class.map_or(self.deadlines.longest(), |class| self.deadlines.of(class));
                 let router = TowerToHyperService::new(self.router.clone());
-                match tokio::time::timeout(deadline, router.call(request)).await {
+                let mut answer = match tokio::time::timeout(deadline, router.call(request)).await {
                     Ok(answered) => answered.unwrap_or_else(|never| match never {}),
                     Err(_elapsed) => past_deadline(class).await,
+                };
+                if !finished.load(Ordering::Relaxed) {
+                    answer
+                        .headers_mut()
+                        .insert(header::CONNECTION, HeaderValue::from_static("close"));
                 }
+                answer
             }
             None => {
                 if let Some(refused) = self.in_flight.refusal(tokio::time::Instant::now()) {
@@ -2107,8 +2134,8 @@ mod tests {
 
     /// Every `GET` route of the router is registered as a read, every other
     /// route as a write, but the keyset version create, its dry run and the
-    /// two approves, the only routes with phases before their write's
-    /// transaction (the source check
+    /// two approves, which have classes of their own. Every write has the
+    /// credential check before its write's transaction (the source check
     /// `the_pre_transaction_phases_are_the_tabled_ones` of
     /// `admin_http_private.rs` pins where those phases are called).
     #[test]
@@ -2250,15 +2277,15 @@ mod tests {
 
     /// Each class's D is its phases times the acquire timeout and the
     /// statement bound, plus the margin once: at least the sum of its
-    /// phases' bounds under non-default bounds, 50, 50, 90 and 130 s by
-    /// default, and bounded at the bounds' maximum (610, 610, 1210 and
-    /// 1810 s). The phases are the handlers' (read, write: 1; keyset
+    /// phases' bounds under non-default bounds, 50, 90, 90 and 130 s by
+    /// default, and bounded at the bounds' maximum (610, 1210, 1210 and
+    /// 1810 s). The phases are the routes' (read: 1; write, keyset
     /// create: 2; approve: 3), and the margin holds the in-transaction
     /// permit wait.
     #[test]
     fn each_class_budgets_its_phases() {
         let phases: Vec<u32> = RouteClass::ALL.map(RouteClass::phases).to_vec();
-        assert_eq!(phases, [1, 1, 2, 3]);
+        assert_eq!(phases, [1, 2, 2, 3]);
         assert!(IN_TRANSACTION_WAIT < DEADLINE_MARGIN);
         for (acquire, statement) in [(7_000, 13_000), (1, 1), (300_000, 1), (1_000, 300_000)] {
             let (acquire, statement) = (
@@ -2281,7 +2308,7 @@ mod tests {
         );
         for (class, default, maximum) in [
             (RouteClass::Read, 50, 610),
-            (RouteClass::Write, 50, 610),
+            (RouteClass::Write, 90, 1_210),
             (RouteClass::KeysetCreate, 90, 1_210),
             (RouteClass::Approve, 130, 1_810),
         ] {

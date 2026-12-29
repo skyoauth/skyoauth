@@ -5,8 +5,9 @@
 //! The tenant and the keyset are the path's, never the body's: the body
 //! names neither. A create is exactly: the peer and the request's bytes
 //! ([`AdminWrite`] with the upload's bound, [`parameter`], the window), the
-//! credential ([`authenticate`], in a bounded read transaction of its own,
-//! ended before the upload is validated, so a credential that
+//! credential ([`AdminWrite`] checks it before it reads the body, in a
+//! bounded read transaction of its own, ended before the upload is
+//! validated, so a credential that
 //! authenticates no one takes no validation worker and no connection is
 //! held while the validation waits for one), [`validate_upload`] of
 //! the raw set against the state's allowed algorithms on the Stage A pool,
@@ -52,7 +53,7 @@ use super::operations::{ListParams, OperationBody, end_read, list_query, read_as
 use super::page_body::{trim, unwritable};
 use super::write::{
     AdminWrite, KEYSET_UPLOAD_BODY_LIMIT, Runner, WRITE_BODY_LIMIT, Written, acknowledgement,
-    authenticate, failed, no_nul, parameter, required,
+    failed, no_nul, parameter, required,
 };
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::IdKind;
@@ -298,7 +299,6 @@ pub(super) async fn create<R: Runner>(
         acknowledge_widening,
     } = body;
     let (effective_at, expires_at) = window(effective_at, expires_at)?;
-    authenticate(&state, &peer).await?;
     let keys = validate_upload(Value::Object(public_jwks), state.allowed)
         .await
         .map_err(|err| failed(&err))?;

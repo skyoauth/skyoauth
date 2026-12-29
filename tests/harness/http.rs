@@ -14,6 +14,19 @@ pub fn request(
     headers: &[(&str, &str)],
     body: &str,
 ) -> (u16, String) {
+    request_as(variable, None, method, path, headers, body)
+}
+
+/// [`request`], naming `host` in the `Host` header where it is given, and the
+/// address connected to where it is not.
+pub fn request_as(
+    variable: &str,
+    host: Option<&str>,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String) {
     let address = std::env::var(variable).unwrap_or_else(|_| {
         panic!("{variable} is not set: run tests/integration/env/up.sh");
     });
@@ -25,7 +38,8 @@ pub fn request(
     stream
         .set_write_timeout(limit)
         .expect("set the write timeout");
-    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\n");
+    let host = host.unwrap_or(&address);
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));
     }

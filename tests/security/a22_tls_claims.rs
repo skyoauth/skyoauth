@@ -54,10 +54,10 @@
 //! a registered route whose peer names no usable credential is the 401
 //! `unauthenticated` of a request with no peer (every request here is one:
 //! each `GET` without a query or a body, each write route's well-formed
-//! case of [`super::a22_tls_write_refusals`]); a verified peer's write whose
-//! bytes are malformed is the 400 of those bytes before any credential
-//! check, which [`super::a22_tls_write_refusals`] tests and this module does
-//! not send. A usable credential without the route's role is 403
+//! case of [`super::a22_tls_write_refusals`]); a usable credential's write
+//! whose bytes are malformed is the 400 of those bytes whatever its role,
+//! which [`super::a22_tls_write_refusals`] tests and this module does not
+//! send. A usable credential without the route's role is 403
 //! `forbidden`, and the instance identity read needs "a usable credential
 //! with any enabled role binding". Each
 //! answer over TLS is the catalogue's error, the oneshot answer of the same

@@ -6,7 +6,7 @@
 //! its required flags, `--widening-second-approver` `true` or `false`
 //! exactly, `--expected-revision` from 1, the switch
 //! `--acknowledge-widening` once and without a value, the write class's
-//! waits (51 s at least); the get's refusal of an ID; and the help. Unix:
+//! waits (91 s at least); the get's refusal of an ID; and the help. Unix:
 //! against `exchange`'s in-process TLS server, the get's request and the
 //! policy printed (`--json` too), another instance's policy exit 6; the
 //! update's exact body, the applied policy and `result: applied`, the
@@ -143,16 +143,16 @@ fn the_update_takes_its_own_flags() {
 
     for flag in ["--total-wait", "--idle-wait"] {
         let mut more = FLAGS.to_vec();
-        more.extend([flag, "50"]);
+        more.extend([flag, "90"]);
         assert_eq!(
             remote(&unread(FAMILY, "update", &more), &[]),
             usage(&format!(
-                "{flag} is out of range: 51 to 1000000000 seconds for this command"
+                "{flag} is out of range: 91 to 1000000000 seconds for this command"
             )),
             "{flag}"
         );
         let mut more = FLAGS.to_vec();
-        more.extend([flag, "51"]);
+        more.extend([flag, "91"]);
         assert_eq!(
             remote(&unread(FAMILY, "update", &more), &[]),
             parsed(FAMILY, "update"),
@@ -619,7 +619,7 @@ mod unix {
             for text in [
                 &format!("skyoauth-operator: {UPDATE}: ")[..],
                 "\nReconcile first: wait until the request has settled, at least the write's \
-                 request deadline (50 s at",
+                 request deadline (90 s at",
                 "read the policy with remote instance-security-policy get and compare its \
                  revision and widening_second_approver with --expected-revision and \
                  --widening-second-approver; and list the instance's open operations with \

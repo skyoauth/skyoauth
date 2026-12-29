@@ -122,8 +122,8 @@ the C1 controls U+0080 to U+009F.
   --total-wait`. A late result is forgotten, never read or dropped on the
   thread that made it, and one taken after the deadline is late too.
   A decision's write is sent only while the time left covers
-  `--idle-wait` (60 s by default), so its `--total-wait` must be above
-  the idle wait, at least 61 s at the default, and the token's open, now
+  `--idle-wait` (100 s by default), so its `--total-wait` must be above
+  the idle wait, at least 101 s at the default, and the token's open, now
   counted against the total wait, comes out of the difference with the
   reads: with too little left, the write is not sent (exit 6).
 - A call that never returns is left in the module, and the process exits
@@ -202,7 +202,7 @@ certificate's, a token that stops signing) has its exit code and text, with
 no PIN printed. A token that stops answering is made by replacing its
 `generation` file, which SoftHSM2 opens for reading before it uses the
 token's objects, with a FIFO that has no writer: before the run, the open
-hangs (exit 6 at the 51 s total wait, no connection); once a cancel's
+hangs (exit 6 at the 91 s total wait, no connection); once a cancel's
 second connection is accepted, its handshake's `C_Sign` hangs (exit 6, no
 request on that connection). Both runs must end within 15 s of the
 deadline. A cancel whose two handshakes the token signs is exit 0. A key

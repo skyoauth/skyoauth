@@ -114,9 +114,9 @@
 //! **The write rules these tests follow** (module docs of `admin_http`,
 //! "Approve, cancel and reject", and of `operation`): no peer is 401 before
 //! the path or body is read. A peer whose key names no usable credential
-//! is 401 too, but only for a well-formed body: with a peer present the
-//! body is validated first (a malformed one is the 400 `invalid_request`),
-//! then the credential looked up, and these tests send well-formed bodies.
+//! is 401 too, whatever its body: the credential is looked up before the
+//! body is read, so only a usable credential's malformed body is the 400
+//! `invalid_request`.
 //! Only the requester cancels, on its operation's path (a
 //! tenant's `trust_admin`, the instance `security_admin` for an instance
 //! operation); an instance `security_admin` other than the requester
@@ -385,8 +385,8 @@
 //!   a revision missing or not an `i64`, a member more, another `status`,
 //!   a member twice: the one 400 for a usable peer on its own path, on the
 //!   other tenant's and on `ten_zzz`'s (the body before the
-//!   authorization), and for a key that names no credential (the body
-//!   before the credential); a short disable at an `i64` that is not the
+//!   authorization), and the one 401 for a key that names no credential
+//!   (the credential before the body); a short disable at an `i64` that is not the
 //!   stored revision (`2^53 + 1`, `i64::MAX`, `-1`) is 409 on the own path
 //!   and 403 on the others; without a peer every body is the 401. Nothing
 //!   is written; the control, the exact short disable, then applies (200).
@@ -3681,7 +3681,7 @@ fn short_shaped_bodies() -> Vec<(&'static str, &'static str)> {
 
 /// A `PATCH` body shaped like the short disable that is not one
 /// ([`short_shaped_bodies`]) is refused, writing nothing, in the order of
-/// the request layer: the peer, then the body, then the credential, then
+/// the request layer: the peer, then the credential, then the body, then
 /// the authorization.
 ///
 /// - With `ten_a`'s `trust_admin` on its own path naming its source
@@ -3695,9 +3695,8 @@ fn short_shaped_bodies() -> Vec<(&'static str, &'static str)> {
 ///   (`AdminWrite`), and the 400 is the same bytes on every path.
 /// - Without a peer, every body is the 401 `unauthenticated` of a read
 ///   without a peer: the peer is checked before the body is read.
-/// - With a verified key that names no credential, a malformed body is the
-///   400 and a short disable the 401: the code's order, the body read
-///   before the credential is looked up (`run_write`).
+/// - With a verified key that names no credential, every body is the 401:
+///   the credential is looked up before the body is read (`AdminWrite`).
 ///
 /// The control, once the database is shown unchanged: the exact short
 /// disable at revision 1 applies (200, `tsrc_a1` disabled at revision 2).
@@ -3751,11 +3750,7 @@ async fn a49_neg_a_short_shaped_body_that_is_no_short_disable_is_refused_in_the_
             let answer = fixture
                 .send(Some(&unenrolled), &Method::PATCH, &uri, body)
                 .await;
-            if malformed {
-                assert_eq!(Some(&answer), first_400.as_ref(), "{what}: not the 400");
-            } else {
-                assert_eq!(answer, read_401, "{what}: not the 401 of a read");
-            }
+            assert_eq!(answer, read_401, "{what}: not the 401 of a read");
         }
     }
     assert!(first_400.is_some(), "no malformed body was probed");

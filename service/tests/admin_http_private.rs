@@ -154,12 +154,11 @@ fn enclosing_function(code: &str) -> String {
 
 /// The pre-transaction phases of a request (`authenticate`, the credential
 /// check in a read transaction of its own, and `read_approval`, the
-/// approve's reads) are called, outside unit tests, only by
-/// `keysets::create` and `approvals::approve`: the route registration of
-/// `admin_http` (`registered`, each route's class) and
-/// `admin_http::serve` (`RouteClass::phases`) give exactly those routes
-/// more than one phase, so a new caller, which adds a phase to another
-/// route, fails here until the classes are reviewed.
+/// approve's reads) are called, outside unit tests, only by the write
+/// extractor (`write::check_credential`, before every write's body) and
+/// `approvals::approve`: `admin_http::serve` (`RouteClass::phases`) counts
+/// them per class, so a new caller, which adds a phase to a route, fails
+/// here until the classes are reviewed.
 #[test]
 fn the_pre_transaction_phases_are_the_tabled_ones() {
     let mut callers = Vec::new();
@@ -190,14 +189,13 @@ fn the_pre_transaction_phases_are_the_tabled_ones() {
             (
                 "approvals.rs".to_owned(),
                 "approve".to_owned(),
-                "authenticate"
-            ),
-            (
-                "approvals.rs".to_owned(),
-                "approve".to_owned(),
                 "read_approval"
             ),
-            ("keysets.rs".to_owned(), "create".to_owned(), "authenticate"),
+            (
+                "write.rs".to_owned(),
+                "check_credential".to_owned(),
+                "authenticate"
+            ),
         ]
     );
 }
