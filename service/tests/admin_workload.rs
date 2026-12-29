@@ -4040,14 +4040,16 @@ async fn an_action_update_that_waited_for_another_is_stale() {
     let (db, pool) = seeded().await;
     let ids = SequentialIds::with_seed(88);
     let sec = request(KEY_SEC, &ids);
-    let act_1 = action_row(&pool, "act_1").await;
-    let require = action_changes(&act_1, &["project"], Status::Enabled);
+    // Both actions of `rs_1` require `project`: the other is disabled, so
+    // that only `act_1` holds the dimension.
+    let act_2 = action_row(&pool, "act_2").await;
     committed(&pool, async |tx| {
-        admin::update_resource_action(tx, &sec, "act_1", act_1.revision, &require).await
+        admin::disable_resource_action(tx, &sec, "act_2", act_2.revision).await
     })
     .await
     .unwrap();
     let act_1 = action_row(&pool, "act_1").await;
+    assert_eq!(act_1.required_resource_dimensions, ["project"]);
     let rs_1 = server_row(&pool, "rs_1").await;
     let mut first_conn = pool.acquire().await.unwrap();
     let first_pid = backend_pid(&mut first_conn).await;
