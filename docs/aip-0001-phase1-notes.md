@@ -406,6 +406,8 @@ check (document an outside directory or check early). Temporary branch
 
 - 12-29: owner agreed with defaults for U1-U10. M2 started; see the phase 2 notes, section 0.
 
+- 12-29: owner approved U11 (cryptoki 0.12 crate; softhsm2 distro package in CI). S9c (PKCS#11 adapter) queued for CODING as M2 filler; its CI part needs lead sign-off.
+
 ## Environment facts
 
 - GitHub release downloads of `verus-lang/verus` answer 403 in cloud sessions
