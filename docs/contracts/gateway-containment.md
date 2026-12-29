@@ -32,6 +32,11 @@ adapter, including ForwardAuth on Kubernetes, needs its own reviewed
 equivalent deployment, observation and all-route credential-removal contract.
 (design §4.2; tasks T32.9)
 
+minkgw is a named M2 gateway for the bearer `Check` path (the owner,
+2026-12-29). Its contract is not written yet; the
+[M2 decision record](../proposals/m2-decision-record.md#gateways) says what M2
+needs from it, and this contract's rules do not cover it.
+
 The key words MUST, MUST NOT, SHOULD and MAY are used as in BCP 14 (RFC 2119,
 RFC 8174) when they appear in capitals. Requirement IDs use `GW-nnn`.
 

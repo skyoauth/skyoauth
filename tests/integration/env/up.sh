@@ -78,16 +78,24 @@ install_chart() {
   } | kube create -f - >/dev/null
 }
 
+# The cluster's own images are in k3s's import directory before it starts:
+# k3s deploys CoreDNS as soon as it is up, and would pull it by tag.
+mkdir -p "$work/agent/images"
+count=0
+for image in $CLUSTER_IMAGES; do
+  pull "$image"
+  count=$((count + 1))
+  docker save --platform linux/amd64 --output "$work/agent/images/$count.tar" "${image%@*}"
+done
+
 pull "$K3S_IMAGE"
 # shellcheck disable=SC2086 # one argument per word
-docker run --detach --name "$name" --privileged --tmpfs /run --tmpfs /var/run \
+docker create --name "$name" --privileged --tmpfs /run --tmpfs /var/run \
   --publish 127.0.0.1::30080 --publish 127.0.0.1::30081 ${SKYOAUTH_K3S_DOCKER_ARGS:-} "${K3S_IMAGE%@*}" server \
   --disable=traefik,metrics-server,servicelb,local-storage ${SKYOAUTH_K3S_EXTRA_ARGS:-} >/dev/null
+docker cp "$work/agent" "$name:/var/lib/rancher/k3s/"
+docker start "$name" >/dev/null
 retry 180 kube wait --for=condition=Ready node --all --timeout=1s
-
-for image in $CLUSTER_IMAGES; do
-  load_image "$image"
-done
 
 # shellcheck source=gateways/envoy/install.sh
 . "$gateway_dir/install.sh"
@@ -101,9 +109,12 @@ docker build --quiet --build-arg "BASE=${NODE_IMAGE%@*}" --tag skyoauth-referenc
 docker save --platform linux/amd64 skyoauth-reference-backend:local | docker exec -i "$name" ctr images import - >/dev/null
 kube apply -f - <"$here/backend.yaml" >/dev/null
 retry 180 kube wait --for=condition=Available deployment/reference-backend --timeout=1s
-# A route has no condition `kubectl wait` reads: call through it until it serves.
+# A programmed Gateway can still be ahead of its node port or its routes, and a
+# route has no condition `kubectl wait` reads: call through both until they serve.
+port="$(docker port "$name" 30080/tcp | head -1)"
+retry 60 curl -fsS --max-time 5 --noproxy '*' "http://$port/smoke"
 retry 60 curl -fsS --max-time 5 --noproxy '*' -H 'Content-Type: application/json' -d '{}' \
-  "http://$(docker port "$name" 30080/tcp | head -1)/skyoauth.test.v1.EchoService/Echo"
+  "http://$port/skyoauth.test.v1.EchoService/Echo"
 
 for target in GATEWAY:30080 CAPTURE:30081; do
   address="SKYOAUTH_IT_${target%:*}=$(docker port "$name" "${target#*:}/tcp" | head -1)"

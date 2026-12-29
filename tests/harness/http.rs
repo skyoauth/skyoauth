@@ -75,3 +75,8 @@ fn unchunk(mut body: &str) -> String {
         body = &rest[size + 2..];
     }
 }
+
+#[test]
+fn http_a_chunked_body_is_decoded() {
+    assert_eq!(unchunk("7\r\nskyoaut\r\n1\r\nh\r\n0\r\n\r\n"), "skyoauth");
+}
