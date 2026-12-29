@@ -1079,7 +1079,8 @@ at the defaults).
   open counts against it: `operator-cli-pkcs11.md`, 2026-12-29; before,
   from before the name is resolved) to the last byte read, across both
   connections of an `approve`, `cancel` or `reject`; unlike D2's
-  per-request limits.
+  per-request limits. A slow token therefore needs a `--total-wait` above
+  the command's minimum, or the write is not sent.
 - `--idle-wait` bounds each blocking read and write: the socket's read and
   write timeouts are set to the lesser of the idle wait and the time left.
 - **Name resolution** (`ToSocketAddrs`, which has no timeout) runs on a
