@@ -69,8 +69,8 @@ fn refused() -> Outcome {
 }
 
 /// The targets of GW-002 and of issue #611, after the service's prefix, with
-/// what becomes of each. A target is never rewritten on its way: were it, the
-/// stand-in would not see what a client sent, and could not refuse it.
+/// what becomes of each. Most reach the stand-in as the client sent them, so
+/// it can refuse them; the exceptions are marked.
 fn targets() -> Vec<(&'static str, Outcome)> {
     let as_sent = |target| (target, passed(target));
     vec![
@@ -82,12 +82,15 @@ fn targets() -> Vec<(&'static str, Outcome)> {
         as_sent("/a%2fEcho"),
         as_sent("/a%2FEcho"),
         as_sent("/a%5cEcho"),
+        // A literal backslash is encoded.
         ("/a\\Echo", passed("/a%5CEcho")),
         as_sent("//Echo"),
         as_sent("/%00Echo"),
         as_sent("/%0d%0aEcho"),
-        as_sent("/%zzEcho"),
-        as_sent("/Echo%"),
+        // A `%` that starts no escape is encoded, so the service cannot tell
+        // it from a `%25` the client sent.
+        ("/%zzEcho", passed("/%25zzEcho")),
+        ("/Echo%", passed("/Echo%25")),
         // A fragment is dropped before the stand-in is asked, so the service
         // cannot refuse it; the backend does not receive it either.
         ("/Echo#fragment", passed("/Echo")),
