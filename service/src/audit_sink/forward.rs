@@ -24,8 +24,11 @@
 //! `audit_sink_config_digest`, which the server's start writes (S8), is its
 //! own, and the cursor was never advanced under another one: the acquire's
 //! `WHERE` holds both predicates, so a replica with another digest never
-//! takes the lease and cannot starve one that matches. A cursor advanced
-//! (or stamped by the first acquire) under another digest means the sink
+//! takes the lease and cannot starve one that matches. A cursor under
+//! another digest but the forwarder's own sink identity (the same endpoint
+//! and server name, other TLS material) is re-keyed at its position
+//! ([`Cycle::Rekeyed`], IR-053). A cursor advanced (or stamped by the first
+//! acquire) under another digest and identity, or none, means the sink
 //! changed: the forwarder hands the cursor over to its own digest, after a
 //! best-effort drain to the previous sink, or, when no mirror digest change
 //! follows the cursor, refuses and alerts (D6d, option (ii) of

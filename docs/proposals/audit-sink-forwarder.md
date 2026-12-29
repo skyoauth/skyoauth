@@ -233,8 +233,8 @@ Migration `0012`, with the `0002` conventions (pinned `search_path`,
   lock**) and a **decrease** of `acked_sequence` unless `config_digest`
   changes in the same update (a sink change, below).
 - Grants: `SELECT`; `UPDATE` on `acked_sequence`, `acked_hash`,
-  `config_digest`, `lease_owner`, `lease_expires_at`, `updated_at`; no
-  `INSERT`, `DELETE`, `TRUNCATE`, `TRIGGER` or `REFERENCES`.
+  `config_digest`, `sink_identity`, `lease_owner`, `lease_expires_at`,
+  `updated_at`; no `INSERT`, `DELETE`, `TRUNCATE`, `TRIGGER` or `REFERENCES`.
 - Same PR: the `runtime_privileges.sql` entry, the section 4 table row and
   the "Must not hold" list of [runtime-role-split.md](runtime-role-split.md),
   the `CLASSIFIED` list and exception list of `runtime_privileges.rs`, and
@@ -379,10 +379,11 @@ server name, as parsed; its digest (`SinkConfig::identity`, domain
 another digest but its own identity, while the policy row holds its digest,
 moves only the cursor's digest (no other holder's live lease), keeps the
 position and drains nothing: the backlog goes out under the new material,
-and the change event arrives in sequence. A replica with the old
+and the change event arrives in sequence. A replica still running the old
 configuration cannot move it back, since the policy row no longer holds its
-digest. The digest, the validation and the mirror's event are as for any
-change. A cursor with no stored identity is handed over as before, as is
+digest; one that restarts with the old files writes that digest again and
+takes the cursor back to them, at its position. The digest, the validation
+and the mirror's event are as for any change. A cursor with no stored identity is handed over as before, as is
 one of another identity, whose skipped events a `warn` line counts
 (`skipped`, after the cursor's `from`).
 
@@ -392,12 +393,18 @@ it as a new sink, deploy it under another endpoint or server name.
 
 To renew the sink's CA or client certificate:
 
-1. Replace the files the `SKYOAUTH_AUDIT_SINK_*` variables name, keeping
-   the endpoint and server name. A CA file may hold the old and the new CA
-   while the receiver moves over.
-2. Restart the server. The start mirrors the new digest, validates the
-   configuration and forwards from the cursor.
+1. On every replica, replace the files the `SKYOAUTH_AUDIT_SINK_*`
+   variables name, keeping the endpoint and server name, before any replica
+   restarts. A CA file may hold the old and the new CA while the receiver
+   moves over.
+2. Restart the servers. A start mirrors the new digest, validates the
+   configuration and forwards from the cursor, once the old lease is free.
 3. `SKYOAUTH_AUDIT_SINK_PREVIOUS_*` is not needed.
+
+To move to another sink when the certificates have also expired, renew
+first, then move: restart with the renewed files at the old endpoint and
+server name, let the forwarder catch up, then restart with the new sink (two
+restarts).
 
 ## Failures, alerts and redaction
 
@@ -1013,10 +1020,9 @@ open (each a **pick** unless marked as the lead's):
   old sink only through the drain). A first configuration (cursor `NULL`)
   still forwards from event 1 with no handover, and so does the next sink
   after one whose forwarder never took the lease (it never validated).
-  Before D6d only the first advance wrote the digest: the `0012`
-  migration's comments ("NULL until the first advance") are stale and are
-  not edited (a migration's checksum must not change); the migrations
-  README says so. One forwarder test changed:
+  Before D6d only the first advance wrote the digest (the `0012`
+  migration's comments were corrected in place with #583, before the first
+  tagged release). One forwarder test changed:
   `an_unconfirmed_batch_leaves_the_cursor_and_is_sent_again` asserted a
   `NULL` digest after failed batches and now asserts the stamped one.
 - **The previous sink.** `SinkConfig::previous_from_env` reads the five
@@ -1113,9 +1119,9 @@ slice that makes them stale:
   startup) interact with the drain (option (i), problem 2): the policy row
   holds the new digest before any old-sink drain.
 - A19's "local append-only record" (the chain plus the log line).
-- D6d: migration `0012`'s comments say `config_digest` is `NULL` until the
-  first advance; since D6d the first acquire writes it. The migration is
-  not edited (its checksum); the migrations README notes the change.
+- D6d: migration `0012`'s comments said `config_digest` is `NULL` until the
+  first advance; since D6d the first acquire writes it. The comments were
+  corrected in place with #583, before the first tagged release.
 - D6d: [mirror-revision-rule.md](mirror-revision-rule.md) section 6 and
   the README said `change_sink` does not tell a set, a clear or a
   validation apart; `record_validation`'s events now have outcomes of

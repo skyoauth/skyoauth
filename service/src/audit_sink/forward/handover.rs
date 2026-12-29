@@ -83,7 +83,8 @@ impl Forwarder {
         // The same sink with other TLS material is no change of sink: the
         // position stays, and there is nothing to drain.
         match cursor::rekey(&self.pool, &self.holder).await {
-            Ok(true) => {
+            Ok(Some(acked)) => {
+                self.status.send_modify(|status| status.held(acked));
                 tracing::info!(
                     "audit sink: the sink's TLS configuration changed at the same endpoint and \
                      server name; forwarding continues from the cursor"
@@ -91,7 +92,7 @@ impl Forwarder {
                 self.standing = None;
                 return Cycle::Rekeyed;
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(error) => return self.store(&error, "rekey"),
         }
         let handover = match cursor::acquire_handover(&self.pool, &self.holder).await {
@@ -363,8 +364,8 @@ mod tests {
 
     /// Renewed TLS material at the same endpoint and server name: the cursor
     /// keeps its position and the whole backlog is delivered, with no
-    /// previous sink configured; the old configuration cannot take the
-    /// cursor back.
+    /// previous sink configured; a replica still running the old
+    /// configuration cannot take the cursor back.
     #[tokio::test]
     #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
     async fn a_renewal_with_a_backlog_delivers_every_event() {
@@ -398,9 +399,12 @@ mod tests {
                 lease_owner: Some(new.holder.owner.clone()),
             }
         );
-        // The old configuration is refused by the policy row's digest.
+        assert_eq!(new.status().last_ok_sequence, Some(3));
+        // The old configuration is refused by the policy row's digest, with
+        // no lease in its way either.
         assert_eq!(old.run_once().await, Cycle::DigestMismatch);
-        assert!(!cursor::rekey(pool, &old.holder).await.unwrap());
+        new.release().await;
+        assert!(matches!(cursor::rekey(pool, &old.holder).await, Ok(None)));
         let six = Cycle::Forwarded {
             through: 6,
             events: 3,
@@ -410,6 +414,36 @@ mod tests {
         let reports = d.reports().await;
         assert_eq!(sequences(&reports[0].data), [1, 2, 3]);
         assert_eq!(sequences(&reports[1].data), [4, 5, 6]);
+        db.drop().await;
+    }
+
+    /// A rolling restart: while the old replica holds its lease, the renewed
+    /// one is `Busy` and moves nothing; with the lease free, the handover
+    /// still does not take a cursor of its own identity, and the next cycle
+    /// re-keys it.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_renewed_replica_waits_for_the_old_lease_and_never_hands_over() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        let d = Acceptor::start(&fixture, "server_localhost", None, Behaviour::Clean).await;
+        let mut old = forwarded_under_d(pool, &fixture, d.address).await;
+        assert_eq!(old.run_once().await, Cycle::CaughtUp);
+        let renewed = sink_trusting(&fixture, d.address, &["server_ca", "unrelated_ca"]);
+        let mut new = forwarder_to(pool, &fixture, renewed, quick());
+        mirror(pool, Some(new.holder.digest)).await;
+        let held = cursor_row(pool).await;
+        assert_eq!(held.lease_owner, Some(old.holder.owner.clone()));
+        assert_eq!(new.run_once().await, Cycle::Busy);
+        assert_eq!(cursor_row(pool).await, held);
+        old.release().await;
+        assert!(matches!(
+            cursor::acquire_handover(pool, &new.holder).await,
+            Ok(cursor::HandoverLease::Busy)
+        ));
+        assert_eq!(new.run_once().await, Cycle::Rekeyed);
+        assert_eq!(cursor_row(pool).await.acked_sequence, 3);
         db.drop().await;
     }
 

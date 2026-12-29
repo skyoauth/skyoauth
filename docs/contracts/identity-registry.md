@@ -700,7 +700,9 @@ slice 1a)
   with that event, and the events before it are not sent to the new sink;
   those the old sink had not received stay in the database chain (IR-055;
   inferred). With more than one such change after the acknowledged sequence,
-  the stream starts with the earliest (the lead, 2026-12-25). A sink is
+  the stream starts with the earliest (the lead, 2026-12-25): the earliest
+  sink-changed record not yet sent, which may be a renewal's (more events,
+  never fewer; lead decision, 2026-12-29). A sink is
   identified by its endpoint (host and port) and effective server name: a
   configuration with the same two and other TLS material, such as a renewed
   CA or client certificate, is the same sink, so the forwarder keeps its

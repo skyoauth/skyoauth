@@ -1455,7 +1455,9 @@ that ignores a denial keeps sending; the backend is trusted to stop.
   receiver notice a sink that stopped (amended: the user, 2026-12-04,
   relayed by the lead, D6d option (ii); identity-registry IR-053; it
   replaces "first emits a 'sink changed' event to the old sink, plus an
-  audit event"). Public-signer key
+  audit event"). Other TLS material at the same endpoint and server name is
+  the same sink: the stream goes on from its position (IR-053; lead
+  decision, 2026-12-29, #583). Public-signer key
   enrollment, activation and publication are refused until a sink is
   configured. Emergency disable and standby promotion are never refused: a
   sink outage or missing sink raises an alert and a local append-only record,

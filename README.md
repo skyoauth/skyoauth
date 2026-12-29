@@ -514,12 +514,21 @@ these variables after its start checks:
   `instance_security_policy.change_sink` audit event with outcome
   `validated` or `validation_cleared`; the start's own `change_sink`
   events read `success`.
+- A sink is its endpoint (host and port) and effective server name. A
+  restart with other TLS material at the same two, such as a renewed CA or
+  client certificate, is no sink change: the forwarder keeps its position,
+  delivers the backlog and needs no `SKYOAUTH_AUDIT_SINK_PREVIOUS_*`. To
+  renew, replace the files on every replica before restarting any, keeping
+  the endpoint and server name. If the sink is also to move, renew first,
+  let the forwarder catch up, then move (two restarts).
 - A restart with another sink hands the forwarder's cursor over to it:
   the new sink's stream starts with the earliest
   `instance_security_policy.change_sink` event with outcome `success`
-  after what the previous sink confirmed (the start that changed the
-  sink wrote it), and the events before it are not sent to the new sink.
-  The handover is logged at INFO. With no such event the forwarder
+  not yet sent, which may be an earlier renewal's (more events, never
+  fewer), and the events before it are not sent to the new sink. The
+  handover is logged at INFO, or at WARN with their count (`skipped`) when
+  events are skipped that no drain confirmed. With no such event the
+  forwarder
   refuses and logs `audit_sink.sink_changed`. When the
   `SKYOAUTH_AUDIT_SINK_PREVIOUS_*` variables (below) give the sink the
   cursor was under, the forwarder first sends it the events it had not

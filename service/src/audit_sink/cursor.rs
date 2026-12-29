@@ -106,15 +106,18 @@ macro_rules! anchor {
 /// The re-key of a cursor whose sink identity is the forwarder's and whose
 /// digest is not: `$1` the owner, `$2` the TTL in milliseconds, `$3` the
 /// forwarder's digest, `$4` its identity. It moves no position. The policy
-/// row must hold `$3`, so a replica with the old configuration cannot move
-/// the cursor back, and a live lease of another holder is respected. A
-/// cursor with no identity matches nothing.
+/// row must hold `$3`, so a replica still running the old configuration
+/// cannot move the cursor back (until it restarts, and its start writes its
+/// digest to the policy row again), and a live lease of another holder is
+/// respected. A cursor with no identity matches nothing. It returns the
+/// position.
 const REKEY: &str = "UPDATE audit_sink_cursor \
      SET lease_owner = $1, lease_expires_at = now() + $2::bigint * interval '1 millisecond', \
          config_digest = $3, updated_at = now() \
      WHERE (lease_owner IS NULL OR lease_owner = $1 OR lease_expires_at < now()) \
        AND config_digest <> $3 AND sink_identity = $4 \
-       AND $3 = (SELECT audit_sink_config_digest FROM instance_security_policy)";
+       AND $3 = (SELECT audit_sink_config_digest FROM instance_security_policy) \
+     RETURNING acked_sequence";
 
 /// The handover's acquire: `$1` the owner, `$2` the TTL in milliseconds,
 /// `$3` the forwarder's digest, `$4` and `$5` the anchor's action and
@@ -350,20 +353,19 @@ pub(super) enum HandoverLease {
 }
 
 /// Moves a cursor of the holder's own sink identity to the holder's digest
-/// at its position, and takes the lease (see the `REKEY` statement). `false`
-/// when no row matched.
-pub(super) async fn rekey(pool: &PgPool, holder: &Holder) -> Result<bool, StoreError> {
+/// at its position, and takes the lease (see the `REKEY` statement). The
+/// position, or `None` when no row matched.
+pub(super) async fn rekey(pool: &PgPool, holder: &Holder) -> Result<Option<i64>, StoreError> {
     let mut transaction = begin(pool, holder.timeouts).await?;
-    let updated = sqlx::query(REKEY)
+    let acked = sqlx::query_scalar(REKEY)
         .bind(&holder.owner)
         .bind(milliseconds(holder.ttl))
         .bind(&holder.digest[..])
         .bind(&holder.identity[..])
-        .execute(&mut *transaction)
-        .await?
-        .rows_affected();
+        .fetch_optional(&mut *transaction)
+        .await?;
     transaction.commit().await?;
-    Ok(updated == 1)
+    Ok(acked)
 }
 
 /// Takes the lease for the handover of a cursor advanced or stamped under
@@ -513,7 +515,10 @@ mod tests {
         assert!(
             REKEY.contains("$3 = (SELECT audit_sink_config_digest FROM instance_security_policy)")
         );
-        assert!(!REKEY.contains("acked_"), "{REKEY}");
+        // It moves no position, and only returns it.
+        assert!(!REKEY.contains("acked_sequence ="), "{REKEY}");
+        assert!(!REKEY.contains("acked_hash"), "{REKEY}");
+        assert!(REKEY.ends_with("RETURNING acked_sequence"), "{REKEY}");
         assert!(!HANDOVER.contains("acked_sequence ="), "{HANDOVER}");
         assert!(RESET.contains(
             "WHERE lease_owner = $1 AND lease_expires_at > now() \
