@@ -390,7 +390,8 @@ async fn a48_pos_the_workload_chain_reaches_a_grant_with_the_binary_and_each_ste
 
     let server_body = json!({
         "audience": AUDIENCE, "name": "Deployment API", "allowed_profiles": ["wif"],
-        "scopes": ["read"], "constraint_versions": [], "status": "enabled",
+        "scopes": ["read"], "constraint_versions": [{"version": 1, "dimensions": {}}],
+        "status": "enabled",
     });
     let server_file = steps.chain.body_file("server.json", &server_body);
     let server_flags = ["--body", server_file.as_str()];
@@ -417,7 +418,7 @@ async fn a48_pos_the_workload_chain_reaches_a_grant_with_the_binary_and_each_ste
 
     let assignment_body = json!({
         "tenant_id": tenant_id, "allowed_profiles": ["wif"], "allowed_scopes": ["read"],
-        "constraint_versions": [], "status": "enabled",
+        "constraint_versions": [1], "status": "enabled",
     });
     let assignment_file = steps.chain.body_file("assignment.json", &assignment_body);
     let assignment_flags = [

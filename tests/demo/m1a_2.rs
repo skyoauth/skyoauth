@@ -341,7 +341,8 @@ async fn provision(installation: &mut Installation, t: &mut Transcript) -> [Side
     for side in &mut sides {
         let body = json!({
             "audience": side.audience_url, "name": SERVER_NAME, "allowed_profiles": ["wif"],
-            "scopes": ["read"], "constraint_versions": [], "status": "enabled",
+            "scopes": ["read"], "constraint_versions": [{"version": 1, "dimensions": {}}],
+            "status": "enabled",
         });
         let file = installation.body_file("server.json", &body);
         let server = installation
@@ -372,7 +373,7 @@ async fn provision(installation: &mut Installation, t: &mut Transcript) -> [Side
     for side in &sides {
         let body = json!({
             "tenant_id": side.id, "allowed_profiles": ["wif"], "allowed_scopes": ["read"],
-            "constraint_versions": [], "status": "enabled",
+            "constraint_versions": [1], "status": "enabled",
         });
         let file = installation.body_file("assignment.json", &body);
         let assignment = installation

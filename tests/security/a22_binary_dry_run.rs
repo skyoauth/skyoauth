@@ -303,7 +303,7 @@ fn rows(stage: &Stage) -> Vec<Row> {
                     "name": "a22 renamed",
                     "allowed_profiles": ["wif"],
                     "scopes": ["read"],
-                    "constraint_versions": [],
+                    "constraint_versions": [{"version": 1, "dimensions": {}}],
                     "status": "enabled",
                     "expected_revision": 1,
                 }),
@@ -331,7 +331,7 @@ fn rows(stage: &Stage) -> Vec<Row> {
                 json!({
                     "allowed_profiles": ["wif"],
                     "allowed_scopes": [],
-                    "constraint_versions": [],
+                    "constraint_versions": [1],
                     "status": "enabled",
                     "expected_revision": 1,
                 }),
