@@ -688,7 +688,7 @@ async fn journey(pool: &PgPool) -> Transcript {
             name: "api".into(),
             allowed_profiles: vec![Profile::Wif],
             scopes: strings(&["read"]),
-            constraint_versions: vec![],
+            constraint_versions: vec![json!({"version": 1, "dimensions": {}})],
             status: Status::Enabled,
         },
     )
@@ -718,7 +718,7 @@ async fn journey(pool: &PgPool) -> Transcript {
                 tenant_id: tenant.id.clone(),
                 allowed_profiles: vec![Profile::Wif],
                 allowed_scopes: strings(&["read"]),
-                constraint_versions: vec![],
+                constraint_versions: vec![json!(1)],
                 status: Status::Enabled,
             },
         )

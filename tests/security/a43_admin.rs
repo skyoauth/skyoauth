@@ -363,7 +363,10 @@ fn server_create(audience: &str) -> ResourceServerCreate {
         name: "API".into(),
         allowed_profiles: vec![Profile::Wif, Profile::HumanCli],
         scopes: strings(&["read", "write"]),
-        constraint_versions: vec![json!(1), json!(2)],
+        constraint_versions: vec![
+            json!({"version": 1, "dimensions": {}}),
+            json!({"version": 2, "dimensions": {}}),
+        ],
         status: Status::Enabled,
     }
 }

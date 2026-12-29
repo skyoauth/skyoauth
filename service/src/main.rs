@@ -12,6 +12,7 @@ use skyoauth_service::{
     admin_http::{AdminListener, AdminState, AdminTimeouts},
     local_transport::{self, LocalListener, LocalTransport, SOCKET_PATH_VAR},
     operation::SystemClock,
+    replay_keys::{REPLAY_KEYS_FILE_VAR, ReplayKeys},
 };
 use skyoauth_service::{
     algorithm_enforcement::{BLOCKED_ALERT, FLAGGED_ALERT},
@@ -97,7 +98,11 @@ const USAGE: &str = "usage: skyoauth-service [migrate]
                 $SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE, all three required;
                 $SKYOAUTH_ADMIN_MAX_CONNECTIONS, default 64) and refuses
                 to start when that configuration is partial or invalid or
-                the address cannot be listened on
+                the address cannot be listened on; with
+                $SKYOAUTH_REPLAY_KEYS_FILE set (an absolute path), reads
+                the replay digest keys from that JSON file before it
+                connects and refuses to start when the file or a key file
+                it names is invalid
   migrate       apply pending database migrations, then exit: with
                 $SKYOAUTH_DATABASE_MIGRATE_URL, and then grant the runtime
                 role $SKYOAUTH_DATABASE_RUNTIME_ROLE its privileges; without
@@ -228,6 +233,13 @@ async fn run() -> ExitCode {
 /// under it. Its task ends early only by a panic, which stops the server
 /// as the socket's does (exit 1).
 ///
+/// The replay digest keys ([`replay_keys`], `SKYOAUTH_REPLAY_KEYS_FILE`)
+/// are read right after the admin listener's configuration, before the
+/// server connects: an unset variable is one INFO line, an invalid file or
+/// key file refuses the start (exit 1) naming the variable, never a value,
+/// a path or key material, and a retiring key whose drain has ended is a
+/// WARN.
+///
 /// The signal handlers are installed first, so a stop signal that arrives
 /// while the server connects, runs the checks (which can wait on a lock,
 /// up to the acquire timeout) or binds the socket is not lost, also when
@@ -258,6 +270,9 @@ async fn serve() -> Result<(), String> {
     };
     let addr = listen_addr().await?;
     let admin = admin_listener(config.max_connections()).await?;
+    // Held while the server runs; nothing consumes a single-use proof yet
+    // (M2 WP9 will digest under them).
+    let _replay_keys = replay_keys().await?;
     tracing::info!(database = ?config, "connecting");
     let refused = |err: persistence::StartError| format!("the server refuses to start: {err}");
     let runtime = tokio::select! {
@@ -641,6 +656,45 @@ async fn admin_listener(
         )));
     }
     Ok(Some((listener, timeouts)))
+}
+
+/// The replay digest keys of `SKYOAUTH_REPLAY_KEYS_FILE` ([`ReplayKeys`],
+/// M2 WP1), or `None` when the variable is unset or empty (one INFO line;
+/// allowed while nothing consumes a single-use proof). Read off the
+/// runtime's workers: the files are read. An invalid configuration refuses
+/// the start naming the variable, never a value, a path or key material. A
+/// retiring key whose drain has already ended is one WARN line, naming its
+/// position in the file's `retiring` list, never a refusal.
+#[cfg(unix)]
+async fn replay_keys() -> Result<Option<ReplayKeys>, String> {
+    let refused = |err: &dyn std::fmt::Display| format!("the server refuses to start: {err}");
+    let keys = tokio::task::spawn_blocking(|| ReplayKeys::from_lookup(|var| std::env::var_os(var)))
+        .await
+        .map_err(|err| refused(&err))?
+        .map_err(|err| refused(&err))?;
+    let Some(keys) = keys else {
+        tracing::info!(
+            "{REPLAY_KEYS_FILE_VAR} is not set: no replay digest keys (nothing consumes a \
+             single-use proof yet)"
+        );
+        return Ok(None);
+    };
+    let now = SystemTime::now();
+    for (index, retiring) in keys.retiring().iter().enumerate() {
+        if retiring.drain_until() <= now {
+            tracing::warn!(
+                "retiring key {} of {REPLAY_KEYS_FILE_VAR} has drained (its cutover_at plus \
+                 max_proof_ttl_seconds plus 120 seconds has passed): nothing is written under \
+                 it any more, so it may be removed from the file",
+                index + 1
+            );
+        }
+    }
+    tracing::info!(
+        retiring = keys.retiring().len(),
+        "replay digest keys read from {REPLAY_KEYS_FILE_VAR}"
+    );
+    Ok(Some(keys))
 }
 
 /// The smallest pool (`SKYOAUTH_DATABASE_MAX_CONNECTIONS`) the server

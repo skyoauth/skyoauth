@@ -1565,6 +1565,32 @@ The database does not enforce these rules; the service must:
     `consumed_assertion_retention_check` holds;
   - after `drain_until` nothing is written under a retiring version.
 
+  The versions, their keys and their drains are deployment configuration,
+  read at start from the JSON file `SKYOAUTH_REPLAY_KEYS_FILE` names (M2
+  WP1, `service/src/replay_keys.rs`; the root README, "Replay digest
+  keys"): one current version and at most 7 retiring ones (with the
+  current one, `MAX_ASSERTION_SET` rows), each retiring version with its
+  `cutover_at`. `max_proof_ttl` is the file's `max_proof_ttl_seconds`
+  (60 to 86400 s, default 3600 s), and `skew` is the clock-skew ceiling,
+  120 s, until a skew setting exists. A proof's lifetime is `exp − iat`,
+  `iat` required: the writer of single-use proofs (M2 WP9) refuses a proof
+  without `iat` or with a lifetime longer than `max_proof_ttl`. The start
+  refuses a `cutover_at` more than 30 days ahead, and two entries that
+  hold one key (the same bytes, or bytes that differ only in trailing
+  zeros). A drain that has already ended is a WARN at start, not a
+  refusal. The service cannot detect the rest, which the deployment must
+  keep: `cutover_at` is no earlier than the stop of the last replica that
+  wrote only the old version (a later one, one in the future included, is
+  safe: it only lengthens the drain); reusing a version ID with other key
+  bytes, or dropping a retiring version from the file before its
+  `drain_until`, is forbidden; `max_proof_ttl_seconds` is not lowered
+  while a key drains, and a cutover uses a lower value only once the old
+  value plus `skew` has passed since the last replica with the old value
+  stopped (a proof that replica accepted could outlive the shorter drain);
+  every replica's files agree (the same versions, key bytes, `cutover_at`
+  and `max_proof_ttl_seconds`). These keys are separate from the session
+  and token hash keys (OQ-ADR003-1).
+
   Invariant: every proof is replay-protected for its whole validity under
   at least one retained key. A proof consumed before the cutover has its
   row under the old version, written with its full `retain_until`, for its
@@ -3566,6 +3592,73 @@ keys are reference targets: `human_authentication_principal_key`
 - **Fail closed:** an approval whose binding a new native start consumes
   while it runs consumes the request but issues no code.
 
+## What 0017 adds
+
+The `PolicyRevision` of tasks section 3 ("Policy revisions"; M2 WP1):
+`policy_revision`, the immutable snapshot of one issuance decision, whose
+ID a credential signs as `skyoauth_policy_revision` (TP-035; design
+section 6). The table and its grants only: no writer, route, ID kind or
+command writes it yet; the issuance adapter will write or resolve a row in
+its finalize transaction (`docs/proposals/m2-decision-record.md`).
+
+| Table | Columns |
+| --- | --- |
+| `policy_revision` | `id` (primary key), `tenant_id`, `profile` (`wif`, `human_cli` or `human_session`), `resource_server_id`, `dependency_revisions`, `selected_binding_id`, `grant_id`, `human_access_policy_id`, `effective_scopes`, `effective_constraints`, `snapshot_digest`, `created_at` (default `statement_timestamp()`), `invalidated_at` |
+
+- **Same tenant** (IR-031): `(tenant_id, resource_server_id)` onto the
+  tenant's assignment (`policy_revision_assignment_fkey`, as every
+  audience reference), and `(tenant_id, selected_binding_id)`,
+  `(tenant_id, grant_id)` and `(tenant_id, human_access_policy_id)` onto
+  the binding, the grant and the policy (`_selected_binding_id_fkey`,
+  `_grant_id_fkey`, `_human_access_policy_id_fkey`). Nothing cascades. The
+  `0010` assignment guard is not attached (inferred: the issuance decision
+  reads the assignment's state, and its revision is a dependency).
+- **Shape** (`policy_revision_profile_shape_check`): a `wif` row names its
+  binding and grant and no human policy; a `human_cli` or `human_session`
+  row names its policy and neither (tasks section 3: no fake WIF grant, no
+  missing or contradictory dependency). Which consumer the policy has (a
+  client for `human_cli`, an origin for `human_session`), and that the
+  binding is one of the grant's, are the writer's.
+- **Values:** `dependency_revisions` is a nonempty JSON array (its members,
+  typed entity-kind, ID and revision references, are the writer's);
+  `effective_scopes` a scope list; `effective_constraints` a JSON object;
+  `snapshot_digest` exactly 32 bytes (inferred: a SHA-256 digest the writer
+  computes); the IDs at most 255 bytes; both timestamps within the
+  readable range, and `invalidated_at` not before `created_at` (inferred).
+- **Reuse** (`policy_revision_live_snapshot_key`, a partial unique index,
+  not a constraint): one row per tenant and `snapshot_digest` while it is
+  not invalidated, so an issuance with the same snapshot reuses the live
+  row; once it is invalidated a new row may take the digest (inferred).
+  The issuance writer (WP6) must take the live row on a conflict
+  (`ON CONFLICT` on this index's columns and predicate) or map this
+  index's violation and read the row: two issuances of one snapshot race.
+- **Fixed at insert** (`policy_revision_immutable`): every column but
+  `invalidated_at`, which is **set once** (`policy_revision_invalidated_once`:
+  a disable and re-enable cycle cannot revive old evidence).
+- **Never removed** (`_no_delete`, `_no_truncate`): a signed ID keeps
+  naming its snapshot.
+- **Disable-only references.** A binding, a grant or a human access policy
+  that a row names can no longer be deleted: the delete fails on that row's
+  foreign key (`23503`), and its statement deletes nothing (a grant's list
+  rows stay too). The policy has no delete anyway (`0014`); the binding
+  and the grant keep their `0006` rule for those that never issued
+  (ADR-008, Context). Every name is in `KNOWN_CONSTRAINTS`, so the registry
+  maps the refusal to `Invariant` `ForeignKey` and the admin writes answer
+  409 `conflict` (`not_approvable` at the approve of a pending delete).
+  The binding and grant deletes also read for a snapshot, so they refuse
+  one at the request, pending or applied, before the `DELETE`
+  (409 `conflict`), and again at the approve of a pending delete
+  (409 `not_approvable`).
+- **Indexes:** the referencing side of each foreign key no key leads (the
+  `0007` rule); the binding, grant and policy ones also serve the
+  foreign-key check of their deletes.
+- **Runtime grants:** `SELECT` and `INSERT`; no `UPDATE`, not even of
+  `invalidated_at`, until a writer invalidates rows; no `DELETE`.
+- **Inferred, beyond the sources:** `snapshot_digest` and its partial
+  unique key; the 32-byte length; `created_at` by `statement_timestamp()`;
+  `invalidated_at` not before `created_at`; no assignment guard and no
+  future-row guard.
+
 ## Limits
 
 - The guard triggers are a tripwire against application DML, not a
@@ -3839,7 +3932,8 @@ Not done in `0005`:
   Follow-ups); `0006` adds the delete and truncate guards of the `0005`
   tables, `admin_credential` included, and the pruning index.
 - A unique `audit_id`.
-- The policy revision (tasks §3 "Policy revisions").
+- The policy revision (tasks §3 "Policy revisions"): added by `0017`
+  ("What 0017 adds").
 
 ## Rust registry surface
 

@@ -308,7 +308,9 @@ pub(crate) async fn update_principal_binding<'e>(
 /// binding with `SK001` ([`RegistryError::Guard`]), and a grant's binding
 /// row that names it makes its foreign key refuse the delete
 /// ([`RegistryError::Invariant`] with
-/// `service_grant_binding_binding_id_fkey`); nothing is deleted either way.
+/// `service_grant_binding_binding_id_fkey`), as a `0017` policy snapshot
+/// that names it does (`policy_revision_selected_binding_id_fkey`: a binding
+/// that has issued is disable-only); nothing is deleted either way.
 /// The other references, an approval of an open operation, are the
 /// service's to check before this call (migrations README, "The database
 /// does not enforce these rules").
@@ -1083,10 +1085,12 @@ pub(crate) async fn read_back_jsonb<'e>(
 /// [`RegistryError::NotFound`]; another revision is
 /// [`RegistryError::StaleRevision`]. The `0006` guard refuses an enabled
 /// grant and every impersonation grant with `SK001`
-/// ([`RegistryError::Guard`]), and nothing is deleted. Nothing else in the
-/// schema references a grant, so a disabled grant of another mode is
-/// unreferenced once its own list rows go (inferred: no approval or
-/// audit-required record names a grant in M1a).
+/// ([`RegistryError::Guard`]), and nothing is deleted. Besides its own list
+/// rows, only a `0017` policy snapshot references a grant (inferred: no
+/// approval or audit-required record names a grant in M1a): a grant that
+/// has issued is disable-only, and its delete is
+/// [`RegistryError::Invariant`] with `policy_revision_grant_id_fkey`, the
+/// list rows kept too.
 pub(crate) async fn delete_service_grant<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,

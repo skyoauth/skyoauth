@@ -343,7 +343,7 @@ pub(super) async fn stage(ids: Option<Arc<dyn IdGenerator>>) -> Stage {
             name: "a22".into(),
             allowed_profiles: vec![Profile::Wif],
             scopes: vec!["read".into()],
-            constraint_versions: Vec::new(),
+            constraint_versions: vec![json!({"version": 1, "dimensions": {}})],
             status: Status::Enabled,
         },
     )
@@ -357,7 +357,7 @@ pub(super) async fn stage(ids: Option<Arc<dyn IdGenerator>>) -> Stage {
             tenant_id: "ten_a".into(),
             allowed_profiles: vec![Profile::Wif],
             allowed_scopes: vec!["read".into()],
-            constraint_versions: Vec::new(),
+            constraint_versions: vec![json!(1)],
             status: Status::Enabled,
         },
     )
@@ -769,7 +769,7 @@ fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String
                 "name": "a22 new",
                 "allowed_profiles": ["wif"],
                 "scopes": ["read"],
-                "constraint_versions": [],
+                "constraint_versions": [{"version": 1, "dimensions": {}}],
                 "status": "enabled",
             })
             .to_string(),
@@ -784,7 +784,7 @@ fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String
                 "tenant_id": "ten_b",
                 "allowed_profiles": ["wif"],
                 "allowed_scopes": ["read"],
-                "constraint_versions": [],
+                "constraint_versions": [1],
                 "status": "enabled",
             })
             .to_string(),

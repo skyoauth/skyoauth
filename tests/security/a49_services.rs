@@ -177,7 +177,7 @@ pub(super) async fn stage() -> Stage {
             name: "A49 services API".into(),
             allowed_profiles: vec![Profile::Wif],
             scopes: strings(&[SCOPE]),
-            constraint_versions: vec![],
+            constraint_versions: vec![serde_json::json!({"version": 1, "dimensions": {}})],
             status: Status::Enabled,
         };
         admin::create_resource_server(tx, &sec, &new).await
@@ -194,7 +194,7 @@ pub(super) async fn stage() -> Stage {
             tenant_id: tenant.into(),
             allowed_profiles: vec![Profile::Wif],
             allowed_scopes: strings(&[SCOPE]),
-            constraint_versions: vec![],
+            constraint_versions: vec![serde_json::json!(1)],
             status: Status::Enabled,
         };
         committed(&f.pool, async |tx| {

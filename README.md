@@ -723,6 +723,75 @@ trust anchor reference from the trust anchors file.
   usable credential without a role binding that grants the request is
   answered 403.
 
+### Replay digest keys
+
+A single-use proof is consumed by storing a keyed digest of it, an
+HMAC-SHA-256 under a replay digest key whose version ID is stored with the
+row (U4 of the [M2 decision record](docs/proposals/m2-decision-record.md#owner-decisions)).
+The keys come from deployment configuration, are never stored in the
+database or exported, and rotate at a restart under the drain rule of the
+[migrations README](service/migrations/README.md) ("keep replay detection
+across digest-key rotation with a drain deadline"). Nothing consumes a
+single-use proof yet (M2 WP9), so the variable may be unset; the server then
+logs one INFO line.
+
+| Variable                    | Meaning                                                                                                                                  |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `SKYOAUTH_REPLAY_KEYS_FILE` | The absolute path of the keys' JSON file, read once at start, before the server connects. Unset or empty: no replay digest keys          |
+
+The file is one JSON object:
+
+```json
+{
+  "max_proof_ttl_seconds": 3600,
+  "current": {"version": "r2", "key_file": "/run/skyoauth/replay/r2.key"},
+  "retiring": [
+    {"version": "r1", "key_file": "/run/skyoauth/replay/r1.key", "cutover_at": 1798761600}
+  ]
+}
+```
+
+- `current` is required; `max_proof_ttl_seconds` is optional, from 60 to
+  86400, default 3600; `retiring` is optional, at most 7 keys (with the
+  current key, the 8 rows one consumption may write). No other member is
+  allowed, and no member may be given twice.
+- A `version` is 1 to 64 characters of `A`-`Z`, `a`-`z`, `0`-`9`, `.`, `_`
+  and `-`, unique in the file. A `key_file` is an absolute path to a
+  regular file of 32 to 64 bytes: its raw bytes are the key, all of them,
+  a trailing newline included. Create one with, for example,
+  `(umask 077; head -c 32 /dev/urandom > r2.key)`. No two entries may hold
+  the same key (bytes that differ only in trailing zeros are one key).
+  `cutover_at` is a whole number of seconds since the Unix epoch, at most
+  30 days ahead.
+- A retiring key drains until `cutover_at + max_proof_ttl_seconds + 120`
+  seconds (120 s is the clock-skew ceiling, used until a skew setting
+  exists). While it drains, a consumption also writes a row under it; from
+  then on, nothing is. A drain that has already ended is a WARN naming the
+  key's position in `retiring`, not a refusal: remove the key from the file.
+- An invalid file or key file refuses the start (exit 1). The refusal names
+  the variable and a key by its place (the current key, or its position in
+  `retiring`), never a version, a path, a time or key material.
+
+What the service cannot detect, and the deployment must keep:
+
+- `cutover_at` must be no earlier than the stop of the last replica that
+  wrote only the old key. A later value, one in the future included, is
+  safe: it only lengthens the drain.
+- Reusing a version ID with other key bytes, and dropping a retiring key
+  from the file before its drain ends, are forbidden: the service cannot
+  detect either, and either loses replay protection.
+- A proof's lifetime is `exp − iat`, `iat` required; one longer than
+  `max_proof_ttl_seconds` is to be refused (M2 WP9). Do not lower
+  `max_proof_ttl_seconds` while a key drains, and cut over with a lower
+  value only once the old value plus 120 s has passed since the last
+  replica with the old value stopped: a proof it accepted could otherwise
+  outlive the shorter drain.
+- Every replica's files must agree (the same versions, key bytes,
+  `cutover_at` and `max_proof_ttl_seconds`): keeping them so is the
+  deployment's obligation.
+- These keys are separate from the session and token hash keys
+  (OQ-ADR003-1); do not reuse one key for both.
+
 ## Operator
 
 `skyoauth-operator` is the workstation library and the command line of the

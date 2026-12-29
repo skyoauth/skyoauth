@@ -83,8 +83,8 @@ pub fn fresh_socket_path() -> PathBuf {
 }
 
 /// The server binary with none of the database, audit sink, admin
-/// listener or `SKYOAUTH_SINGLE_ACTOR_MODE` variables of the test
-/// environment, on an
+/// listener, replay digest key or `SKYOAUTH_SINGLE_ACTOR_MODE` variables
+/// of the test environment, on an
 /// ephemeral port, its deployment-local socket at a fresh path
 /// ([`fresh_socket_path`]), logging at INFO without colour. `url`, when
 /// given, is its `SKYOAUTH_DATABASE_URL`.
@@ -109,6 +109,7 @@ pub fn server_command(url: Option<&str>) -> Command {
         .env_remove("SKYOAUTH_ADMIN_MAX_CONNECTIONS")
         .env_remove("SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS")
         .env_remove("SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS")
+        .env_remove("SKYOAUTH_REPLAY_KEYS_FILE")
         // As in `cli.rs`: the child dials the URL's own host.
         .env_remove("PGHOSTADDR")
         .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "30")

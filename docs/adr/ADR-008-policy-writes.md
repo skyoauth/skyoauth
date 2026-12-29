@@ -24,6 +24,13 @@ removal cannot be treated as a harmless edit (design §5.3). This ADR fixes how
 writes are versioned, authorized and approved; which role owns which object is
 design §7.2 and identity-registry §5.2.
 
+A binding or grant that has issued is then disable-only. Each issuance
+snapshots the binding and grant, or the `HumanAccessPolicy`, it used in an
+immutable `PolicyRevision` row (tasks §3 "Policy revisions"; migration
+`0017`), and the row's same-tenant foreign keys refuse the delete of any
+of them, which the admin writes answer with 409. Item 3's hard delete
+therefore stays open only to a binding or grant that never issued.
+
 ## Decision
 
 ### Revisioned writes
@@ -266,3 +273,6 @@ New questions raised by this ADR:
   except an impersonation grant, which is never hard-deleted (disabled only):
   deleting and recreating a dormant impersonation grant under
   caller-supplied IDs would revive it. Registry guard: migration `0006`.
+- 2026-12-29: item 3 allows hard delete only of a binding or grant that no
+  policy snapshot names: one that has issued is disable-only (Context).
+  Foreign keys: migration `0017`.
