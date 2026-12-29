@@ -119,7 +119,7 @@ spec:
       filters:
         requests:
           - type: ExternalAuth
-            externalAuth: {protocol: GRPC, backendRef: {name: check, port: 9001}}
+            externalAuth: {protocol: GRPC, grpc: {}, backendRef: {name: check, port: 9001}}
     - name: no-endpoints
       protocol: HTTP
       port: 80
@@ -127,7 +127,7 @@ spec:
       filters:
         requests:
           - type: ExternalAuth
-            externalAuth: {protocol: GRPC, backendRef: {name: check-no-endpoints, port: 9001}}
+            externalAuth: {protocol: GRPC, grpc: {}, backendRef: {name: check-no-endpoints, port: 9001}}
     - name: wrong-ca
       protocol: HTTP
       port: 80
@@ -135,7 +135,7 @@ spec:
       filters:
         requests:
           - type: ExternalAuth
-            externalAuth: {protocol: GRPC, backendRef: {name: check-wrong-ca, port: 9001}}
+            externalAuth: {protocol: GRPC, grpc: {}, backendRef: {name: check-wrong-ca, port: 9001}}
     - name: plaintext
       protocol: HTTP
       port: 80
@@ -143,7 +143,7 @@ spec:
       filters:
         requests:
           - type: ExternalAuth
-            externalAuth: {protocol: GRPC, backendRef: {name: check-plaintext, port: 9001}}
+            externalAuth: {protocol: GRPC, grpc: {}, backendRef: {name: check-plaintext, port: 9001}}
     - name: other-client-ca
       protocol: HTTP
       port: 80
@@ -151,4 +151,4 @@ spec:
       filters:
         requests:
           - type: ExternalAuth
-            externalAuth: {protocol: GRPC, backendRef: {name: check-other-client-ca, port: 9001}}
+            externalAuth: {protocol: GRPC, grpc: {}, backendRef: {name: check-other-client-ca, port: 9001}}
