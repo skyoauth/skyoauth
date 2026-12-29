@@ -1127,7 +1127,7 @@ pub(super) fn labelled_sets(claims: Headers) -> Vec<(String, Headers)> {
 /// a write never reaches a handler without one); a valid chain whose
 /// identity no credential names ([`UNENROLLED`]), and an instance
 /// `security_admin` whose credential is revoked ([`REVOKED`]), each sending
-/// every route's well-formed case over one connection, get the catalogue's
+/// every route's well-formed case over TLS, get the catalogue's
 /// `unauthenticated` on every route, each the oneshot answer of the same
 /// request with no peer, and all one answer modulo `date`, across both
 /// classes and every route; each 401 is followed by the next request,
