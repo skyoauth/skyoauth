@@ -1572,16 +1572,24 @@ The database does not enforce these rules; the service must:
   current one, `MAX_ASSERTION_SET` rows), each retiring version with its
   `cutover_at`. `max_proof_ttl` is the file's `max_proof_ttl_seconds`
   (60 to 86400 s, default 3600 s), and `skew` is the clock-skew ceiling,
-  120 s, until a skew setting exists; the sum is checked arithmetic, and
-  one that overflows refuses the start. A drain that has already ended is
-  a WARN at start, not a refusal. The service cannot detect the rest,
-  which the deployment must keep: `cutover_at` is no earlier than the stop
-  of the last replica that wrote only the old version (a later one, one
-  in the future included, is safe: it only lengthens the drain); reusing a
-  version ID with other key bytes, or dropping a retiring version from the
-  file before its `drain_until`, is forbidden; every replica's key files
-  agree. These keys are separate from the session and token hash keys
-  (OQ-ADR003-1).
+  120 s, until a skew setting exists. A proof's lifetime is `exp − iat`,
+  `iat` required: the writer of single-use proofs (M2 WP9) refuses a proof
+  without `iat` or with a lifetime longer than `max_proof_ttl`. The start
+  refuses a `cutover_at` more than 30 days ahead, and two entries that
+  hold one key (the same bytes, or bytes that differ only in trailing
+  zeros). A drain that has already ended is a WARN at start, not a
+  refusal. The service cannot detect the rest, which the deployment must
+  keep: `cutover_at` is no earlier than the stop of the last replica that
+  wrote only the old version (a later one, one in the future included, is
+  safe: it only lengthens the drain); reusing a version ID with other key
+  bytes, or dropping a retiring version from the file before its
+  `drain_until`, is forbidden; `max_proof_ttl_seconds` is not lowered
+  while a key drains, and a cutover uses a lower value only once the old
+  value plus `skew` has passed since the last replica with the old value
+  stopped (a proof that replica accepted could outlive the shorter drain);
+  every replica's files agree (the same versions, key bytes, `cutover_at`
+  and `max_proof_ttl_seconds`). These keys are separate from the session
+  and token hash keys (OQ-ADR003-1).
 
   Invariant: every proof is replay-protected for its whole validity under
   at least one retained key. A proof consumed before the cutover has its

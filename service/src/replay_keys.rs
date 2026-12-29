@@ -29,12 +29,14 @@
 //! refusal: the server logs a WARN, and the key may be removed from the
 //! file.
 //!
-//! The writer of single-use proofs (M2 WP9) must refuse a proof whose
-//! lifetime is longer than [`ReplayKeys::max_proof_ttl`]: a drain is only
-//! as long as that. No two entries may hold the same key, whose digests of
-//! one proof would be one row twice ([`ReplayKeysError::DuplicateKey`]),
-//! and a `cutover_at` more than 30 days ahead is refused, being far more
-//! likely a mistake (milliseconds, say) than a plan.
+//! A proof's lifetime is `exp − iat`, `iat` required: the writer of
+//! single-use proofs (M2 WP9) must refuse a proof without `iat` or with a
+//! lifetime longer than [`ReplayKeys::max_proof_ttl`], since a drain is
+//! only as long as that. No two entries may hold the same key, whose
+//! digests of one proof would be one row twice
+//! ([`ReplayKeysError::DuplicateKey`]), and a `cutover_at` more than 30
+//! days ahead is refused, being far more likely a mistake (milliseconds,
+//! say) than a plan.
 //!
 //! What the service cannot check, and the deployment must keep:
 //!
@@ -43,6 +45,9 @@
 //!   safe: it only lengthens the drain);
 //! - a version ID is never reused with other key bytes, and a retiring key
 //!   is not dropped from the file before its drain ends;
+//! - `max_proof_ttl_seconds` is not lowered while a key drains, and a
+//!   cutover uses a lower value only once the old value plus 120 s has
+//!   passed since the last replica with the old value stopped;
 //! - every replica's files agree (the same versions, bytes, `cutover_at`
 //!   and `max_proof_ttl_seconds`).
 //!
@@ -531,8 +536,9 @@ impl ReplayKeys {
     }
 
     /// The longest lifetime of a proof that may be consumed
-    /// (`max_proof_ttl_seconds`): the writer of single-use proofs refuses a
-    /// longer one, since a drain is only as long as this.
+    /// (`max_proof_ttl_seconds`), a lifetime being `exp − iat`: the writer
+    /// of single-use proofs refuses a longer one, since a drain is only as
+    /// long as this.
     pub fn max_proof_ttl(&self) -> Duration {
         Duration::from_secs(self.max_proof_ttl_seconds)
     }

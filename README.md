@@ -780,6 +780,12 @@ What the service cannot detect, and the deployment must keep:
 - Reusing a version ID with other key bytes, and dropping a retiring key
   from the file before its drain ends, are forbidden: the service cannot
   detect either, and either loses replay protection.
+- A proof's lifetime is `exp − iat`, `iat` required; one longer than
+  `max_proof_ttl_seconds` is to be refused (M2 WP9). Do not lower
+  `max_proof_ttl_seconds` while a key drains, and cut over with a lower
+  value only once the old value plus 120 s has passed since the last
+  replica with the old value stopped: a proof it accepted could otherwise
+  outlive the shorter drain.
 - Every replica's files must agree (the same versions, key bytes,
   `cutover_at` and `max_proof_ttl_seconds`): keeping them so is the
   deployment's obligation.
