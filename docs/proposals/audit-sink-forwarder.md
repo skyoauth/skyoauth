@@ -1051,6 +1051,9 @@ open (each a **pick** unless marked as the lead's):
   digest is not the cursor's: nothing is drained, and the handover line is
   a WARN with `drain="other_digest"`. It is a WARN too whenever events are
   skipped and no drain confirmed them (`skipped`, their count; #583).
+  `skipped` counts every event the new sink does not get, those a partial
+  drain delivered included; the drain-failure line's `through` is the last
+  the previous sink confirmed.
 - **Heartbeats (pick).** The lease holder sends one heartbeat frame every
   60 seconds, the first a full interval after `Forwarder::run` starts: the
   RFC 5424 message `<110>1 TIMESTAMP - skyoauth - heartbeat -` and MSG the

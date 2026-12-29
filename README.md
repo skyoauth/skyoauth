@@ -527,8 +527,10 @@ these variables after its start checks:
   not yet sent, which may be an earlier renewal's (more events, never
   fewer), and the events before it are not sent to the new sink. The
   handover is logged at INFO, or at WARN with their count (`skipped`) when
-  events are skipped that no drain confirmed. With no such event the
-  forwarder
+  events are skipped that no drain confirmed. `skipped` counts every event
+  the new sink does not get, those a partial drain delivered to the previous
+  one included; the drain-failure line's `through` is the last the previous
+  sink confirmed. With no such event the forwarder
   refuses and logs `audit_sink.sink_changed`. When the
   `SKYOAUTH_AUDIT_SINK_PREVIOUS_*` variables (below) give the sink the
   cursor was under, the forwarder first sends it the events it had not

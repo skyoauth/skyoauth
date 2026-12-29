@@ -1029,6 +1029,9 @@ mod tests {
             ),
             "{logs}"
         );
+        // `skipped` counts what the new sink does not get, 4 included,
+        // which the previous sink did confirm.
+        assert!(logs.contains("from=3 skipped=2 drain=\"failed\""), "{logs}");
         assert!(!logs.contains("audit_sink.stalled"), "{logs}");
         let six = Cycle::Forwarded {
             through: 6,
