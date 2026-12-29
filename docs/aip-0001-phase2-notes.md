@@ -18,6 +18,8 @@ Work plan from the lead's readiness consultation at main b60fb1c (M1a declared).
 
 - 12-29 11:07 merged: #614 (01bf2d4, follow-ups), #615 (fc24eec, envoy-k3s leg). Open: #616 (PKCS#11), T1 PR2 (signed ded7b24). CODING on WP1 (order C, D, A, B; A fixtures need my sign-off). minkgw leg PR carries #615 P3s.
 
+- 12-29 12:45 merged: #616 (3f95de7). Branches must be up to date: serialize #617 -> #618 -> #621 (WP1 PR A, signed ab14118) / #619 (reviewed; docs fix pending) / #620 (T3, signed 6567fac). Sessions merge main only when told.
+
 ## 1. Coding lane (one PR each, in order; C7 and C14 can move earlier to fill gaps)
 | ID | Work (tasks) | Needs | Closes, with test WP |
 |---|---|---|---|
