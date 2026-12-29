@@ -65,10 +65,10 @@
 //! (`SKYOAUTH_OPERATOR_BIN`, which must be set: the tests fail otherwise).
 
 use serde_json::{Value, json};
+use skyoauth_scenarios::jwk::{self, P256_X, P256_Y};
 use skyoauth_service::admin_http::{EGRESS_ALLOWLIST, EGRESS_ENTRY, KEYSET_VERSIONS};
 
 use super::{
-    a05_keys::{P256_X, P256_Y},
     a05_wire::{
         UNSAFE, UPLOAD_REFUSED, WILDCARD, assert_no_private_member, ed25519, refused_uploads, rsa,
     },
@@ -132,7 +132,7 @@ fn micros(seconds: u64) -> i64 {
 /// 7517 A.1's, under a `kid` of its own (the stage's keyset has no
 /// version).
 fn p256() -> Value {
-    json!({"kty": "EC", "crv": "P-256", "kid": "a05-p256", "x": P256_X, "y": P256_Y})
+    jwk::p256("a05-p256", (P256_X, P256_Y))
 }
 
 /// A create body of an enabled version of `keys`, valid for 30 days from
