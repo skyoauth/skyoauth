@@ -552,7 +552,8 @@ async fn audience(
             "server.json",
             &json!({
                 "audience": audience, "name": SERVER_NAME, "allowed_profiles": ["wif"],
-                "scopes": ["read"], "constraint_versions": [], "status": "enabled",
+                "scopes": ["read"], "constraint_versions": [{"version": 1, "dimensions": {}}],
+                "status": "enabled",
             }),
         );
         refusal(
@@ -581,7 +582,7 @@ async fn audience(
             "server.json",
             &json!({
                 "name": "taken-over", "allowed_profiles": ["wif"], "scopes": ["read"],
-                "constraint_versions": [], "status": "enabled",
+                "constraint_versions": [{"version": 1, "dimensions": {}}], "status": "enabled",
             }),
         );
         refusal(

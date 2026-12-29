@@ -53,8 +53,9 @@ use crate::persistence::registry::{
 
 /// The body of a create: exactly the new resource server's `audience`,
 /// `name`, `allowed_profiles` (each one of the stored profile names),
-/// `scopes`, `constraint_versions` (a list of any JSON values) and
-/// `status`, all required. No ID (the server generates it) and no
+/// `scopes`, `constraint_versions` (a list of any JSON values here; the
+/// writer checks its schema form, [`crate::admin`], "Constraint schemas")
+/// and `status`, all required. No ID (the server generates it) and no
 /// `acknowledge_widening` (the create is never gated): either is an unknown
 /// member (400).
 #[derive(Debug, Deserialize)]
@@ -181,7 +182,9 @@ pub(super) async fn parent(
 }
 
 /// `POST /admin/v1/resource-servers`: the create, 201 with the resource
-/// server. Never gated.
+/// server. Never gated. A `constraint_versions` not in the schema form is
+/// 400 `invalid_request` ([`AdminWriteError::InvalidConstraintSchema`],
+/// before the ID is generated), in a dry run too.
 pub(super) async fn create<R: Runner>(
     State(state): State<AdminState>,
     write: AdminWrite<CreateBody, WRITE_BODY_LIMIT, R>,
@@ -208,7 +211,13 @@ pub(super) async fn create<R: Runner>(
 /// ([`disable_resource_server`], status-only: it writes `status` and the
 /// revision alone, and answers a stored `constraint_versions` it cannot
 /// render as `null`), each 200 with the resource server at its new
-/// revision. Never gated.
+/// revision. Never gated. A full replace that is not disable-only refuses a
+/// `constraint_versions` not in the schema form with 400 `invalid_request`
+/// ([`AdminWriteError::InvalidConstraintSchema`]) and, under the resource
+/// server row's lock, a schema whose version 1 leaves out a dimension an
+/// enabled action requires with 409 `conflict`
+/// ([`AdminWriteError::RequiredDimensionInUse`]); a disable-only replace and
+/// the short disable check neither. A dry run answers the same.
 pub(super) async fn update<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,

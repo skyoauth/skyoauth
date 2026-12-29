@@ -759,6 +759,7 @@ mod tests {
     fn a_full_configuration_is_read() {
         let keys = key_files().parse(&full(1_000_000)).unwrap().unwrap();
         assert_eq!(keys.max_proof_ttl_seconds, 600);
+        assert_eq!(keys.max_proof_ttl(), Duration::from_secs(600));
         assert_eq!(keys.current().version(), "r2");
         assert_eq!(keys.retiring().len(), 1);
         assert_eq!(keys.retiring()[0].key().version(), "r1");
@@ -788,6 +789,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(keys.max_proof_ttl_seconds, 3600);
+        assert_eq!(keys.max_proof_ttl(), Duration::from_secs(3600));
         assert!(keys.retiring().is_empty());
         let keys = key_files()
             .parse(&config(serde_json::json!({

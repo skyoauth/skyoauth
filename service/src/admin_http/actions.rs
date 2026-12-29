@@ -15,9 +15,13 @@
 //! ([`parent`]), then calls the [`crate::admin`] action write, which takes
 //! its ID from the state's generator and decides everything else: the
 //! authorization again (locked), the revision check, the class of an update
-//! (status-only or not, from the stored row) and the audit event. So a
-//! missing resource server is 404 before the library's refusals (a stale
-//! revision, a name the server already has), and the update of another
+//! (status-only or not, from the stored row), the required dimensions
+//! against the server's schema under the server row's lock (a create, or an
+//! update that is not disable-only; [`crate::admin`], "Constraint
+//! schemas") and the audit event. So a missing resource server is 404
+//! before the library's refusals (a stale revision, a dimension the
+//! server's schema does not define, a name the server already has), and
+//! the update of another
 //! server's action writes nothing. None is gated (an action write is in
 //! D3's open group). The `PATCH` has no short disable (public-api API-157:
 //! only the objects it names have one), so `disable_resource_action` is
@@ -174,7 +178,10 @@ const PAGE_ENVELOPE: usize = 22;
 const NO_IDS: [IdKind; 0] = [];
 
 /// `POST /admin/v1/resource-servers/{rs}/actions`: the create of an action
-/// of `{rs}`, 201 with the action. Never gated.
+/// of `{rs}`, 201 with the action. Never gated. A required dimension that
+/// version 1 of the server's schema does not define is 409 `conflict`
+/// ([`AdminWriteError::UnknownResourceDimension`], before the ID is
+/// generated), in a dry run too.
 pub(super) async fn create<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<String>, PathRejection>,
@@ -211,7 +218,10 @@ pub(super) async fn create<R: Runner>(
 /// `PATCH /admin/v1/resource-servers/{rs}/actions/{action}`: the full
 /// replace ([`update_resource_action`]; `resource_action.update`, or
 /// `.enable` or `.disable` when only the status changes), 200 with the
-/// action at its new revision. Never gated.
+/// action at its new revision. Never gated. Unless it is disable-only, a
+/// required dimension that version 1 of the server's schema does not define
+/// is 409 `conflict` ([`AdminWriteError::UnknownResourceDimension`]), an
+/// enable included; a dry run answers the same.
 pub(super) async fn update<R: Runner>(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,

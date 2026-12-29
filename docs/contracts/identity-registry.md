@@ -1093,6 +1093,31 @@ A profile is usable for a request only if every layer below allows it.
   How the schema version relates to the `version` member is OQ-TP-7. (tasks §3
   model; lead decision, OQ-IR-1)
 
+  The form of `constraint_versions` (lead decision, 2026-12-29,
+  `docs/proposals/m2-decision-record.md`, "For the lead", item 1):
+  `ResourceServer.constraint_versions` is a nonempty list of schemas, each
+  exactly `{"version":<positive integer>,"dimensions":{<name>:{"required":<bool>}}}`,
+  the versions strictly increasing and including 1; `dimensions` may be
+  empty, and a dimension name is 1 to 255 bytes (the bound inferred) and
+  neither `version` nor `authorization`. `AudienceTenantAssignment.constraint_versions` lists the
+  schema versions the assignment admits: positive integers, strictly
+  increasing and including 1. The admin writers refuse any other value
+  (400 `invalid_request`); whether a server's schema defines an
+  assignment's versions is not checked. Every enabled action's
+  `required_resource_dimensions` names only dimensions that version 1 of
+  its server's schema defines (inferred: how the schema version relates to
+  a request's `version` member is OQ-TP-7; until then a newly required
+  dimension goes into version 1): an action create or update that is not
+  disable-only refuses another name, enabling an action checks again, and a
+  server update refuses a schema that leaves out a dimension an enabled
+  action requires (409 `conflict`). Both lock the resource server row for
+  the check, so neither passes it against the other's old state. A disable,
+  short or status-only, checks neither the form nor the dimensions, and
+  writes only the status, never the submitted versions. The
+  registry writers and the database do not check the form, so a value
+  written outside the admin writers may not be in it; such a schema defines
+  no dimension.
+
 | Mode           | Profiles                     | Shape                                                                         | Source    |
 | -------------- | ---------------------------- | ----------------------------------------------------------------------------- | --------- |
 | `allowlist`    | `wif` only                   | `{"version":1,"authorization":"allowlist", <dimension>: [<value>, ...], ...}` | design §6 |

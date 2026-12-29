@@ -1246,14 +1246,14 @@ fn write_body(method: &Method, route: &str, pending: &PendingOperation) -> Strin
     } else if route.ends_with("/resource-servers") {
         json!({
             "audience": "https://api.example.com", "name": "api",
-            "allowed_profiles": ["wif"], "scopes": ["read"], "constraint_versions": [],
-            "status": "enabled",
+            "allowed_profiles": ["wif"], "scopes": ["read"],
+            "constraint_versions": [{"version": 1, "dimensions": {}}], "status": "enabled",
         })
         .to_string()
     } else if route.ends_with("/tenant-assignments") {
         json!({
             "tenant_id": "ten_a", "allowed_profiles": ["wif"], "allowed_scopes": ["read"],
-            "constraint_versions": [], "status": "enabled",
+            "constraint_versions": [1], "status": "enabled",
         })
         .to_string()
     } else if route.ends_with("/checker-identities") {
