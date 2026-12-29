@@ -336,10 +336,12 @@ Found while writing this; each needs a decision before the work package named.
    dimension only the service names added, and an empty intersection refused.
    This does not meet IR-140's "unknown field denies" at issuance; a backend
    still denies a dimension it does not know.
-2. **RFC 8414 with no authorization endpoint (WP5).**
+2. **RFC 8414 with no authorization endpoint (WP5): decided.** A stated
+   deviation (lead, 2026-12-29):
    [RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414) makes
-   `response_types_supported` REQUIRED and says "Claims with zero elements
-   MUST be omitted", and M2 implements no response type, so both cannot be
-   met. Proposed: publish `"response_types_supported": []`, keeping the
-   required member. Its default for `token_endpoint_auth_methods_supported`
-   is `client_secret_basic`, so M2 publishes `["none"]`.
+   `response_types_supported` "REQUIRED" and says "Claims with zero elements
+   MUST be omitted from the response", and M2 implements no response type, so
+   both cannot be met. M2 publishes `"response_types_supported": []`; the
+   deviation ends when M3 or M4 adds `code`. The default for
+   `token_endpoint_auth_methods_supported` is `client_secret_basic`, so M2
+   publishes `["none"]`.
