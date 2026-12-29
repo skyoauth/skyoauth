@@ -138,7 +138,7 @@ classifier against a router of the same routes):
 | Class | Routes | Phases | D by default | D at the maximum bounds |
 | --- | --- | --- | --- | --- |
 | read | every `GET` | 1 (`bounded_read`) | 50 s | 610 s |
-| other write | cancels, rejects, the `PATCH`es, source and operator writes | 1 (`run_write` only) | 50 s | 610 s |
+| other write | cancels, rejects, the `PATCH`es, source and operator writes | 2 (the extractor's `authenticate`, `run_write`) | 90 s | 1210 s |
 | keyset version create | `POST .../keysets/{keyset}/versions` | 2 (`authenticate`, `run_write`) | 90 s | 1210 s |
 | approve | the two `.../approve` | 3 (`authenticate`, the approval reads, `run_write`) | 130 s | 1810 s |
 
@@ -336,8 +336,9 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   runs in `run_write`'s transaction before its
   `authenticate_operator`, in `read_as` before `authorize_operator`, in
   the operation reads' transaction before `read_operation_in` and
-  `list_operations_in`, in `authenticate` (the keyset create's and the
-  approve's credential check) and at the entry of the approve's approval
+  `list_operations_in`, in `authenticate` (the credential check of every
+  write with a body, run before the body is read, #604) and at the entry of
+  the approve's approval
   reads (`read_approval`). Since the follow-up of the review of #360, every
   read path gets it from one place: `bounded_read(state, peer)`
   (`service/src/admin_http/operations.rs`) begins the bounded read
@@ -513,8 +514,8 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
    and total waits must exceed D. Proposed numbers, written into [the
    remote client proposal](operator-cli-remote.md), "Timeouts". Since
    S7a-4 D is per route class (2(b)), so are the idle waits (lead,
-   2026-12-12): each class's D plus 10 s, a read or a write 60 s, a keyset
-   version create 100 s, an approve 140 s at the default bounds; the
+   2026-12-12): each class's D plus 10 s, a read 60 s, another write or a
+   keyset version create 100 s, an approve 140 s at the default bounds; the
    single 60 s idle wait and 180 s total wait first proposed here are
    superseded. `--total-wait` defaults to 300 s (lead ruling,
    2026-12-12), derived for the longest command, an approve: 60 s for its

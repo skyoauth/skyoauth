@@ -5,7 +5,7 @@
 //! Portable: their usage errors (exit 2, before any file is read), each
 //! write's own flags (`--acknowledge-widening` refused by a disable), each
 //! write's class's shortest waits (a create's 91 s, an enable's and a
-//! disable's 51 s), and the help. Unix: the create's `--body` file's
+//! disable's 91 s too), and the help. Unix: the create's `--body` file's
 //! refusals before any connection (3 for the file over 131,072 bytes or
 //! over them with the acknowledgement, 1 for its syntax, 2 for
 //! `acknowledge_widening` in it), and a file of exactly 131,072 bytes sent
@@ -187,11 +187,12 @@ fn an_enable_or_a_disable_needs_a_stored_revision() {
 
 // Mutant: a write's waits of another class than its own (a create's the
 // keyset version create class's, 91 s at least; an enable's and a
-// disable's the write class's, 51 s at least).
+// disable's the write class's, 91 s at least too, so the two classes are
+// not told apart here).
 #[test]
 fn each_write_has_its_class_waits() {
     for (command, flags) in WRITES {
-        let least = if command == "create" { 91 } else { 51 };
+        let least = 91;
         for flag in ["--total-wait", "--idle-wait"] {
             let mut more = flags.to_vec();
             let under = (least - 1).to_string();
@@ -1263,8 +1264,8 @@ mod unix {
     }
 
     // Mutants: an unknown outcome without the reads that reconcile it, or
-    // as exit 6; a create's settle of the write class's 50 s, not its own
-    // 90 s; the minimum-not-proof clause, the list's `--json`, the plan's
+    // as exit 6; a create's settle of another deadline than its own 90 s
+    // (the write class's is 90 s too); the minimum-not-proof clause, the list's `--json`, the plan's
     // decode (and a create's decode of public_jwks and provenance), the
     // search's match on the window only (not the status, which may have
     // changed since), its "neither search is conclusive", the independent
@@ -1335,7 +1336,7 @@ mod unix {
                     "{}{LISTED}a pending trust_keyset_version_enable whose expected_revision is \
                      --expected-revision and whose plan holds --version (as version_id) and \
                      --keyset (as keyset_id) {EQUIVALENT}{enable_match}{}{}\n",
-                    settle("50 s"),
+                    settle("90 s"),
                     read_still(
                         "enabled",
                         "with no equivalent proposal means the enable had not applied when read"
@@ -1351,7 +1352,7 @@ mod unix {
                 server_error(),
                 format!(
                     "{}{} A disable is never gated: no pending operation is from it.\n",
-                    settle("50 s"),
+                    settle("90 s"),
                     read("disabled")
                 ),
             ),

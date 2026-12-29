@@ -130,15 +130,15 @@ fn each_narrowing_takes_its_own_flags() {
     }
     for flag in ["--total-wait", "--idle-wait"] {
         let mut more = REVOKE.to_vec();
-        more.extend([flag, "50"]);
+        more.extend([flag, "90"]);
         assert_eq!(
             remote(&unread("credentials", "revoke", &more), &[]),
             usage(&format!(
-                "{flag} is out of range: 51 to 1000000000 seconds for this command"
+                "{flag} is out of range: 91 to 1000000000 seconds for this command"
             )),
             "{flag}"
         );
-        more[5] = "51";
+        more[5] = "91";
         assert_eq!(
             remote(&unread("credentials", "revoke", &more), &[]),
             parsed("credentials", "revoke")
@@ -649,7 +649,7 @@ mod unix {
     fn each_unknown_outcome_has_its_reconcile() {
         let server_error = || error("500 Internal Server Error", "server_error");
         let settle = "\nReconcile first: wait until the request has settled, at least the \
-                      write's request deadline (50 s at";
+                      write's request deadline (90 s at";
         let (disabled, _) = run("disable", &[], server_error());
         assert_eq!(disabled.code, 5, "{disabled:?}");
         assert!(disabled.stderr.contains(settle), "{disabled:?}");

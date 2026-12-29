@@ -285,8 +285,10 @@
 //! service grant read, the instance security policy's read).
 //!
 //! **The request.** A write handler's body extractor (`AdminWrite` in
-//! `write`) takes the [`AdminPeer`] first (401 without one, before a byte
-//! of the body is read), then the body's raw bytes up to a bound,
+//! `write`) takes the [`AdminPeer`] first (401 without one), checks the
+//! query, `Content-Type` and path segments, then the credential in a bounded read
+//! transaction of its own (401 for one that authenticates no one, so none
+//! of its body is read), then the body's raw bytes up to a bound,
 //! [`WRITE_BODY_LIMIT`] (64 KiB) or a route's own ([`KEYSET_UPLOAD_BODY_LIMIT`],
 //! 128 KiB, for a keyset version upload), counted before any parse. The
 //! request names exactly one `Content-Type`, whose media type is exactly
@@ -305,8 +307,10 @@
 //! missing member is refused where `serde` alone would read it as `null`
 //! (a `PATCH` leaving out `ca_bundle_ref` must not clear it). Each of these
 //! is 400 `invalid_request`, an oversize body included (not 413: each code
-//! has one status), and comes from the request's bytes alone, before the
-//! store. A write handler takes its path as `Result<Path<_>,
+//! has one status), and comes from the request's bytes alone: the query
+//! and `Content-Type` refusals before the store is read, the others after
+//! the extractor's credential check and before the write's transaction. A
+//! write handler takes its path as `Result<Path<_>,
 //! PathRejection>` (a query, were one allowed, as `Result<Query<_>,
 //! QueryRejection>`), never a plain `Path<_>`: `axum` runs the path
 //! extractor before the body extractor, so a plain one would refuse a
@@ -358,12 +362,15 @@
 //! `auth_unavailable` with `Retry-After: 1` (a read writes nothing, so a
 //! retry is safe). So do the reads a write runs before its transaction,
 //! each in such a read transaction of its own, ended before the handler
-//! goes on: the credential check of the approve and of a keyset version
-//! create, and the approve's approval reads (`prepare_approval`'s, whose
+//! goes on: the body extractor's credential check of every write with a
+//! body, and the approve's approval reads (`prepare_approval`'s, whose
 //! plan is parsed only once that transaction has ended, so a keyset
 //! create's parse waits for a Stage A worker holding no connection); a
 //! wait past a bound there is the same 503 with `Retry-After: 1`, before
-//! anything is written. Then, in the write's transaction (after those
+//! anything is written, and so is every other 503 of the credential check,
+//! whatever its failure. The approve's read authenticates the credential
+//! again in its own transaction, so one revoked since the check is 401, not
+//! the approver's 403. Then, in the write's transaction (after those
 //! bounded pre-reads have ended, and after its own timeouts' statement),
 //! the anchored check (D5; see "401 versus 403") and
 //! [`authenticate_operator`](crate::persistence::registry::authenticate_operator)
@@ -614,9 +621,10 @@
 //! an object such as `{"enabled":null}`) is 400. The times are whole microseconds since the
 //! Unix epoch (as an operation's `expires_at`), within the range the
 //! registry stores; an `expires_at` not after `effective_at` is 400 from
-//! the request's bytes, whatever the gate. The handler authenticates the
-//! peer's credential (401) in a bounded read transaction of its own, ended
-//! before the upload is validated (see "The transaction"), runs
+//! the request's bytes, whatever the gate. The body extractor has
+//! authenticated the peer's credential (401) in a bounded read transaction
+//! of its own, ended before the body is read (see "The request"); the
+//! handler runs
 //! [`validate_upload`](crate::trust::validate_upload) of the raw set against
 //! the state's allowed algorithms on the Stage A pool, outside any
 //! transaction (a set the upload checks refuse is 400), and then the write
@@ -1944,16 +1952,18 @@
 //! ID, name, constraint, member or claim name), no key byte, and no
 //! version member (ERR-072). Each code has one status. The order of the
 //! checks makes the status itself say nothing more than the caller may
-//! know: the peer first (401), then a malformed path, query or body (400)
+//! know: the peer first (401), then a malformed path or query (400)
 //! and an unknown path or method (404), which the router answers from the
 //! request alone, then the anchored check of the peer's trust anchor
-//! references (401) and the operator's credential (401) and authorization
+//! references (401) and the operator's credential (401), then a malformed
+//! body (400), then authorization
 //! (403), before any target is read, then the target (404, the same bytes for a
 //! missing object and for one outside the caller's scope). A 400 or the
 //! router's 404 before the authorization tells a caller nothing of the
-//! store: both depend on the request's bytes only. So a malformed write
-//! body from a peer whose anchor does not match is 400 `invalid_request`,
-//! not 401: the body is parsed before the store is read.
+//! store: both depend on the request's bytes only. A write with a body is
+//! the exception to that order: the extractor checks the anchor and the
+//! credential before it reads the body, so a malformed body from a peer
+//! whose anchor does not match is 401, not 400.
 //!
 //! **401 versus 403** (ERR-001, ERR-010, ERR-011). 401 `unauthenticated` is
 //! a request without a verified peer identity ([`AdminPeer`] absent: no
@@ -2012,10 +2022,10 @@
 //! | (service grant) | a tenant `{tenant}` that does not exist, or a grant that does not exist, is of another tenant, or whose actor or target is not there (after the caller's `trust_admin` role, before any other read and before the library call of a write, so before its refusals) | 404 | `not_found` |
 //! | (service grant) | a create's or full replace's `valid_until` outside the registry's range (from the request's bytes, before the credential) | 400 | `invalid_request` |
 //! | (request) | unknown path or method, `HEAD` included | 404 | `not_found` |
-//! | (read, write) | a checked peer whose credential's `trust_anchor_ref` is not, byte for byte, one of the trust anchor references its chain verified under, or that has no credential row (the anchored check, in the request's first transaction, after the request's bytes are checked and before the credential and the binding are read: a binding that would answer 200 or 403 is never reached; a malformed body is still 400 first) | 401 | `unauthenticated` |
+//! | (read, write) | a checked peer whose credential's `trust_anchor_ref` is not, byte for byte, one of the trust anchor references its chain verified under, or that has no credential row (the anchored check, in the request's first transaction, before the credential and the binding are read: a binding that would answer 200 or 403 is never reached; for a write with a body it is before the body is read, so a malformed body is 401 too) | 401 | `unauthenticated` |
 //! | (read, write) | a checked peer whose anchor matched and whose credential's stored `key_algorithm` the signature algorithm policy marks `blocked` (the anchored check, the same statement; slice 4), with a WARN `signature_algorithm.blocked` | 401 | `unauthenticated` |
 //! | (read, write) | a checked peer whose anchor matched when the instance security policy row is missing or its stored text cannot be read (the anchored check, before the credential's status and bindings are read, so whatever they are; fails closed, the lead's ruling, 2026-12-28) | 503 + `Retry-After: 1` | `auth_unavailable` |
-//! | (write) | a peer that names no usable credential (the approve checks it before `prepare_approval` too, and a keyset version create before `validate_upload`) | 401 | `unauthenticated` |
+//! | (write) | a peer that names no usable credential (for a write with a body, checked before the body is read too) | 401 | `unauthenticated` |
 //! | (read) | the instance-identity read: a peer that names no usable credential (after the anchored check) | 401 | `unauthenticated` |
 //! | (read) | the instance-identity read: a usable credential whose operator holds no enabled binding of any role, instance or on an enabled tenant (a binding on a disabled tenant does not count) | 403 | `forbidden` |
 //! | (read) | a tenant's read: a usable credential whose operator holds neither an enabled instance `security_admin` binding nor an enabled binding of a tenant role of `{tenant}` (a binding on a disabled tenant counts), before the tenant is read, so for a `{tenant}` that does not exist too; only an instance `security_admin` gets 404 for one | 403 | `forbidden` |
@@ -2735,6 +2745,10 @@ pub struct AdminState {
     allowed: &'static [Algorithm],
     lock_timeout: Duration,
     statement_timeout: Duration,
+    /// Set by the unit tests of the refusals of a request's bytes, which
+    /// have no store: the write extractor skips its credential check. Read
+    /// only under `cfg!(test)`.
+    reads_bodies_unchecked: bool,
 }
 
 impl AdminState {
@@ -2752,6 +2766,7 @@ impl AdminState {
             allowed: DEFAULT_ALLOWED_ALGORITHMS,
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
             statement_timeout: DEFAULT_STATEMENT_TIMEOUT,
+            reads_bodies_unchecked: false,
         }
     }
 
