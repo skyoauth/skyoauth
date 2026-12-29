@@ -59,10 +59,16 @@ as() {
 # answers 200: the allowing host is checked with a denial, the others by not
 # being allowed.
 denies() {
-  [ "$(curl -sS --max-time 10 --noproxy '*' -o /dev/null -w '%{http_code}' -H 'Host: allow.check.test' \
-    -H 'x-check-standin: deny' "http://$gateway/smoke")" = 403 ]
+  local status
+  status="$(curl -sS --max-time 10 --noproxy '*' -o /dev/null -w '%{http_code}' -H 'Host: allow.check.test' \
+    -H 'x-check-standin: deny' "http://$gateway/smoke")" || return 1
+  [ "$status" = 403 ]
 }
-allows() { [ "$(as allow.check.test)" = 200 ]; }
+allows() {
+  local status
+  status="$(as allow.check.test)" || return 1
+  [ "$status" = 200 ]
+}
 not_allowed() {
   local status
   status="$(as "$1")" || return 1

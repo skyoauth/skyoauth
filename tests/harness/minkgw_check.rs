@@ -5,6 +5,9 @@
 //! SkyOAuth's Check, and no conformance scenario rests on them. The listeners
 //! are those of `tests/integration/env/gateways/minkgw/check.yaml`.
 
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
 use serde_json::Value;
 
 use crate::http::{request, request_as};
@@ -77,6 +80,10 @@ fn minkgw_check_an_allowed_call_is_asked_about_over_mtls_and_forwarded() {
         check["headers"]["authorization"], "Bearer standin-token",
         "{check}"
     );
+    // Which key exchange the pinned minkgw negotiates is recorded, not
+    // required: the job prints the stand-in's log of each handshake.
+    assert!(check["handshake"]["offered"].is_array(), "{check}");
+    assert!(check["handshake"]["selected"].is_string(), "{check}");
     assert!(reached_backend(&marker));
 }
 
@@ -89,6 +96,17 @@ fn minkgw_check_a_denial_is_the_answer_and_the_backend_is_not_called() {
     assert!(!reached_backend(&marker));
 }
 
+/// Waits until the stand-in has answered the call it delayed, and a moment
+/// more, in which a gateway that acted on the late answer would forward.
+fn wait_for_the_late_answer(marker: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while asked(marker).is_none_or(|check| check["waited"] != true) {
+        assert!(Instant::now() < deadline, "the delay never ended");
+        sleep(Duration::from_millis(100));
+    }
+    sleep(Duration::from_secs(1));
+}
+
 #[test]
 #[ignore = "needs the minkgw environment"]
 fn minkgw_check_a_late_broken_or_failed_answer_refuses_the_call() {
@@ -96,6 +114,9 @@ fn minkgw_check_a_late_broken_or_failed_answer_refuses_the_call() {
         let (response, marker) = call("allow", Some(answer));
         assert_eq!(response.0, status, "{answer}: {}", response.1);
         assert!(asked(&marker).is_some(), "{answer}: not asked");
+        if answer == "sleep" {
+            wait_for_the_late_answer(&marker);
+        }
         assert!(!reached_backend(&marker), "{answer}: forwarded");
     }
 }
@@ -126,20 +147,4 @@ fn minkgw_check_the_filter_covers_another_route_of_the_listener() {
     };
     assert_eq!(smoke("allow"), (200, "skyoauth-gateway-smoke".to_owned()));
     assert_eq!(smoke("deny"), (403, "standin-denied".to_owned()));
-}
-
-// Which key exchange the pinned minkgw negotiates is recorded, not required:
-// the job prints the stand-in's log of each handshake.
-#[test]
-#[ignore = "needs the minkgw environment"]
-fn minkgw_check_the_key_exchange_of_the_calls_is_recorded() {
-    let (response, _) = call("allow", None);
-    assert_eq!(response.0, 200);
-    let handshakes = list("SKYOAUTH_IT_CHECK", "/handshakes");
-    assert!(
-        handshakes
-            .iter()
-            .any(|h| h["offered"].is_array() && h["selected"].is_string()),
-        "{handshakes:?}"
-    );
 }

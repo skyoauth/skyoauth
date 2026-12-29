@@ -7,8 +7,9 @@
 // :9001  Check over mTLS, trusting the gateway's client CA
 // :9002  Check over mTLS, trusting another CA, so the gateway's certificate
 //        is refused
-// :8082  GET /checks: the requests :9001 and :9002 were asked about
-//        GET /handshakes: the key exchange of each connection to :9001
+// :8082  GET /checks: the requests :9001 and :9002 were asked about, each with
+//        the key exchange of its connection to :9001, and `waited` once a late
+//        answer's delay has passed
 
 import { readFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
@@ -144,7 +145,9 @@ interface CheckRequest {
 }
 
 const checks: object[] = [];
-const handshakes: { offered?: string[]; selected?: string }[] = [];
+type Handshake = { offered?: string[]; selected?: string };
+// By the port the tap reaches the server from, which names its connection.
+const handshakes = new Map<number, Handshake>();
 function keep<T>(list: T[], item: T): void {
   list.push(item);
   if (list.length > KEPT) list.shift();
@@ -152,10 +155,18 @@ function keep<T>(list: T[], item: T): void {
 
 /** Set by the server from the connection's client certificate. */
 const CLIENT_HEADER = "x-standin-client";
+/** Set by the server from the connection's peer port. */
+const PORT_HEADER = "x-standin-port";
 
 async function check(request: CheckRequest, context: HandlerContext): Promise<object> {
   const http = request.attributes?.request?.http;
-  keep(checks, { ...http, client: context.requestHeader.get(CLIENT_HEADER) });
+  const asked = {
+    ...http,
+    client: context.requestHeader.get(CLIENT_HEADER),
+    handshake: handshakes.get(Number(context.requestHeader.get(PORT_HEADER))),
+    waited: false,
+  };
+  keep(checks, asked);
   switch (http?.headers[ANSWER_HEADER]) {
     case "deny":
       return {
@@ -167,6 +178,7 @@ async function check(request: CheckRequest, context: HandlerContext): Promise<ob
       };
     case "sleep":
       await new Promise((resolve) => setTimeout(resolve, SLEEP_MILLISECONDS));
+      asked.waited = true;
       break;
     case "malformed":
       return {};
@@ -197,9 +209,10 @@ function server(clientCa: string) {
     },
     (request, response) => {
       const peer = (request.socket as TLSSocket).getPeerCertificate();
-      // The handler sees headers only: the subject rides in one, set here over
-      // whatever the caller sent.
+      // The handler sees headers only: what it needs of the connection rides in
+      // two, set here over whatever the caller sent.
       request.headers[CLIENT_HEADER] = String(peer.subject?.CN);
+      request.headers[PORT_HEADER] = String(request.socket.remotePort);
       handler(request, response);
     },
   );
@@ -210,11 +223,14 @@ const trusted = server("client-ca.crt");
 trusted.listen(9000, "127.0.0.1", () => {
   const { port } = trusted.address() as AddressInfo;
   createTcpServer((gateway) => {
-    const handshake: { offered?: string[]; selected?: string } = {};
+    const handshake: Handshake = {};
     let fromClient = Buffer.alloc(0);
     let fromServer = Buffer.alloc(0);
-    keep(handshakes, handshake);
-    const upstream = connect(port, "127.0.0.1");
+    const upstream = connect(port, "127.0.0.1", () => {
+      const from = upstream.localPort!;
+      handshakes.set(from, handshake);
+      upstream.on("close", () => handshakes.delete(from));
+    });
     gateway.on("data", (chunk: Buffer) => {
       if (handshake.offered !== undefined) return;
       fromClient = Buffer.concat([fromClient, chunk]).subarray(0, 1 << 16);
@@ -235,8 +251,7 @@ trusted.listen(9000, "127.0.0.1", () => {
 server("other-client-ca.crt").listen(9002);
 
 createHttpServer((request, response) => {
-  const found = { "/checks": checks, "/handshakes": handshakes }[request.url ?? ""];
-  if (found === undefined) return void response.writeHead(404).end();
+  if (request.url !== "/checks") return void response.writeHead(404).end();
   response.writeHead(200, { "content-type": "application/json" });
-  response.end(JSON.stringify(found));
+  response.end(JSON.stringify(checks));
 }).listen(8082);
