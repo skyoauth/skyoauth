@@ -3,10 +3,12 @@
 M2 is the workload exchange, the issuer and the bearer gateway (tasks §4).
 This record fixes what its work packages build on: the owner's decisions, the
 lead's settlement of the open questions that block a work package, the
-requirements each proof covers and the core API. It changes no code. Where it
-and the [design](../skyoauth-design.md), [task list](../skyoauth-tasks.md) or
-[contracts](../contracts/README.md) disagree, they win and this record is
-corrected.
+requirements each proof covers and the core API. It changes no code. The
+owner's decisions here are later than the
+[design](../skyoauth-design.md), [task list](../skyoauth-tasks.md) and
+[contracts](../contracts/README.md), and the work package that implements one
+amends them. Where a lead decision or a summary here disagrees with those
+documents, they win until the named amendment is made.
 
 ## Work packages
 
@@ -20,12 +22,12 @@ digits means a compatibility invariant in these documents.
 | WP3 | Selected-source verifier for `uploaded_jwks` |
 | WP4 | Core: V4 `check_signable`, V2 `decide_exchange` |
 | WP5 | Signer, issuer JWKS, metadata, `/admin/v1/issuer-keys` |
-| WP6 | `/oauth/token`, reusable path |
+| WP6 | `/oauth/token`, reusable path, with its finalize transaction |
 | WP7 | Egress fetcher and `oidc_discovery` |
-| WP8 | Core: V1 consumption and receipt, V3 finalizers |
-| WP9 | Single-use path and finalize transaction |
+| WP8 | Core: V3 `finish_reusable` first (before WP6), then V1 and `finish_consumption` |
+| WP9 | Single-use path: consumption, then the finalize transaction of WP6 |
 | WP10 | Tenant secret resolver and TokenReview source |
-| WP11 | ext_authz |
+| WP11 | ext_authz `Check`, for Envoy and minkgw |
 | WP12 | Rust client library |
 | WP13 | Core: V5 live check; `/internal/v1/policy/check` |
 | WP14 | Export and import v1 |
@@ -33,6 +35,11 @@ digits means a compatibility invariant in these documents.
 | WP16 | Algorithm registry in code and a policy text that can grow (before WP5) |
 | WP17 | `blocked` for checkers, keyset versions, fetched keys and issuer keys (after WP3, WP7 and WP13) |
 | WP18 | The procedure for adding an algorithm, and the token rotation test (after WP6) |
+| WP19 | Issuance log: its own short proposal (before WP5) |
+| WP20 | Process roles and the public key's life cycle (with WP5) |
+| WP21 | Binding template fit and the GitHub workflow rule (before WP6) |
+| WP22 | Readiness, metrics, and the JWKS and signer conformance checks |
+| WP23 | minkgw gateway contract and end-to-end test (with WP11) |
 
 The next free migration is `0017`.
 
@@ -43,6 +50,7 @@ by the lead), and U11 the same day.
 
 | ID | Decision |
 | --- | --- |
+| Gateways, 2026-12-29 | SkyOAuth is external auth for Envoy and for [minkgw](https://github.com/minkgw/minkgw), the owner's main integration target. A minkgw end-to-end test is required for the M2 gate, alongside Envoy. |
 | U1 | Verus covers V1 to V5 (WP4, WP8, WP13). V6, inbound key and claim acceptance, only if the cumulative time ratio is at most 2 at WP9. The pilot's grant approval stays test-only. `verus-proof` becomes a required check at WP6. |
 | U2, amended 2026-12-29 | Issued tokens are ES256, the default, or ES384, chosen by configuration. Inbound algorithms are frozen to `RS256`, `PS256`, `ES256`, `ES384`, `ES512` and `EdDSA` under the deployment's algorithm policy. Crypto agility is M2 scope (below); no post-quantum algorithm is enabled without a further decision. |
 | U3 | The signer runs in process and reads the active private key from a deployment-mounted file named by `signing_key_reference`. A serving replica does not mount the standby private key; promotion is a redeploy. KMS and PKCS#11 come later (T50.3). |
@@ -77,14 +85,90 @@ holds the question is updated by the work package that implements the answer.
 | --- | --- | --- |
 | OQ-API-5, policy check wire | JSON. 200 carries allow or deny, 503 unavailable; all `no-store` (ERR-051 to ERR-053). A checker that does not authenticate gets 401 (ERR-010). Field names are fixed by WP13. | WP13 |
 | OQ-API-8, metadata | RFC 8414. Lists only implemented grants: token exchange and the private delegation URI; nothing implies two-token delegation. See "For the lead" below. | WP5 |
-| OQ-ERR-7, store unavailable at `/oauth/token` | 503 with a bounded `Retry-After` and `no-store`, never `invalid_grant`. The body's `error` is `temporarily_unavailable` (inferred). | WP9 |
-| OQ-ERR-9, bearer stream end | The backend closes the stream at `exp`; Envoy `max_stream_duration` is the backstop. | WP11 |
+| OQ-ERR-7, store or verifier unavailable at `/oauth/token` | A store, a JWKS endpoint or TokenReview that cannot answer gives 503 with a bounded `Retry-After` and `no-store`, never `invalid_grant`, and a body that names no source or grant (ERR-020). The body's `error`, `temporarily_unavailable`, is an extension: RFC 6749 does not define it for the token endpoint. | WP6, WP7, WP9, WP10 |
+| OQ-ERR-9, bearer stream end | The backend ends the stream at `exp`, a gRPC stream with `UNAUTHENTICATED` (proposed), and the client gets a new token and reconnects (T26.6); Envoy `max_stream_duration` is the backstop. | WP11 |
 | OQ-LT-11, cache values | Unknown-`kid` refetch at most once a minute per source; negative cache 60 s; discovery refresh at most 1 h; hard staleness at most 24 h. | WP7 |
 | OQ-IR-11, repeated scope tokens | Deduplicated, as the core's sorted unique output already does. | WP4 |
 | OQ-TP-7, versions | `skyoauth_profile_version` and the constraints `version` are independent; both are 1. | WP5 |
 | OQ-IR-6, export names | Export v1 uses the storage names of tasks §3. | WP14 |
 | Standby key at a live check | A token verifying under a `standby` key is denied and alerted (TP-082). | WP13 |
 | Test pins | Envoy Gateway v1.10.x, as design §13 cites, with its Envoy; a pinned k3s. | T1 |
+
+## Processes, keys and channels
+
+Lead decisions on the audit issues
+[#585](https://github.com/skyoauth/skyoauth/issues/585) to
+[#592](https://github.com/skyoauth/skyoauth/issues/592) and
+[#611](https://github.com/skyoauth/skyoauth/issues/611); points marked
+(proposed) are this record's.
+
+- **Process roles (#586; OQ-TM-10, design §3.1).** No process that serves
+  `Check` may hold permission to sign public tokens. So the service runs in
+  roles: a `Check`-serving replica mounts no signing key and refuses to start
+  if it is configured with one; token-issuing replicas run apart from it
+  (WP20).
+- **Public key life cycle (#586).** The operator creates the key outside the
+  service and mounts it; `signing_key_reference` names the mounted file, and
+  only the token path calls the signer (proposed). A published key activates
+  no sooner than the JWKS cache time of 300 s plus the skew. A `retired` key
+  cannot become `active` again. A valid signature from a standby key is denied
+  and alerted at a live check (TP-082). OQ-TP-3 is settled by U2.
+- **Issuance log (#585; WP19).** The audit sink does not fit: one chain head
+  would serialize every issuance and its envelope has no member for `kid`,
+  `jti`, audience or subject. A short proposal settles the stream, tamper
+  detection and what issuance does when logging fails, before WP5.
+- **The `Check` channel and references (#590).** mTLS with a pinned client
+  identity. Reviewer credentials, CA bundles, signing and digest keys are
+  mounted files (U3 to U5).
+- **Outbound calls (#589).** A cap on concurrent TokenReview, discovery and
+  JWKS calls per trust source (WP7, WP10). Request rate limits are the
+  gateway's and are documented as a deployment requirement; minkgw has none
+  today.
+- **Bindings (#588; WP21).** A binding's template must fit its source before
+  any exchange (ADR-016 item 4). A binding MAY pin `runner_environment`.
+  Proposed: `generic_production` is refused on a GitHub source, and a token
+  whose `job_workflow_ref` differs from its `workflow_ref` matches only a
+  binding that pins `job_workflow_ref`.
+- **Operations (#591; WP22).** Readiness and the metrics that IR-152 and the
+  signer alarms of T20.2 need; A19 extended to the JWKS cache and removal
+  rules and the signer's limits; a map from requirement IDs to tests.
+- **Still open (#592).** OQ-ADR019-1, OQ-ADR019-2, OQ-ADR022-2 and OQ-GW-5
+  are not settled here.
+
+## Gateways
+
+M2's `Check` serves two consumers: Envoy Gateway and minkgw. minkgw
+verifies no JWT, so what Envoy's `jwt_authn` cannot verify does not concern
+it. Its [auth design](https://github.com/minkgw/minkgw/blob/03fcfac/docs/auth-design.md)
+(sections 3.3, 4 and 5) is the consumer contract WP11 and WP23 meet:
+
+- minkgw fails closed: no ready endpoint, a transport error, a malformed
+  answer or a time-out (5000 ms by default) refuses the request with 500, 502
+  or 504. `Check` answers well inside that time.
+- It honours `headers_to_remove` and `append_action` for identity headers,
+  ignores changes to `Host` and `:authority`, and takes no
+  `dynamic_metadata`.
+- A refusal is a `DeniedHttpResponse` with 401 or 403 (and `grpc-status`
+  when set); `Authorization` must be among the headers minkgw forwards.
+- It dials `Check` with TLS only when a `BackendTLSPolicy` targets the
+  Service, with an optional client certificate. The SkyOAuth deployment
+  requires both, since `Check` requires mTLS (proposed).
+- minkgw's TLS policy can block P-256 and prefer `X25519MLKEM768`, so the
+  `Check` listener accepts a P-384 or Ed25519 server key and offers
+  `X25519MLKEM768`. Its client certificate is then an Ed25519 identity.
+
+The gateway contract for minkgw
+([#611](https://github.com/skyoauth/skyoauth/issues/611)) covers the bearer
+`Check` path in M2: the refused targets of GW-002, every listener of an
+enrolled host carrying the filter, and `Upgrade` refused. Its cookie and
+route control rules are M3's.
+
+The gate change is made in tasks (Gate M2) and the gateway contract's scope.
+Protected files to change, by the test session with the lead's sign-off: the
+M2 stages of A36 and the other `envoy-k3s` rows in
+`tests/conformance/scenarios.toml`,
+[the conformance layout](../testing/conformance-layout.md), the fixtures and
+the CI jobs that pin a minkgw version.
 
 ## Crypto agility
 
@@ -107,23 +191,41 @@ wire. What this section picks is proposed and open to the lead's review.
 ### WP16 to WP18
 
 - **WP16.** One registry in code (the spike's option O4): for each algorithm
-  its policy key, JWS name, surfaces, public key forms and sizes. `0002` is
-  amended in place so the policy column's `CHECK` pins the syntax (`key=state`
-  in the four states) and no longer the keys; readers ignore a key they do not
-  know, the mirror keeps it, and a known key missing from the text reads as
-  `allowed` (the owner's introduction state, 2026-12-12). The price: the
-  database no longer rejects a misspelt key, so the code does.
+  its policy key, JWS name, surfaces, public key forms and sizes. Its rows are
+  append-only: a released key's forms never change, split or merge, and a new
+  key names only forms that no earlier release accepts; a drift test compares
+  the registry with a snapshot of the released one. `0002` is amended in place
+  (only while no release is tagged; afterwards a forward migration) so the
+  policy column's `CHECK` names no key: it pins the syntax, the keys in
+  strictly increasing byte order (so none twice) and the four states. A reader
+  of the stored row still requires the six keys of the first release, reads a
+  later key that is missing as `allowed` (the owner, 2026-12-12), ignores a
+  key it does not know and keeps it when mirroring, and the start warns,
+  naming the stored keys it does not enforce. The deployment's variable still
+  refuses an unknown key.
 - **WP17.** The rest of the policy's slice 4: a `blocked` key stops verifying
-  on checkers, keyset versions and fetched keys. A blocked issuer algorithm
-  stops signing, leaves the served JWKS, and the live check denies its tokens.
+  on checkers, keyset versions and fetched keys. On issuer keys `refused`
+  means no new key version on the algorithm (promotion of an existing standby
+  is never refused), `flagged` warns at creation and promotion, and `blocked`
+  stops signing, removes the key from the served JWKS and makes the live check
+  and ext_authz deny its tokens; the start warns when the configured signing
+  key is blocked (proposed).
 - **WP18.** A documented procedure to add an algorithm and move tokens to it:
   register it, ship verifiers, publish a standby key, wait for
-  `activate_after`, promote and redeploy, keep the old key published until its
-  last token has expired, retire it. The test runs ES256 to ES384 and back.
+  `activate_after`, promote and redeploy, keep the old key published for the
+  maximum issued TTL plus the skew after signing stops (TP-061), retire it.
+  The test runs ES256 to ES384 and back, with a fresh JWKS read at a token's
+  expiry and after the overlap.
 
-ES384 changes WP4 (V4), WP5 (signer, JWKS, key admin, metadata), WP12 and
-WP13. The configured signing algorithm, ES256 unless set, must equal the
-active key's, or the signer is unavailable.
+ES384 changes WP4 (V4), WP5 (signer, JWKS, key admin, metadata), WP11, WP12
+and WP13. The configured signing algorithm, ES256 unless set, must equal the
+active key's, checked at every signature, or the signer is unavailable.
+
+WP16 contradicts what is stamped for A65: its M1a stage is `implemented`, two
+tests of `tests/security/a65.rs`, `service/tests/schema_foundation.rs`, the
+policy mirror tests and the conformance layout pin the six-key `CHECK`. WP16
+amends them and A65's text; the protected ones are the test session's, with
+the lead's sign-off.
 
 Contracts and documents each of these amends: token-profiles (TP-013,
 OQ-TP-3, the issuer JWKS); identity-registry (IR-053); public-api (issuer
@@ -145,9 +247,10 @@ migrations README; the README's variables; tasks T20.
 
 Cost, inferred: with WP16 to WP18 done, a registry row, the `AKP` form (parse
 and serve), signer and verifier arms, the core's algorithm variant and its
-proof, size limits and fixtures: about two or three pull requests. On top of
-that comes the gateway: `jwt_authn` cannot verify ML-DSA, so those tokens
-would be verified through ext_authz or wait for Envoy. Agility does not need
+proof, size limits and fixtures: about two or three pull requests. ext_authz
+is SkyOAuth's own verifier, so the external limits are the backends' JOSE
+libraries, header limits and, for bearer routes that rely on it, Envoy's
+`jwt_authn`. Agility does not need
 wider identity key types, so no question about them is raised.
 
 ## Proof map
@@ -163,7 +266,7 @@ otherwise, with its precedence (AIP-0001, "Four rules for the interfaces").
 | Theorem: a `Signable` exists only if | Requirements |
 | --- | --- |
 | the protected `typ` is `skyoauth-access+jwt` and `alg` is the configured signing algorithm, `ES256` or `ES384` | TP-001, TP-012, U2 |
-| the profile is `wif` with version 1, and no refresh credential is part of it | TP-004, TP-040, TP-044 |
+| the claims are those of an `IssuancePermit`, unchanged, and no refresh credential is part of them | TP-004, TP-044 |
 | `iss` equals the configured issuer and `aud` is one registered audience | TP-031, TP-032 |
 | `act` is present exactly for delegation, with `act.iss` equal to `iss` and `act.sub` the workload | TP-043, TP-046, T20.3 |
 | `sub` is the workload (direct) or the grant's service (delegation) | T21.4 |
@@ -171,22 +274,25 @@ otherwise, with its precedence (AIP-0001, "Four rules for the interfaces").
 | `iat <= nbf < exp` and `exp - iat <= 300` | T20.2; the ordering is inferred |
 | the scope list is nonempty, sorted and unique | TP-034, IR-061 |
 
-Outside: the claim set is exact because `WifClaims` has no other member; that
-the signer serializes those members and nothing else is shown by byte
-fixtures (TP-045, A30). Key custody, `kid` choice, the sink record and the
-signature itself are the signer's.
+Outside: the claim set is exact because `WifClaims` has no other member and
+the signer adds two constants, `skyoauth_profile` `wif` and
+`skyoauth_profile_version` 1 (TP-040); that it serializes those and nothing
+else is shown by byte fixtures (TP-045, A30). Key custody, `kid` choice, the
+issuance log and the signature itself are the signer's. Which principals the
+claims name is V2's and V3's.
 
 ### V2: `decide_exchange` (WP4)
 
 | Theorem | Requirements |
 | --- | --- |
 | An accepted decision names the tenant of the source and grant, both of it, and takes no tenant, subject or mode from the request | IR-033, ADR-015 items 4 and 6 |
-| Tenant, source, grant, actor, selected binding and, for delegation, service are enabled; the grant's mode matches the request's profile, it is approved and before `valid_until`; an impersonation grant never issues | T12.6, T12.7, IR-045, A25, A38 |
+| Tenant, source, grant, actor, selected binding and, for delegation, service are enabled; the binding belongs to the source; the grant's mode matches the request's profile, its activation state is `not_required` and, where it has a `valid_until`, it is before it; an impersonation grant never issues | T12.6, T12.7, IR-045, A25, A38 |
+| The claims' `sub` is the grant's actor (direct) or its service (delegation), `act.sub` is the actor, and `jti` is `output_jti` | TP-043, T20.3, T21.4 |
 | The selected binding is the least by ID of the grant's allowed bindings of its actor that match the evidence; none matching refuses | ADR-015 items 3 and 4, A50 |
 | The audience resolves to one enabled resource server with an active assignment to the tenant, in the grant's set and, for delegation, in the service's | IR-083, A43 |
 | Scopes are exactly `resolve_scopes` of the request, the defaults and all ceilings | IR-062, IR-063, A26 |
-| Issued constraints lie within the grant's and, for delegation, the service's | IR-120 to IR-123 |
-| `exp` is at most `now + 300`, `now + max_ttl` and the grant's `valid_until`, and the proof is unexpired at `now` | T20.2, T21.5 |
+| Issued constraints lie within the grant's and, for delegation, the service's; an unknown dimension, a missing required one or an empty intersection refuses | IR-120 to IR-123, IR-140, IR-141 |
+| `exp` is at most `now + 300`, `now + max_ttl` and the grant's `valid_until`; a proof with an `exp` is unexpired at `now`, and a TokenReview result is at most 10 s old | T20.2, T21.5 |
 | `Reusable` only for a `reusable` source; `single_use` only for an eligible source with a nonempty verified `jti`, never falling back | ADR-016 items 5, 6 and 8, A23, A54 |
 | Precedence: every source, grant, binding, proof and replay-eligibility refusal comes before an audience refusal, and that before a scope refusal | ERR-020, ERR-024 |
 
@@ -213,6 +319,8 @@ survive restore.
 | --- | --- |
 | A permit requires the candidate's identities and revision vector to equal the current authority's | A21, T12.6 |
 | Every eligibility and audience rule of V2 holds again at `final_now`, and no proof, grant or proposed token is expired then | A21 |
+| The source is at the revision the evidence was verified under; an uploaded key's parent and exact version are enabled and in their validity interval at `final_now`; a TokenReview result is at most 10 s old then | T12.6, IR-052, A04, A21 |
+| The permit's `sub`, `act.sub` and `jti` are the candidate's, on both paths | TP-043, T21.4 |
 | The snapshot matches the decision's tenant, profile, resource server, dependencies, binding, grant, scopes and constraints and is not invalidated; its ID is the signed `skyoauth_policy_revision` | TP-035, tasks §3 "Policy revisions" |
 | `finish_consumption` also requires a matching receipt (V1) | T21.6 |
 | The token's expiry is the candidate's, never later | T20.2 |
@@ -228,6 +336,7 @@ time sample, and that the permit is used once inside the transaction.
 | Unknown action or resource, a profile the action or registration does not accept, or a missing required scope or dimension denies | API-072, IR-104, IR-110, A45 |
 | A superseded or invalidated revision, or a disabled or expired dependency, denies | TP-080, A21 |
 | A standby signing key denies and asks for an alert | TP-082 |
+| A `blocked` issuer algorithm denies | U2, crypto agility |
 | Any unavailable read gives unavailable, never allow and never a deny that reads as revocation | API-074, ERR-030 |
 
 Outside: checker mTLS, token signature verification, and that reads are current.
@@ -237,16 +346,17 @@ Outside: checker mTLS, token signature verification, and that reads are current.
 The types are the core's: byte strings of one kind per identity (`opaque`),
 `Claim`, `Binding`, `ScopeToken`, `ScopeRequest` and `ScopeCeilings` as they
 are today, and `Microseconds`. Constructors of results are private, so an
-adapter cannot make a `Signable`, `Pending` or `IssuancePermit` of its own.
+adapter cannot make a `Signable`, `Candidate`, `Pending` or `IssuancePermit`
+of its own, nor change the claims a permit holds.
 The signatures are the shape; WP4, WP8 and WP13 may add members that a theorem
 needs, and say so in their pull request.
 
 ```rust
 // WP4, V4. The signer takes a `Signable` and nothing else.
-pub fn check_signable(claims: WifClaims, rules: &SigningRules)
+pub fn check_signable(permit: IssuancePermit, rules: &SigningRules)
     -> Result<Signable, Unsignable>;
 
-pub struct WifClaims {
+pub struct WifClaims { // built by the core; members read-only
     pub typ: Vec<u8>, pub alg: Vec<u8>,
     pub iss: Issuer, pub sub: PrincipalId, pub aud: Audience,
     pub act: Option<Actor>, // { iss, sub }
@@ -265,8 +375,10 @@ pub struct SigningRules {
 // WP4, V2.
 pub fn decide_exchange(
     request: &ExchangeRequest,     // mode, source, grant, audience, scope
-    evidence: &VerifiedEvidence,   // source, its revision, claims, proof exp,
-                                   // jti, uploaded key version if any
+    evidence: &VerifiedEvidence,   // source, its revision, claims, and either
+                                   // a verified token (exp, jti, uploaded key
+                                   // version if any) or a TokenReview result
+                                   // (reviewed_at; no exp, reusable only)
     authority: &Authority,         // rows as read, absent ones `None`
     now: Microseconds,
     output_jti: Jti,
@@ -305,13 +417,15 @@ impl Pending {
     pub fn rows(&self) -> &[ConsumptionRow];
 }
 impl IssuancePermit {
-    pub fn claims(self) -> WifClaims; // then `check_signable`
+    pub fn claims(&self) -> &WifClaims; // read only
 }
 
 // WP13, V5.
 pub fn decide_live_check(
     request: &CheckRequest, // action, resource dimensions
-    token: &VerifiedToken,  // verified claims and the signing key's state
+    checker: &Checker,      // the authenticated checker: audience, tenants
+    token: &VerifiedToken,  // verified claims, the signing key's state and
+                            // its algorithm's policy state
     facts: &Read<LiveFacts>, // Read::Unavailable when any read failed
     now: Microseconds,
 ) -> CheckDecision; // Allow { revision } | Deny(reason) | Unavailable
@@ -326,16 +440,19 @@ that transaction begins, so a refusal at the end can burn a proof.
 
 Found while writing this; each needs a decision before the work package named.
 
-1. **Constraint schemas are not defined (WP4).** IR-141 has dimensions defined
-   per resource server by the versioned schemas listed in
-   `constraint_versions`, but that column holds any JSON and nothing gives a
-   member a meaning. Proposed for M2: the core treats constraints as version 1
-   maps from dimension name to a nonempty set of strings, checks no dimension
-   name against a schema, and issues the grant's map, each dimension the
-   service's `max_resource_constraints` also names intersected with it, a
-   dimension only the service names added, and an empty intersection refused.
-   This does not meet IR-140's "unknown field denies" at issuance; a backend
-   still denies a dimension it does not know.
+1. **Constraint schemas (WP1 and WP4): decided** (lead, 2026-12-29). IR-141
+   has dimensions defined per resource server by versioned schemas, and
+   nothing gave `constraint_versions` a meaning. In M2
+   `ResourceServer.constraint_versions` is a list of schemas,
+   `[{"version":1,"dimensions":{"projects":{"required":true}}}]`, and
+   `AudienceTenantAssignment.constraint_versions` lists the version numbers it
+   admits, `[1]`; both must hold version 1. A dimension's value is a nonempty
+   set of nonempty strings; `version` and `authorization` are not dimension
+   names. The column already holds an array, so no migration is needed; WP1
+   makes the writers check the form. Issuance takes the grant's dimensions,
+   intersects each one the service's `max_resource_constraints` also names,
+   adds those only the service names, and refuses an unknown dimension, a
+   missing required one or an empty intersection (IR-121, IR-140, IR-141).
 2. **RFC 8414 with no authorization endpoint (WP5): decided.** A stated
    deviation (lead, 2026-12-29):
    [RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414) makes
