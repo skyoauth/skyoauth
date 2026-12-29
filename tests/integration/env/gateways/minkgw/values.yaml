@@ -1,0 +1,7 @@
+# One replica each, on a one-node cluster. up.sh's NodePort Service is the way
+# in, so the dataplane Service's load balancer address stays unassigned.
+controller:
+  replicas: 1
+dataplane:
+  replicasPerGateway: 1
+  pdb: {enabled: false}

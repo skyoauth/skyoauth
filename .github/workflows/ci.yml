@@ -1880,6 +1880,55 @@ jobs:
           cargo nextest list --locked -p skyoauth-scenarios --test envoy_k3s --profile ci --message-format json > "$RUNNER_TEMP/nextest-list.json"
           node scripts/ci/check-conformance-registry.mjs --job scenarios-envoy-k3s --nextest-list "$RUNNER_TEMP/nextest-list.json"
 
+  # The envoy-k3s environment with minkgw as its gateway (tasks Gate M2), on
+  # the same smoke tests. Not a conformance leg: it records no leg string and
+  # uploads no report, so no scenario's result comes from it.
+  gateway-minkgw:
+    name: Gateway smoke (minkgw on k3s, x86_64)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      SKYOAUTH_GATEWAY: minkgw
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.151
+
+      # For up.sh's npm ci.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tests/integration/backend/package-lock.json
+
+      - name: Start the environment
+        run: tests/integration/env/up.sh
+
+      - name: Run the smoke tests
+        run: cargo nextest run --locked -p skyoauth-scenarios --test envoy_k3s --profile ci
+
+      - name: Show the cluster
+        if: failure()
+        run: |
+          docker exec skyoauth-k3s kubectl get pods,services,gatewayclasses,gateways,httproutes -A -o wide || true
+          docker exec skyoauth-k3s kubectl -n minkgw-system logs deployment/minkgw-controller --all-containers --tail 100 || true
+          docker exec skyoauth-k3s kubectl logs -l gateway.networking.k8s.io/gateway-name=skyoauth --tail 100 || true
+          docker logs --tail 100 skyoauth-k3s || true
+
   # Informational conformance report: runs scripts/ci/report-conformance.mjs
   # on the leg artifacts of this run (docs/testing/conformance-layout.md §3
   # "Leg artifacts"), appends its Markdown to the step summary and uploads
@@ -2267,6 +2316,7 @@ jobs:
       - docs-check
       - conformance-registry
       - demo-transcripts
+      - gateway-minkgw
       - rust
       - rust-coverage
       - service-nextest

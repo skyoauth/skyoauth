@@ -49,12 +49,9 @@ pub fn request(
         .and_then(|rest| rest.get(..3))
         .and_then(|code| code.parse().ok())
         .expect("an HTTP/1.1 status line");
-    let chunked = head
-        .to_ascii_lowercase()
-        .contains("\r\ntransfer-encoding: chunked");
     (
         status,
-        if chunked {
+        if is_chunked(head) {
             unchunk(body)
         } else {
             body.to_owned()
@@ -62,11 +59,23 @@ pub fn request(
     )
 }
 
+/// Whether the header section `head` declares a chunked body.
+fn is_chunked(head: &str) -> bool {
+    head.split("\r\n").skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.eq_ignore_ascii_case("transfer-encoding")
+                && value.trim().eq_ignore_ascii_case("chunked")
+        })
+    })
+}
+
 /// The data of a chunked body.
 fn unchunk(mut body: &str) -> String {
     let mut data = String::new();
     loop {
         let (size, rest) = body.split_once("\r\n").expect("a chunk size line");
+        // A chunk extension follows the size after `;` (RFC 9112 §7.1.1).
+        let size = size.split(';').next().unwrap_or(size).trim_end();
         let size = usize::from_str_radix(size, 16).expect("a chunk size");
         if size == 0 {
             return data;
@@ -79,4 +88,13 @@ fn unchunk(mut body: &str) -> String {
 #[test]
 fn http_a_chunked_body_is_decoded() {
     assert_eq!(unchunk("7\r\nskyoaut\r\n1\r\nh\r\n0\r\n\r\n"), "skyoauth");
+}
+
+#[test]
+fn http_a_chunked_header_needs_no_space_and_a_chunk_may_have_an_extension() {
+    assert!(is_chunked("HTTP/1.1 200 OK\r\nTransfer-Encoding:chunked"));
+    assert!(!is_chunked(
+        "HTTP/1.1 200 OK\r\nX-Transfer-Encoding: chunked"
+    ));
+    assert_eq!(unchunk("1;a=b\r\nh\r\n0;c\r\n\r\n"), "h");
 }
