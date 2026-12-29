@@ -63,12 +63,16 @@
 use std::{
     ffi::OsString,
     fmt,
+    marker::PhantomData,
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use aws_lc_rs::hmac;
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
 
 use crate::config_file::{MAX_FILE_SIZE, read_regular_file};
 use crate::persistence::registry::MAX_ASSERTION_SET;
@@ -137,8 +141,9 @@ pub enum ReplayKeysError {
     /// The key's version is not 1 to 64 characters of `A`-`Z`, `a`-`z`,
     /// `0`-`9`, `.`, `_` and `-`.
     InvalidVersion(KeyPosition),
-    /// Two keys have the same version.
-    DuplicateVersion,
+    /// The key's version is that of an earlier key (the current key first,
+    /// then `retiring` in order).
+    DuplicateVersion(KeyPosition),
     /// More than [`MAX_RETIRING_KEYS`] retiring keys.
     TooManyRetiring,
     /// The key's `key_file` is not an absolute path.
@@ -182,9 +187,10 @@ impl fmt::Display for ReplayKeysError {
                 "the version of {key} in the file named by {VAR} must be 1 to \
                  {MAX_VERSION_LENGTH} characters of A-Z, a-z, 0-9, '.', '_' and '-'"
             ),
-            Self::DuplicateVersion => {
-                write!(f, "the file named by {VAR} names a key version twice")
-            }
+            Self::DuplicateVersion(key) => write!(
+                f,
+                "the version of {key} in the file named by {VAR} is that of a key before it"
+            ),
             Self::TooManyRetiring => write!(
                 f,
                 "the file named by {VAR} names more than {MAX_RETIRING_KEYS} retiring keys"
@@ -222,9 +228,47 @@ impl std::error::Error for ReplayKeysError {}
 struct FileEntries {
     #[serde(default = "default_max_proof_ttl")]
     max_proof_ttl_seconds: u64,
+    #[serde(deserialize_with = "object")]
     current: CurrentEntry,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "objects")]
     retiring: Vec<RetiringEntry>,
+}
+
+fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
+    Object::deserialize(deserializer).map(|Object(value)| value)
+}
+
+fn objects<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    let objects = Vec::<Object<T>>::deserialize(deserializer)?;
+    Ok(objects.into_iter().map(|Object(value)| value).collect())
+}
+
+/// A `T` read from a JSON object only: a derived `Deserialize` alone would
+/// also take the array of its members' values, in declaration order.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = T;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+
+        deserializer
+            .deserialize_map(ObjectVisitor(PhantomData))
+            .map(Object)
+    }
 }
 
 fn default_max_proof_ttl() -> u64 {
@@ -375,8 +419,8 @@ impl ReplayKeys {
         if json.is_empty() {
             return Err(ReplayKeysError::Empty);
         }
-        let entries: FileEntries =
-            serde_json::from_slice(&json).map_err(|_| ReplayKeysError::InvalidJson)?;
+        let Object(entries) = serde_json::from_slice::<Object<FileEntries>>(&json)
+            .map_err(|_| ReplayKeysError::InvalidJson)?;
 
         let ttl = entries.max_proof_ttl_seconds;
         if !MAX_PROOF_TTL_SECONDS.contains(&ttl) {
@@ -403,7 +447,7 @@ impl ReplayKeys {
                 return Err(ReplayKeysError::InvalidVersion(position));
             }
             if versions.contains(&version) {
-                return Err(ReplayKeysError::DuplicateVersion);
+                return Err(ReplayKeysError::DuplicateVersion(position));
             }
             versions.push(version);
             if !Path::new(key_file).is_absolute() {
@@ -753,6 +797,29 @@ mod tests {
         assert!(key_files().parse(&json).unwrap().is_some());
     }
 
+    // Mutant: an object read by a derived `Deserialize` alone, which also
+    // takes the array of its members' values.
+    #[test]
+    fn an_array_of_an_objects_values_is_not_the_object() {
+        let current = format!(r#"["r2", "{}"]"#, file("r2.key"));
+        let object = format!(r#"{{"version": "r2", "key_file": "{}"}}"#, file("r2.key"));
+        for json in [
+            format!("[3600, {object}, []]"),
+            format!(r#"{{"current": {current}}}"#),
+            format!(
+                r#"{{"current": {object}, "retiring": [["r1", "{}", 5]]}}"#,
+                file("r1.key")
+            ),
+        ] {
+            // No key file exists: the refusal comes before one is read.
+            assert_eq!(
+                Files::default().parse(&json).unwrap_err(),
+                ReplayKeysError::InvalidJson,
+                "{json}"
+            );
+        }
+    }
+
     #[test]
     fn the_proof_lifetime_is_from_a_minute_to_a_day() {
         for (ttl, good) in [
@@ -818,9 +885,10 @@ mod tests {
                 "{bad:?}"
             );
         }
+        // The second of the two is the one named.
         assert_eq!(
             key_files().parse(&with_versions("r1", "r1")).unwrap_err(),
-            ReplayKeysError::DuplicateVersion
+            ReplayKeysError::DuplicateVersion(KeyPosition::Retiring(1))
         );
         // Versions compare exactly: another case is another version.
         assert!(
@@ -838,7 +906,7 @@ mod tests {
         }));
         assert_eq!(
             key_files().parse(&two_retiring).unwrap_err(),
-            ReplayKeysError::DuplicateVersion
+            ReplayKeysError::DuplicateVersion(KeyPosition::Retiring(2))
         );
     }
 
