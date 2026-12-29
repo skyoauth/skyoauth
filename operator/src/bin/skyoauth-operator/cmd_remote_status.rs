@@ -2551,14 +2551,17 @@ fn server_written(write: &ServerWriteFlags, sent: &ServerWrite, error: RemoteErr
         };
         return Failure::Unknown(message).with_line(hint);
     }
-    // The restrictions by kind are kept as defence, though no answer the
-    // service gives tells them apart (so no test drives them): it answers
-    // no `stale_revision` to a create and no `conflict` to an update.
+    // The restrictions by kind are kept as defence: the service answers no
+    // `stale_revision` to a create, and no `conflict` to a short disable.
     let hint = match (write, &error) {
         (ServerWriteFlags::Create { .. }, RemoteError::Refused("conflict")) => {
             "a resource server of this audience exists already, enabled or not; if an earlier \
              create may have committed, find it by its natural key (its audience, in remote \
              resource-servers list)"
+        }
+        (ServerWriteFlags::Update { .. }, RemoteError::Refused("conflict")) => {
+            "an enabled action of this resource server requires a dimension that version 1 of \
+             the new constraint_versions does not define (remote actions list --json)"
         }
         (
             ServerWriteFlags::Update { .. } | ServerWriteFlags::Disable { .. },
@@ -2950,14 +2953,19 @@ fn action_written(write: &ActionWriteFlags, sent: &ActionWrite, error: RemoteErr
         };
         return Failure::Unknown(message).with_line(hint);
     }
-    // The restrictions by kind are kept as defence, as a resource server
-    // write's: the service answers no `stale_revision` to a create and no
-    // `conflict` to an update.
+    // The restriction by kind is kept as defence: the service answers no
+    // `stale_revision` to a create.
     let hint = match (write, &error) {
         (ActionWriteFlags::Create { .. }, RemoteError::Refused("conflict")) => {
             "an action of this action_name exists on the resource server already, enabled or \
-             not; if an earlier create may have committed, find it by its action_name (remote \
-             actions list)"
+             not (if an earlier create may have committed, find it by its action_name: remote \
+             actions list), or required_resource_dimensions names a dimension that version 1 of \
+             the resource server's constraint_versions does not define (remote \
+             resource-servers get --json)"
+        }
+        (ActionWriteFlags::Update { .. }, RemoteError::Refused("conflict")) => {
+            "required_resource_dimensions names a dimension that version 1 of the resource \
+             server's constraint_versions does not define (remote resource-servers get --json)"
         }
         (ActionWriteFlags::Update { .. }, RemoteError::Refused("stale_revision")) => {
             "if an earlier attempt of this write may have committed, read the action and compare \
