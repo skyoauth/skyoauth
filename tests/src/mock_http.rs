@@ -10,14 +10,16 @@
 //! bodies are not read (501): the mocks' clients send bodies of known size.
 //!
 //! What a test can observe and steer, with no sleep anywhere:
-//! - every accepted TCP connection (`MockServer::connections`), counted by
-//!   the accept loop before anything is read, so a bare connect, a failed
-//!   TLS handshake or plain HTTP sent to a TLS mock counts too, and a wait
-//!   until a given number arrived (`wait_for_connections`). **A "no contact"
-//!   assertion (no fetch, no probe of a source that was not selected)
-//!   checks `connections() == 0`**: a mock's own counters (the GitHub
-//!   mock's `fetches`, the TokenReview mock's `calls`) see only requests
-//!   that were parsed, or, for `fetches`, refused by the parser;
+//! - every accepted TCP connection, counted by the accept loop before
+//!   anything is read, so a bare connect, a failed TLS handshake or plain
+//!   HTTP sent to a TLS mock counts too. **A "no contact" assertion (no
+//!   fetch, no probe of a source that was not selected) checks
+//!   `MockServer::contacts() == 0`**, which first waits until the accept
+//!   loop has taken every connection already made (`connections` is the
+//!   count as it stands, `wait_for_connections` a wait for a number). A
+//!   mock's own counters (the GitHub mock's `fetches`, the TokenReview
+//!   mock's `calls`) see only requests that were parsed, or, for
+//!   `fetches`, refused by the parser;
 //! - every request, in arrival order (`MockServer::requests`), logged
 //!   before the handler runs, so a request still held is already there;
 //!   a request the parser refuses (400, 413, 431, 501) is logged too, with
@@ -269,24 +271,54 @@ pub struct Logged {
     pub refused: Option<u16>,
 }
 
+/// Everything the server counts, under one mutex with one condition
+/// variable (std's `Condvar` may panic when used with more than one).
+#[derive(Default)]
+struct State {
+    /// The peer address of each accepted connection, in accept order, and
+    /// whether it was a marker of [`MockServer::contacts`].
+    accepted: Vec<(SocketAddr, bool)>,
+    log: Vec<Logged>,
+    in_flight: usize,
+    peak: usize,
+}
+
 #[derive(Default)]
 struct Shared {
-    /// Accepted connections.
-    connections: Mutex<usize>,
-    log: Mutex<Vec<Logged>>,
-    /// (now, peak)
-    in_flight: Mutex<(usize, usize)>,
+    state: Mutex<State>,
     changed: Condvar,
 }
 
 impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn wait_while(
+        &self,
+        condition: impl FnMut(&mut State) -> bool,
+    ) -> std::sync::MutexGuard<'_, State> {
+        let guard = self.lock();
+        self.changed
+            .wait_timeout_while(guard, DEADLINE, condition)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0
+    }
+
+    fn update(&self, change: impl FnOnce(&mut State)) {
+        change(&mut self.lock());
+        self.changed.notify_all();
+    }
+
     /// Counts a request inside a handler until the guard drops, also when
     /// the handler panics.
     fn enter(&self) -> Inside<'_> {
-        let mut count = self.in_flight.lock().unwrap();
-        count.0 += 1;
-        count.1 = count.1.max(count.0);
-        self.changed.notify_all();
+        self.update(|state| {
+            state.in_flight += 1;
+            state.peak = state.peak.max(state.in_flight);
+        });
         Inside(self)
     }
 }
@@ -295,10 +327,7 @@ struct Inside<'a>(&'a Shared);
 
 impl Drop for Inside<'_> {
     fn drop(&mut self) {
-        if let Ok(mut count) = self.0.in_flight.lock() {
-            count.0 -= 1;
-        }
-        self.0.changed.notify_all();
+        self.0.update(|state| state.in_flight -= 1);
     }
 }
 
@@ -337,8 +366,10 @@ impl MockServer {
                         break;
                     }
                     let Ok(stream) = stream else { continue };
-                    *shared.connections.lock().unwrap() += 1;
-                    shared.changed.notify_all();
+                    let peer = stream
+                        .peer_addr()
+                        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+                    shared.update(|state| state.accepted.push((peer, false)));
                     let (handler, shared, tls) = (handler.clone(), shared.clone(), tls.clone());
                     std::thread::spawn(move || serve(stream, tls, &*handler, &shared));
                 }
@@ -363,35 +394,72 @@ impl MockServer {
         format!("{scheme}://{}", self.address)
     }
 
-    /// Every TCP connection accepted so far, whether or not a request
-    /// was read from it. `0` is the "no contact" assertion.
+    /// The connections accepted so far, whether or not a request was read
+    /// from them, after every connection a client made before this call
+    /// has been accepted: the "no contact" assertion is `contacts() == 0`.
+    ///
+    /// A client's `connect` returns once the kernel has queued the
+    /// connection, before the accept loop takes it, so a plain count could
+    /// still miss a connection already made and closed. This connects a
+    /// marker and waits until the accept loop has taken it; loopback
+    /// connections are accepted in the order they were made, so every
+    /// earlier one has been counted then. Markers are not counted. Panics
+    /// if the marker is not accepted within [`DEADLINE`].
+    pub fn contacts(&self) -> usize {
+        // Only entries accepted after this point can be the marker, even if
+        // the kernel gives it the client port of an earlier connection.
+        let before = self.shared.lock().accepted.len();
+        let marker = TcpStream::connect(self.address).expect("connect the contact marker");
+        let local = marker.local_addr().unwrap();
+        let is_the_marker = |&(addr, is_marker): &(SocketAddr, bool)| addr == local && !is_marker;
+        let mut state = self
+            .shared
+            .wait_while(|state| !state.accepted[before..].iter().any(is_the_marker));
+        let index = before
+            + state.accepted[before..]
+                .iter()
+                .position(is_the_marker)
+                .expect("the accept loop took the contact marker within the deadline");
+        state.accepted[index].1 = true;
+        drop(marker);
+        state
+            .accepted
+            .iter()
+            .filter(|(_, is_marker)| !is_marker)
+            .count()
+    }
+
+    /// The connections accepted so far, as the accept loop has counted
+    /// them now (no marker). For a "no contact" assertion use
+    /// [`MockServer::contacts`]; this read can miss a connection the
+    /// kernel queued but the loop has not taken yet, and can include a
+    /// marker of a concurrent `contacts` call.
     pub fn connections(&self) -> usize {
-        *self.shared.connections.lock().unwrap()
+        self.shared
+            .lock()
+            .accepted
+            .iter()
+            .filter(|(_, is_marker)| !is_marker)
+            .count()
     }
 
     /// Waits until at least `count` connections were accepted; `false` if
     /// [`DEADLINE`] passed first.
     pub fn wait_for_connections(&self, count: usize) -> bool {
-        let guard = self.shared.connections.lock().unwrap();
-        let (guard, _) = self
-            .shared
-            .changed
-            .wait_timeout_while(guard, DEADLINE, |n| *n < count)
-            .unwrap();
-        *guard >= count
+        let count_of = |state: &State| state.accepted.iter().filter(|(_, m)| !m).count();
+        count_of(&self.shared.wait_while(|state| count_of(state) < count)) >= count
     }
 
     /// Every request so far, in arrival order, refused ones included.
     pub fn requests(&self) -> Vec<Logged> {
-        self.shared.log.lock().unwrap().clone()
+        self.shared.lock().log.clone()
     }
 
     /// How many requests the parser refused (logged with `refused`).
     pub fn refusals(&self) -> u64 {
         self.shared
-            .log
             .lock()
-            .unwrap()
+            .log
             .iter()
             .filter(|l| l.refused.is_some())
             .count() as u64
@@ -399,24 +467,21 @@ impl MockServer {
 
     /// Requests inside a handler now.
     pub fn in_flight(&self) -> usize {
-        self.shared.in_flight.lock().unwrap().0
+        self.shared.lock().in_flight
     }
 
     /// The most requests that were inside a handler at once.
     pub fn in_flight_peak(&self) -> usize {
-        self.shared.in_flight.lock().unwrap().1
+        self.shared.lock().peak
     }
 
     /// Waits until at least `count` requests are inside a handler; `false`
     /// if [`DEADLINE`] passed first.
     pub fn wait_for_in_flight(&self, count: usize) -> bool {
-        let guard = self.shared.in_flight.lock().unwrap();
-        let (guard, _) = self
-            .shared
-            .changed
-            .wait_timeout_while(guard, DEADLINE, |n| n.0 < count)
-            .unwrap();
-        guard.0 >= count
+        self.shared
+            .wait_while(|state| state.in_flight < count)
+            .in_flight
+            >= count
     }
 }
 
@@ -460,22 +525,25 @@ fn serve(
 fn exchange(stream: &mut impl ReadWrite, handler: &dyn Handler, shared: &Shared) {
     let response = match read_request(stream) {
         Ok(request) => {
-            shared.log.lock().unwrap().push(Logged {
-                method: request.method.clone(),
-                target: request.target.clone(),
-                refused: None,
+            shared.update(|state| {
+                state.log.push(Logged {
+                    method: request.method.clone(),
+                    target: request.target.clone(),
+                    refused: None,
+                });
             });
             let _inside = shared.enter();
             handler.handle(&request)
         }
-        Err(Refused::Io) => return,
-        Err(Refused::Status(status, line)) => {
+        Err(ReadError::Closed) => return,
+        Err(ReadError::Refused { status, line }) => {
             let mut parts = line.split(' ');
-            shared.log.lock().unwrap().push(Logged {
+            let logged = Logged {
                 method: parts.next().unwrap_or_default().to_owned(),
                 target: parts.next().unwrap_or_default().to_owned(),
                 refused: Some(status),
-            });
+            };
+            shared.update(|state| state.log.push(logged));
             Response::status(status)
         }
     };
@@ -485,10 +553,15 @@ fn exchange(stream: &mut impl ReadWrite, handler: &dyn Handler, shared: &Shared)
 trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
-enum Refused {
-    Io,
-    /// The status sent and the request line, as far as it could be read.
-    Status(u16, String),
+/// Why [`read_request`] returned no request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadError {
+    /// The connection ended, failed or timed out before a whole request:
+    /// nothing is answered.
+    Closed,
+    /// The request is refused with `status`; `line` is its request line as
+    /// far as it could be read (lossy, at most 256 bytes).
+    Refused { status: u16, line: String },
 }
 
 /// The first line of `buffer`, lossily, at most 256 bytes.
@@ -501,27 +574,47 @@ fn first_line(buffer: &[u8]) -> String {
     String::from_utf8_lossy(&buffer[..end]).into_owned()
 }
 
-fn read_request(stream: &mut impl Read) -> Result<Request, Refused> {
+/// The server's request parser, public so its limits can be tested with a
+/// reader that returns chosen chunks. The head, everything before the
+/// first `CRLF CRLF`, may be at most [`MAX_HEAD`] bytes (431 otherwise),
+/// whatever the reads return: body bytes read with the head do not count
+/// toward it. A body is read by `Content-Length` up to [`MAX_BODY`] (413
+/// otherwise); `Transfer-Encoding` is refused (501); anything else
+/// malformed is 400.
+pub fn read_request(stream: &mut impl Read) -> Result<Request, ReadError> {
     let started = Instant::now();
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 4096];
+    let too_large = |buffer: &[u8]| ReadError::Refused {
+        status: 431,
+        line: first_line(buffer),
+    };
     let head_end = loop {
         if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            if end > MAX_HEAD {
+                return Err(too_large(&buffer));
+            }
             break end;
         }
-        if buffer.len() > MAX_HEAD {
-            return Err(Refused::Status(431, first_line(&buffer)));
+        // With no `CRLF CRLF` yet, its earliest start is three bytes before
+        // the end (a partial `CRLF CR` there), so the head is at least
+        // `len - 3` bytes long.
+        if buffer.len().saturating_sub(3) > MAX_HEAD {
+            return Err(too_large(&buffer));
         }
         if started.elapsed() > DEADLINE {
-            return Err(Refused::Io);
+            return Err(ReadError::Closed);
         }
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return Err(Refused::Io),
+            Ok(0) | Err(_) => return Err(ReadError::Closed),
             Ok(n) => buffer.extend_from_slice(&chunk[..n]),
         }
     };
     let line = first_line(&buffer[..head_end]);
-    let refuse = |status: u16| Refused::Status(status, line.clone());
+    let refuse = |status: u16| ReadError::Refused {
+        status,
+        line: line.clone(),
+    };
     let head = std::str::from_utf8(&buffer[..head_end]).map_err(|_| refuse(400))?;
     let mut lines = head.split("\r\n");
     let mut start = lines.next().unwrap_or_default().split(' ');
@@ -557,10 +650,10 @@ fn read_request(stream: &mut impl Read) -> Result<Request, Refused> {
     let mut body = buffer.split_off(head_end + 4);
     while body.len() < length {
         if started.elapsed() > DEADLINE {
-            return Err(Refused::Io);
+            return Err(ReadError::Closed);
         }
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return Err(Refused::Io),
+            Ok(0) | Err(_) => return Err(ReadError::Closed),
             Ok(n) => body.extend_from_slice(&chunk[..n]),
         }
     }

@@ -26,7 +26,8 @@
 //! harnesses `GH` and `TRm` of layout §2) rather than the service:
 //! `harness::github_oidc_mock` and `harness::token_review_mock`, with
 //! `harness::mock_client`, their blocking HTTP client (no tests of its
-//! own). No name in them matches `a\d\d_`, and the registry does not list
+//! own), and `harness::mock_http_parser`, the limits of their server's
+//! request parser. No name in them matches `a\d\d_`, and the registry does not list
 //! them.
 
 mod security {
@@ -47,6 +48,8 @@ mod harness {
     mod github_oidc_mock;
     #[path = "mock_client.rs"]
     mod mock_client;
+    #[path = "mock_http_parser.rs"]
+    mod mock_http_parser;
     #[path = "token_review_mock.rs"]
     mod token_review_mock;
 }

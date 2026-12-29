@@ -16,8 +16,9 @@
 //!   else 401 with a `Status` body and no review;
 //! - a review is answered 201 with the request's `spec` (token included, as
 //!   the API server does) and a `status`;
-//! - the audiences checked are `spec.audiences`, or the API server's
-//!   default audiences when that is absent or empty; a known token is
+//! - `spec.audiences` must be absent, `null` or a list of strings (else
+//!   400); the audiences checked are that list, or the API server's
+//!   default audiences when it is absent, `null` or empty; a known token is
 //!   authenticated when its audiences meet them, and `status.audiences` is
 //!   that intersection in the requested order;
 //! - otherwise `status` is `{"user": {}, "error": ...}` with no
@@ -38,9 +39,9 @@
 //! [`TOKEN_REVIEW_PATH`] that the server parsed: a request to another path
 //! (404) and one the parser refused are in `server().requests()` only, and
 //! contact that never became a request (a bare connect, a failed TLS
-//! handshake) only in `server().connections()`. A "no probe" negative of a
-//! cluster that was not selected (A28) asserts `server().connections() ==
-//! 0`.
+//! handshake) only in the server's connection count. A "no probe" negative
+//! of a cluster that was not selected (A28) asserts `server().contacts() ==
+//! 0`, which first waits until every connection already made is counted.
 
 use std::{
     collections::BTreeMap,
@@ -149,8 +150,9 @@ impl ServiceAccountToken {
     }
 }
 
-/// One call the mock received at [`TOKEN_REVIEW_PATH`], recorded when
-/// it is answered (a held call is in `server().in_flight()` until then).
+/// One call the mock received at [`TOKEN_REVIEW_PATH`]. Its place in
+/// [`TokenReviewMock::calls`] is taken when it arrives, and it is listed
+/// once answered (a held call is in `server().in_flight()` until then).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewCall {
     pub method: String,
@@ -158,11 +160,16 @@ pub struct ReviewCall {
     pub reviewer: Option<String>,
     /// `spec.token`, when the body held one.
     pub token: Option<String>,
-    /// `spec.audiences`, when the body held them.
+    /// `spec.audiences`, when the body held a list of strings there (an
+    /// empty list included); `None` when it was absent, `null` or not such
+    /// a list (the call is then answered 400).
     pub audiences: Option<Vec<String>>,
     /// The answer's status.
     pub status: u16,
-    /// Whether the answer authenticated the token.
+    /// Whether the answer as sent authenticated the token: a 2xx
+    /// `TokenReview` whose `status.authenticated` is `true`, whether the
+    /// mock built it or a replaced reply ([`TokenReviewMock::set_reply`])
+    /// gave it.
     pub authenticated: bool,
 }
 
@@ -175,7 +182,8 @@ struct Config {
 
 struct State {
     config: Mutex<Config>,
-    calls: Mutex<Vec<ReviewCall>>,
+    /// In arrival order; `None` while a call is unanswered.
+    calls: Mutex<Vec<Option<ReviewCall>>>,
 }
 
 /// A running TokenReview mock; dropping it stops its server.
@@ -260,9 +268,17 @@ impl TokenReviewMock {
         self.config().reply = reply;
     }
 
-    /// Every call so far, in arrival order.
+    /// Every answered call so far, in arrival order (a call that is still
+    /// held is left out until it is answered, in its place).
     pub fn calls(&self) -> Vec<ReviewCall> {
-        self.state.calls.lock().unwrap().clone()
+        self.state
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .cloned()
+            .collect()
     }
 
     /// How many calls reviewed `token`.
@@ -285,84 +301,104 @@ impl Handler for Endpoint {
                 "the server could not find the requested resource",
             );
         }
+        let place = {
+            let mut calls = self.0.calls.lock().unwrap();
+            calls.push(None);
+            calls.len() - 1
+        };
         let reviewer = request
             .header("authorization")
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::to_owned);
         let body: Option<Value> = serde_json::from_slice(&request.body).ok();
         let spec = body.as_ref().map(|b| &b["spec"]);
-        let mut call = ReviewCall {
+        let audiences = spec.map_or(Ok(None), audiences);
+        let response = self.answer(request, reviewer.as_deref(), body.as_ref(), &audiences);
+        let call = ReviewCall {
             method: request.method.clone(),
-            reviewer: reviewer.clone(),
+            reviewer,
             token: spec.and_then(|s| s["token"].as_str()).map(str::to_owned),
-            audiences: spec.and_then(|s| s["audiences"].as_array()).map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            }),
-            status: 0,
-            authenticated: false,
+            audiences: audiences.ok().flatten(),
+            status: response.status,
+            authenticated: authenticates(&response),
         };
-        let (response, authenticated) = self.answer(request, reviewer, body.as_ref());
-        call.status = response.status;
-        call.authenticated = authenticated;
-        self.0.calls.lock().unwrap().push(call);
+        self.0.calls.lock().unwrap()[place] = Some(call);
         response
     }
+}
+
+/// `spec.audiences`: `Ok(None)` when absent or `null`, the list when it is
+/// an array of strings, `Err` otherwise (a scalar, an object, an array
+/// with a member that is not a string).
+fn audiences(spec: &Value) -> Result<Option<Vec<String>>, ()> {
+    match &spec["audiences"] {
+        Value::Null => Ok(None),
+        Value::Array(list) => list
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned).ok_or(()))
+            .collect::<Result<_, _>>()
+            .map(Some),
+        _ => Err(()),
+    }
+}
+
+/// Whether `response` authenticates its token: a 2xx `TokenReview` body
+/// with `status.authenticated` `true`.
+fn authenticates(response: &Response) -> bool {
+    (200..300).contains(&response.status)
+        && serde_json::from_slice::<Value>(&response.body).is_ok_and(|review| {
+            review["kind"] == "TokenReview" && review["status"]["authenticated"] == true
+        })
 }
 
 impl Endpoint {
     fn answer(
         &self,
         request: &Request,
-        reviewer: Option<String>,
+        reviewer: Option<&str>,
         body: Option<&Value>,
-    ) -> (Response, bool) {
+        audiences: &Result<Option<Vec<String>>, ()>,
+    ) -> Response {
         let reply = {
             let config = self.0.config.lock().unwrap();
-            if reviewer.as_deref() != Some(config.reviewer.as_str()) {
-                return (status_body(401, "Unauthorized", "Unauthorized"), false);
+            if reviewer != Some(config.reviewer.as_str()) {
+                return status_body(401, "Unauthorized", "Unauthorized");
             }
             config.reply.clone()
         };
         if let Some(response) = reply.resolve() {
-            return (response, false);
+            return response;
         }
         if request.method != "POST" {
-            return (
-                status_body(
-                    405,
-                    "MethodNotAllowed",
-                    "the server does not allow this method",
-                ),
-                false,
+            return status_body(
+                405,
+                "MethodNotAllowed",
+                "the server does not allow this method",
             );
         }
         let Some(body) = body.filter(|b| {
             b["apiVersion"] == "authentication.k8s.io/v1" && b["kind"] == "TokenReview"
         }) else {
-            return (
-                status_body(
-                    400,
-                    "BadRequest",
-                    "the body is not an authentication.k8s.io/v1 TokenReview",
-                ),
-                false,
+            return status_body(
+                400,
+                "BadRequest",
+                "the body is not an authentication.k8s.io/v1 TokenReview",
             );
         };
         let spec = &body["spec"];
         let Some(token) = spec["token"].as_str().filter(|t| !t.is_empty()) else {
-            return (
-                status_body(400, "BadRequest", "spec.token is required"),
-                false,
+            return status_body(400, "BadRequest", "spec.token is required");
+        };
+        let Ok(audiences) = audiences else {
+            return status_body(
+                400,
+                "BadRequest",
+                "spec.audiences must be a list of strings",
             );
         };
         let config = self.0.config.lock().unwrap();
-        let requested: Vec<String> = match spec["audiences"].as_array() {
-            Some(list) if !list.is_empty() => list
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect(),
+        let requested: Vec<String> = match audiences {
+            Some(list) if !list.is_empty() => list.clone(),
             _ => config.default_audiences.clone(),
         };
         let status = match config.tokens.get(token) {
@@ -385,7 +421,6 @@ impl Endpoint {
                 }
             }
         };
-        let authenticated = status["authenticated"] == true;
         let review = json!({
             "kind": "TokenReview",
             "apiVersion": "authentication.k8s.io/v1",
@@ -393,7 +428,7 @@ impl Endpoint {
             "spec": spec,
             "status": status,
         });
-        (Response::json(201, &review), authenticated)
+        Response::json(201, &review)
     }
 }
 

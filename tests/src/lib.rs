@@ -14,8 +14,9 @@
 //! The provider mocks of M2 (layout §2, harnesses `GH` and `TRm`) are
 //! `github_oidc` and `token_review`, on the loopback server of `mock_http`
 //! with the RS256 signer of `jws` and the fixture reader of `fixtures`.
-//! Their self-tests are `harness::github_oidc_mock` and
-//! `harness::token_review_mock` in the `hermetic` target.
+//! Their self-tests are `harness::github_oidc_mock`,
+//! `harness::token_review_mock` and `harness::mock_http_parser` in the
+//! `hermetic` target.
 
 pub mod fixtures;
 pub mod github_oidc;

@@ -13,7 +13,7 @@
 //! Contact that never becomes a request (a bare connect, a failed TLS
 //! handshake, plain HTTP sent to a TLS mock) is in no fetch count: a "no
 //! fetch" negative of a source that was not selected asserts
-//! `server().connections() == 0` as well as `fetches() == Fetches::default()`.
+//! `server().contacts() == 0` as well as `fetches() == Fetches::default()`.
 //!
 //! A mock that the service's fetcher reads is started with
 //! [`GithubOidcBuilder::tls`] (`mock_http`: mocks facing the service are

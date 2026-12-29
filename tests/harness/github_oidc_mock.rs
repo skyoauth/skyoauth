@@ -259,6 +259,7 @@ fn each_mock_counts_only_its_own_fetches() {
     assert_eq!(selected.fetches(), fetches(1, 2, 0));
     assert_eq!(selected.fetches().total(), 3);
     assert_eq!(other.fetches(), Fetches::default());
+    assert_eq!(other.server().contacts(), 0, "no contact with the other");
     assert!(other.requests().is_empty());
     let targets: Vec<String> = selected
         .requests()
@@ -507,10 +508,17 @@ fn status_line(answer: &[u8]) -> String {
 #[test]
 fn a_bare_connect_is_a_connection_and_no_fetch() {
     let mock = GithubOidc::start();
-    assert_eq!(mock.server().connections(), 0, "no contact yet");
+    assert_eq!(mock.server().contacts(), 0, "no contact yet");
+    // Made and closed, then counted at once: `contacts` waits for the
+    // accept loop to take it, with no wait for a positive count first.
     drop(TcpStream::connect(mock.server().address()).unwrap());
-    assert!(mock.server().wait_for_connections(1));
+    assert_eq!(mock.server().contacts(), 1);
+    assert_eq!(mock.server().contacts(), 1, "markers are not counted");
     assert_eq!(mock.server().connections(), 1);
+    for _ in 0..5 {
+        drop(TcpStream::connect(mock.server().address()).unwrap());
+    }
+    assert_eq!(mock.server().contacts(), 6);
     assert_eq!(mock.fetches(), Fetches::default(), "no request was read");
     assert!(mock.requests().is_empty());
 }
@@ -521,7 +529,7 @@ fn plain_http_to_a_tls_mock_is_a_connection_and_no_fetch() {
     let request = format!("GET {DISCOVERY_PATH} HTTP/1.1\r\nhost: x\r\n\r\n");
     let answer = send_raw(&mock, request.as_bytes());
     assert!(!answer.starts_with(b"HTTP/"), "no HTTP answer over TLS");
-    assert!(mock.server().wait_for_connections(1));
+    assert_eq!(mock.server().contacts(), 1);
     assert_eq!(mock.fetches(), Fetches::default());
     assert!(mock.requests().is_empty());
 }
@@ -550,7 +558,7 @@ fn a_failed_handshake_is_a_connection_and_no_fetch() {
         .and_then(|()| tls.flush())
         .and_then(|()| tls.read_to_end(&mut Vec::new()));
     assert!(sent.is_err(), "the client refuses the mock's certificate");
-    assert!(mock.server().wait_for_connections(1));
+    assert_eq!(mock.server().contacts(), 1);
     assert_eq!(mock.fetches(), Fetches::default());
     assert!(mock.requests().is_empty());
 }
@@ -577,7 +585,7 @@ fn a_request_the_parser_refuses_is_logged_and_counted_as_other() {
         status_line(&send_raw(&mock, b"NONSENSE\r\n\r\n")),
         "HTTP/1.1 400 Bad Request"
     );
-    assert_eq!(mock.server().connections(), 3);
+    assert_eq!(mock.server().contacts(), 3);
     assert_eq!(mock.server().refusals(), 3);
     assert_eq!(mock.fetches(), fetches(0, 0, 3), "refusals count as other");
     let refused = |method: &str, target: &str, status| Logged {

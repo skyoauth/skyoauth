@@ -352,6 +352,8 @@ fn two_clusters_answer_independently() {
     assert_eq!(first.calls().len(), 1);
     assert_eq!(second.calls_for("cluster-a-token"), 1);
     assert_eq!(second.calls_for("cluster-b-token"), 0);
+    let third = TokenReviewMock::start(REVIEWER);
+    assert_eq!(third.server().contacts(), 0, "no probe of a third cluster");
 }
 
 #[test]
@@ -372,9 +374,9 @@ fn the_mock_serves_tls_with_the_fixture_leaf() {
 #[test]
 fn contact_outside_a_parsed_review_is_only_in_the_server_counts() {
     let mock = TokenReviewMock::start(REVIEWER);
-    assert_eq!(mock.server().connections(), 0, "no contact yet");
+    assert_eq!(mock.server().contacts(), 0, "no contact yet");
     drop(TcpStream::connect(mock.server().address()).unwrap());
-    assert!(mock.server().wait_for_connections(1));
+    assert_eq!(mock.server().contacts(), 1);
     let mut stream = TcpStream::connect(mock.server().address()).unwrap();
     stream.set_read_timeout(Some(DEADLINE)).unwrap();
     let chunked = format!(
@@ -384,7 +386,7 @@ fn contact_outside_a_parsed_review_is_only_in_the_server_counts() {
     let mut answer = Vec::new();
     let _ = stream.read_to_end(&mut answer);
     assert!(answer.starts_with(b"HTTP/1.1 501 "));
-    assert_eq!(mock.server().connections(), 2);
+    assert_eq!(mock.server().contacts(), 2);
     assert!(mock.calls().is_empty(), "calls() sees parsed reviews only");
     let logged = mock.server().requests();
     assert_eq!(logged.len(), 1);
@@ -392,4 +394,117 @@ fn contact_outside_a_parsed_review_is_only_in_the_server_counts() {
         (logged[0].target.as_str(), logged[0].refused),
         (TOKEN_REVIEW_PATH, Some(501))
     );
+}
+
+#[test]
+fn spec_audiences_must_be_a_list_of_strings() {
+    let mock = TokenReviewMock::start(REVIEWER);
+    mock.issue("t", workload().audiences(&[DEFAULT_AUDIENCE]));
+    let body = |audiences: Value| {
+        serde_json::to_vec(&json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenReview",
+            "spec": {"token": "t", "audiences": audiences},
+        }))
+        .unwrap()
+    };
+    for bad in [
+        json!(DEFAULT_AUDIENCE),
+        json!(7),
+        json!({"a": DEFAULT_AUDIENCE}),
+        json!([DEFAULT_AUDIENCE, 7]),
+        json!([null]),
+    ] {
+        let answer = review_as(&mock, REVIEWER, &body(bad.clone()));
+        assert_eq!(answer.status, 400, "{bad}");
+        assert_eq!(
+            answer.json()["message"],
+            "spec.audiences must be a list of strings"
+        );
+    }
+    // Omitted, `null` and empty keep the defaults.
+    for (good, logged) in [
+        (None, None),
+        (Some(json!(null)), None),
+        (Some(json!([])), Some(vec![])),
+    ] {
+        let answer = match good {
+            None => review(&mock, "t", None),
+            Some(value) => review_as(&mock, REVIEWER, &body(value)),
+        };
+        assert_eq!(status(&answer, "t")["audiences"], json!([DEFAULT_AUDIENCE]));
+        assert_eq!(mock.calls().last().unwrap().audiences, logged);
+    }
+    let calls = mock.calls();
+    assert_eq!(calls.len(), 8);
+    assert!(
+        calls[..5]
+            .iter()
+            .all(|c| c.status == 400 && c.audiences.is_none())
+    );
+    assert!(calls[5..].iter().all(|c| c.authenticated));
+}
+
+#[test]
+fn calls_keep_their_arrival_order_and_are_listed_once_answered() {
+    let mock = TokenReviewMock::start(REVIEWER);
+    mock.issue("first", workload());
+    mock.issue("second", workload());
+    let gate = Gate::closed();
+    mock.set_reply(Reply::HoldThenServe(gate.clone()));
+    let url = mock.review_url();
+    let first = thread::spawn(move || {
+        request(
+            "POST",
+            &url,
+            &[("authorization", &format!("Bearer {REVIEWER}"))],
+            &review_body("first", Some(&[AUDIENCE])),
+        )
+        .status
+    });
+    assert!(gate.wait_for_waiters(1));
+    mock.set_reply(Reply::Serve);
+    assert_eq!(review(&mock, "second", Some(&[AUDIENCE])).status, 201);
+    let tokens = |mock: &TokenReviewMock| -> Vec<String> {
+        mock.calls().into_iter().map(|c| c.token.unwrap()).collect()
+    };
+    assert_eq!(tokens(&mock), ["second"], "the held call is not listed yet");
+    gate.open();
+    assert_eq!(first.join().unwrap(), 201);
+    assert_eq!(
+        tokens(&mock),
+        ["first", "second"],
+        "listed in arrival order"
+    );
+    assert_eq!(gate.expired(), 0);
+}
+
+#[test]
+fn a_replaced_reply_is_recorded_as_it_was_sent() {
+    let mock = TokenReviewMock::start(REVIEWER);
+    let review_answer = |code: u16, authenticated: bool| {
+        Response::json(
+            code,
+            &json!({
+                "kind": "TokenReview",
+                "apiVersion": "authentication.k8s.io/v1",
+                "status": {"authenticated": authenticated, "user": {"username": "x"}},
+            }),
+        )
+    };
+    for (reply, expected) in [
+        (review_answer(201, true), (201, true)),
+        (review_answer(200, true), (200, true)),
+        (review_answer(201, false), (201, false)),
+        (review_answer(500, true), (500, false)),
+        (Response::status(503), (503, false)),
+    ] {
+        mock.set_reply(Reply::Respond(reply));
+        let answer = review(&mock, "never-issued", Some(&[AUDIENCE]));
+        let call = mock.calls().pop().unwrap();
+        assert_eq!(
+            (answer.status, call.status, call.authenticated),
+            (expected.0, expected.0, expected.1)
+        );
+    }
 }
