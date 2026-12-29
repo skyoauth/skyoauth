@@ -8,6 +8,8 @@ Work plan from the lead's readiness consultation at main b60fb1c (M1a declared).
 
 - 12-29 ~08:55 owner: "add ES384 token signing to M2. Put crypto agility in M2 as well in case we need ML-DSA and friends." Amends U2: ES256 default or ES384 by configuration. Crypto agility work packages are to be added by C0; whether M2 ships ML-DSA itself is not decided (C0 reports cost).
 
+- 12-29 ~09:10 owner: "a target use case for this bridge is act as external auth for envoy and minkgw/minkgw (my main integration target). The latter already implemented crypto agility." Read at minkgw 03fcfac (public repo, read only): docs/auth-design.md §3.3, §4, §5 is its contract with the bridge (gRPC ext_authz v3; fail closed, default 5 s timeout; honors headers_to_remove and append_action, so strip/overwrite identity headers; no dynamic_metadata; TLS to the bridge via BackendTLSPolicy, optional client cert). Its crypto agility is TLS policy on GatewayClass (enforce/audit, blockedKeyAlgorithms incl. P-256, kxGroups incl. X25519MLKEM768) and covers ext_authz connections; no ML-DSA found in it; it verifies no JWTs, so token algorithms only concern backends. So SkyOAuth's ext_authz listener must serve TLS that survives a P-256 block (P-384 or Ed25519 cert, X25519MLKEM768). M3: minkgw recommends a parent-domain cookie; SkyOAuth design says app-local (minkgw also supports same-origin callbacks). Open: a minkgw e2e leg in M2 (asked the owner).
+
 ## 1. Coding lane (one PR each, in order; C7 and C14 can move earlier to fill gaps)
 | ID | Work (tasks) | Needs | Closes, with test WP |
 |---|---|---|---|
