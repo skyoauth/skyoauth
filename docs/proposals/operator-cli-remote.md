@@ -1046,7 +1046,9 @@ same waits, any complete answer that arrives, and only then decides: a
 complete answer exits as any complete answer to a write (the 503 with
 exactly one `Retry-After: 1`, "not applied, retry later", and the 400 are
 1); only when no complete answer can be parsed is it exit 5. Never 6:
-bytes of the write were sent.
+bytes of the write were sent. The same holds for the answers of the
+credential check of a write with a body, which the listener runs before
+it reads the body (#604): its 401 and its 503.
 
 **Total wait, derived** (lead ruling, 2026-12-12): `--total-wait`
 defaults to 300 s, derived from the same class table for the longest
