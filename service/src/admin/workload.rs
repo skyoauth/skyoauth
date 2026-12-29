@@ -617,7 +617,7 @@ pub(crate) async fn check_tenant(
 
 /// The resource server row `$1`, locked `FOR NO KEY UPDATE` (see the
 /// module docs, "Constraint schemas"), its schema not read.
-const LOCK_SERVER: &str = "SELECT true FROM resource_server WHERE id = $1 FOR NO KEY UPDATE";
+const LOCK_SERVER: &str = "SELECT revision FROM resource_server WHERE id = $1 FOR NO KEY UPDATE";
 
 /// The resource server row `$1`, locked as [`LOCK_SERVER`] locks it, and its
 /// `constraint_versions` as `jsonb` text, so that a stored value nested too
@@ -694,7 +694,9 @@ async fn check_action_dimensions(
 
 /// The dimension check of a resource server update that is not
 /// disable-only, after its form check: the resource server `id` locked
-/// `FOR NO KEY UPDATE`, then, in a statement of its own (so it sees every
+/// `FOR NO KEY UPDATE` and its revision, as locked, compared with
+/// `expected_revision` again (an update that waited for another is stale,
+/// whatever the dimensions now say); then, in a statement of its own (so it sees every
 /// action write that committed while the lock waited), no enabled action of
 /// the server requiring a dimension that version 1 of `versions` leaves
 /// out, or [`AdminWriteError::RequiredDimensionInUse`]. A disabled action
@@ -702,12 +704,14 @@ async fn check_action_dimensions(
 async fn check_dimensions_kept(
     transaction: &mut Transaction<'_, Postgres>,
     id: &str,
+    expected_revision: i64,
     versions: &[serde_json::Value],
 ) -> Result<(), AdminWriteError> {
-    sqlx::query(LOCK_SERVER)
+    let revision: Option<i64> = sqlx::query_scalar(LOCK_SERVER)
         .bind(id)
-        .execute(&mut **transaction)
+        .fetch_optional(&mut **transaction)
         .await?;
+    check_revision(revision.ok_or(RegistryError::NotFound)?, expected_revision)?;
     // The form check came first, so `None` is not reached; a schema of
     // another form would define no names.
     let names = constraint_schema::version_one_names(versions).unwrap_or_default();
@@ -1318,7 +1322,8 @@ async fn write_resource_server(
 /// Unless the update is disable-only (status-only, to `disabled`), after
 /// the stored row and its revision: a `constraint_versions` not in the
 /// schema form is [`AdminWriteError::InvalidConstraintSchema`]; then the
-/// resource server row is locked `FOR NO KEY UPDATE`, and a schema whose
+/// resource server row is locked `FOR NO KEY UPDATE`, its revision is
+/// checked again, and a schema whose
 /// version 1 leaves out a dimension an enabled action of the server
 /// requires is [`AdminWriteError::RequiredDimensionInUse`] (see the module
 /// docs, "Constraint schemas"). A disable-only update checks neither, so it
@@ -1337,7 +1342,8 @@ pub async fn update_resource_server(
         let status_only = same_resource_server(transaction, id, expected_revision, changes).await?;
         if !(status_only && changes.status == Status::Disabled) {
             check_server_schema(&changes.constraint_versions)?;
-            check_dimensions_kept(transaction, id, &changes.constraint_versions).await?;
+            let versions = &changes.constraint_versions;
+            check_dimensions_kept(transaction, id, expected_revision, versions).await?;
         }
         let target = (id, expected_revision, &before);
         write_resource_server(

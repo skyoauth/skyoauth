@@ -3988,6 +3988,49 @@ async fn an_action_enable_waits_for_a_server_update() {
     db.drop([pool]).await;
 }
 
+/// A server update that waits on the resource server row for another is
+/// `StaleRevision` once that one commits, even where its schema also leaves
+/// out a dimension in use.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_server_update_that_waited_for_another_is_stale() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(87);
+    let sec = request(KEY_SEC, &ids);
+    let act_1 = action_row(&pool, "act_1").await;
+    let require = action_changes(&act_1, &["project"], Status::Enabled);
+    committed(&pool, async |tx| {
+        admin::update_resource_action(tx, &sec, "act_1", act_1.revision, &require).await
+    })
+    .await
+    .unwrap();
+    let rs_1 = server_row(&pool, "rs_1").await;
+    let mut first_conn = pool.acquire().await.unwrap();
+    let first_pid = backend_pid(&mut first_conn).await;
+    let mut first = Connection::begin(&mut *first_conn).await.unwrap();
+    let mut renamed = server_changes(&rs_1, rs_1.constraint_versions.clone(), Status::Enabled);
+    renamed.name = "First".into();
+    admin::update_resource_server(&mut first, &sec, "rs_1", rs_1.revision, &renamed)
+        .await
+        .unwrap();
+    let mut second_conn = pool.acquire().await.unwrap();
+    let second_pid = backend_pid(&mut second_conn).await;
+    let mut second = Connection::begin(&mut *second_conn).await.unwrap();
+    let replace = server_changes(&rs_1, vec![empty_schema()], Status::Enabled);
+    let (result, ()) = tokio::join!(
+        admin::update_resource_server(&mut second, &sec, "rs_1", rs_1.revision, &replace),
+        async {
+            wait_until_blocked(&pool, second_pid, first_pid).await;
+            first.commit().await.unwrap();
+        }
+    );
+    refused(result, "Registry(StaleRevision)");
+    second.commit().await.unwrap();
+    drop((first_conn, second_conn));
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
 /// As the runtime role, the checks refuse as they do for the owner, and a
 /// write that takes the resource server row's lock applies: the lock needs
 /// only the `UPDATE` privilege the grants file already gives on
