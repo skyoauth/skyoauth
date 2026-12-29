@@ -10,7 +10,8 @@
 -- of the event at acked_sequence, the hash the next event's prev_hash
 -- records, so the forwarder can check that the first event it sends links
 -- to what the sink last confirmed. config_digest is the sink configuration
--- digest the cursor was last advanced under, NULL until the first advance.
+-- digest the cursor was last under, NULL until a forwarder first takes the
+-- lease.
 -- The lease is a time-limited claim (lease_owner, lease_expires_at, the
 -- database's now()), never a lock held across network I/O.
 --
@@ -24,8 +25,12 @@ CREATE TABLE audit_sink_cursor (
     -- The IR-056 hash of the event at acked_sequence; NULL at 0.
     acked_hash        bytea CHECK (octet_length(acked_hash) = 32),
     -- The SHA-256 digest of the sink configuration the cursor was last
-    -- advanced under; NULL before the first advance.
+    -- under; NULL until a forwarder first takes the lease.
     config_digest     bytea CHECK (octet_length(config_digest) = 32),
+    -- The SHA-256 digest of that configuration's sink identity (endpoint
+    -- and server name, no TLS material): a cursor under another
+    -- config_digest and the same identity keeps its position (IR-053).
+    sink_identity     bytea CHECK (octet_length(sink_identity) = 32),
     -- A random value per forwarder process (getrandom). Non-empty
     -- (inferred, as the IDs of 0002).
     lease_owner       text COLLATE "C" CHECK (lease_owner <> ''),

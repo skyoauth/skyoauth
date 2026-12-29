@@ -24,8 +24,11 @@
 //! `audit_sink_config_digest`, which the server's start writes (S8), is its
 //! own, and the cursor was never advanced under another one: the acquire's
 //! `WHERE` holds both predicates, so a replica with another digest never
-//! takes the lease and cannot starve one that matches. A cursor advanced
-//! (or stamped by the first acquire) under another digest means the sink
+//! takes the lease and cannot starve one that matches. A cursor under
+//! another digest but the forwarder's own sink identity (the same endpoint
+//! and server name, other TLS material) is re-keyed at its position
+//! ([`Cycle::Rekeyed`], IR-053). A cursor advanced (or stamped by the first
+//! acquire) under another digest and identity, or none, means the sink
 //! changed: the forwarder hands the cursor over to its own digest, after a
 //! best-effort drain to the previous sink, or, when no mirror digest change
 //! follows the cursor, refuses and alerts (D6d, option (ii) of
@@ -308,6 +311,9 @@ pub enum Cycle {
     /// before `anchor`, the mirror digest change the new sink's stream
     /// starts with, under this forwarder's digest.
     HandedOver { anchor: i64 },
+    /// The same sink with other TLS material (IR-053): the cursor moved to
+    /// this forwarder's digest and kept its position.
+    Rekeyed,
     /// The event at `sequence` cannot be framed: the forwarder stalls
     /// before it.
     Stalled { sequence: i64, reason: FrameError },
@@ -443,6 +449,7 @@ impl Forwarder {
         let holder = Holder {
             owner: lease_owner()?,
             digest: sink.digest(),
+            identity: sink.identity(),
             ttl: settings.lease_ttl,
             timeouts: settings.timeouts,
         };
@@ -724,7 +731,8 @@ impl Forwarder {
             Cycle::Forwarded {
                 caught_up: false, ..
             }
-            | Cycle::HandedOver { .. } => Duration::ZERO,
+            | Cycle::HandedOver { .. }
+            | Cycle::Rekeyed => Duration::ZERO,
             Cycle::Failed(_) | Cycle::Store => self.backoff(),
             _ => self.settings.poll,
         }
@@ -1203,7 +1211,18 @@ mod tests {
     /// A sink configuration for `address`, trusting the fixture's
     /// `server_ca`, the server name defaulting to the IP literal.
     pub(super) fn sink(fixture: &Fixture, address: std::net::SocketAddr) -> SinkConfig {
-        let files = HashMap::from([("ca.pem".to_owned(), fixture.certificate("server_ca"))]);
+        sink_trusting(fixture, address, &["server_ca"])
+    }
+
+    /// As [`sink`], trusting every CA of `cas`: the same sink identity, and
+    /// another configuration digest for another set of CAs.
+    pub(super) fn sink_trusting(
+        fixture: &Fixture,
+        address: std::net::SocketAddr,
+        cas: &[&str],
+    ) -> SinkConfig {
+        let bundle: String = cas.iter().map(|ca| fixture.certificate(ca)).collect();
+        let files = HashMap::from([("ca.pem".to_owned(), bundle)]);
         let vars = [
             (ENDPOINT_VAR, address.to_string()),
             (CA_FILE_VAR, "ca.pem".to_owned()),
@@ -1242,7 +1261,16 @@ mod tests {
         address: std::net::SocketAddr,
         settings: Settings,
     ) -> Forwarder {
-        let sink = sink(fixture, address);
+        forwarder_to(pool, fixture, sink(fixture, address), settings)
+    }
+
+    /// As [`forwarder`], for `sink`.
+    pub(super) fn forwarder_to(
+        pool: &PgPool,
+        fixture: &Fixture,
+        sink: SinkConfig,
+        settings: Settings,
+    ) -> Forwarder {
         let mut client = ClientConfig::clone(sink.client_config());
         client.time_provider = fixture.clock();
         Forwarder::with_settings(pool.clone(), sink, Arc::new(client), settings, true).unwrap()

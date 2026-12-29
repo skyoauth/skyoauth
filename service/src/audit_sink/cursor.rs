@@ -17,6 +17,11 @@
 //! predecessor under the forwarder's digest, a compare and set on the
 //! old position and digest under the holder's live lease. No anchor: the
 //! handover is refused, as before D6d.
+//!
+//! A cursor under another digest whose sink identity is the forwarder's is
+//! no handover: the sink is the same one with other TLS material (IR-053,
+//! lead decision, #583). [`rekey`] moves it to the forwarder's digest and
+//! keeps its position, so nothing is skipped.
 
 use std::time::Duration;
 
@@ -35,7 +40,8 @@ const SET_TIMEOUTS: &str = "SELECT set_config('lock_timeout', $1, true), \
      set_config('idle_in_transaction_session_timeout', $2, true)";
 
 /// Acquire or renew: `$1` the owner, `$2` the TTL in milliseconds, `$3` the
-/// forwarder's digest. The digest predicates are in the `WHERE`, so a
+/// forwarder's digest, `$4` its sink identity, which is stored beside the
+/// digest the `WHERE` allows (none, or `$3`). The digest predicates are in the `WHERE`, so a
 /// replica whose digest differs from the policy row's, or from the one the
 /// cursor was advanced under, never takes or renews the lease. It also
 /// returns the audit chain head as this statement sees it (one snapshot
@@ -45,7 +51,7 @@ const SET_TIMEOUTS: &str = "SELECT set_config('lock_timeout', $1, true), \
 /// was acknowledged is still a sink change, handed over.
 const ACQUIRE: &str = "UPDATE audit_sink_cursor \
      SET lease_owner = $1, lease_expires_at = now() + $2::bigint * interval '1 millisecond', \
-         config_digest = coalesce(config_digest, $3) \
+         config_digest = coalesce(config_digest, $3), sink_identity = $4 \
      WHERE (lease_owner IS NULL OR lease_owner = $1 OR lease_expires_at < now()) \
        AND (config_digest IS NULL OR config_digest = $3) \
        AND $3 = (SELECT audit_sink_config_digest FROM instance_security_policy) \
@@ -97,9 +103,26 @@ macro_rules! anchor {
     };
 }
 
+/// The re-key of a cursor whose sink identity is the forwarder's and whose
+/// digest is not: `$1` the owner, `$2` the TTL in milliseconds, `$3` the
+/// forwarder's digest, `$4` its identity. It moves no position. The policy
+/// row must hold `$3`, so a replica still running the old configuration
+/// cannot move the cursor back (until it restarts, and its start writes its
+/// digest to the policy row again), and a live lease of another holder is
+/// respected. A cursor with no identity matches nothing. It returns the
+/// position.
+const REKEY: &str = "UPDATE audit_sink_cursor \
+     SET lease_owner = $1, lease_expires_at = now() + $2::bigint * interval '1 millisecond', \
+         config_digest = $3, updated_at = now() \
+     WHERE (lease_owner IS NULL OR lease_owner = $1 OR lease_expires_at < now()) \
+       AND config_digest <> $3 AND sink_identity = $4 \
+       AND $3 = (SELECT audit_sink_config_digest FROM instance_security_policy) \
+     RETURNING acked_sequence";
+
 /// The handover's acquire: `$1` the owner, `$2` the TTL in milliseconds,
 /// `$3` the forwarder's digest, `$4` and `$5` the anchor's action and
-/// outcome. Takes the lease of a cursor advanced (or stamped) under another
+/// outcome, `$6` the forwarder's sink identity, under which a cursor is
+/// re-keyed ([`REKEY`]) and never handed over. Takes the lease of a cursor advanced (or stamped) under another
 /// digest, while the policy row holds this forwarder's and an anchor
 /// follows the cursor; a live lease of another holder is respected. It
 /// moves no position: [`RESET`] does, after the drain.
@@ -110,7 +133,7 @@ const HANDOVER: &str = concat!(
     anchor!("$4", "$5"),
     ") anchor \
      WHERE (c.lease_owner IS NULL OR c.lease_owner = $1 OR c.lease_expires_at < now()) \
-       AND c.config_digest <> $3 \
+       AND c.config_digest <> $3 AND c.sink_identity IS DISTINCT FROM $6 \
        AND $3 = (SELECT audit_sink_config_digest FROM instance_security_policy) \
      RETURNING c.acked_sequence, c.acked_hash, c.config_digest, \
        anchor.sequence AS anchor_sequence, anchor.prev_hash AS anchor_prev_hash"
@@ -123,11 +146,12 @@ const ANCHOR: &str = anchor!("$1", "$2");
 /// The reset of a handover (compare and set): `$1` the owner, `$2` the TTL
 /// in milliseconds, `$3` the new digest, `$4` the old digest, `$5` the old
 /// `acked_sequence`, `$6` the new one (the anchor's predecessor), `$7` its
-/// hash (the anchor's `prev_hash`). Only under the holder's live lease,
+/// hash (the anchor's `prev_hash`), `$8` the new sink identity. Only under the holder's live lease,
 /// from the cursor the handover's acquire returned, while the policy row
 /// holds the new digest. It also renews the lease.
 const RESET: &str = "UPDATE audit_sink_cursor \
-     SET acked_sequence = $6, acked_hash = $7, config_digest = $3, updated_at = now(), \
+     SET acked_sequence = $6, acked_hash = $7, config_digest = $3, sink_identity = $8, \
+         updated_at = now(), \
          lease_expires_at = now() + $2::bigint * interval '1 millisecond' \
      WHERE lease_owner = $1 AND lease_expires_at > now() \
        AND acked_sequence = $5 AND config_digest = $4 \
@@ -224,6 +248,8 @@ fn hash_of(bytes: Option<Vec<u8>>) -> Result<Option<[u8; 32]>, StoreError> {
 pub(super) struct Holder {
     pub(super) owner: String,
     pub(super) digest: [u8; 32],
+    /// The sink identity of that configuration (no TLS material).
+    pub(super) identity: [u8; 32],
     pub(super) ttl: Duration,
     pub(super) timeouts: Timeouts,
 }
@@ -235,6 +261,7 @@ pub(super) async fn acquire(pool: &PgPool, holder: &Holder) -> Result<Lease, Sto
         .bind(&holder.owner)
         .bind(milliseconds(holder.ttl))
         .bind(&holder.digest[..])
+        .bind(&holder.identity[..])
         .fetch_optional(&mut *transaction)
         .await?;
     let lease = match row {
@@ -325,6 +352,22 @@ pub(super) enum HandoverLease {
     NoAnchor,
 }
 
+/// Moves a cursor of the holder's own sink identity to the holder's digest
+/// at its position, and takes the lease (see the `REKEY` statement). The
+/// position, or `None` when no row matched.
+pub(super) async fn rekey(pool: &PgPool, holder: &Holder) -> Result<Option<i64>, StoreError> {
+    let mut transaction = begin(pool, holder.timeouts).await?;
+    let acked = sqlx::query_scalar(REKEY)
+        .bind(&holder.owner)
+        .bind(milliseconds(holder.ttl))
+        .bind(&holder.digest[..])
+        .bind(&holder.identity[..])
+        .fetch_optional(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(acked)
+}
+
 /// Takes the lease for the handover of a cursor advanced or stamped under
 /// another digest than the holder's, which the policy row holds (D6d), and
 /// returns the cursor and the anchor; moves no position.
@@ -339,6 +382,7 @@ pub(super) async fn acquire_handover(
         .bind(&holder.digest[..])
         .bind(CHANGE_SINK)
         .bind(OUTCOME)
+        .bind(&holder.identity[..])
         .fetch_optional(&mut *transaction)
         .await?;
     let lease = match row {
@@ -390,6 +434,7 @@ pub(super) async fn reset(
         .bind(handover.from.sequence)
         .bind(handover.anchor.sequence - 1)
         .bind(handover.anchor.prev_hash.as_ref().map(|hash| &hash[..]))
+        .bind(&holder.identity[..])
         .execute(&mut *transaction)
         .await?
         .rows_affected();
@@ -462,6 +507,18 @@ mod tests {
             "(c.lease_owner IS NULL OR c.lease_owner = $1 OR c.lease_expires_at < now())"
         ));
         assert!(HANDOVER.contains("AND c.config_digest <> $3 "));
+        assert!(HANDOVER.contains("AND c.sink_identity IS DISTINCT FROM $6 "));
+        assert!(REKEY.contains("AND config_digest <> $3 AND sink_identity = $4 "));
+        assert!(
+            REKEY.contains("lease_owner IS NULL OR lease_owner = $1 OR lease_expires_at < now()")
+        );
+        assert!(
+            REKEY.contains("$3 = (SELECT audit_sink_config_digest FROM instance_security_policy)")
+        );
+        // It moves no position, and only returns it.
+        assert!(!REKEY.contains("acked_sequence ="), "{REKEY}");
+        assert!(!REKEY.contains("acked_hash"), "{REKEY}");
+        assert!(REKEY.ends_with("RETURNING acked_sequence"), "{REKEY}");
         assert!(!HANDOVER.contains("acked_sequence ="), "{HANDOVER}");
         assert!(RESET.contains(
             "WHERE lease_owner = $1 AND lease_expires_at > now() \

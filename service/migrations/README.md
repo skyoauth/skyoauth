@@ -3145,11 +3145,12 @@ proposal's picks are listed there under "D6b as implemented".
   sequence the sink confirmed), `acked_hash` (the IR-056 hash of the event
   at `acked_sequence`, 32 bytes, `NULL` exactly when `acked_sequence` is
   0), `config_digest` (the sink configuration digest the cursor was last
-  advanced under, 32 bytes, `NULL` before the first advance; since D6d
-  the forwarder's first lease acquire writes it, so it is `NULL` until a
-  forwarder first takes the lease, and the migration's own comments,
-  which say "until the first advance", are left as they are: a migration
-  is not edited once applied),
+  under, 32 bytes, `NULL` until the forwarder's first lease acquire writes
+  it, since D6d), `sink_identity` (the digest of that configuration's
+  endpoint and server name, 32 bytes, written by the lease acquire and the
+  handover's reset; no check ties it to `config_digest`; added here in
+  place before the first tagged release, #583, with the comments on
+  `config_digest`, so a development database is recreated),
   `lease_owner` (`text COLLATE "C"`, non-empty, inferred),
   `lease_expires_at` and `updated_at` (`timestamptz`, `updated_at` not
   null). Two checks the proposal does not list: a lease has an owner and an
@@ -3194,8 +3195,8 @@ proposal's picks are listed there under "D6b as implemented".
   INVOKER`); the runtime role holds `SELECT` on `audit_chain_head`.
 - **Privileges** (the grants file, `runtime_privileges.sql`; runtime-role
   proposal, section 4): `SELECT`, and `UPDATE` on `acked_sequence`,
-  `acked_hash`, `config_digest`, `lease_owner`, `lease_expires_at` and
-  `updated_at`; no `INSERT`, `DELETE`, `TRUNCATE`, `TRIGGER` or
+  `acked_hash`, `config_digest`, `sink_identity`, `lease_owner`,
+  `lease_expires_at` and `updated_at`; no `INSERT`, `DELETE`, `TRUNCATE`, `TRIGGER` or
   `REFERENCES`. A role that holds `UPDATE` on the cursor can advance it
   past events the sink never stored, or edit its hash: the forwarder alerts
   on a hash that does not link and keeps forwarding, and only the
