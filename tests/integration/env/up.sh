@@ -57,13 +57,17 @@ load_image() {
   pull "$1"
   docker save --platform linux/amd64 "${1%@*}" | docker exec -i "$name" ctr images import - >/dev/null
 }
-# install_chart RELEASE NAMESPACE REPOSITORY DIGEST: an OCI chart on Docker
-# Hub, fetched by manifest digest and then by the layer digest it names, and
-# installed by k3s's Helm controller. `create`, not `apply`: a chart is too
-# large for the annotation `apply` adds.
+# install_chart RELEASE NAMESPACE REPOSITORY DIGEST [VALUES]: an OCI chart on
+# Docker Hub or ghcr.io, fetched by manifest digest and then by the layer digest
+# it names, and installed by k3s's Helm controller. `create`, not `apply`: a
+# chart is too large for the annotation `apply` adds.
 install_chart() {
-  local registry="https://registry-1.docker.io/v2/$3" token layer
-  token="$(curl -fsS "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$3:pull" | jq -r .token)"
+  local repository="$3" host=registry-1.docker.io auth="https://auth.docker.io/token?service=registry.docker.io"
+  if [ "${repository%%/*}" = ghcr.io ]; then
+    repository="${repository#ghcr.io/}" host=ghcr.io auth="https://ghcr.io/token?service=ghcr.io"
+  fi
+  local registry="https://$host/v2/$repository" token layer
+  token="$(curl -fsS "$auth&scope=repository:$repository:pull" | jq -r .token)"
   curl -fsS -H "Authorization: Bearer $token" -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
     -o "$work/manifest.json" "$registry/manifests/$4"
   echo "${4#sha256:}  $work/manifest.json" | sha256sum --check --quiet
@@ -75,6 +79,10 @@ install_chart() {
     printf 'metadata: {name: %s, namespace: kube-system}\nspec:\n' "$1"
     printf '  targetNamespace: %s\n  createNamespace: true\n' "$2"
     printf '  chartContent: %s\n' "$(base64 -w0 "$work/chart.tgz")"
+    if [ -n "${5:-}" ]; then
+      printf '  valuesContent: |\n'
+      sed 's/^/    /' "$5"
+    fi
   } | kube create -f - >/dev/null
 }
 
