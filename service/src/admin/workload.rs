@@ -664,20 +664,21 @@ fn check_assignment_versions(versions: &[serde_json::Value]) -> Result<(), Admin
 /// defines none, and an empty name is left to the column's domain, which
 /// refuses it); a name it does not define is
 /// [`AdminWriteError::UnknownResourceDimension`]. A server that does not
-/// exist locks nothing and is left to the action's foreign key. The lock is
-/// held until the transaction ends, so a resource server update waits for
-/// the action write, and the action write for it.
+/// exist locks nothing and passes, `false`: it is left to the action's
+/// foreign key, and a create whose insert then succeeds checks again. The
+/// lock is held until the transaction ends, so a resource server update
+/// waits for the action write, and the action write for it.
 async fn check_action_dimensions(
     transaction: &mut Transaction<'_, Postgres>,
     server_id: &str,
     required: &[String],
-) -> Result<(), AdminWriteError> {
+) -> Result<bool, AdminWriteError> {
     if required.is_empty() {
-        sqlx::query(LOCK_SERVER)
+        let locked = sqlx::query(LOCK_SERVER)
             .bind(server_id)
-            .execute(&mut **transaction)
+            .fetch_optional(&mut **transaction)
             .await?;
-        return Ok(());
+        return Ok(locked.is_some());
     }
     let stored: Option<String> = sqlx::query_scalar(LOCK_SERVER_SCHEMA)
         .bind(server_id)
@@ -687,7 +688,7 @@ async fn check_action_dimensions(
         Some(stored) if !constraint_schema::defines_all(&stored, required) => {
             Err(AdminWriteError::UnknownResourceDimension)
         }
-        _ => Ok(()),
+        stored => Ok(stored.is_some()),
     }
 }
 
@@ -1277,7 +1278,11 @@ pub async fn create_resource_server(
 }
 
 /// The update of the resource server `id` from `before` to `changes`;
-/// `status_only` is [`same_resource_server`]'s answer for them.
+/// `status_only` is [`same_resource_server`]'s answer for them. A
+/// disable-only update writes only `status` and `revision`
+/// ([`disable_status`]): a submitted value that is `jsonb`-equal to the
+/// stored one, `1.0` for `1`, say, is not written over it, so it cannot
+/// leave the schema in another form, unchecked.
 async fn write_resource_server(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1286,8 +1291,18 @@ async fn write_resource_server(
     changes: &ResourceServerChanges,
     status_only: bool,
 ) -> Result<Audited<ResourceServer>, AdminWriteError> {
-    let row = registry::update_resource_server(&mut **transaction, id, expected_revision, changes)
+    let row = if status_only && changes.status == Status::Disabled {
+        disable_status(
+            transaction,
+            DisableTable::ResourceServer,
+            id,
+            expected_revision,
+        )
         .await?;
+        registry::get_resource_server(&mut **transaction, id).await?
+    } else {
+        registry::update_resource_server(&mut **transaction, id, expected_revision, changes).await?
+    };
     let action = RESOURCE_SERVER.of_update(status_only, before.status, row.status);
     let change = changed(action, None, &row.id, expected_revision, row.revision);
     let event = append_event(transaction, request, requester, change).await?;
@@ -1415,7 +1430,9 @@ pub async fn create_audience_tenant_assignment(
 }
 
 /// The update of the assignment `id` from `before` to `changes`;
-/// `status_only` is [`same_assignment_ceiling`]'s answer for them.
+/// `status_only` is [`same_assignment_ceiling`]'s answer for them. A
+/// disable-only update writes only `status` and `revision`, as for a
+/// resource server ([`write_resource_server`]).
 async fn write_assignment(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -1424,13 +1441,18 @@ async fn write_assignment(
     changes: &AudienceTenantAssignmentChanges,
     status_only: bool,
 ) -> Result<Audited<AudienceTenantAssignment>, AdminWriteError> {
-    let row = registry::update_audience_tenant_assignment(
-        &mut **transaction,
-        id,
-        expected_revision,
-        changes,
-    )
-    .await?;
+    let row = if status_only && changes.status == Status::Disabled {
+        disable_status(transaction, DisableTable::Assignment, id, expected_revision).await?;
+        registry::get_audience_tenant_assignment(&mut **transaction, id).await?
+    } else {
+        registry::update_audience_tenant_assignment(
+            &mut **transaction,
+            id,
+            expected_revision,
+            changes,
+        )
+        .await?
+    };
     let action = ASSIGNMENT.of_update(status_only, before.status, row.status);
     let change = changed(action, None, &row.id, expected_revision, row.revision);
     let event = append_event(transaction, request, requester, change).await?;
@@ -4169,7 +4191,7 @@ pub async fn create_resource_action(
 ) -> Result<Audited<ResourceAction>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
-        check_action_dimensions(
+        let server_locked = check_action_dimensions(
             transaction,
             &new.resource_server_id,
             &new.required_resource_dimensions,
@@ -4189,6 +4211,16 @@ pub async fn create_resource_action(
             status: new.status,
         };
         let row = registry::create_resource_action(&mut **transaction, &new).await?;
+        // The insert succeeded, so a server the check did not find has
+        // committed since: check against it before anything is recorded.
+        if !server_locked {
+            check_action_dimensions(
+                transaction,
+                &new.resource_server_id,
+                &new.required_resource_dimensions,
+            )
+            .await?;
+        }
         let change = created(&ACTION, None, &row.id, row.revision);
         let event = append_event(transaction, request, &requester, change).await?;
         Ok(Audited { row, event })

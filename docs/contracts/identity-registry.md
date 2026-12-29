@@ -1110,7 +1110,8 @@ A profile is usable for a request only if every layer below allows it.
   server update refuses a schema that leaves out a dimension an enabled
   action requires (409 `conflict`). Both lock the resource server row for
   the check, so neither passes it against the other's old state. A disable,
-  short or status-only, checks neither the form nor the dimensions. The
+  short or status-only, checks neither the form nor the dimensions, and
+  writes only the status, never the submitted versions. The
   registry writers and the database do not check the form, so a value
   written outside the admin writers may not be in it; such a schema defines
   no dimension.

@@ -4046,3 +4046,170 @@ async fn the_constraint_checks_run_as_the_runtime_role() {
     assert_chain_intact(&runtime).await;
     db.drop([pool, runtime]).await;
 }
+
+/// A status-only disable writes only the status: versions submitted as
+/// `1.0`, `jsonb`-equal to the stored `1`, are not written over it, so the
+/// server's schema keeps its form (and its dimensions) and both objects
+/// enable again with what they answer.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_status_only_disable_keeps_the_stored_versions() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::new();
+    let sec = request(KEY_SEC, &ids);
+    let schema = "[{\"version\": 1, \"dimensions\": {\"project\": {\"required\": true}}}]";
+    set_jsonb(&pool, "resource_server", "rs_1", schema).await;
+    set_jsonb(&pool, "audience_tenant_assignment", "asgn_a", "[1]").await;
+    let stored_schema = stored_jsonb(&pool, "resource_server", "rs_1").await;
+
+    let before = server_row(&pool, "rs_1").await;
+    let decimal = json!({"version": 1.0, "dimensions": {"project": {"required": true}}});
+    let changes = server_changes(&before, vec![decimal], Status::Disabled);
+    let done = committed(&pool, async |tx| {
+        admin::update_resource_server(tx, &sec, "rs_1", before.revision, &changes).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(done.event.action, "resource_server.disable");
+    assert_eq!(done.row.revision, before.revision + 1);
+    assert_eq!(done.row.constraint_versions, before.constraint_versions);
+    assert_eq!(
+        stored_jsonb(&pool, "resource_server", "rs_1").await,
+        stored_schema
+    );
+    let changes = server_changes(
+        &done.row,
+        done.row.constraint_versions.clone(),
+        Status::Enabled,
+    );
+    committed(&pool, async |tx| {
+        admin::update_resource_server(tx, &sec, "rs_1", done.row.revision, &changes).await
+    })
+    .await
+    .unwrap();
+    let act = action_row(&pool, "act_1").await;
+    let changes = action_changes(&act, &["project"], Status::Enabled);
+    committed(&pool, async |tx| {
+        admin::update_resource_action(tx, &sec, "act_1", act.revision, &changes).await
+    })
+    .await
+    .unwrap();
+
+    let before = registry::get_audience_tenant_assignment(&pool, "asgn_a")
+        .await
+        .unwrap();
+    let mut changes = AudienceTenantAssignmentChanges {
+        allowed_profiles: before.allowed_profiles.clone(),
+        allowed_scopes: before.allowed_scopes.clone(),
+        constraint_versions: vec![json!(1.0)],
+        status: Status::Disabled,
+    };
+    let done = committed(&pool, async |tx| {
+        admin::update_audience_tenant_assignment(tx, &sec, "asgn_a", before.revision, &changes)
+            .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(done.event.action, "audience_tenant_assignment.disable");
+    assert_eq!(done.row.revision, before.revision + 1);
+    assert_eq!(
+        stored_jsonb(&pool, "audience_tenant_assignment", "asgn_a").await,
+        "[1]"
+    );
+    changes.constraint_versions = done.row.constraint_versions.clone();
+    changes.status = Status::Enabled;
+    committed(&pool, async |tx| {
+        admin::update_audience_tenant_assignment(tx, &sec, "asgn_a", done.row.revision, &changes)
+            .await
+    })
+    .await
+    .unwrap();
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The IDs of `inner`, each given only after `resume` yields, having sent on
+/// `reached` first: it holds a write at its ID draw.
+struct PausedIds {
+    inner: SequentialIds,
+    reached: std::sync::mpsc::Sender<()>,
+    resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl IdGenerator for PausedIds {
+    fn new_id(&self, kind: IdKind) -> Result<String, IdError> {
+        self.reached.send(()).unwrap();
+        // `block_in_place`, so the runtime's other tasks and I/O go on
+        // while this worker waits.
+        tokio::task::block_in_place(|| {
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        });
+        self.inner.new_id(kind)
+    }
+}
+
+/// An action create whose dimension check found no server, because the
+/// transaction creating it had not committed, checks again once its insert
+/// finds the committed server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn an_action_create_that_missed_its_server_checks_it_after_the_insert() {
+    let (db, pool) = seeded().await;
+    let server_ids = SequentialIds::with_seed(80);
+    let sec = request(KEY_SEC, &server_ids);
+    let new = ResourceServerCreate {
+        audience: "https://late.example".into(),
+        name: "Late".into(),
+        allowed_profiles: vec![Profile::Wif],
+        scopes: vec!["projects:read".into()],
+        constraint_versions: vec![project_schema()],
+        status: Status::Enabled,
+    };
+    let mut creating = pool.begin().await.unwrap();
+    let server = admin::create_resource_server(&mut creating, &sec, &new)
+        .await
+        .unwrap()
+        .row;
+
+    let (reached, at_draw) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let paused = PausedIds {
+        inner: SequentialIds::with_seed(81),
+        reached,
+        resume: std::sync::Mutex::new(resume),
+    };
+    let action = action_create(&server.id, "projects.create", &["region"], Status::Enabled);
+    let writer = pool.clone();
+    let write = tokio::spawn(async move {
+        let sec = request(KEY_SEC, &paused);
+        committed(&writer, async |tx| {
+            admin::create_resource_action(tx, &sec, &action)
+                .await
+                .map(|done| done.row.id)
+        })
+        .await
+    });
+    tokio::task::spawn_blocking(move || at_draw.recv_timeout(Duration::from_secs(30)))
+        .await
+        .unwrap()
+        .unwrap();
+    creating.commit().await.unwrap();
+    let events = event_count(&pool).await;
+    release.send(()).unwrap();
+
+    refused(write.await.unwrap(), "UnknownResourceDimension");
+    assert_eq!(event_count(&pool).await, events);
+    let actions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM resource_action WHERE resource_server_id = $1")
+            .bind(&server.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(actions, 0);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
