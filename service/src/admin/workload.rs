@@ -4296,7 +4296,8 @@ fn kept_action(before: &ResourceAction, status: Status) -> ResourceActionChanges
 /// UPDATE`, and a required dimension that version 1 of its schema does not
 /// define is [`AdminWriteError::UnknownResourceDimension`], whatever the
 /// new status; so an enable checks the stored dimensions again (see the
-/// module docs, "Constraint schemas").
+/// module docs, "Constraint schemas"). The revision is read again before
+/// that error: an update that waited for another is stale.
 pub async fn update_resource_action(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
@@ -4309,12 +4310,19 @@ pub async fn update_resource_action(
         let before = registry::get_resource_action(&mut **transaction, id).await?;
         check_revision(before.revision, expected_revision)?;
         if *changes != kept_action(&before, Status::Disabled) {
-            check_action_dimensions(
+            let checked = check_action_dimensions(
                 transaction,
                 &before.resource_server_id,
                 &changes.required_resource_dimensions,
             )
-            .await?;
+            .await;
+            // An action written while the server lock waited makes this
+            // update stale, whatever the dimensions now say.
+            if matches!(checked, Err(AdminWriteError::UnknownResourceDimension)) {
+                let current = registry::get_resource_action(&mut **transaction, id).await?;
+                check_revision(current.revision, expected_revision)?;
+            }
+            checked?;
         }
         let target = (id, expected_revision, &before);
         write_action(transaction, request, &requester, target, changes, false).await

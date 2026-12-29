@@ -592,7 +592,7 @@ mod unix {
 
     const CONFLICT: &str = "an action of this action_name exists on the resource server \
                             already, enabled or not (if an earlier create may have committed, \
-                            find it by its action_name: remote actions list), or \
+                            find it by its action_name in every page of remote actions list --json), or \
                             required_resource_dimensions names a dimension that version 1 of \
                             the resource server's constraint_versions does not define (remote \
                             resource-servers get --json)";

@@ -2524,7 +2524,8 @@ const fn server_reconcile(write: &ServerWriteFlags, short_disable: bool) -> &'st
 /// The failure of a resource server write, as [`role_written`]'s: exit 1
 /// for a refusal, with the hint of a `stale_revision` (an update, a
 /// disable) or a `conflict` (a create: a resource server of that audience
-/// exists); exit 5 when it was sent and its outcome is unknown, with the
+/// exists; an update: an enabled action requires a dimension that the new
+/// schema leaves out); exit 5 when it was sent and its outcome is unknown, with the
 /// reads that reconcile it ([`SERVER_PENDING`] for a 202,
 /// [`SERVER_UNACCEPTED`] for a 2xx to a body the service refuses,
 /// [`REFUSED_BODY`] for any other unknown outcome of such a body; else
@@ -2928,7 +2929,8 @@ const fn action_reconcile(write: &ActionWriteFlags) -> &'static str {
 /// The failure of an action write, as [`server_written`]'s: exit 1 for a
 /// refusal, with the hint of a `stale_revision` (an update) or a
 /// `conflict` (a create: an action of that `action_name` exists on the
-/// resource server); exit 5 when it was sent and its outcome is unknown,
+/// resource server, or a required dimension is not defined; an update: a
+/// required dimension is not defined); exit 5 when it was sent and its outcome is unknown,
 /// with the reads that reconcile it ([`ACTION_PENDING`],
 /// [`ACTION_UNACCEPTED`], [`REFUSED_BODY`] for another unknown outcome of a
 /// body the service refuses, else [`action_reconcile`]); else 6. No hint
@@ -2958,8 +2960,8 @@ fn action_written(write: &ActionWriteFlags, sent: &ActionWrite, error: RemoteErr
     let hint = match (write, &error) {
         (ActionWriteFlags::Create { .. }, RemoteError::Refused("conflict")) => {
             "an action of this action_name exists on the resource server already, enabled or \
-             not (if an earlier create may have committed, find it by its action_name: remote \
-             actions list), or required_resource_dimensions names a dimension that version 1 of \
+             not (if an earlier create may have committed, find it by its action_name in every \
+             page of remote actions list --json), or required_resource_dimensions names a dimension that version 1 of \
              the resource server's constraint_versions does not define (remote \
              resource-servers get --json)"
         }
