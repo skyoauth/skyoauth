@@ -30,18 +30,21 @@ digits means a compatibility invariant in these documents.
 | WP13 | Core: V5 live check; `/internal/v1/policy/check` |
 | WP14 | Export and import v1 |
 | WP15 | Retire the service `policy::` resolvers, documentation, task ticks |
+| WP16 | Algorithm registry in code and a policy text that can grow (before WP5) |
+| WP17 | `blocked` for checkers, keyset versions, fetched keys and issuer keys (after WP3, WP7 and WP13) |
+| WP18 | The procedure for adding an algorithm, and the token rotation test (after WP6) |
 
 The next free migration is `0017`.
 
 ## Owner decisions
 
 The owner accepted the proposed defaults for U1 to U10 on 2026-12-29 (relayed
-by the lead). U11 stays open and blocks nothing here.
+by the lead), and U11 the same day.
 
 | ID | Decision |
 | --- | --- |
 | U1 | Verus covers V1 to V5 (WP4, WP8, WP13). V6, inbound key and claim acceptance, only if the cumulative time ratio is at most 2 at WP9. The pilot's grant approval stays test-only. `verus-proof` becomes a required check at WP6. |
-| U2 | Issuer keys are ES256 only. Inbound algorithms are frozen to `RS256`, `PS256`, `ES256`, `ES384`, `ES512` and `EdDSA` under the deployment's algorithm policy. Post-quantum JWS waits for crypto agility. |
+| U2, amended 2026-12-29 | Issued tokens are ES256, the default, or ES384, chosen by configuration. Inbound algorithms are frozen to `RS256`, `PS256`, `ES256`, `ES384`, `ES512` and `EdDSA` under the deployment's algorithm policy. Crypto agility is M2 scope (below); no post-quantum algorithm is enabled without a further decision. |
 | U3 | The signer runs in process and reads the active private key from a deployment-mounted file named by `signing_key_reference`. A serving replica does not mount the standby private key; promotion is a redeploy. KMS and PKCS#11 come later (T50.3). |
 | U4 | Replay digests are HMAC-SHA-256 under keys with versioned IDs from deployment configuration. Keys rotate at restart under the drain rule of the [migrations README](../../service/migrations/README.md). They are never stored in the database or exported. |
 | U5 | Tenant secret references resolve to files at `<root>/<secret_namespace>/<ref>` (IR-034). The service holds no Kubernetes Secret read rights. |
@@ -50,6 +53,11 @@ by the lead). U11 stays open and blocks nothing here.
 | U8 | Live legs run a k3s stack inside the runner, with no persistent environment or secrets. `live-wif-negative` runs daily and on dispatch. |
 | U9 | `skyoauth-client` stays `publish = false` through M2, with a consumer test from a `cargo package` tarball. The crates.io name is chosen at release. |
 | U10 | One coding and one test session on M2, M1b as filler; revisited after WP9. |
+
+The owner added, on 2026-12-29 (relayed by the lead): ES384 token signing and
+crypto agility are M2 scope, "in case we need ML-DSA and friends"; and U11:
+the `cryptoki` 0.12 crate, with `softhsm2` in CI for tests, for the PKCS#11
+signer adapter of the remote client (not an M2 work package).
 
 Consequence of U3: from a standby promotion until the redeploy mounts the
 promoted key, no replica can sign, and `/oauth/token` answers as unavailable
@@ -78,6 +86,69 @@ holds the question is updated by the work package that implements the answer.
 | Standby key at a live check | A token verifying under a `standby` key is denied and alerted (TP-082). | WP13 |
 | Test pins | Envoy Gateway v1.10.x, as design §13 cites, with its Envoy; a pinned k3s. | T1 |
 
+## Crypto agility
+
+The aim: an algorithm is a value that is stored, configured and compared, so
+adding one needs code and tests but no change of a stored shape or of the
+wire. What this section picks is proposed and open to the lead's review.
+
+### What holds today
+
+- `issuer_key_version.algorithm` and `trust_source.algorithms` hold any
+  nonempty name; a stored public key may be up to 8192 bytes.
+- The policy column's `CHECK` (`0002`) names each of six keys, and its reader
+  requires exactly those six. A seventh key would need a migration, and an
+  older replica could not read the row (the
+  [crypto-agility spike](crypto-agility.md), section 3).
+- `key_algorithm` of operator credentials and checkers admits `ed25519` and
+  `p256`, the owner's identity ruling. Nothing here widens it.
+- `blocked` is enforced for operator credentials only.
+
+### WP16 to WP18
+
+- **WP16.** One registry in code (the spike's option O4): for each algorithm
+  its policy key, JWS name, surfaces, public key forms and sizes. `0002` is
+  amended in place so the policy column's `CHECK` pins the syntax (`key=state`
+  in the four states) and no longer the keys; readers ignore a key they do not
+  know, the mirror keeps it, and a known key missing from the text reads as
+  `allowed` (the owner's introduction state, 2026-12-12). The price: the
+  database no longer rejects a misspelt key, so the code does.
+- **WP17.** The rest of the policy's slice 4: a `blocked` key stops verifying
+  on checkers, keyset versions and fetched keys. A blocked issuer algorithm
+  stops signing, leaves the served JWKS, and the live check denies its tokens.
+- **WP18.** A documented procedure to add an algorithm and move tokens to it:
+  register it, ship verifiers, publish a standby key, wait for
+  `activate_after`, promote and redeploy, keep the old key published until its
+  last token has expired, retire it. The test runs ES256 to ES384 and back.
+
+ES384 changes WP4 (V4), WP5 (signer, JWKS, key admin, metadata), WP12 and
+WP13. The configured signing algorithm, ES256 unless set, must equal the
+active key's, or the signer is unavailable.
+
+Contracts and documents each of these amends: token-profiles (TP-013,
+OQ-TP-3, the issuer JWKS); identity-registry (IR-053); public-api (issuer
+keys); the [signature algorithm policy](signature-algorithm-policy.md) (issuer
+surface, slice 4, the policy text); the spike's questions 5 to 8; the
+migrations README; the README's variables; tasks T20.
+
+### What ML-DSA would still take
+
+| Point | Known | Source |
+| --- | --- | --- |
+| Library | `aws-lc-rs` 1.19.0, the locked version, exports ML-DSA-44, -65 and -87 signing and verification from `signature`, outside its `unstable` module; no new dependency | the crate's source |
+| Public key, signature (bytes) | 44: 1312, 2420. 65: 1952, 3309. 87: 2592, 4627 | `aws-lc-sys` 0.47.0 headers |
+| Token signature, base64url (characters) | 44: 3227; 65: 4412; 87: 6170; today ES256 86, ES384 128 | computed |
+| JOSE names and the JWK key type | **Not verified.** IANA and the IETF datatracker were not reachable | none |
+| Envoy and proxy header limits, `jwt_authn` support | **Not verified.** Envoy's documentation was not reachable. From memory, Envoy's default header limit is 60 KiB, above any of these tokens, and several other servers limit headers to 8 or 16 KiB | memory |
+
+Cost, inferred: with WP16 to WP18 done, a registry row, the JWK form (parse
+and serve), signer and verifier arms, the core's algorithm variant and its
+proof, size limits and fixtures: about two or three pull requests, not
+counting the gateway if Envoy cannot verify it (bearer verification would then
+go through ext_authz). The decision whether M2 ships ML-DSA should wait for
+the two unverified rows. Agility does not need wider identity key types, so
+no question about them is raised.
+
 ## Proof map
 
 Each theorem is an `ensures` clause, or a proof function over one, on the
@@ -90,7 +161,7 @@ otherwise, with its precedence (AIP-0001, "Four rules for the interfaces").
 
 | Theorem: a `Signable` exists only if | Requirements |
 | --- | --- |
-| the protected `typ` is `skyoauth-access+jwt` and `alg` is `ES256` | TP-001, TP-012, U2 |
+| the protected `typ` is `skyoauth-access+jwt` and `alg` is the configured signing algorithm, `ES256` or `ES384` | TP-001, TP-012, U2 |
 | the profile is `wif` with version 1, and no refresh credential is part of it | TP-004, TP-040, TP-044 |
 | `iss` equals the configured issuer and `aud` is one registered audience | TP-031, TP-032 |
 | `act` is present exactly for delegation, with `act.iss` equal to `iss` and `act.sub` the workload | TP-043, TP-046, T20.3 |
@@ -184,7 +255,11 @@ pub struct WifClaims {
     pub policy_revision: PolicyRevisionId,
     pub constraints: Allowlist, // version 1
 }
-pub struct SigningRules { pub issuer: Issuer, pub audiences: Vec<Audience> }
+pub struct SigningRules {
+    pub issuer: Issuer,
+    pub audiences: Vec<Audience>,
+    pub algorithm: SigningAlgorithm, // Es256 | Es384; no other value exists
+}
 
 // WP4, V2.
 pub fn decide_exchange(
