@@ -34,7 +34,7 @@ enum Failure {
 #[path = "../../../../src/bin/skyoauth-operator/args.rs"]
 mod args;
 
-use args::{Command, SocketFlags, TrustAncestors, parse};
+use args::{Command, KeySource, Pkcs11Flags, SocketFlags, TrustAncestors, parse};
 
 /// A recovery public key that parses.
 const KEY: &str = "c050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445a";
@@ -257,9 +257,10 @@ fn remote_status_parses_conn_with_its_defaults() {
         defaults.instance_id == InstanceId::parse("019a9f3c-5b2e-7c41-9d8e-0000000c1001").unwrap()
     );
     assert_eq!(
-        [defaults.ca, defaults.cert, defaults.key],
-        ["ca.pem", "cert.pem", "key.pem"].map(PathBuf::from)
+        [defaults.ca, defaults.cert],
+        ["ca.pem", "cert.pem"].map(PathBuf::from)
     );
+    assert_eq!(defaults.key, KeySource::File(PathBuf::from("key.pem")));
     assert_eq!(
         (defaults.total_wait, defaults.idle_wait),
         (Duration::from_secs(300), Duration::from_secs(60))
@@ -283,7 +284,8 @@ fn remote_status_parses_conn_with_its_defaults() {
         "a",
     ]);
     assert!(v6.server_name == ServerName::parse("::1").unwrap());
-    assert_eq!([v6.ca, v6.cert, v6.key], ["a", "c", "k"].map(PathBuf::from));
+    assert_eq!([v6.ca, v6.cert], ["a", "c"].map(PathBuf::from));
+    assert_eq!(v6.key, KeySource::File(PathBuf::from("k")));
     assert_eq!(
         (v6.total_wait, v6.idle_wait),
         (Duration::from_secs(111), Duration::from_secs(57))
@@ -294,6 +296,56 @@ fn remote_status_parses_conn_with_its_defaults() {
     let given = conn(&given);
     assert!(given.server_name == ServerName::parse("192.0.2.1").unwrap());
     assert_eq!((given.json, given.verbose), (true, false));
+}
+
+/// `--key-source pkcs11`'s flags as parsed (docs/proposals/operator-cli-pkcs11.md),
+/// in any order and in the `=` form, each value as given; `--key-source
+/// file` the same as no `--key-source`.
+// Mutants: two of the four values swapped; `file` read as another source.
+#[test]
+fn remote_status_parses_the_pkcs11_key_source() {
+    let parsed = |arguments: &[&str]| {
+        let mut all = vec![
+            "remote",
+            "status",
+            "--endpoint",
+            "admin.example:8443",
+            "--ca",
+            "ca.pem",
+            "--cert",
+            "cert.pem",
+            "--instance-id",
+            "019a9f3c-5b2e-7c41-9d8e-0000000c1001",
+        ];
+        all.extend(arguments);
+        match parse(all.iter().map(OsString::from)) {
+            Ok(Command::RemoteStatus(command)) => command.conn.key,
+            Ok(_) => panic!("not remote status: {all:?}"),
+            Err(failure) => panic!("{failure:?}: {all:?}"),
+        }
+    };
+    assert_eq!(
+        parsed(&[
+            "--pkcs11-pin-file",
+            "pin",
+            "--pkcs11-object=client key",
+            "--key-source",
+            "pkcs11",
+            "--pkcs11-token",
+            "operator token",
+            "--pkcs11-module=/usr/lib/module.so",
+        ]),
+        KeySource::Pkcs11(Pkcs11Flags {
+            module: PathBuf::from("/usr/lib/module.so"),
+            token: "operator token".to_owned(),
+            object: "client key".to_owned(),
+            pin_file: PathBuf::from("pin"),
+        })
+    );
+    assert_eq!(
+        parsed(&["--key-source=file", "--key", "key.pem"]),
+        KeySource::File(PathBuf::from("key.pem"))
+    );
 }
 
 /// CONN for the remote commands below, its files not read by the parse.
@@ -420,7 +472,7 @@ fn a_value_may_follow_its_flag_after_an_equals_sign() {
     ) {
         Ok(Command::RemoteStatus(status)) => {
             assert_eq!(status.conn.ca, PathBuf::from("c=a.pem"));
-            assert_eq!(status.conn.key, PathBuf::from("key.pem"));
+            assert_eq!(status.conn.key, KeySource::File(PathBuf::from("key.pem")));
             assert_eq!(status.conn.idle_wait, Duration::from_secs(57));
         }
         Ok(_) => panic!("not remote status"),

@@ -16,7 +16,10 @@
 //!   exactly, its bytes wiped on drop) and the certificate files
 //!   (`--cert` and `--ca`, [`CertificateChain`]). A file that cannot be
 //!   read as required is exit 3, a refused content exit 1
-//!   ([`CredentialError`]).
+//!   ([`CredentialError`]). Or, with `--key-source pkcs11`, the key of a
+//!   PKCS#11 token ([`Pkcs11Key`], `docs/proposals/operator-cli-pkcs11.md`):
+//!   the module and the PIN file checked as files are, then the token, the
+//!   login and the key objects, each refusal naming its flag.
 //!
 //! No type here shows a key, a certificate, a path, the endpoint or the
 //! server name: `Debug` prints the type's name only, no value type
@@ -320,6 +323,8 @@ pub mod output;
 #[cfg(unix)]
 mod pem;
 #[cfg(unix)]
+mod pkcs11;
+#[cfg(unix)]
 mod policy_write;
 #[cfg(unix)]
 mod principal_write;
@@ -357,8 +362,8 @@ pub use body::{
 pub use checker_write::{CheckerVerb, CheckerWrite, write_checker};
 #[cfg(unix)]
 pub use client::{
-    Body, Handshake, InstanceIdentity, NotSent, ReadFailure, RemoteError, Step, Waits,
-    read_instance_identity, read_route,
+    Body, CommandDeadline, Handshake, InstanceIdentity, NotSent, ReadFailure, RemoteError, Step,
+    Waits, read_instance_identity, read_route,
 };
 pub use config::{
     APPROVE_IDLE_WAIT, APPROVE_REQUEST_DEADLINE, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint,
@@ -371,8 +376,9 @@ pub use config::{
 #[cfg(unix)]
 pub use credential::{
     CertificateChain, ClientKey, ContentProblem, CredentialError, CredentialFlag, FileProblem,
-    MAX_CERTIFICATE_FILE_BYTES, MAX_CERTIFICATES, MAX_KEY_FILE_BYTES, MAX_PUBLIC_KEY_FILE_BYTES,
-    PublicKey, PublicKeyProblem, read_body, read_keyset_body, read_public_key,
+    MAX_CERTIFICATE_FILE_BYTES, MAX_CERTIFICATES, MAX_KEY_FILE_BYTES, MAX_PIN_FILE_BYTES,
+    MAX_PUBLIC_KEY_FILE_BYTES, PublicKey, PublicKeyProblem, read_body, read_keyset_body,
+    read_public_key,
 };
 #[cfg(unix)]
 pub use decide::{
@@ -412,6 +418,8 @@ pub use keyset_write::{
 };
 #[cfg(unix)]
 pub use operator_write::{OperatorWrite, Reread, reread_operator, write_operator};
+#[cfg(unix)]
+pub use pkcs11::{Pkcs11Key, SignerFailed, SignerTimedOut};
 #[cfg(unix)]
 pub use policy_write::{POLICY_UPDATE_KIND, PolicyWrite, write_policy};
 #[cfg(unix)]

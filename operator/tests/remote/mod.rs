@@ -89,9 +89,10 @@ fn code_lines(manifest: &str) -> impl Iterator<Item = String> + '_ {
 /// without `tls12` (the client offers TLS 1.3 alone), `logging` or
 /// `prefer-post-quantum`, and names no async runtime, no other TLS or HTTP
 /// crate, no `ring`, no PEM reader and no root store; the lock file has
-/// one `rustls` package, and the operator's entry lists exactly its six
+/// one `rustls` package, and the operator's entry lists exactly its seven
 /// edges, `rustls` among them (and `aws-lc-rs`, the recovery pair's direct
-/// edge, docs/proposals/recovery-hybrid-key.md, PR 1a), and no
+/// edge, docs/proposals/recovery-hybrid-key.md, PR 1a; and `cryptoki`, the
+/// PKCS#11 key source's, docs/proposals/operator-cli-pkcs11.md), and no
 /// `tokio-rustls`. (The service's own
 /// pin test, `the_tls_acceptor_dependency_is_pinned_in_the_service_manifest_only`,
 /// checks that the operator still has no `tokio-rustls` line.)
@@ -148,6 +149,7 @@ fn the_tls_dependency_is_pinned_in_the_operator_manifest() {
         edges,
         [
             "\"aws-lc-rs\",",
+            "\"cryptoki\",",
             "\"ed25519-dalek\",",
             "\"rustls\",",
             "\"serde_json\",",
@@ -156,4 +158,28 @@ fn the_tls_dependency_is_pinned_in_the_operator_manifest() {
         ]
     );
     assert!(!operator_entry.contains("tokio-rustls"));
+
+    // The PKCS#11 key source's line, with no feature, and the four
+    // packages it locks (docs/proposals/operator-cli-pkcs11.md,
+    // "Dependency").
+    let cryptoki: Vec<String> = code_lines(&manifest)
+        .filter(|line| line.starts_with("cryptoki") || line.starts_with("secrecy"))
+        .collect();
+    assert_eq!(cryptoki, [r#"cryptoki = "0.12""#]);
+    for (name, version) in [
+        ("cryptoki", "0.12.1"),
+        ("cryptoki-sys", "0.5.0"),
+        ("libloading", "0.8.9"),
+        ("secrecy", "0.10.3"),
+    ] {
+        assert_eq!(
+            lock.matches(&format!("name = \"{name}\"\n")).count(),
+            1,
+            "{name}"
+        );
+        assert!(
+            lock.contains(&format!("name = \"{name}\"\nversion = \"{version}\"\n")),
+            "{name} {version}"
+        );
+    }
 }

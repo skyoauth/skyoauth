@@ -218,7 +218,7 @@ fn the_chain_is_kept_verbatim_after_the_first_certificate() {
         entry(&fixture, "client_ed25519", "private_key"),
     )
     .unwrap();
-    let (config, _) = tls.connection_config();
+    let (config, _) = tls.connection_config(None);
     let certified = config
         .client_auth_cert_resolver
         .resolve(&[], &[SignatureScheme::ED25519])
@@ -335,7 +335,7 @@ fn a_handshake_signs_with_the_callers_signer() {
     for client in ["client_ed25519", "client_p256"] {
         let (key, signed) = outside_key(&fixture, client, true);
         let tls = signer_tls(&fixture, client, key).unwrap();
-        let (config, requested) = tls.connection_config();
+        let (config, requested) = tls.connection_config(None);
 
         let mut roots = RootCertStore::empty();
         roots.add(certificate(&fixture, "client_ca")).unwrap();
@@ -408,7 +408,7 @@ fn a_signer_that_is_not_the_certificates_is_refused() {
 fn a_connection_config_has_no_resumption_and_records_the_request() {
     let fixture = fixture();
     let tls = fixture_tls(&fixture, "client_ed25519").unwrap();
-    let (config, requested) = tls.connection_config();
+    let (config, requested) = tls.connection_config(None);
     assert!(!config.enable_early_data);
     assert_eq!(config.alpn_protocols, [b"http/1.1".to_vec()]);
     assert_eq!(
@@ -425,8 +425,8 @@ fn a_connection_config_has_no_resumption_and_records_the_request() {
     );
     assert!(requested.asked());
     assert!(requested.usable());
-    assert!(!tls.connection_config().1.asked());
-    assert!(!tls.connection_config().1.usable());
+    assert!(!tls.connection_config(None).1.asked());
+    assert!(!tls.connection_config(None).1.usable());
     assert_eq!(format!("{requested:?}"), "CertificateRequest(..)");
 }
 
@@ -455,7 +455,7 @@ fn a_request_offering_no_scheme_the_key_signs_with_is_not_usable() {
     ] {
         let tls = fixture_tls(&fixture, client).unwrap();
         for offered in [&rsa_only[..], &[other], &[]] {
-            let (config, requested) = tls.connection_config();
+            let (config, requested) = tls.connection_config(None);
             let resolver = &config.client_auth_cert_resolver;
             assert!(
                 resolver.resolve(&[], offered).is_none(),
@@ -464,7 +464,7 @@ fn a_request_offering_no_scheme_the_key_signs_with_is_not_usable() {
             assert!(requested.asked(), "{client} {offered:?}");
             assert!(!requested.usable(), "{client} {offered:?}");
         }
-        let (config, requested) = tls.connection_config();
+        let (config, requested) = tls.connection_config(None);
         let offered = [rsa_only[0], other, own];
         assert!(
             config
