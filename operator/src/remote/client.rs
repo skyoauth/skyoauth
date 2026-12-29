@@ -121,6 +121,7 @@ use super::{
     http::{
         self, ErrorBody, MAX_ERROR_BODY_BYTES, MAX_HEADER_BLOCK_BYTES, Malformed, Request, Seen,
     },
+    pkcs11::{SignerFailed, SignerTimedOut},
     tls::{ALPN_HTTP_1_1, ClientTls},
 };
 
@@ -131,6 +132,52 @@ pub struct Waits {
     pub total: Duration,
     /// The bound of each blocking read and write.
     pub idle: Duration,
+}
+
+/// A command's one deadline (`--total-wait`), and its `--idle-wait`: the
+/// [`Waits`] of each transport are taken from it as the transport starts.
+#[derive(Debug, Clone, Copy)]
+pub struct CommandDeadline {
+    /// `None` when the clock cannot add the total wait: no deadline.
+    end: Option<Instant>,
+    total: Duration,
+    idle: Duration,
+}
+
+impl CommandDeadline {
+    /// The deadline of `total` from `now`.
+    #[must_use]
+    pub fn starting(now: Instant, total: Duration, idle: Duration) -> Self {
+        Self {
+            end: now.checked_add(total),
+            total,
+            idle,
+        }
+    }
+
+    /// When the command gives up; `None` for no deadline.
+    #[must_use]
+    pub fn end(&self) -> Option<Instant> {
+        self.end
+    }
+
+    /// The waits of a transport that starts now: what is left of the total
+    /// wait, so that the time spent before it (the credential, the body) is
+    /// not given again.
+    #[must_use]
+    pub fn waits(&self) -> Waits {
+        self.waits_at(Instant::now())
+    }
+
+    /// [`Self::waits`] at `now`.
+    pub(crate) fn waits_at(&self, now: Instant) -> Waits {
+        Waits {
+            total: self
+                .end
+                .map_or(self.total, |end| end.saturating_duration_since(now)),
+            idle: self.idle,
+        }
+    }
 }
 
 /// A step of the command, as `--verbose` names it.
@@ -252,6 +299,14 @@ pub enum Handshake {
     Incompatible,
     /// The server ended the handshake with a fatal alert of this name.
     Alert(AlertDescription),
+    /// The PKCS#11 token did not sign the handshake (`--pkcs11-object`,
+    /// `super::pkcs11`'s [`SignerFailed`](super::pkcs11::SignerFailed)).
+    Signer,
+    /// The PKCS#11 token did not sign the handshake within `--total-wait`
+    /// (`--pkcs11-object`, `super::pkcs11`'s
+    /// [`SignerTimedOut`](super::pkcs11::SignerTimedOut)): the signature
+    /// was given up on.
+    SignerTimedOut,
     /// Another failure of the handshake.
     Other,
 }
@@ -451,6 +506,14 @@ impl fmt::Display for Handshake {
                 f.write_str("the server offers no TLS 1.3 or no algorithm the client offers")
             }
             Self::Alert(alert) => write!(f, "the server sent the TLS alert {alert:?}"),
+            Self::Signer => {
+                f.write_str("the TLS handshake failed: ")?;
+                fmt::Display::fmt(&SignerFailed, f)
+            }
+            Self::SignerTimedOut => {
+                f.write_str("the TLS handshake failed: ")?;
+                fmt::Display::fmt(&SignerTimedOut, f)
+            }
             Self::Other => f.write_str("the TLS handshake failed"),
         }
     }
@@ -801,7 +864,7 @@ impl Session<TcpStream> {
         progress(Step::Connect);
         let mut socket = connect(&addresses, &deadline)?;
         progress(Step::Handshake);
-        let (config, requested) = tls.connection_config();
+        let (config, requested) = tls.connection_config(deadline.end);
         let mut connection = ClientConnection::new(config, name).map_err(|_| other)?;
         handshake(&mut connection, &mut socket, &deadline)?;
         progress(Step::Checks);
@@ -1516,6 +1579,8 @@ fn handshake_class(error: &TlsError) -> Handshake {
         },
         TlsError::PeerIncompatible(_) => Handshake::Incompatible,
         TlsError::AlertReceived(alert) => Handshake::Alert(*alert),
+        TlsError::Other(other) if other.0.is::<SignerFailed>() => Handshake::Signer,
+        TlsError::Other(other) if other.0.is::<SignerTimedOut>() => Handshake::SignerTimedOut,
         _ => Handshake::Other,
     }
 }
