@@ -286,7 +286,7 @@
 //!
 //! **The request.** A write handler's body extractor (`AdminWrite` in
 //! `write`) takes the [`AdminPeer`] first (401 without one), checks the
-//! query and `Content-Type`, then the credential in a bounded read
+//! query, `Content-Type` and path segments, then the credential in a bounded read
 //! transaction of its own (401 for one that authenticates no one, so none
 //! of its body is read), then the body's raw bytes up to a bound,
 //! [`WRITE_BODY_LIMIT`] (64 KiB) or a route's own ([`KEYSET_UPLOAD_BODY_LIMIT`],
@@ -367,7 +367,10 @@
 //! plan is parsed only once that transaction has ended, so a keyset
 //! create's parse waits for a Stage A worker holding no connection); a
 //! wait past a bound there is the same 503 with `Retry-After: 1`, before
-//! anything is written. Then, in the write's transaction (after those
+//! anything is written, and so is every other 503 of the credential check,
+//! whatever its failure. The approve's read authenticates the credential
+//! again in its own transaction, so one revoked since the check is 401, not
+//! the approver's 403. Then, in the write's transaction (after those
 //! bounded pre-reads have ended, and after its own timeouts' statement),
 //! the anchored check (D5; see "401 versus 403") and
 //! [`authenticate_operator`](crate::persistence::registry::authenticate_operator)
@@ -1949,10 +1952,11 @@
 //! ID, name, constraint, member or claim name), no key byte, and no
 //! version member (ERR-072). Each code has one status. The order of the
 //! checks makes the status itself say nothing more than the caller may
-//! know: the peer first (401), then a malformed path, query or body (400)
+//! know: the peer first (401), then a malformed path or query (400)
 //! and an unknown path or method (404), which the router answers from the
 //! request alone, then the anchored check of the peer's trust anchor
-//! references (401) and the operator's credential (401) and authorization
+//! references (401) and the operator's credential (401), then a malformed
+//! body (400), then authorization
 //! (403), before any target is read, then the target (404, the same bytes for a
 //! missing object and for one outside the caller's scope). A 400 or the
 //! router's 404 before the authorization tells a caller nothing of the

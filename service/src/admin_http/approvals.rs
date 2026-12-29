@@ -44,6 +44,7 @@ use crate::operation::{
     OUTCOME_REJECTED, RequestDigest, RevokeIds, approve_operation_with_flagged_event,
     cancel_operation, read_approval_in, reject_operation,
 };
+use crate::persistence::registry::{RegistryError, authenticate_operator};
 
 /// The body of an approve: the pending operation's `request_digest`
 /// (canonical unpadded base64url of its 32 bytes, 43 characters, as the
@@ -156,6 +157,13 @@ pub(super) async fn read_approval(
     // `prepare_approval`'s entry: the anchor (in `bounded_read`) before the
     // approver's lookup.
     let mut transaction = bounded_read(state, peer).await?;
+    // A credential revoked since the extractor's check authenticates no
+    // one: 401, before the reads would refuse it as the approver (403).
+    match authenticate_operator(&mut *transaction, peer.public_identity()).await {
+        Ok(true) => {}
+        Ok(false) => return Err(AdminHttpError::UNAUTHENTICATED),
+        Err(err) => return Err(failed::<RegistryError>(&err)),
+    }
     let read = read_approval_in(
         &mut transaction,
         peer.public_identity(),

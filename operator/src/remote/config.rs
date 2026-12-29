@@ -45,9 +45,10 @@ pub const READ_REQUEST_DEADLINE: Duration = Duration::from_secs(50);
 pub const MIN_READ_WAIT: Duration = Duration::from_secs(READ_REQUEST_DEADLINE.as_secs() + 1);
 
 /// The default of `--idle-wait` for `remote operations cancel` and
-/// `reject`: the write class's request deadline (a write that
-/// authenticates inside its own transaction, [`WRITE_REQUEST_DEADLINE`])
-/// plus a 10 s margin ("Idle wait per command class").
+/// `reject`: the write class's request deadline (a write: its credential
+/// check before the body is read, then its transaction,
+/// [`WRITE_REQUEST_DEADLINE`]) plus a 10 s margin ("Idle wait per command
+/// class").
 pub const WRITE_IDLE_WAIT: Duration = Duration::from_secs(100);
 
 /// The write class's request deadline at the listener's default bounds,

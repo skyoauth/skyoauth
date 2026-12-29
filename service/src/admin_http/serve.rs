@@ -77,7 +77,9 @@
 //! bound per chunk). Past it the read fails; the router's one body reader
 //! (`to_bytes` in `AdminWrite`) answers 400 `invalid_request` through the
 //! error encoder, before the handler runs, the permit is freed as the
-//! router call ends, and the service adds `Connection: close`.
+//! router call ends, and the service adds `Connection: close`. It adds it
+//! to every answer the router gave without reading the body to its end (a
+//! refusal before the body, the credential check's included).
 //!
 //! **HTTP/1.1 only.** `hyper`'s HTTP/1 parser also takes an HTTP/1.0
 //! request; the connection's service answers any request whose version is
@@ -948,15 +950,23 @@ struct BodyReadBounded<B> {
     timeout: Duration,
     deadline: Option<Pin<Box<Sleep>>>,
     timed_out: Arc<AtomicBool>,
+    /// Set once the body has been read to its end.
+    finished: Arc<AtomicBool>,
 }
 
 impl<B> BodyReadBounded<B> {
-    fn new(body: B, timeout: Duration, timed_out: Arc<AtomicBool>) -> Self {
+    fn new(
+        body: B,
+        timeout: Duration,
+        timed_out: Arc<AtomicBool>,
+        finished: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             body,
             timeout,
             deadline: None,
             timed_out,
+            finished,
         }
     }
 }
@@ -988,7 +998,13 @@ where
             );
             return Poll::Ready(Some(Err(late.into())));
         }
-        Pin::new(&mut this.body).poll_frame(cx).map_err(Into::into)
+        let polled = Pin::new(&mut this.body).poll_frame(cx).map_err(Into::into);
+        if matches!(polled, Poll::Ready(None))
+            || (matches!(polled, Poll::Ready(Some(Ok(_)))) && this.body.is_end_stream())
+        {
+            this.finished.store(true, Ordering::Relaxed);
+        }
+        polled
     }
 
     fn is_end_stream(&self) -> bool {
@@ -1064,8 +1080,10 @@ impl ConnectionService {
     /// ([`BodyReadBounded`]), a permit of the in-flight request cap (none
     /// free: the 503 of [`in_flight_cap_full`] at once, the router never
     /// called), the router under the request's deadline, and `Connection:
-    /// close` on the connection's last request and on an answer to a body
-    /// not read within its bound.
+    /// close` on the connection's last request and on the router's answer
+    /// to a body it did not read to its end (refused before or while
+    /// reading, the body read bound included): the rest may never come, and
+    /// `hyper` then closes the connection after that answer.
     async fn respond(&self, request: Request) -> Response {
         if request.version() != Version::HTTP_11 {
             return not_http_1_1().await;
@@ -1075,11 +1093,13 @@ impl ConnectionService {
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
         let timed_out = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(request.body().is_end_stream()));
         let mut request = request.map(|body| {
             Body::new(BodyReadBounded::new(
                 body,
                 self.body_read_timeout,
                 Arc::clone(&timed_out),
+                Arc::clone(&finished),
             ))
         });
         // Overwritten, never kept: the connection's peer is the only one.
@@ -1091,10 +1111,16 @@ impl ConnectionService {
                 let deadline =
                     class.map_or(self.deadlines.longest(), |class| self.deadlines.of(class));
                 let router = TowerToHyperService::new(self.router.clone());
-                match tokio::time::timeout(deadline, router.call(request)).await {
+                let mut answer = match tokio::time::timeout(deadline, router.call(request)).await {
                     Ok(answered) => answered.unwrap_or_else(|never| match never {}),
                     Err(_elapsed) => past_deadline(class).await,
+                };
+                if !finished.load(Ordering::Relaxed) {
+                    answer
+                        .headers_mut()
+                        .insert(header::CONNECTION, HeaderValue::from_static("close"));
                 }
+                answer
             }
             None => {
                 if let Some(refused) = self.in_flight.refusal(tokio::time::Instant::now()) {

@@ -47,7 +47,9 @@
 //! `date`); one class's refusals are one answer, modulo `date`. After every
 //! refusal the tables and the audit chain's head are as before (the shared
 //! ledger, `security::ledger`), and after a 4xx of our handler the next
-//! request on the same connection is served. Over TLS every request that
+//! request is served: on the same connection, unless the answer is a 401
+//! that left a write's body unread and announces `Connection: close`
+//! ([`Stage::over_tls`]). Over TLS every request that
 //! reaches a handler has a verified peer (a client with no certificate is
 //! refused at the handshake), and the credential, its state and its role
 //! are read from the store before a write's body is read (public-api
@@ -72,7 +74,7 @@
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-use axum::http::{Method, StatusCode};
+use axum::http::{Method, StatusCode, header};
 use ed25519_dalek::SigningKey;
 use rustls::{AlertDescription, ClientConfig};
 use serde_json::json;
@@ -573,16 +575,44 @@ impl Stage {
         client_config(&self.tls, Some(&presented(leaf)))
     }
 
-    /// The requests over one connection presenting `leaf`, each answer
-    /// unwrapped: the connection served every one.
-    pub(super) async fn over_tls(&self, leaf: &'static str, requests: Vec<Request>) -> Vec<Answer> {
-        let count = requests.len();
-        let results = exchanges(self.address(), self.config(leaf), requests).await;
-        assert_eq!(results.len(), count, "as {leaf}: {results:?}");
-        results
-            .into_iter()
-            .map(|result| result.unwrap_or_else(|error| panic!("as {leaf}: {error:?}")))
-            .collect()
+    /// The requests presenting `leaf`, each answer unwrapped. One
+    /// connection serves them until a 401 announces `Connection: close`
+    /// (the listener's, on a write it refused without reading its body):
+    /// that connection serves nothing more, the rest go over a new one, and
+    /// the header is removed, so the answer compares with a oneshot one. No
+    /// other answer may announce it.
+    pub(super) async fn over_tls(
+        &self,
+        leaf: &'static str,
+        mut requests: Vec<Request>,
+    ) -> Vec<Answer> {
+        let mut answers = Vec::new();
+        while !requests.is_empty() {
+            let mut results = exchanges(self.address(), self.config(leaf), requests.clone()).await;
+            let closing = results.iter().position(|result| {
+                matches!(result, Ok(answer)
+                    if answer.headers.get(header::CONNECTION).is_some_and(|value| value == "close"))
+            });
+            let served = closing.map_or(requests.len(), |at| at + 1);
+            if served < requests.len() {
+                assert!(
+                    results.len() == served + 1 && results[served].is_err(),
+                    "as {leaf}, after Connection: close: {results:?}"
+                );
+                results.truncate(served);
+            }
+            assert_eq!(results.len(), served, "as {leaf}: {results:?}");
+            for (at, result) in results.into_iter().enumerate() {
+                let mut answer = result.unwrap_or_else(|error| panic!("as {leaf}: {error:?}"));
+                if closing == Some(at) {
+                    assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "as {leaf}");
+                    answer.headers.remove(header::CONNECTION);
+                }
+                answers.push(answer);
+            }
+            requests.drain(..served);
+        }
+        answers
     }
 
     /// The oneshot answer of `case` with `headers` and the verified peer
@@ -1100,8 +1130,9 @@ pub(super) fn labelled_sets(claims: Headers) -> Vec<(String, Headers)> {
 /// every route's well-formed case over one connection, get the catalogue's
 /// `unauthenticated` on every route, each the oneshot answer of the same
 /// request with no peer, and all one answer modulo `date`, across both
-/// classes and every route; each 401 is followed on its connection by the
-/// next request, served (the last one the identity read, the same 401).
+/// classes and every route; each 401 is followed by the next request,
+/// served ([`Stage::over_tls`]; the last one the identity read, the same
+/// 401).
 /// Every table and the audit chain's head are as before.
 #[tokio::test]
 async fn a22_neg_each_write_route_without_a_usable_credential_is_one_401_over_tls() {
@@ -1172,8 +1203,9 @@ fn not_json(length: usize) -> Vec<u8> {
 /// `invalid_request`, not a 403, for [`ROLELESS`], [`AUDITOR`] and the
 /// instance `security_admin` [`SEC`] alike: one answer of each, modulo
 /// `date`, each the oneshot answer with that identity as the verified peer;
-/// on each connection every refusal is followed by the next request, served
-/// (the identity read, as the oneshot answers it). A request with no peer
+/// every refusal is followed by the next request, served
+/// ([`Stage::over_tls`]; the last one the identity read, as the oneshot
+/// answers it). A request with no peer
 /// at all, which the listener never serves, is 401 too: the oneshot answer
 /// of each of these requests with no peer is the catalogue's
 /// `unauthenticated`. Every table and the audit chain's head are as before.

@@ -20,8 +20,8 @@ use axum::{
     Json,
     body::to_bytes,
     extract::{
-        FromRequest, FromRequestParts, Request,
-        rejection::{PathRejection, QueryRejection},
+        FromRequest, FromRequestParts, RawPathParams, Request,
+        rejection::{PathRejection, QueryRejection, RawPathParamsRejection},
     },
     http::{StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
@@ -290,6 +290,14 @@ where
         let peer = AdminPeer::from_request_parts(&mut parts, state).await?;
         if parts.uri.query().is_some() || !is_json_content_type(&parts) {
             return Err(AdminHttpError::INVALID_REQUEST);
+        }
+        // The path's segments too, before the store: the handler has them
+        // only after this extractor. A route without segments has no
+        // parameters to take.
+        match RawPathParams::from_request_parts(&mut parts, state).await {
+            Ok(segments) => no_nul(segments.iter().map(|(_, segment)| segment))?,
+            Err(RawPathParamsRejection::MissingPathParams(_)) => {}
+            Err(_) => return Err(AdminHttpError::INVALID_REQUEST),
         }
         state.check_credential(&peer).await?;
         // Stops reading once the bound is passed: an oversize body is never
@@ -778,6 +786,15 @@ pub(super) async fn authenticate(
     state: &AdminState,
     peer: &AdminPeer,
 ) -> Result<(), AdminHttpError> {
+    // Nothing is written by or after a check that failed, so its 503 is
+    // always one a retry may follow.
+    check_in_read(state, peer)
+        .await
+        .map_err(AdminHttpError::retryable_if_unavailable)
+}
+
+/// [`authenticate`], with the errors as every read maps them.
+async fn check_in_read(state: &AdminState, peer: &AdminPeer) -> Result<(), AdminHttpError> {
     // The anchor (in `bounded_read`) first, then the credential.
     let mut transaction = bounded_read(state, peer).await?;
     match authenticate_operator(&mut *transaction, peer.public_identity()).await {
@@ -2071,9 +2088,10 @@ mod tests {
                 assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
                 assert_eq!(text, r#"{"error":"unauthenticated"}"#);
             }
+            // With the credential check on: these are before the store.
             for uri in &refused {
                 let (status, text) = status_and_body(
-                    admin_router(unchecked_state()),
+                    admin_router(state()),
                     request(&method, uri, Some("application/json"), body, Some(peer())),
                 )
                 .await;
@@ -2121,7 +2139,7 @@ mod tests {
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
             assert_eq!(text, r#"{"error":"unauthenticated"}"#);
             let (status, text) = status_and_body(
-                test_router(unchecked_state()),
+                test_router(state()),
                 request(&method, path, Some("application/json"), probe, Some(peer())),
             )
             .await;
@@ -2907,21 +2925,24 @@ mod tests {
         /// (4 + 7) and the text with its NUL.
         const COMMIT_MESSAGE: &[u8] = b"Q\0\0\0\x0bCOMMIT\0";
 
-        /// A TCP proxy to `target` that forwards every byte both ways until
-        /// the client sends [`COMMIT_MESSAGE`], and then closes both
-        /// connections without forwarding it: the client loses its
-        /// connection at `COMMIT`, with no SQLSTATE, and the server rolls
-        /// the transaction back. Returns its port and the count of its
-        /// cuts.
+        /// A TCP proxy to `target` that forwards every byte both ways,
+        /// the first [`COMMIT_MESSAGE`] it sees included (the credential
+        /// check's read transaction), until the client sends another: it
+        /// then closes both connections without forwarding it, so the
+        /// client loses its connection at the write's `COMMIT`, with no
+        /// SQLSTATE, and the server rolls the transaction back. Returns
+        /// its port and the count of its cuts.
         async fn commit_cutting_proxy(target: (String, u16)) -> (u16, Arc<AtomicUsize>) {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let cuts = Arc::new(AtomicUsize::new(0));
             let counted = Arc::clone(&cuts);
+            let commits = Arc::new(AtomicUsize::new(0));
             tokio::spawn(async move {
                 while let Ok((client, _)) = listener.accept().await {
                     let target = target.clone();
                     let cuts = Arc::clone(&counted);
+                    let commits = Arc::clone(&commits);
                     tokio::spawn(async move {
                         let Ok(server) = TcpStream::connect(target).await else {
                             return;
@@ -2942,6 +2963,7 @@ mod tests {
                                 if seen
                                     .windows(COMMIT_MESSAGE.len())
                                     .any(|window| window == COMMIT_MESSAGE)
+                                    && commits.fetch_add(1, Ordering::SeqCst) > 0
                                 {
                                     cuts.fetch_add(1, Ordering::SeqCst);
                                     return;
@@ -4654,7 +4676,9 @@ mod tests {
         /// credential's trust anchor references, is 401 without a byte of
         /// its body read; a usable credential's body is read. A store
         /// that fails the check is 503 with `Retry-After: 1`, again with
-        /// no byte read.
+        /// no byte read, whatever the failure. A malformed path segment is
+        /// 400 before the check, and the approve's read refuses a revoked
+        /// credential with 401.
         #[tokio::test]
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
         async fn no_body_byte_is_read_for_a_credential_that_authenticates_no_one() {
@@ -4713,6 +4737,43 @@ mod tests {
                 sent(peer_of(KEY, None), state.clone()).await,
                 (StatusCode::CREATED, true)
             );
+            // A malformed path segment is refused before the credential, so
+            // a revoked and a usable one get the same 400.
+            for peer in [peer_of(KEY_TRUST, None), peer_of(KEY, None)] {
+                for segment in ["%00", "%FF"] {
+                    let mut request = Request::builder()
+                        .method(Method::PATCH)
+                        .uri(format!("/admin/v1/tenants/{segment}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap();
+                    request.extensions_mut().insert(peer.clone());
+                    let response = admin_router(state.clone()).oneshot(request).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{segment}");
+                }
+            }
+            // The approve's read, reached by a credential revoked since
+            // the extractor's check, is 401, not the approver's 403.
+            let read = crate::admin_http::approvals::read_approval(
+                &state,
+                &peer_of(KEY_TRUST, None),
+                crate::operation::ApprovalScope::Instance,
+                "op_1",
+            )
+            .await;
+            assert_eq!(read.err(), Some(AdminHttpError::UNAUTHENTICATED));
+            // A store the check cannot reach at all is the retryable 503.
+            db.pool().close().await;
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(PROBES)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            request.extensions_mut().insert(peer_of(KEY, None));
+            let response = test_router(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
             db.drop().await;
         }
 
@@ -4761,6 +4822,9 @@ mod tests {
                     .await
                     .expect("answered without the rest of its body");
                 assert_eq!(answer.status, 401, "{}", answer.body);
+                // The rest of the body is not coming: the answer says it is
+                // the connection's last.
+                assert_eq!(answer.field("connection"), Some("close"));
                 held.push(revoked);
                 let mut probe = Client::connect(served.addr, "probe").await;
                 let body = format!(r#"{{"name":"other-{name}","expected_revision":0}}"#);
