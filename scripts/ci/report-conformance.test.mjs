@@ -1947,7 +1947,9 @@ describe('the resolution check in operator and the recovery-offline chain', () =
   test('operator: its tests, the upload, then the check on the list of the operator target alone', () => {
     const body = jobs().get('operator');
     const check = checkOf('operator');
-    assert.deepEqual(tail(body, check), ['tests', 'leg', 'upload', 'node', 'npm', 'check', 'count']);
+    // The PKCS#11 target's two steps: no JUnit report, no conformance evidence.
+    const pkcs11 = (x) => (/- name: Install SoftHSM2$/m.test(x) ? 'softhsm2' : /^ {8}run: cargo test --locked -p skyoauth-operator --test pkcs11 --all-features$/m.test(x) ? 'pkcs11' : x);
+    assert.deepEqual(tail(body, check).map(pkcs11), ['tests', 'softhsm2', 'pkcs11', 'leg', 'upload', 'node', 'npm', 'check', 'count']);
     const steps = stepsOf(body);
     assert.match(steps.find((x) => /cargo nextest run /.test(x)), /^ {8}run: cargo nextest run --locked -p skyoauth-operator --all-features --profile ci$/m);
     assertCheckGates(body, check);

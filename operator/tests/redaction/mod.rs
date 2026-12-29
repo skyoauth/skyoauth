@@ -466,6 +466,144 @@ const REMOTE_READING_FILE: &str = "remote/credential.rs";
 /// `std::io`'s traits and error kinds, no file.
 const REMOTE_NETWORK_FILE: &str = "remote/client.rs";
 
+/// The remote module's file of the signer seam (S9c), which may name
+/// `rustls`'s trait `SigningKey` in the forms of [`SIGNER_SEAM_FORMS`]
+/// alone, and implements it nowhere.
+const REMOTE_SEAM_FILE: &str = "remote/tls.rs";
+
+/// The forms in which [`REMOTE_SEAM_FILE`] may name the trait.
+const SIGNER_SEAM_FORMS: [&str; 3] = [
+    "dyn SigningKey",
+    "sign::{CertifiedKey, SigningKey}",
+    "[`SigningKey`]",
+];
+
+/// The remote module's PKCS#11 adapter (`--key-source pkcs11`,
+/// docs/proposals/operator-cli-pkcs11.md): the one file that implements
+/// `rustls`'s trait `SigningKey`, once, naming it in the two forms of
+/// [`SIGNER_ADAPTER_FORMS`] alone, each exactly once (the lead's ruling of
+/// 2026-12-29).
+const REMOTE_SIGNER_FILE: &str = "remote/pkcs11.rs";
+
+/// The forms in which [`REMOTE_SIGNER_FILE`] names the trait: its import
+/// and its one implementation.
+const SIGNER_ADAPTER_FORMS: [&str; 2] = [
+    "use rustls::sign::{Signer, SigningKey};",
+    "impl SigningKey for Pkcs11Key {",
+];
+
+/// The names no remote source may hold (outside the forms its file is
+/// allowed): the signer's trait, the recovery signer, its request, its
+/// key, and the recovery key's library under any alias of its path.
+const REMOTE_SIGNER_NAMES: [&str; 7] = [
+    "SigningKey",
+    "SoftwareSigner",
+    "RecoverySigner",
+    "SigningRequest",
+    "signing_key",
+    "sign_challenge",
+    "dalek",
+];
+
+/// The refusal, if any, of the remote source at `relative` (its path under
+/// `src/`, with `/`) of text `text` by its signer names: none of
+/// [`REMOTE_SIGNER_NAMES`] anywhere in it, comments included, but in the
+/// seam file's forms ([`SIGNER_SEAM_FORMS`], with no `impl SigningKey`)
+/// and the adapter's ([`SIGNER_ADAPTER_FORMS`], each exactly once: a second
+/// implementation or import, or none, is refused too).
+fn remote_signer_refusal(relative: &str, text: &str) -> Option<String> {
+    let mut named = text.to_owned();
+    if relative == REMOTE_SEAM_FILE {
+        if text.contains("impl SigningKey") {
+            return Some(format!("impl SigningKey in {relative}"));
+        }
+        for form in SIGNER_SEAM_FORMS {
+            named = named.replace(form, "");
+        }
+    }
+    if relative == REMOTE_SIGNER_FILE {
+        for form in SIGNER_ADAPTER_FORMS {
+            let count = text.matches(form).count();
+            if count != 1 {
+                return Some(format!("{form} {count} times in {relative}"));
+            }
+            named = named.replace(form, "");
+        }
+    }
+    REMOTE_SIGNER_NAMES
+        .into_iter()
+        .find(|name| named.contains(name))
+        .map(|name| format!("{name} in {relative}"))
+}
+
+/// The steps of [`REMOTE_SIGNER_FILE`]'s open that must come before the
+/// module is loaded, in their order: the module file's check, then the
+/// PIN file's read (whitespace removed, as [`joined_code`] gives them).
+const ADAPTER_CHECKS: [&str; 2] = [
+    "credential::check_module(module)?;",
+    "letpin=credential::read_pin(pin_file)?;",
+];
+
+/// The load of the module in [`REMOTE_SIGNER_FILE`]: the one place the
+/// adapter names `Pkcs11::new` (any other constructor of the context, such
+/// as `Pkcs11::new_from_self`, names it too).
+const ADAPTER_LOAD: &str = "Pkcs11::new(module)";
+
+/// The login in [`REMOTE_SIGNER_FILE`]: the one call that sends the PIN.
+const ADAPTER_LOGIN: &str = ".login(";
+
+/// The other login of `cryptoki`'s session, with the PIN's raw bytes: never
+/// named in [`REMOTE_SIGNER_FILE`], so that [`ADAPTER_LOGIN`]'s count is
+/// every login's.
+const ADAPTER_RAW_LOGIN: &str = "login_with_raw";
+
+/// The refusal, if any, of the PKCS#11 adapter's code `text` by the order
+/// of its open (the code with no comment line, [`joined_code`]): the
+/// module loaded in exactly one place ([`ADAPTER_LOAD`], and `Pkcs11::new`
+/// named nowhere else), after each of [`ADAPTER_CHECKS`], each exactly
+/// once and in that order; and exactly one login ([`ADAPTER_LOGIN`], and
+/// [`ADAPTER_RAW_LOGIN`] named nowhere), so that a refused PIN is never
+/// tried again. The SoftHSM2 target cannot see a retry (a second try of
+/// the same wrong PIN ends the same way): this scan is what refuses it.
+fn adapter_order_refusal(text: &str) -> Option<String> {
+    let code = joined_code(text);
+    if code.contains(ADAPTER_RAW_LOGIN) {
+        return Some(format!("{ADAPTER_RAW_LOGIN} in {REMOTE_SIGNER_FILE}"));
+    }
+    let once = |token: &str| {
+        let count = code.matches(token).count();
+        (count != 1).then(|| format!("{token} {count} times in {REMOTE_SIGNER_FILE}"))
+    };
+    if let Some(refusal) = ["Pkcs11::new", ADAPTER_LOAD, ADAPTER_LOGIN]
+        .into_iter()
+        .chain(ADAPTER_CHECKS)
+        .find_map(once)
+    {
+        return Some(refusal);
+    }
+    let at = |token: &str| code.find(token).unwrap_or(usize::MAX);
+    if let Some(check) = ADAPTER_CHECKS
+        .into_iter()
+        .find(|check| at(check) > at(ADAPTER_LOAD))
+    {
+        return Some(format!(
+            "{ADAPTER_LOAD} before {check} in {REMOTE_SIGNER_FILE}"
+        ));
+    }
+    let [module, pin] = ADAPTER_CHECKS;
+    (at(module) > at(pin)).then(|| format!("{pin} before {module} in {REMOTE_SIGNER_FILE}"))
+}
+
+/// The path of a source under `src/`, with `/`.
+fn relative_source(path: &Path) -> String {
+    let relative = path.strip_prefix(source_dir()).unwrap();
+    relative
+        .components()
+        .map(|component| component.as_os_str().to_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// The remote module's unit tests, which write the files they read, read
 /// the shared fixture or stand in for a socket.
 const REMOTE_TEST_DIRS: [&str; 4] = [
@@ -654,9 +792,19 @@ fn the_local_client_never_names_the_signer() {
 ///   permission, prints, reads the environment, touches the process, uses
 ///   `unsafe` or names the signer, its request, its key or a seed in code,
 ///   nor `ed25519-dalek`;
-/// - one exemption: `remote/tls.rs` names `rustls`'s trait `SigningKey`
-///   (the signer seam, S9c), in the forms of `SIGNER_SEAM_FORMS` alone,
-///   and implements it nowhere;
+/// - two exemptions ([`remote_signer_refusal`]): [`REMOTE_SEAM_FILE`]
+///   names `rustls`'s trait `SigningKey` (the signer seam, S9c), in the
+///   forms of [`SIGNER_SEAM_FORMS`] alone, and implements it nowhere; and
+///   [`REMOTE_SIGNER_FILE`], the PKCS#11 adapter, names it in its import and
+///   its one implementation ([`SIGNER_ADAPTER_FORMS`]), each exactly once,
+///   and nowhere else; it is held to every other rule here (no file, no
+///   `std::io`);
+/// - [`REMOTE_READING_FILE`] also checks the PKCS#11 module before it is
+///   loaded (a link refused, the path and the opened file checked, owner
+///   root or the effective user, no write bit for group or others) and
+///   reads the PIN file as the key file, its owner and mode included; and
+///   [`REMOTE_SIGNER_FILE`] calls both before it loads the module, in one
+///   place, and logs in once ([`adapter_order_refusal`]);
 /// - its unit tests ([`REMOTE_TEST_DIRS`]), which write the files they
 ///   read, read the shared fixture or stand in for a socket, are held to
 ///   none of this.
@@ -669,11 +817,6 @@ fn the_local_client_never_names_the_signer() {
 /// socket).
 #[test]
 fn the_remote_module_reads_its_credential_files_only() {
-    const SIGNER_SEAM_FORMS: [&str; 3] = [
-        "dyn SigningKey",
-        "sign::{CertifiedKey, SigningKey}",
-        "[`SigningKey`]",
-    ];
     let src = source_dir();
     let sources: Vec<(PathBuf, String)> = sources(&src)
         .into_iter()
@@ -689,7 +832,8 @@ fn the_remote_module_reads_its_credential_files_only() {
         "remote/config.rs",
         REMOTE_READING_FILE,
         REMOTE_NETWORK_FILE,
-        "remote/tls.rs",
+        REMOTE_SEAM_FILE,
+        REMOTE_SIGNER_FILE,
         "remote/http.rs",
         "remote/route.rs",
         "remote/json.rs",
@@ -708,24 +852,13 @@ fn the_remote_module_reads_its_credential_files_only() {
     }
     for (path, text) in &sources {
         let reads = *path == src.join(REMOTE_READING_FILE);
-        let mut named = text.clone();
-        if *path == src.join("remote/tls.rs") {
-            assert!(!text.contains("impl SigningKey"), "{}", path.display());
-            for form in SIGNER_SEAM_FORMS {
-                named = named.replace(form, "");
-            }
+        if let Some(refusal) = remote_signer_refusal(&relative_source(path), text) {
+            panic!("{refusal}");
         }
-        for name in [
-            "SigningKey",
-            "SoftwareSigner",
-            "RecoverySigner",
-            "SigningRequest",
-            "signing_key",
-            "sign_challenge",
-            // The recovery key's library, under any alias of its path.
-            "dalek",
-        ] {
-            assert!(!named.contains(name), "{name} in {}", path.display());
+        if *path == src.join(REMOTE_SIGNER_FILE)
+            && let Some(refusal) = adapter_order_refusal(text)
+        {
+            panic!("{refusal}");
         }
         for (number, line) in code_lines(text) {
             let place = format!("{}:{number}: {line}", path.display());
@@ -769,10 +902,229 @@ fn the_remote_module_reads_its_credential_files_only() {
                 "same_file(&checked,&opened)",
                 "checked.dev()==opened.dev()&&checked.ino()==opened.ino()",
                 "metadata.mode()&0o7777!=KEY_FILE_MODE",
+                // The PKCS#11 module: checked on its path, without
+                // following a link, and once opened, as the same file;
+                // owned by root or the effective user; no group or other
+                // write bit.
+                "constROOT_UID:u32=0;",
+                "constGROUP_OTHER_WRITE:u32=0o022;",
+                "check_module_metadata(&checked,owner).map_err(failure)?;",
+                "check_module_metadata(&opened,owner).map_err(failure)?;",
+                "ifuid!=ROOT_UID&&uid!=owner{",
+                "ifmode&GROUP_OTHER_WRITE!=0{",
+                // The PIN file: read as the key file, its owner and mode
+                // checked.
+                "letflag=CredentialFlag::Pkcs11PinFile;\
+                 letmutbuffer=PinFileBuffer::new([0_u8;MAX_PIN_FILE_BYTES+1]);\
+                 letlength=read_file(path,flag,true,&mutbuffer[..])?;",
             ] {
                 assert!(code.contains(token), "{token} not in {}", path.display());
             }
+            // The link check of the files read and of the module.
+            assert_eq!(code.matches("fs::symlink_metadata(path)").count(), 2);
+            assert_eq!(code.matches("same_file(&checked,&opened)").count(), 2);
         }
+    }
+}
+
+/// The scan's signer-name rule ([`remote_signer_refusal`]) passes the
+/// module as it is and refuses, in a copy of a source: a second
+/// implementation or import of `SigningKey` in the PKCS#11 adapter, or
+/// neither; the trait named there in any other form (a comment, a `dyn`, a
+/// path, an alias); the adapter's forms in any other remote file, the seam
+/// file and the adapter's unit tests included; and an implementation in
+/// the seam file.
+// Mutants, in `remote_signer_refusal`: the adapter's two forms counted as
+// "at least once" (a second implementation or import taken) or not
+// counted (neither taken); the adapter's exemption keyed on the file's
+// name alone (`remote/tls/pkcs11.rs`, `remote/other/pkcs11.rs`) or given
+// to every remote file; the seam's forms removed in the adapter too (a
+// `dyn SigningKey` there taken); the seam file's `impl` check dropped; any
+// of the seven names dropped from `REMOTE_SIGNER_NAMES`. The order of the
+// adapter's open is the next test's.
+#[test]
+fn the_signer_trait_is_named_in_the_seam_and_the_adapter_only() {
+    let src = source_dir();
+    let read = |relative: &str| std::fs::read_to_string(src.join(relative)).unwrap();
+    let adapter = read(REMOTE_SIGNER_FILE);
+    let seam = read(REMOTE_SEAM_FILE);
+    assert_eq!(remote_signer_refusal(REMOTE_SIGNER_FILE, &adapter), None);
+    assert_eq!(remote_signer_refusal(REMOTE_SEAM_FILE, &seam), None);
+    assert_eq!(
+        relative_source(&src.join("remote").join("pkcs11.rs")),
+        REMOTE_SIGNER_FILE
+    );
+
+    let [import, implementation] = SIGNER_ADAPTER_FORMS;
+    for (copy, refusal) in [
+        (
+            format!("{adapter}\n{implementation}}}\n"),
+            format!("{implementation} 2 times in {REMOTE_SIGNER_FILE}"),
+        ),
+        (
+            format!("{import}\n{adapter}"),
+            format!("{import} 2 times in {REMOTE_SIGNER_FILE}"),
+        ),
+        (
+            adapter.replace(implementation, "impl Other for Pkcs11Key {"),
+            format!("{implementation} 0 times in {REMOTE_SIGNER_FILE}"),
+        ),
+        (
+            adapter.replace(import, "use rustls::sign::Signer;"),
+            format!("{import} 0 times in {REMOTE_SIGNER_FILE}"),
+        ),
+    ] {
+        assert_eq!(
+            remote_signer_refusal(REMOTE_SIGNER_FILE, &copy),
+            Some(refusal)
+        );
+    }
+    for extra in [
+        "// SigningKey",
+        "fn seam(_: &dyn SigningKey) {}",
+        "impl rustls::sign::SigningKey for Other {}",
+        "impl SigningKey for Other {}",
+        "use rustls::sign::SigningKey as Seam;",
+        "fn key() -> SoftwareSigner {}",
+        "fn key() -> RecoverySigner {}",
+        "fn request() -> SigningRequest {}",
+        "let signing_key = 0;",
+        "sign_challenge();",
+        "use ed25519_dalek as curve;",
+    ] {
+        assert!(
+            remote_signer_refusal(REMOTE_SIGNER_FILE, &format!("{adapter}\n{extra}\n")).is_some(),
+            "{extra}"
+        );
+    }
+    let forms = format!("{import}\n{implementation}}}\n");
+    for relative in [
+        "remote/client.rs",
+        "remote/credential.rs",
+        "remote/mod.rs",
+        "remote/pkcs11/tests.rs",
+        "remote/tls/pkcs11.rs",
+        "remote/other/pkcs11.rs",
+        REMOTE_SEAM_FILE,
+    ] {
+        assert!(
+            remote_signer_refusal(relative, &forms).is_some(),
+            "{relative}"
+        );
+        assert!(
+            remote_signer_refusal(relative, implementation).is_some(),
+            "{relative}"
+        );
+    }
+    assert_eq!(
+        remote_signer_refusal(REMOTE_SEAM_FILE, &format!("{seam}\n{implementation}}}\n")),
+        Some(format!("impl SigningKey in {REMOTE_SEAM_FILE}"))
+    );
+}
+
+/// The scan's rule of the adapter's open ([`adapter_order_refusal`])
+/// passes the adapter as it is and refuses, in a copy of it: the module
+/// file's check or the PIN file's read removed, kept only in a comment,
+/// made twice, moved after the module's load, or the two swapped; a second
+/// load, or another constructor of the context; no login, or a second.
+// Mutants: in the adapter, `credential::check_module(module)?;` deleted
+// (which the library's unit tests and the rest of the scan let pass), or
+// moved after `Pkcs11::new`; the PIN read moved after the load; a second
+// `Pkcs11::new` or `.login(` added. In `adapter_order_refusal`: a count
+// taken as "at least once"; the order of the checks or of the load not
+// compared; the rule not applied to the adapter.
+#[test]
+fn the_adapter_checks_its_files_before_it_loads_the_module_and_logs_in_once() {
+    let src = source_dir();
+    let adapter = std::fs::read_to_string(src.join(REMOTE_SIGNER_FILE)).unwrap();
+    assert_eq!(adapter_order_refusal(&adapter), None);
+    let [module, pin] = ADAPTER_CHECKS;
+    // The two lines as the adapter writes them, with their whitespace.
+    let module_line = "credential::check_module(module)?;";
+    let pin_line = "let pin = credential::read_pin(pin_file)?;";
+    // A place after the load and the module's initialization.
+    let later = "let mut started = Started {";
+    for line in [module_line, pin_line, later] {
+        assert_eq!(adapter.matches(line).count(), 1, "{line}");
+    }
+    // The adapter with `line` moved after the load.
+    let after = |line: &str| {
+        adapter
+            .replace(line, "")
+            .replace(later, &format!("{line}\n{later}"))
+    };
+    let pin_count = |count: usize| format!("{pin} {count} times in {REMOTE_SIGNER_FILE}");
+    let module_count = |count: usize| format!("{module} {count} times in {REMOTE_SIGNER_FILE}");
+    let load_count = |count: usize| format!("{ADAPTER_LOAD} {count} times in {REMOTE_SIGNER_FILE}");
+    let login_count =
+        |count: usize| format!("{ADAPTER_LOGIN} {count} times in {REMOTE_SIGNER_FILE}");
+    let new_count = |count: usize| format!("Pkcs11::new {count} times in {REMOTE_SIGNER_FILE}");
+    for (copy, refusal) in [
+        // The mutant that the rest of the scan and the unit tests let pass.
+        (adapter.replace(module_line, ""), module_count(0)),
+        (
+            adapter.replace(module_line, &format!("// {module_line}")),
+            module_count(0),
+        ),
+        (
+            adapter.replace(module_line, &format!("{module_line}\n{module_line}")),
+            module_count(2),
+        ),
+        (adapter.replace(pin_line, ""), pin_count(0)),
+        (
+            adapter.replace(pin_line, &format!("{pin_line}\n{pin_line}")),
+            pin_count(2),
+        ),
+        (
+            after(module_line),
+            format!("{ADAPTER_LOAD} before {module} in {REMOTE_SIGNER_FILE}"),
+        ),
+        (
+            after(pin_line),
+            format!("{ADAPTER_LOAD} before {pin} in {REMOTE_SIGNER_FILE}"),
+        ),
+        (
+            adapter
+                .replace(module_line, "MODULE")
+                .replace(pin_line, module_line)
+                .replace("MODULE", pin_line),
+            format!("{pin} before {module} in {REMOTE_SIGNER_FILE}"),
+        ),
+        (
+            format!("{adapter}\nfn again(module: &Path) {{ Pkcs11::new(module); }}\n"),
+            new_count(2),
+        ),
+        (
+            format!("{adapter}\nfn again() {{ Pkcs11::new_from_self(); }}\n"),
+            new_count(2),
+        ),
+        (
+            adapter.replace("Pkcs11::new(module)", "Pkcs11::new(&module)"),
+            load_count(0),
+        ),
+        (
+            format!("{adapter}\nfn again(session: &Session) {{ session.login(user, None); }}\n"),
+            login_count(2),
+        ),
+        (
+            adapter.replace("session.login(", "session.log_in("),
+            login_count(0),
+        ),
+        // A second try through the raw login, which `.login(` does not
+        // match; or the one login made through it.
+        (
+            format!(
+                "{adapter}\nfn again(session: &Session) {{ session.login_with_raw(user, &pin); \
+                 }}\n"
+            ),
+            format!("{ADAPTER_RAW_LOGIN} in {REMOTE_SIGNER_FILE}"),
+        ),
+        (
+            adapter.replace("session.login(", "session.login_with_raw("),
+            format!("{ADAPTER_RAW_LOGIN} in {REMOTE_SIGNER_FILE}"),
+        ),
+    ] {
+        assert_eq!(adapter_order_refusal(&copy), Some(refusal));
     }
 }
 

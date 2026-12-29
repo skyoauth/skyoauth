@@ -26,6 +26,11 @@ updates:
       interval: weekly
 
   - package-ecosystem: npm
+    directory: /tests/integration/backend
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: npm
     directory: /scripts/demo
     schedule:
       interval: weekly

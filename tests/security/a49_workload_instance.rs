@@ -175,8 +175,8 @@ pub(super) fn instance_write(
             route.to_owned(),
             json!({
                 "audience": format!("https://api-{tag}.a49.example"), "name": name,
-                "allowed_profiles": ["wif"], "scopes": ["read"], "constraint_versions": [],
-                "status": "enabled",
+                "allowed_profiles": ["wif"], "scopes": ["read"],
+                "constraint_versions": [{"version": 1, "dimensions": {}}], "status": "enabled",
             }),
         ),
         ("PATCH", RESOURCE_SERVER) => (route.replace("{rs}", &id("rsrv_inst_p")), short),
@@ -184,7 +184,7 @@ pub(super) fn instance_write(
             rs(route),
             json!({
                 "tenant_id": named.unwrap_or("ten_c"), "allowed_profiles": ["wif"],
-                "allowed_scopes": ["read"], "constraint_versions": [], "status": "enabled",
+                "allowed_scopes": ["read"], "constraint_versions": [1], "status": "enabled",
             }),
         ),
         ("PATCH", TENANT_ASSIGNMENT) => {
@@ -315,7 +315,7 @@ async fn instance_stage() -> Fixture {
                 name: format!("a49 {id}"),
                 allowed_profiles: vec![Profile::Wif],
                 scopes: vec!["read".into()],
-                constraint_versions: Vec::new(),
+                constraint_versions: vec![json!({"version": 1, "dimensions": {}})],
                 status: Status::Enabled,
             },
         )
@@ -331,7 +331,7 @@ async fn instance_stage() -> Fixture {
                 tenant_id: tenant(l).into(),
                 allowed_profiles: vec![Profile::Wif],
                 allowed_scopes: vec!["read".into()],
-                constraint_versions: Vec::new(),
+                constraint_versions: vec![json!(1)],
                 status: Status::Enabled,
             },
         )

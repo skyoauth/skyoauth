@@ -27,8 +27,9 @@
 //! - a private key is never taken as `--public-key` (the key export the row
 //!   denies): its PEM, its DER and that DER in a `PUBLIC KEY` section are
 //!   each refused (exit 3) before any connection;
-//! - a key source other than the file is refused with no fallback to
-//!   `--key`.
+//! - a key source other than the file and the PKCS#11 token is refused
+//!   with no fallback to `--key`, and `--key` beside the token is refused
+//!   (the token itself, on SoftHSM2, is the `pkcs11` target's).
 //!
 //! The challenge is built here with the library's canonical writer and the
 //! committed test keys (`recovery` signs; the plan rotates to `other`; the
@@ -206,12 +207,21 @@ impl Offline {
 #[test]
 fn a64_neg_an_unsupported_key_source_is_refused_with_no_fallback_to_the_key_file() {
     let source = |value| remote(&unread("tenants", "list", &["--key-source", value]), &[]);
-    // `--key` is given and is not read in the unsupported source's place.
+    // `--key` is given and is not read in an unsupported source's place.
+    for value in ["macos-keychain", "windows-cng", "softhsm", "PKCS11"] {
+        assert_eq!(
+            source(value),
+            usage("--key-source is not file or pkcs11"),
+            "{value}"
+        );
+    }
+    // Nor in the token's place: `--key` beside `pkcs11` is refused before
+    // any file is read, never taken as a fallback.
     assert_eq!(
         source("pkcs11"),
-        usage("pkcs11 is not supported in M1a on Linux")
+        usage("--key is not taken with --key-source pkcs11: the key stays on the token")
     );
-    // The control: the only source there is goes on to read its files.
+    // The control: the file source goes on to read its files.
     assert_eq!(source("file"), parsed("tenants", "list"));
 }
 

@@ -1914,7 +1914,7 @@ async fn resource_server(pool: &PgPool, ids: &SequentialIds) -> String {
             name: "A65 API".into(),
             allowed_profiles: vec![Profile::Wif],
             scopes: vec!["projects:read".into()],
-            constraint_versions: vec![],
+            constraint_versions: vec![json!({"version": 1, "dimensions": {}})],
             status: Status::Enabled,
         },
     )

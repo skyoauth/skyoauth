@@ -1,0 +1,42 @@
+# The reference backend (tests/integration/backend) and its route on the
+# gateway, in standard Gateway API, so the same for every gateway. Its
+# captured streams are served on node port 30081, never through the gateway.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: reference-backend, namespace: default}
+spec:
+  selector: {matchLabels: {app: reference-backend}}
+  template:
+    metadata: {labels: {app: reference-backend}}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: backend
+          image: skyoauth-reference-backend:local
+          imagePullPolicy: Never
+          # Not the backend port: a probe there would be captured.
+          readinessProbe: {tcpSocket: {port: 8082}, periodSeconds: 2}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: reference-backend, namespace: default}
+spec:
+  selector: {app: reference-backend}
+  ports: [{port: 8080}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: reference-backend-capture, namespace: default}
+spec:
+  type: NodePort
+  selector: {app: reference-backend}
+  ports: [{port: 8082, nodePort: 30081}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: reference-backend, namespace: default}
+spec:
+  parentRefs: [{name: skyoauth}]
+  rules:
+    - matches: [{path: {type: PathPrefix, value: /skyoauth.test.v1.EchoService}}]
+      backendRefs: [{name: reference-backend, port: 8080}]

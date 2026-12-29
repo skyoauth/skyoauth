@@ -184,7 +184,8 @@ pub(super) const ASSIGNMENT: &[&str] = &["audience_tenant_assignment"];
 fn server_body(audience: &str) -> Value {
     json!({
         "audience": audience, "name": "a43", "allowed_profiles": ["wif", "human_cli"],
-        "scopes": ["read", "write"], "constraint_versions": [], "status": "enabled",
+        "scopes": ["read", "write"], "constraint_versions": [{"version": 1, "dimensions": {}}],
+        "status": "enabled",
     })
 }
 
@@ -193,7 +194,7 @@ fn server_body(audience: &str) -> Value {
 fn assignment_body(tenant: &str) -> Value {
     json!({
         "tenant_id": tenant, "allowed_profiles": ["wif"], "allowed_scopes": ["read", "write"],
-        "constraint_versions": [], "status": "enabled",
+        "constraint_versions": [1], "status": "enabled",
     })
 }
 
@@ -483,7 +484,7 @@ async fn a43_neg_tenant_trust_admins_cannot_assign_or_change_an_assignment_over_
     let replace = |rs: &str, assignment: &str| {
         let body = json!({
             "allowed_profiles": ["wif"], "allowed_scopes": ["read", "write"],
-            "constraint_versions": [], "status": "enabled", "expected_revision": 1,
+            "constraint_versions": [1], "status": "enabled", "expected_revision": 1,
         });
         send("PATCH", &assignment_uri(rs, assignment), &body)
     };

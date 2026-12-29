@@ -480,7 +480,10 @@ async fn a49_pos_every_created_object_takes_its_id_from_the_generator() {
             name: server_name.into(),
             allowed_profiles: vec![Profile::Wif],
             scopes: vec!["projects:read".into()],
-            constraint_versions: vec![],
+            // The action below requires `project`.
+            constraint_versions: vec![serde_json::json!(
+                {"version": 1, "dimensions": {"project": {"required": false}}}
+            )],
             status: Status::Enabled,
         };
         admin::create_resource_server(tx, &sec, &new).await
@@ -494,7 +497,7 @@ async fn a49_pos_every_created_object_takes_its_id_from_the_generator() {
             tenant_id: tenant.into(),
             allowed_profiles: vec![Profile::Wif],
             allowed_scopes: vec!["projects:read".into()],
-            constraint_versions: vec![],
+            constraint_versions: vec![serde_json::json!(1)],
             status: Status::Enabled,
         };
         let assignment = committed(&f.pool, async |tx| {
@@ -833,7 +836,7 @@ async fn a49_neg_a_refused_create_consumes_no_id() {
             name: "A49 API".into(),
             allowed_profiles: vec![Profile::Wif],
             scopes: vec!["projects:read".into()],
-            constraint_versions: vec![],
+            constraint_versions: vec![serde_json::json!({"version": 1, "dimensions": {}})],
             status: Status::Enabled,
         };
         admin::create_resource_server(tx, &request, &new).await

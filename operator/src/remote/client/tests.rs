@@ -180,6 +180,25 @@ fn deadline(total: Duration, idle: Duration) -> Deadline {
     Deadline::new(Waits { total, idle })
 }
 
+// Mutants: the total wait given again to a transport made later; a deadline
+// passed left with time.
+#[test]
+fn the_time_spent_before_the_transport_is_not_given_again() {
+    let started = Instant::now();
+    let seconds = Duration::from_secs;
+    let command = CommandDeadline::starting(started, seconds(61), seconds(60));
+    for (spent, left) in [(0, 61), (2, 59), (61, 0), (100, 0)] {
+        assert_eq!(
+            command.waits_at(started + seconds(spent)),
+            Waits {
+                total: seconds(left),
+                idle: seconds(60),
+            },
+            "{spent}"
+        );
+    }
+}
+
 /// Sends `request`, the instance read's, over `socket` within `deadline`.
 fn send(socket: &mut Socket, deadline: &Deadline, request: &[u8]) -> Result<(), RemoteError> {
     send_request(
