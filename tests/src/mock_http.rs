@@ -377,13 +377,19 @@ impl MockServer {
                     let peer = stream
                         .peer_addr()
                         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+                    let mut is_marker = false;
                     shared.update(|state| {
                         let marker = state.markers.iter().position(|&m| m == peer);
                         if let Some(index) = marker {
                             state.markers.swap_remove(index);
                         }
-                        state.accepted.push((peer, marker.is_some()));
+                        is_marker = marker.is_some();
+                        state.accepted.push((peer, is_marker));
                     });
+                    // A marker sends nothing, so there is nothing to serve.
+                    if is_marker {
+                        continue;
+                    }
                     let (handler, shared, tls) = (handler.clone(), shared.clone(), tls.clone());
                     std::thread::spawn(move || serve(stream, tls, &*handler, &shared));
                 }
