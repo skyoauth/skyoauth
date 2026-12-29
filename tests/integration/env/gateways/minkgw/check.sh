@@ -27,6 +27,10 @@ leaf() {
 }
 leaf check.skyoauth.test server-ca 'subjectAltName=DNS:check.skyoauth.test\nextendedKeyUsage=serverAuth\n' \
   ec -pkeyopt ec_paramgen_curve:P-384
+# The certificate of the gateway's own HTTPS listeners.
+leaf https.check.test server-ca \
+  'subjectAltName=DNS:https.check.test,DNS:grpc.check.test\nextendedKeyUsage=serverAuth\n' \
+  ec -pkeyopt ec_paramgen_curve:P-384
 leaf skyoauth-gateway client-ca 'extendedKeyUsage=clientAuth\n' ed25519
 
 data() { base64 -w0 "$certs/$1"; }
@@ -36,6 +40,10 @@ pem() { sed 's/^/    /' "$certs/$1"; }
   printf 'apiVersion: v1\nkind: Secret\nmetadata: {name: check-standin, namespace: default}\ndata:\n'
   printf '  tls.crt: %s\n  tls.key: %s\n' "$(data check.skyoauth.test.crt)" "$(data check.skyoauth.test.key)"
   printf '  client-ca.crt: %s\n  other-client-ca.crt: %s\n' "$(data client-ca.crt)" "$(data other-client-ca.crt)"
+  printf '  server-ca.crt: %s\n' "$(data server-ca.crt)"
+  printf -- '---\napiVersion: v1\nkind: Secret\ntype: kubernetes.io/tls\n'
+  printf 'metadata: {name: gateway-server, namespace: default}\ndata:\n'
+  printf '  tls.crt: %s\n  tls.key: %s\n' "$(data https.check.test.crt)" "$(data https.check.test.key)"
   printf -- '---\napiVersion: v1\nkind: Secret\ntype: kubernetes.io/tls\n'
   printf 'metadata: {name: gateway-client, namespace: default}\ndata:\n'
   printf '  tls.crt: %s\n  tls.key: %s\n' "$(data skyoauth-gateway.crt)" "$(data skyoauth-gateway.key)"
@@ -80,4 +88,15 @@ for host in no-endpoints wrong-ca plaintext other-client-ca; do
   retry 60 not_allowed "$host.check.test"
 done
 check="$(docker port "$name" 30082/tcp | head -1)"
-addresses+=("SKYOAUTH_IT_CHECK=$check")
+gateway_tls="$(docker port "$name" 30083/tcp | head -1)"
+# tls HOST: a denied call over HTTP/2 is answered by HOST's filter.
+tls() {
+  local status
+  status="$(curl -sS --max-time 10 --noproxy '*' -o /dev/null -w '%{http_code}' --cacert "$certs/server-ca.crt" \
+    --connect-to "$1:443:$gateway_tls" -H 'x-check-standin: deny' -H 'Content-Type: application/grpc' \
+    -H 'te: trailers' -X POST "https://$1/skyoauth.test.v1.EchoService/Echo")" || return 1
+  [ "$status" = 403 ]
+}
+retry 60 tls https.check.test
+retry 60 tls grpc.check.test
+addresses+=("SKYOAUTH_IT_CHECK=$check" "SKYOAUTH_IT_GATEWAY_TLS=$gateway_tls")

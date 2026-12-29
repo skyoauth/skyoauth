@@ -4,12 +4,14 @@
 // a release artifact. Run by Node's type stripping, without a build.
 //
 // :8080  the backend, as the gateway reaches it (HTTP/1.1)
-// :8082  GET /streams: a JSON array with one string per connection to :8080,
+// :8081  the same over cleartext HTTP/2, for gRPC
+// :8082  GET /streams: a JSON array with one string per connection to :8080 or :8081,
 //        each character one byte received (latin1)
 
 import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttp2Server } from "node:http2";
 import { connect, createServer as createTcpServer } from "node:net";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Server } from "node:net";
 
 import { create, createFileRegistry } from "@bufbuild/protobuf";
 import {
@@ -56,30 +58,34 @@ const registry = createFileRegistry(
 const echo = registry.getService("skyoauth.test.v1.EchoService");
 if (echo === undefined) throw new Error("the echo service is not described");
 
-const backend = createHttpServer(
-  connectNodeAdapter({
-    routes: (router) => {
-      router.service(echo, {
-        echo: (request: { message?: string }) => ({ message: request.message }),
-      });
-    },
-  }),
-);
+const handler = connectNodeAdapter({
+  routes: (router) => {
+    router.service(echo, {
+      echo: (request: { message?: string }) => ({ message: request.message }),
+    });
+  },
+});
 
 // A test reads the streams right after its request.
 const streams = new Streams();
 
-backend.listen(0, "127.0.0.1", () => {
-  const { port } = backend.address() as AddressInfo;
-  createTcpServer((gateway) => {
-    const received = streams.open();
-    const upstream = connect(port, "127.0.0.1");
-    gateway.on("data", (chunk: Buffer) => streams.receive(received, chunk));
-    gateway.on("error", () => upstream.destroy());
-    upstream.on("error", () => gateway.destroy());
-    gateway.pipe(upstream).pipe(gateway);
-  }).listen(8080);
-});
+/** `server` behind a tap on `port` that keeps what each connection sent. */
+function serve(server: Server, port: number): void {
+  server.listen(0, "127.0.0.1", () => {
+    const address = server.address() as AddressInfo;
+    createTcpServer((gateway) => {
+      const received = streams.open();
+      const upstream = connect(address.port, "127.0.0.1");
+      gateway.on("data", (chunk: Buffer) => streams.receive(received, chunk));
+      gateway.on("error", () => upstream.destroy());
+      upstream.on("error", () => gateway.destroy());
+      gateway.pipe(upstream).pipe(gateway);
+    }).listen(port);
+  });
+}
+
+serve(createHttpServer(handler), 8080);
+serve(createHttp2Server(handler), 8081);
 
 createHttpServer((request, response) => {
   if (request.method !== "GET" || request.url !== "/streams") {

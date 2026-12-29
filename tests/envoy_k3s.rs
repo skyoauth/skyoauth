@@ -3,8 +3,9 @@
 //! CI job as `cargo nextest run -p skyoauth-scenarios --test envoy_k3s`
 //! against the cluster `tests/integration/env/up.sh` starts. Every test needs
 //! the variables that script prints and fails without them. The
-//! `minkgw_check` tests need that script's minkgw gateway: they are ignored
-//! unless asked for (`--run-ignored all`, the `gateway-minkgw` job).
+//! `minkgw_check` and `minkgw_requests` tests need that script's minkgw
+//! gateway: they are ignored unless asked for (`--run-ignored all`, the
+//! `gateway-minkgw` job).
 
 #[path = "harness/backend_smoke.rs"]
 mod backend_smoke;
@@ -14,3 +15,5 @@ mod gateway_smoke;
 mod http;
 #[path = "harness/minkgw_check.rs"]
 mod minkgw_check;
+#[path = "harness/minkgw_requests.rs"]
+mod minkgw_requests;
