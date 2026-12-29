@@ -2,6 +2,10 @@
 
 Work plan from the lead's readiness consultation at main b60fb1c (M1a declared). Line, time and ratio figures are estimates from one sample. M2 can start now; M1b runs only as filler until the owner decides otherwise (U10). Two things gate the first M2 code: T13.11 PR 2 merged, and the owner's answers to U1-U9 (written into the C0 decision record).
 
+## 0. Status
+
+- 12-29: the owner agreed with the defaults for U1-U10 (answering the lead's request for those ten; U11 is still open). Both gates on M2 code are met (T13.11 PR 2 merged as #563). Next free migration: 0017. Started: C0 (CODING), T1 (TEST).
+
 ## 1. Coding lane (one PR each, in order; C7 and C14 can move earlier to fill gaps)
 | ID | Work (tasks) | Needs | Closes, with test WP |
 |---|---|---|---|
@@ -78,7 +82,7 @@ Critical path: C2 -> C3 -> C4 -> C5 -> C6, then C11/C12 with T1 -> T9 for the li
 8. TEST's carried items (A05 builders, A49 generator, shared secret scanner) feed the A05/A49 M2 stages and the T20.6 log-redaction tests. They go in T3.
 Not blocking: the admin wire-fixture byte match; T13.3 diff/dry-run (C14's import diff can share it); the PKCS#11 adapter; the list fetch-budget test gap.
 
-## 6. Decisions for the owner (default in brackets; open ones are listed in OWNER_ITEMS.md)
+## 6. Decisions for the owner (default in brackets; U1-U10 decided as the defaults on 12-29)
 - U1 Verus scope: [V1-V5 in C4/C8/C13; V6 only if the cumulative ratio is <=2x at C9. The pilot grant approval stays test-only and is not switched. `verus-proof` becomes required at C6.]
 - U2 Algorithm of issued tokens (OQ-TP-3): [ES256 only for issuer keys. Freeze inbound to the six provisional names under the deployment policy. Post-quantum JWS waits for crypto-agility.]
 - U3 Public-signer custody (`signing_key_reference`): [in-process signer reading the active key from a deployment-mounted file. The standby private key is not mounted on serving replicas; promotion is a redeploy. KMS/PKCS#11 later (T50.3).]
