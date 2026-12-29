@@ -1,15 +1,19 @@
 // Self-test of check-postgres-pins.mjs (docs/testing/conformance-layout.md
 // section 4): the real ci.yml passes for each postgres job on its own
 // server, and each mutation of the pins is refused for the jobs it should
-// be refused for. Mutations are applied to the text of ci.yml, so they
-// are caught only if the real file has the shape the checker reads.
+// be refused for. The real file is edited by job and key through `yaml`,
+// never by matching its lines; cases about how a workflow is written use a
+// small fixed one.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+
+import { parseDocument } from 'yaml';
 
 import { EXPECTED_MAJORS, imagesByJob, pinProblems } from './check-postgres-pins.mjs';
 
@@ -34,36 +38,19 @@ const SERVER = { 17: serverOf('scenarios-pg'), 15: serverOf('scenarios-pg15') };
 const check = (text, job, server = SERVER[EXPECTED_MAJORS[job]]) =>
   pinProblems({ text, job, serverVersionNum: server.num, serverVersion: server.version });
 
-// Replaces the image line of `job` (only that job's).
-const withImage = (job, image) => {
-  const old = IMAGE_OF(job);
-  const lines = CI.split('\n');
-  let current = null;
-  let done = false;
-  const out = lines.map((line) => {
-    const key = line.match(/^ {2}([A-Za-z0-9_-]+):\s*(#.*)?$/);
-    if (key) current = key[1];
-    if (!done && current === job && line.includes(`image: ${old}`)) { done = true; return line.replace(old, image); }
-    return line;
-  });
-  assert.ok(done, `no image line to change in ${job}`);
-  return out.join('\n');
+// The real ci.yml with `change` applied to its parsed document.
+const edit = (change) => {
+  const doc = parseDocument(CI);
+  change(doc);
+  return String(doc);
 };
-
-// Renames the service key `from` of `job` (its `services:` block only).
-const renameService = (text, job, from, to) => {
-  let current = null;
-  let inServices = false;
-  return text.split('\n').map((line) => {
-    const key = line.match(/^ {2}([A-Za-z0-9_-]+):\s*(#.*)?$/);
-    if (key) { current = key[1]; inServices = false; }
-    const field = line.match(/^ {4}([A-Za-z0-9_-]+):/);
-    if (field) inServices = field[1] === 'services';
-    const service = line.match(/^ {6}([A-Za-z0-9_-]+):(\s*#.*)?$/);
-    if (current === job && inServices && service && service[1] === from) return line.replace(`${from}:`, `${to}:`);
-    return line;
-  }).join('\n');
+const IMAGE_PATH = (job) => ['jobs', job, 'services', 'postgres', 'image'];
+const setImage = (doc, job, image) => {
+  assert.ok(doc.hasIn(IMAGE_PATH(job)), `no postgres image to change in ${job}`);
+  doc.setIn(IMAGE_PATH(job), image);
 };
+// Replaces the image of `job` (only that job's).
+const withImage = (job, image) => edit((doc) => setImage(doc, job, image));
 
 describe('the real ci.yml', () => {
   test('has the postgres jobs of the table and no other', () => {
@@ -111,7 +98,7 @@ describe('each mutation of the pins is refused', () => {
 
   for (const [name, text, failing, want] of cases) {
     test(name, () => {
-      assert.notEqual(text, CI, 'the mutant did not apply');
+      assert.notDeepEqual(imagesByJob(text), images, 'the mutant did not apply');
       for (const job of JOBS) {
         const problems = check(text, job);
         if (failing.includes(job)) assert.match(problems.join('\n'), want, `${job} should fail`);
@@ -122,13 +109,13 @@ describe('each mutation of the pins is refused', () => {
 
   test('the 15 and 17 tags swapped between the groups, digests kept', () => {
     const [a, b] = [IMAGE_OF('scenarios-pg15'), IMAGE_OF('scenarios-pg')];
-    let text = CI;
-    for (const job of JOBS) {
-      const own = IMAGE_OF(job);
-      const swapped = `postgres:${tagOf(own === a ? b : a)}@${digestOf(own)}`;
-      text = text.split(`image: ${own}`).join(`image: ${swapped}`);
-    }
-    assert.notEqual(text, CI);
+    const text = edit((doc) => {
+      for (const job of JOBS) {
+        const own = IMAGE_OF(job);
+        setImage(doc, job, `postgres:${tagOf(own === a ? b : a)}@${digestOf(own)}`);
+      }
+    });
+    assert.notDeepEqual(imagesByJob(text), images);
     for (const job of JOBS) assert.match(check(text, job).join('\n'), /expects PostgreSQL \d+ but its image is/, job);
   });
 });
@@ -151,18 +138,47 @@ describe('the live server is compared with the job\'s own image', () => {
 
 describe('the table', () => {
   test('a postgres job missing from it, a job of it without an image, an unknown running job', () => {
-    const extra = CI.replace('  scenarios-pg15:\n', '  scenarios-pg16:\n');
+    const extra = edit((doc) => doc.setIn(['jobs', 'scenarios-pg16'], doc.createNode({ services: { postgres: { image: IMAGE_OF('scenarios-pg') } } })));
     assert.match(check(extra, 'scenarios-pg').join('\n'), /scenarios-pg16' has a postgres service image but is not in EXPECTED_MAJORS/);
-    const without = renameService(withImage('scenarios-pg15', 'registry.example/other:1'), 'scenarios-pg15', 'postgres', 'db');
-    assert.notEqual(without, CI);
+    const without = edit((doc) => assert.ok(doc.deleteIn(['jobs', 'scenarios-pg15', 'services', 'postgres'])));
     assert.match(check(without, 'scenarios-pg').join('\n'), /scenarios-pg15' has no postgres service image/);
     assert.match(check(CI, 'no-such-job', SERVER[17]).join('\n'), /not in EXPECTED_MAJORS/);
   });
   test('a second postgres service in a job', () => {
-    const own = IMAGE_OF('scenarios-pg');
-    const text = CI.replace(/(  scenarios-pg:\n[\s\S]*?    services:\n)/, `$1      second:\n        image: ${own}\n`);
-    assert.notEqual(text, CI);
-    assert.match(check(text, 'scenarios-pg').join('\n'), /has 2 postgres services/);
+    const text = edit((doc) => doc.setIn(['jobs', 'scenarios-pg', 'services', 'second'], doc.createNode({ image: IMAGE_OF('scenarios-pg') })));
+    assert.match(check(text, 'scenarios-pg').join('\n'), /job 'scenarios-pg' has 2 postgres images/);
+  });
+  // A name every object inherits is not an entry of the table.
+  test('a job named like a property of every object', () => {
+    for (const name of ['toString', 'constructor', 'hasOwnProperty']) {
+      const text = edit((doc) => doc.setIn(['jobs', name], doc.createNode({ services: { postgres: { image: IMAGE_OF('scenarios-pg') } } })));
+      assert.match(check(text, 'scenarios-pg').join('\n'), new RegExp(`job '${name}' has a postgres service image but is not in EXPECTED_MAJORS`), name);
+      assert.match(check(CI, name, SERVER[17]).join('\n'), new RegExp(`job '${name}' is not in EXPECTED_MAJORS`), name);
+    }
+  });
+});
+
+describe('a job `container:` image is a postgres image too', () => {
+  const image = 'postgres:17.12';
+  for (const [form, container] of [['a string', image], ['a mapping', { image }]]) {
+    test(`as ${form}, in a job outside the table`, () => {
+      const text = edit((doc) => doc.setIn(['jobs', 'extra'], doc.createNode({ container })));
+      assert.match(check(text, 'scenarios-pg').join('\n'), /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/);
+    });
+    test(`as ${form}, beside the service of a listed job`, () => {
+      const text = edit((doc) => doc.setIn(['jobs', 'scenarios-pg', 'container'], doc.createNode(container)));
+      assert.match(check(text, 'scenarios-pg').join('\n'), /job 'scenarios-pg' has 2 postgres images/);
+    });
+  }
+  test('another container image is not looked at', () => {
+    for (const container of ['node:24', { image: 'node:24' }]) {
+      const text = edit((doc) => doc.setIn(['jobs', 'scenarios-pg', 'container'], doc.createNode(container)));
+      for (const job of JOBS) assert.deepEqual(check(text, job), [], job);
+    }
+  });
+  test('a container image that is not a string is unreadable', () => {
+    const text = edit((doc) => doc.setIn(['jobs', 'scenarios-pg', 'container'], doc.createNode({ image: ['postgres'] })));
+    assert.match(check(text, 'scenarios-pg').join('\n'), /cannot read ci\.yml: the container image of job 'scenarios-pg'/);
   });
 });
 
@@ -183,70 +199,18 @@ describe('the command line', () => {
     assert.equal(run('--job', 'scenarios-pg').status, 2);
     assert.equal(run('--bogus', 'x').status, 2);
   });
-});
-
-describe('a postgres service is found whatever its image value looks like', () => {
-  // A job added after the others, as a reviewer or a copy-paste would.
-  const withExtraJob = (serviceLines) => `${CI.replace(/\n+$/, '')}\n\n  extra:\n    runs-on: ubuntu-24.04\n    services:\n${serviceLines}\n    steps:\n      - run: true\n`;
-  const cases = [
-    ['an inline comment', '      postgres:\n        image: postgres:17 # temporary', /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
-    ['a tag without a digest', '      postgres:\n        image: postgres:17.12', /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
-    ['a quoted image', "      postgres:\n        image: 'postgres:17.12'", /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
-    ['a registry prefix', '      postgres:\n        image: mirror.example/library/postgres:17.12', /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
-    ['an image that does not name postgres', '      postgres:\n        image: mirror.example/db:17', /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
-    ['no image line at all', '      postgres:\n        env:\n          POSTGRES_USER: x', /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
-    ['another service name', '      db:\n        image: postgres:17.12', /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
-  ];
-  // A commented block header is a block header: the service is still found.
-  const withExtraJobRaw = (body) => `${CI.replace(/\n+$/, '')}\n\n  extra:\n    runs-on: ubuntu-24.04\n${body}\n    steps:\n      - run: true\n`;
-  test('a commented services header does not hide a postgres service', () => {
-    const text = withExtraJobRaw('    services: # integration dependencies\n      postgres: # the database\n        image: registry.example/db:17');
-    for (const job of JOBS) assert.match(check(text, job).join('\n'), /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/, job);
-  });
-  test('a commented services header of a listed job still reads its image', () => {
-    const text = CI.replace(/(  scenarios-pg15:[\s\S]*?    services:)[ \t]*(#[^\n]*)?\n/, '$1 # the database\n');
-    assert.notEqual(text, CI);
-    for (const job of JOBS) assert.deepEqual(check(text, job), [], job);
-  });
-  test('a JSON string in a run step is not a flow-mapping image', () => {
-    const text = CI.replace(/(  scenarios-pg15:[\s\S]*?    steps:\n)/, `$1      - run: echo '{"image":"example"}'\n`);
-    assert.notEqual(text, CI);
-    for (const job of JOBS) assert.deepEqual(check(text, job), [], job);
-  });
-  const UNLISTED = /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/;
-  cases.push(
-    ['a flow-mapping service', "      postgres: { image: 'postgres:17' }", UNLISTED],
-    ['an image inside a flow mapping', '      db:\n        {image: postgres:17}', UNLISTED],
-    ['an unresolved alias', '      postgres: *postgres_service', /cannot read ci\.yml: /],
-    ['a service that is an expression', '      postgres: ${{ fromJSON(needs.x.outputs.pg) }}', /cannot read ci\.yml: service 'postgres' of job 'extra' is not a mapping/],
-    ['an image that is not a string', '      postgres:\n        image: [postgres]', /cannot read ci\.yml: the image of service 'postgres'/],
-  );
-  for (const [name, lines, want] of cases) {
-    test(`an unlisted job with ${name}`, () => {
-      const text = withExtraJob(lines);
-      for (const job of JOBS) assert.match(check(text, job).join('\n'), want, job);
-    });
-  }
-  test('a job or `services:` written inline is read, not missed', () => {
-    const jobInline = `${CI.replace(/\n+$/, '')}\n\n  extra: { runs-on: ubuntu-24.04, services: { postgres: { image: 'postgres:17' } } }\n`;
-    const servicesInline = `${CI.replace(/\n+$/, '')}\n\n  extra:\n    runs-on: ubuntu-24.04\n    services: { postgres: { image: 'postgres:17' } }\n`;
-    for (const text of [jobInline, servicesInline]) {
-      for (const job of JOBS) assert.match(check(text, job).join('\n'), UNLISTED, job);
-    }
-  });
-  test('a comment after the image of a listed job is a comment', () => {
-    const commented = withImage('scenarios-pg', `${IMAGE_OF('scenarios-pg')} # pinned`);
-    assert.notEqual(commented, CI);
-    for (const job of JOBS) assert.deepEqual(check(commented, job), [], job);
-  });
-  test('a listed job with no image line fails the form check', () => {
-    const noImage = withImage('scenarios-pg', '@@drop@@').split('\n').filter((l) => !l.includes('@@drop@@')).join('\n');
-    assert.notEqual(noImage, CI);
-    for (const job of JOBS) assert.match(check(noImage, job).join('\n'), /job 'scenarios-pg': image '' is not exactly/, job);
-  });
-  test('a duplicate key or broken YAML is unreadable', () => {
-    for (const text of [`${CI}\n  scenarios-pg:\n    runs-on: x\n`, `${CI}\n  extra: [unclosed\n`, 'name: CI\n']) {
-      for (const job of JOBS) assert.match(check(text, job).join('\n'), /cannot read ci\.yml: /, job);
+  // Through a symlink the script must still run, not exit 0 having done
+  // nothing.
+  test('runs when called through a symlink', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pins-'));
+    try {
+      const link = join(dir, 'scripts-ci');
+      symlinkSync(HERE, link);
+      const r = spawnSync(process.execPath, [join(link, 'check-postgres-pins.mjs'), '--job', 'scenarios-pg', '--server-version-num', SERVER[15].num, '--server-version', SERVER[15].version, '--workflow', CI_PATH], { encoding: 'utf8' });
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.match(r.stdout, /^::error::expected PostgreSQL 17/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
@@ -303,5 +267,88 @@ describe('layouts, on a fixed workflow', () => {
   test('a list in place of a service is unreadable', () => {
     const text = workflow({ extra: '  extra:\n    services:\n      postgres:\n        - image: postgres:17\n' });
     for (const job of JOBS) assert.match(check(text, job).join('\n'), /cannot read ci\.yml: service 'postgres' of job 'extra' is not a mapping/, job);
+  });
+
+  // A job added after the others, as a reviewer or a copy-paste would.
+  const UNLISTED = /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/;
+  const withExtraJob = (body) => workflow({ extra: `  extra:\n    runs-on: ubuntu-24.04\n${body}\n` });
+  const withService = (lines) => withExtraJob(`    services:\n${lines}`);
+  for (const [name, lines, want] of [
+    ['an inline comment', '      postgres:\n        image: postgres:17 # temporary', UNLISTED],
+    ['a tag without a digest', '      postgres:\n        image: postgres:17.12', UNLISTED],
+    ['a quoted image', "      postgres:\n        image: 'postgres:17.12'", UNLISTED],
+    ['a registry prefix', '      postgres:\n        image: mirror.example/library/postgres:17.12', UNLISTED],
+    ['an image that does not name postgres', '      postgres:\n        image: mirror.example/db:17', UNLISTED],
+    ['no image line at all', '      postgres:\n        env:\n          POSTGRES_USER: x', UNLISTED],
+    ['another service name', '      db:\n        image: postgres:17.12', UNLISTED],
+    ['a flow-mapping service', "      postgres: { image: 'postgres:17' }", UNLISTED],
+    ['an image inside a flow mapping', '      db:\n        {image: postgres:17}', UNLISTED],
+    ['an unresolved alias', '      postgres: *postgres_service', /cannot read ci\.yml: /],
+    ['a service that is an expression', '      postgres: ${{ fromJSON(needs.x.outputs.pg) }}', /cannot read ci\.yml: service 'postgres' of job 'extra' is not a mapping/],
+    ['an image that is not a string', '      postgres:\n        image: [postgres]', /cannot read ci\.yml: the image of service 'postgres'/],
+  ]) {
+    test(`an unlisted job with ${name}`, () => {
+      const text = withService(lines);
+      for (const job of JOBS) assert.match(check(text, job).join('\n'), want, job);
+    });
+  }
+  test('a commented services header does not hide a postgres service', () => {
+    const text = withExtraJob('    services: # integration dependencies\n      postgres: # the database\n        image: registry.example/db:17');
+    for (const job of JOBS) assert.match(check(text, job).join('\n'), UNLISTED, job);
+  });
+  test('a job or `services:` written inline is read, not missed', () => {
+    const jobInline = workflow({ extra: "  extra: { runs-on: ubuntu-24.04, services: { postgres: { image: 'postgres:17' } } }\n" });
+    const servicesInline = withExtraJob("    services: { postgres: { image: 'postgres:17' } }");
+    for (const text of [jobInline, servicesInline]) {
+      for (const job of JOBS) assert.match(check(text, job).join('\n'), UNLISTED, job);
+    }
+  });
+  test('a comment after `services:` or an image of a listed job is a comment', () => {
+    const text = workflow().replaceAll('services:\n', 'services: # the database\n').replaceAll(`@${D17}\n`, `@${D17} # pinned\n`);
+    assert.ok(text.includes('# pinned') && text.includes('# the database'));
+    for (const job of JOBS) assert.deepEqual(check(text, job), [], job);
+  });
+  test('a listed job with no image line fails the form check', () => {
+    const text = workflow().replace(`        image: ${IMAGES['scenarios-pg']}\n        env:\n          POSTGRES_USER: x\n    steps:\n      - run: |\n          echo '{"image":"example"}'\n  scenarios-pg15:`, "        env:\n          POSTGRES_USER: x\n    steps:\n      - run: |\n          echo '{\"image\":\"example\"}'\n  scenarios-pg15:");
+    assert.notEqual(text, workflow());
+    for (const job of JOBS) assert.match(check(text, job).join('\n'), /job 'scenarios-pg': image '' is not exactly/, job);
+  });
+  test('a duplicate key, broken YAML or no jobs is unreadable', () => {
+    for (const text of [workflow({ extra: '  scenarios-pg:\n    runs-on: x\n' }), workflow({ extra: '  extra: [unclosed\n' }), 'name: CI\n']) {
+      for (const job of JOBS) assert.match(check(text, job).join('\n'), /cannot read ci\.yml: /, job);
+    }
+  });
+});
+
+// Each job of the fixed workflow takes the image of its major, so the form
+// and server checks are reached without the shared-pin rule firing first.
+describe('the image form and the tag, on a fixed workflow', () => {
+  const HEX = 'a'.repeat(64);
+  const PIN15 = `postgres:15.20@sha256:${'b'.repeat(64)}`;
+  const workflow = (pin17) => [
+    'jobs:',
+    ...JOBS.flatMap((job) => [`  ${job}:`, '    services:', '      postgres:', `        image: '${EXPECTED_MAJORS[job] === 17 ? pin17 : PIN15}'`]),
+    '',
+  ].join('\n');
+  const check = (pin17) => pinProblems({ text: workflow(pin17), job: 'scenarios-pg', serverVersionNum: '170012', serverVersion: '17.12 (Debian)' });
+
+  test('the well-formed pin passes', () => {
+    assert.deepEqual(check(`postgres:17.12@sha256:${HEX}`), []);
+  });
+  for (const [name, image] of [
+    ['text before `postgres:`', `mirror.example/postgres:17.12@sha256:${HEX}`],
+    ['text after the digest', `postgres:17.12@sha256:${HEX}-x`],
+    ['a 65th digest character', `postgres:17.12@sha256:${HEX}a`],
+    ['a 63-character digest', `postgres:17.12@sha256:${HEX.slice(1)}`],
+    ['an uppercase digest', `postgres:17.12@sha256:${HEX.toUpperCase()}`],
+    ['a major-only tag', `postgres:17@sha256:${HEX}`],
+    ['a three-part tag', `postgres:17.12.1@sha256:${HEX}`],
+  ]) {
+    test(`${name} is refused`, () => {
+      assert.match(check(image).join('\n'), /is not exactly 'postgres:<major>\.<minor>@sha256:<digest>'/);
+    });
+  }
+  test('a tag that is only a prefix of the server version is refused', () => {
+    assert.match(check(`postgres:17.1@sha256:${HEX}`).join('\n'), /image tag '17\.1' of job 'scenarios-pg' does not match server_version '17\.12'/);
   });
 });

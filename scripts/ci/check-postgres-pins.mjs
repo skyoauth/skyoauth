@@ -27,9 +27,10 @@
 // lockfile, so every job that runs this installs it first), and only the
 // parsed values are looked at: comments, quoting, flow style and aliases
 // make no difference. A postgres service is a service named `postgres`, or
-// any service whose image mentions postgres.
+// any service whose image mentions postgres; a job's `container:` image
+// that mentions postgres counts as one too.
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { parseDocument } from 'yaml';
@@ -49,12 +50,13 @@ const IMAGE = /^postgres:(\d+)\.(\d+)@sha256:[0-9a-f]{64}$/;
 const isMapping = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 // Returns
-//   images      job id -> the images of its postgres services, '' for a
-//               service named `postgres` that has none;
+//   images      job id -> the images of its postgres services and postgres
+//               `container:`, '' for a service named `postgres` that has
+//               none;
 //   unreadable  what keeps the file from being read as a workflow: a YAML
 //               error or warning (a duplicate key among them), or a `jobs`,
-//               job, `services`, service or image of the wrong type (an
-//               expression in place of a mapping).
+//               job, `services`, service, `container` or image of the wrong
+//               type (an expression in place of a mapping).
 export function scan(text) {
   const images = new Map();
   const unreadable = [];
@@ -70,13 +72,20 @@ export function scan(text) {
   if (!isMapping(workflow?.jobs)) return { images, unreadable: ["'jobs' is not a mapping"] };
   for (const [job, fields] of Object.entries(workflow.jobs)) {
     if (!isMapping(fields)) { unreadable.push(`job '${job}' is not a mapping`); continue; }
+    const add = (image) => images.set(job, [...(images.get(job) ?? []), image]);
+    if (fields.container !== undefined) {
+      // `container:` is the image itself, or a mapping with an `image:`.
+      const image = isMapping(fields.container) ? fields.container.image ?? '' : fields.container;
+      if (typeof image !== 'string') unreadable.push(`the container image of job '${job}' is not a string`);
+      else if (image.includes('postgres')) add(image);
+    }
     if (fields.services === undefined) continue;
     if (!isMapping(fields.services)) { unreadable.push(`'services' of job '${job}' is not a mapping`); continue; }
     for (const [name, service] of Object.entries(fields.services)) {
       if (!isMapping(service)) { unreadable.push(`service '${name}' of job '${job}' is not a mapping`); continue; }
       const image = service.image ?? '';
       if (typeof image !== 'string') { unreadable.push(`the image of service '${name}' of job '${job}' is not a string`); continue; }
-      if (name === 'postgres' || image.includes('postgres')) images.set(job, [...(images.get(job) ?? []), image]);
+      if (name === 'postgres' || image.includes('postgres')) add(image);
     }
   }
   return { images, unreadable };
@@ -90,13 +99,13 @@ export function pinProblems({ text, job, serverVersionNum, serverVersion, expect
   const { images, unreadable } = scan(text);
   if (unreadable.length > 0) return [`check-postgres-pins.mjs cannot read ci.yml: ${unreadable[0]}`];
   for (const [name, list] of images) {
-    if (!(name in expected)) return [`job '${name}' has a postgres service image but is not in EXPECTED_MAJORS of scripts/ci/check-postgres-pins.mjs; add it with its major version`];
-    if (list.length !== 1) return [`job '${name}' has ${list.length} postgres services; it needs exactly one`];
+    if (!Object.hasOwn(expected, name)) return [`job '${name}' has a postgres service image but is not in EXPECTED_MAJORS of scripts/ci/check-postgres-pins.mjs; add it with its major version`];
+    if (list.length !== 1) return [`job '${name}' has ${list.length} postgres images; it needs exactly one`];
   }
   for (const name of Object.keys(expected)) {
     if (!images.has(name)) return [`job '${name}' has no postgres service image (EXPECTED_MAJORS of scripts/ci/check-postgres-pins.mjs names it)`];
   }
-  if (!(job in expected)) return [`job '${job}' is not in EXPECTED_MAJORS of scripts/ci/check-postgres-pins.mjs`];
+  if (!Object.hasOwn(expected, job)) return [`job '${job}' is not in EXPECTED_MAJORS of scripts/ci/check-postgres-pins.mjs`];
   for (const [name, [image]] of images) {
     if (!IMAGE.test(image)) return [`job '${name}': image '${image}' is not exactly 'postgres:<major>.<minor>@sha256:<digest>' (no other form)`];
   }
@@ -137,4 +146,9 @@ function main(argv) {
   return 0;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) process.exit(main(process.argv.slice(2)));
+// Real paths on both sides: Node resolves a symlink in `import.meta.url` but
+// not in `argv[1]`, and a mismatch would skip the check and exit 0.
+const isMain = () => process.argv[1] !== undefined
+  && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+
+if (isMain()) process.exit(main(process.argv.slice(2)));
