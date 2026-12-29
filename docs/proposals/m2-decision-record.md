@@ -1,4 +1,4 @@
-# M2 decision record (C0)
+# M2 decision record
 
 M2 is the workload exchange, the issuer and the bearer gateway (tasks §4).
 This record fixes what its work packages build on: the owner's decisions, the
@@ -10,23 +10,26 @@ corrected.
 
 ## Work packages
 
+This record is work package 0. WPn here is Cn in the lead's plan; a `C` with two
+digits means a compatibility invariant in these documents.
+
 | ID | Content |
 | --- | --- |
-| C1 | `policy_revision` table and grants; replay digest-key configuration |
-| C2 | Pure JWS/JWK verification |
-| C3 | Selected-source verifier for `uploaded_jwks` |
-| C4 | Core: V4 `check_signable`, V2 `decide_exchange` |
-| C5 | Signer, issuer JWKS, metadata, `/admin/v1/issuer-keys` |
-| C6 | `/oauth/token`, reusable path |
-| C7 | Egress fetcher and `oidc_discovery` |
-| C8 | Core: V1 consumption and receipt, V3 finalizers |
-| C9 | Single-use path and finalize transaction |
-| C10 | Tenant secret resolver and TokenReview source |
-| C11 | ext_authz |
-| C12 | Rust client library |
-| C13 | Core: V5 live check; `/internal/v1/policy/check` |
-| C14 | Export and import v1 |
-| C15 | Retire the service `policy::` resolvers, documentation, task ticks |
+| WP1 | `policy_revision` table and grants; replay digest-key configuration |
+| WP2 | Pure JWS/JWK verification |
+| WP3 | Selected-source verifier for `uploaded_jwks` |
+| WP4 | Core: V4 `check_signable`, V2 `decide_exchange` |
+| WP5 | Signer, issuer JWKS, metadata, `/admin/v1/issuer-keys` |
+| WP6 | `/oauth/token`, reusable path |
+| WP7 | Egress fetcher and `oidc_discovery` |
+| WP8 | Core: V1 consumption and receipt, V3 finalizers |
+| WP9 | Single-use path and finalize transaction |
+| WP10 | Tenant secret resolver and TokenReview source |
+| WP11 | ext_authz |
+| WP12 | Rust client library |
+| WP13 | Core: V5 live check; `/internal/v1/policy/check` |
+| WP14 | Export and import v1 |
+| WP15 | Retire the service `policy::` resolvers, documentation, task ticks |
 
 The next free migration is `0017`.
 
@@ -37,7 +40,7 @@ by the lead). U11 stays open and blocks nothing here.
 
 | ID | Decision |
 | --- | --- |
-| U1 | Verus covers V1 to V5 (C4, C8, C13). V6, inbound key and claim acceptance, only if the cumulative time ratio is at most 2 at C9. The pilot's grant approval stays test-only. `verus-proof` becomes a required check at C6. |
+| U1 | Verus covers V1 to V5 (WP4, WP8, WP13). V6, inbound key and claim acceptance, only if the cumulative time ratio is at most 2 at WP9. The pilot's grant approval stays test-only. `verus-proof` becomes a required check at WP6. |
 | U2 | Issuer keys are ES256 only. Inbound algorithms are frozen to `RS256`, `PS256`, `ES256`, `ES384`, `ES512` and `EdDSA` under the deployment's algorithm policy. Post-quantum JWS waits for crypto agility. |
 | U3 | The signer runs in process and reads the active private key from a deployment-mounted file named by `signing_key_reference`. A serving replica does not mount the standby private key; promotion is a redeploy. KMS and PKCS#11 come later (T50.3). |
 | U4 | Replay digests are HMAC-SHA-256 under keys with versioned IDs from deployment configuration. Keys rotate at restart under the drain rule of the [migrations README](../../service/migrations/README.md). They are never stored in the database or exported. |
@@ -46,15 +49,15 @@ by the lead). U11 stays open and blocks nothing here.
 | U7 | The reference backend is TypeScript (`connect-node` and `jose`) under `tests/`. |
 | U8 | Live legs run a k3s stack inside the runner, with no persistent environment or secrets. `live-wif-negative` runs daily and on dispatch. |
 | U9 | `skyoauth-client` stays `publish = false` through M2, with a consumer test from a `cargo package` tarball. The crates.io name is chosen at release. |
-| U10 | One coding and one test session on M2, M1b as filler; revisited after C9. |
+| U10 | One coding and one test session on M2, M1b as filler; revisited after WP9. |
 
 Consequence of U3: from a standby promotion until the redeploy mounts the
 promoted key, no replica can sign, and `/oauth/token` answers as unavailable
 (OQ-ERR-7 below). Promotion itself is never refused (T20.2).
 
 Stop rule (the owner, AIP-0001 step 5): each pull request records wall and
-active time, proof edits, review findings and CI p95. The lead reports at C6
-and C13, warns at 2 times the estimate without verification and stops to ask
+active time, proof edits, review findings and CI p95. The lead reports at WP6
+and WP13, warns at 2 times the estimate without verification and stops to ask
 the owner as the ratio nears 3.
 
 ## Lead decisions on open questions
@@ -64,15 +67,15 @@ holds the question is updated by the work package that implements the answer.
 
 | Question | Decision | By |
 | --- | --- | --- |
-| OQ-API-5, policy check wire | JSON. 200 carries allow or deny, 503 unavailable; all `no-store` (ERR-051 to ERR-053). A checker that does not authenticate gets 401 (ERR-010). Field names are fixed by C13. | C13 |
-| OQ-API-8, metadata | RFC 8414. Lists only implemented grants: token exchange and the private delegation URI; nothing implies two-token delegation. See "For the lead" below. | C5 |
-| OQ-ERR-7, store unavailable at `/oauth/token` | 503 with a bounded `Retry-After` and `no-store`, never `invalid_grant`. The body's `error` is `temporarily_unavailable` (inferred). | C9 |
-| OQ-ERR-9, bearer stream end | The backend closes the stream at `exp`; Envoy `max_stream_duration` is the backstop. | C11 |
-| OQ-LT-11, cache values | Unknown-`kid` refetch at most once a minute per source; negative cache 60 s; discovery refresh at most 1 h; hard staleness at most 24 h. | C7 |
-| OQ-IR-11, repeated scope tokens | Deduplicated, as the core's sorted unique output already does. | C4 |
-| OQ-TP-7, versions | `skyoauth_profile_version` and the constraints `version` are independent; both are 1. | C5 |
-| OQ-IR-6, export names | Export v1 uses the storage names of tasks §3. | C14 |
-| Standby key at a live check | A token verifying under a `standby` key is denied and alerted (TP-082). | C13 |
+| OQ-API-5, policy check wire | JSON. 200 carries allow or deny, 503 unavailable; all `no-store` (ERR-051 to ERR-053). A checker that does not authenticate gets 401 (ERR-010). Field names are fixed by WP13. | WP13 |
+| OQ-API-8, metadata | RFC 8414. Lists only implemented grants: token exchange and the private delegation URI; nothing implies two-token delegation. See "For the lead" below. | WP5 |
+| OQ-ERR-7, store unavailable at `/oauth/token` | 503 with a bounded `Retry-After` and `no-store`, never `invalid_grant`. The body's `error` is `temporarily_unavailable` (inferred). | WP9 |
+| OQ-ERR-9, bearer stream end | The backend closes the stream at `exp`; Envoy `max_stream_duration` is the backstop. | WP11 |
+| OQ-LT-11, cache values | Unknown-`kid` refetch at most once a minute per source; negative cache 60 s; discovery refresh at most 1 h; hard staleness at most 24 h. | WP7 |
+| OQ-IR-11, repeated scope tokens | Deduplicated, as the core's sorted unique output already does. | WP4 |
+| OQ-TP-7, versions | `skyoauth_profile_version` and the constraints `version` are independent; both are 1. | WP5 |
+| OQ-IR-6, export names | Export v1 uses the storage names of tasks §3. | WP14 |
+| Standby key at a live check | A token verifying under a `standby` key is denied and alerted (TP-082). | WP13 |
 | Test pins | Envoy Gateway v1.10.x, as design §13 cites, with its Envoy; a pinned k3s. | T1 |
 
 ## Proof map
@@ -83,7 +86,7 @@ it accepts exactly what the specification permits and names the refusal
 otherwise, with its precedence (AIP-0001, "Four rules for the interfaces").
 "Outside" is what the proof takes as given and tests must still show.
 
-### V4: `check_signable` (C4)
+### V4: `check_signable` (WP4)
 
 | Theorem: a `Signable` exists only if | Requirements |
 | --- | --- |
@@ -101,7 +104,7 @@ the signer serializes those members and nothing else is shown by byte
 fixtures (TP-045, A30). Key custody, `kid` choice, the sink record and the
 signature itself are the signer's.
 
-### V2: `decide_exchange` (C4)
+### V2: `decide_exchange` (WP4)
 
 | Theorem | Requirements |
 | --- | --- |
@@ -118,9 +121,9 @@ signature itself are the signer's.
 Outside: the precedence of request-shape errors and of proof verification over
 all of these (the adapter's order, under test); that the authority was read
 completely and by one tenant; signature, issuer and audience checks of the
-proof (C2, C3).
+proof (WP2, WP3).
 
-### V1: consumption rows and receipt (C8)
+### V1: consumption rows and receipt (WP8)
 
 | Theorem | Requirements |
 | --- | --- |
@@ -132,7 +135,7 @@ proof (C2, C3).
 Outside: the digests, atomicity across replicas, the commit, and that rows
 survive restore.
 
-### V3: finalizers (C8)
+### V3: finalizers (WP8)
 
 | Theorem | Requirements |
 | --- | --- |
@@ -145,7 +148,7 @@ survive restore.
 Outside: the locks, their order and writer progress (two-connection tests), the
 time sample, and that the permit is used once inside the transaction.
 
-### V5: live check (C13)
+### V5: live check (WP13)
 
 | Theorem | Requirements |
 | --- | --- |
@@ -163,11 +166,11 @@ The types are the core's: byte strings of one kind per identity (`opaque`),
 `Claim`, `Binding`, `ScopeToken`, `ScopeRequest` and `ScopeCeilings` as they
 are today, and `Microseconds`. Constructors of results are private, so an
 adapter cannot make a `Signable`, `Pending` or `IssuancePermit` of its own.
-The signatures are the shape; C4, C8 and C13 may add members that a theorem
+The signatures are the shape; WP4, WP8 and WP13 may add members that a theorem
 needs, and say so in their pull request.
 
 ```rust
-// C4, V4. The signer takes a `Signable` and nothing else.
+// WP4, V4. The signer takes a `Signable` and nothing else.
 pub fn check_signable(claims: WifClaims, rules: &SigningRules)
     -> Result<Signable, Unsignable>;
 
@@ -183,7 +186,7 @@ pub struct WifClaims {
 }
 pub struct SigningRules { pub issuer: Issuer, pub audiences: Vec<Audience> }
 
-// C4, V2.
+// WP4, V2.
 pub fn decide_exchange(
     request: &ExchangeRequest,     // mode, source, grant, audience, scope
     evidence: &VerifiedEvidence,   // source, its revision, claims, proof exp,
@@ -206,7 +209,7 @@ pub enum Refusal {
     Malformed,           // input the decision is not defined on
 }
 
-// C8, V1 and V3.
+// WP8, V1 and V3.
 pub fn finish_reusable(
     candidate: Candidate,
     current: &Authority,
@@ -229,7 +232,7 @@ impl IssuancePermit {
     pub fn claims(self) -> WifClaims; // then `check_signable`
 }
 
-// C13, V5.
+// WP13, V5.
 pub fn decide_live_check(
     request: &CheckRequest, // action, resource dimensions
     token: &VerifiedToken,  // verified claims and the signing key's state
@@ -247,7 +250,7 @@ that transaction begins, so a refusal at the end can burn a proof.
 
 Found while writing this; each needs a decision before the work package named.
 
-1. **Constraint schemas are not defined (C4).** IR-141 has dimensions defined
+1. **Constraint schemas are not defined (WP4).** IR-141 has dimensions defined
    per resource server by the versioned schemas listed in
    `constraint_versions`, but that column holds any JSON and nothing gives a
    member a meaning. Proposed for M2: the core treats constraints as version 1
@@ -257,9 +260,9 @@ Found while writing this; each needs a decision before the work package named.
    dimension only the service names added, and an empty intersection refused.
    This does not meet IR-140's "unknown field denies" at issuance; a backend
    still denies a dimension it does not know.
-2. **RFC 8414 with no authorization endpoint (C5).** RFC 8414 makes
+2. **RFC 8414 with no authorization endpoint (WP5).** RFC 8414 makes
    `response_types_supported` required and omits empty arrays, and M2
    implements no response type; its default for
    `token_endpoint_auth_methods_supported` is `client_secret_basic`, so M2
    must publish `["none"]`. Both readings are from memory: the RFC was not
-   reachable from the session that wrote this. C5 checks them.
+   reachable from the session that wrote this. WP5 checks them.
