@@ -1785,16 +1785,20 @@ async fn a_grant_a_policy_snapshot_names_is_not_deleted() {
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    let before = snapshot(&pool).await;
-    let mut tx = pool.begin().await.unwrap();
-    refused(
-        admin::delete_service_grant(&mut tx, &r, ("ten_a", "grt_off", 1), ACK).await,
-        "Registry(Invariant { kind: ForeignKey, \
-         constraint: Some(\"policy_revision_grant_id_fkey\") })",
-    );
-    tx.rollback().await.unwrap();
-    assert_eq!(snapshot(&pool).await, before);
-    assert_eq!(grant(&pool, "grt_off").await.status, Status::Disabled);
+    // Applied directly or gated, refused at the request: nothing is written
+    // or queued, so the transaction commits.
+    for (gated, acknowledged) in [(false, ACK), (true, false)] {
+        set_policy(&pool, gated, false).await;
+        let before = snapshot(&pool).await;
+        let mut tx = pool.begin().await.unwrap();
+        refused(
+            admin::delete_service_grant(&mut tx, &r, ("ten_a", "grt_off", 1), acknowledged).await,
+            "Registry(Guard)",
+        );
+        tx.commit().await.unwrap();
+        assert_eq!(snapshot(&pool).await, before, "gated: {gated}");
+        assert_eq!(grant(&pool, "grt_off").await.status, Status::Disabled);
+    }
     db.drop([pool]).await;
 }
 

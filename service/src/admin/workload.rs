@@ -2771,12 +2771,12 @@ pub async fn disable_service_grant(
 /// it writes nothing whatever the mode. Nothing in the schema references a
 /// grant but its own list rows and the `0017` policy snapshots (inferred:
 /// no approval or audit-required record names a grant in M1a). A grant that
-/// a `policy_revision` row names has issued and is disable-only: the
-/// delete's statement fails on `policy_revision_grant_id_fkey`
-/// ([`RegistryError::Invariant`], `ForeignKey`, 409 `conflict`; at the
-/// approve of a pending delete, 409 `not_approvable`) and writes nothing; it
-/// is not checked before the gate, so such a delete may still be requested
-/// as pending. A widening
+/// a `policy_revision` row names has issued and is disable-only: its delete
+/// is [`RegistryError::Guard`] (409 `conflict`), checked before the gate, so
+/// it writes and queues nothing. A snapshot written after that check, or
+/// after a pending delete's request, makes the `DELETE` fail on
+/// `policy_revision_grant_id_fkey` (at the approve, 409 `not_approvable`).
+/// A widening
 /// write (D3: "DELETE of a disabled, unreferenced binding or grant"), gated
 /// as [`create_service_grant`] is, and refused in a disabled tenant, as
 /// every write that is not disable-only.
@@ -2809,6 +2809,7 @@ pub async fn delete_service_grant(
         let before = registry::get_service_grant(&mut **transaction, tenant_id, id).await?;
         check_revision(before.revision, expected_revision)?;
         check_deletable(&before)?;
+        check_no_policy_snapshot(transaction, tenant_id, id).await?;
         let mode = widening_mode(transaction, acknowledge_widening, gated.security_admin()).await?;
         check_tenant(transaction, tenant_id, false).await?;
         let outcome = match mode {
@@ -2844,6 +2845,31 @@ pub async fn delete_service_grant(
 /// a `service_grant_delete`.
 pub(crate) fn check_deletable(grant: &ServiceGrant) -> Result<(), AdminWriteError> {
     if grant.status != Status::Disabled || grant.mode == GrantMode::Impersonation {
+        Err(RegistryError::Guard.into())
+    } else {
+        Ok(())
+    }
+}
+
+/// A grant that a `policy_revision` row names has issued and is disable-only
+/// (ADR-008, Context): its delete is [`RegistryError::Guard`], read before
+/// the gate so that it is not requested as pending either. A row written
+/// after this read is refused by `policy_revision_grant_id_fkey` as the
+/// `DELETE` runs.
+async fn check_no_policy_snapshot(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: &str,
+    grant_id: &str,
+) -> Result<(), AdminWriteError> {
+    let named: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM policy_revision \
+         WHERE tenant_id = $1 AND grant_id = $2)",
+    )
+    .bind(tenant_id)
+    .bind(grant_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    if named {
         Err(RegistryError::Guard.into())
     } else {
         Ok(())
