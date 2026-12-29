@@ -208,14 +208,14 @@ pub enum CredentialFlag {
     /// add`: no credential of the client's, read as [`Self::Body`] is
     /// ([`read_public_key`]).
     PublicKey,
-    /// `--pkcs11-module`: the PKCS#11 module, checked ([`check_module`])
+    /// `--pkcs11-module`: the PKCS#11 module, checked (`check_module`)
     /// and loaded, never read here.
     Pkcs11Module,
     /// `--pkcs11-token`: the token's label (no file).
     Pkcs11Token,
     /// `--pkcs11-object`: the key objects' label (no file).
     Pkcs11Object,
-    /// `--pkcs11-pin-file`: the user PIN's file ([`read_pin`]).
+    /// `--pkcs11-pin-file`: the user PIN's file (`read_pin`).
     Pkcs11PinFile,
 }
 
