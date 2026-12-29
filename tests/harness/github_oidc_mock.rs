@@ -1,24 +1,36 @@
 //! Self-tests of the GitHub OIDC mock (`skyoauth_scenarios::github_oidc`)
 //! and of its signer (`skyoauth_scenarios::jws`): the served documents,
 //! the per-mock fetch counter, held and replaced replies, key rotation,
-//! the enterprise slug, TLS, and tokens that verify under the served key.
+//! the enterprise slug, TLS, and tokens that verify under the served key;
+//! and that contact which never reaches the handler (a bare connect, plain
+//! HTTP to a TLS mock, a failed handshake, a request the parser refuses)
+//! is still seen, so a "no contact" negative cannot pass vacuously.
 //!
 //! Signatures are checked with rustls's own aws-lc-rs verifier for
 //! RSA_PKCS1_SHA256 over the key the mock served in its JWKS, so neither
 //! the signer nor the JWK encoder checks itself. A helper's tests, not
 //! scenario tests: no name here matches `a\d\d_`.
 
-use std::thread;
+use std::{
+    io::{Read, Write},
+    net::TcpStream,
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 
-use rustls::{SignatureScheme, crypto::aws_lc_rs};
+use rustls::{
+    ClientConfig, ClientConnection, RootCertStore, SignatureScheme, StreamOwned, crypto::aws_lc_rs,
+};
 use serde_json::{Value, json};
 use skyoauth_scenarios::{
+    fixtures,
     github_oidc::{
         DEFAULT_KID, DISCOVERY_PATH, Fetches, GITHUB_ISSUER, GithubClaims, GithubOidc, JWKS_PATH,
         OTHER_RSA_ENTRY, REPOSITORY, WORKFLOW_REF,
     },
     jws::{RsaKey, b64url, b64url_decode},
-    mock_http::{Gate, Reply, Response},
+    mock_http::{DEADLINE, Gate, Logged, Reply, Response},
 };
 
 use super::mock_client::{get, request};
@@ -354,6 +366,7 @@ fn a_held_fetch_is_counted_before_it_is_answered() {
     assert_eq!(mock.server().in_flight(), 1);
     gate.open();
     assert_eq!(held.join().unwrap(), 200);
+    assert_eq!(gate.expired(), 0, "released by open, not by the deadline");
     assert_eq!(mock.server().in_flight(), 0);
     assert_eq!(mock.server().in_flight_peak(), 1);
 }
@@ -375,6 +388,7 @@ fn held_fetches_show_their_concurrency() {
     for call in calls {
         assert_eq!(call.join().unwrap(), 500);
     }
+    assert_eq!(gate.expired(), 0);
     assert_eq!(mock.server().in_flight_peak(), 3);
     assert_eq!(mock.fetches(), fetches(0, 3, 0));
 }
@@ -469,4 +483,125 @@ fn pull_request_claims_differ_from_push_claims_together() {
         .set("run_attempt", 2);
     assert_eq!(claims.get("job_workflow_ref"), None);
     assert_eq!(claims.get("run_attempt"), Some(&json!(2)));
+}
+
+/// Sends `bytes` on a plain connection to `mock`, closes the sending half
+/// and reads until the server closes it, whatever it answers.
+fn send_raw(mock: &GithubOidc, bytes: &[u8]) -> Vec<u8> {
+    let mut stream = TcpStream::connect(mock.server().address()).unwrap();
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    stream.write_all(bytes).unwrap();
+    // Nothing more comes: a TLS server waiting for the rest of what it
+    // read as a record sees the end at once.
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    answer
+}
+
+fn status_line(answer: &[u8]) -> String {
+    let text = String::from_utf8_lossy(answer);
+    text.split("\r\n").next().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn a_bare_connect_is_a_connection_and_no_fetch() {
+    let mock = GithubOidc::start();
+    assert_eq!(mock.server().connections(), 0, "no contact yet");
+    drop(TcpStream::connect(mock.server().address()).unwrap());
+    assert!(mock.server().wait_for_connections(1));
+    assert_eq!(mock.server().connections(), 1);
+    assert_eq!(mock.fetches(), Fetches::default(), "no request was read");
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn plain_http_to_a_tls_mock_is_a_connection_and_no_fetch() {
+    let mock = GithubOidc::builder().tls().start();
+    let request = format!("GET {DISCOVERY_PATH} HTTP/1.1\r\nhost: x\r\n\r\n");
+    let answer = send_raw(&mock, request.as_bytes());
+    assert!(!answer.starts_with(b"HTTP/"), "no HTTP answer over TLS");
+    assert!(mock.server().wait_for_connections(1));
+    assert_eq!(mock.fetches(), Fetches::default());
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn a_failed_handshake_is_a_connection_and_no_fetch() {
+    let mock = GithubOidc::builder().tls().start();
+    // A client that trusts another CA than the mock's leaf chains to.
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(fixtures::tls_certificate("unrelated_ca"))
+        .unwrap();
+    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connection =
+        ClientConnection::new(Arc::new(config), "127.0.0.1".try_into().unwrap()).unwrap();
+    let stream = TcpStream::connect(mock.server().address()).unwrap();
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    let mut tls = StreamOwned::new(connection, stream);
+    let request = format!("GET {DISCOVERY_PATH} HTTP/1.1\r\nhost: x\r\n\r\n");
+    let sent = tls
+        .write_all(request.as_bytes())
+        .and_then(|()| tls.flush())
+        .and_then(|()| tls.read_to_end(&mut Vec::new()));
+    assert!(sent.is_err(), "the client refuses the mock's certificate");
+    assert!(mock.server().wait_for_connections(1));
+    assert_eq!(mock.fetches(), Fetches::default());
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn a_request_the_parser_refuses_is_logged_and_counted_as_other() {
+    let mock = GithubOidc::start();
+    let chunked = format!(
+        "POST {JWKS_PATH} HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"
+    );
+    assert_eq!(
+        status_line(&send_raw(&mock, chunked.as_bytes())),
+        "HTTP/1.1 501 Not Implemented"
+    );
+    let oversized = format!(
+        "POST {JWKS_PATH} HTTP/1.1\r\nhost: x\r\ncontent-length: {}\r\n\r\n",
+        skyoauth_scenarios::mock_http::MAX_BODY + 1
+    );
+    assert_eq!(
+        status_line(&send_raw(&mock, oversized.as_bytes())),
+        "HTTP/1.1 413 Content Too Large"
+    );
+    assert_eq!(
+        status_line(&send_raw(&mock, b"NONSENSE\r\n\r\n")),
+        "HTTP/1.1 400 Bad Request"
+    );
+    assert_eq!(mock.server().connections(), 3);
+    assert_eq!(mock.server().refusals(), 3);
+    assert_eq!(mock.fetches(), fetches(0, 0, 3), "refusals count as other");
+    let refused = |method: &str, target: &str, status| Logged {
+        method: method.to_owned(),
+        target: target.to_owned(),
+        refused: Some(status),
+    };
+    assert_eq!(
+        mock.requests(),
+        [
+            refused("POST", JWKS_PATH, 501),
+            refused("POST", JWKS_PATH, 413),
+            refused("NONSENSE", "", 400),
+        ]
+    );
+}
+
+#[test]
+fn a_gate_records_a_wait_its_deadline_ended() {
+    let gate = Gate::closed_with_deadline(Duration::from_millis(20));
+    assert!(!gate.wait(), "the gate stayed closed");
+    assert_eq!(gate.expired(), 1);
+    gate.open();
+    assert!(gate.wait());
+    assert_eq!(gate.expired(), 1, "an open gate's wait does not expire");
+    assert_eq!(Gate::closed().expired(), 0);
 }

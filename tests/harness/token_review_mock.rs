@@ -4,11 +4,15 @@
 //! requests, replaced and held replies, two clusters and TLS. A helper's
 //! tests, not scenario tests: no name here matches `a\d\d_`.
 
-use std::thread;
+use std::{
+    io::{Read, Write},
+    net::TcpStream,
+    thread,
+};
 
 use serde_json::{Value, json};
 use skyoauth_scenarios::{
-    mock_http::{Gate, Reply, Response},
+    mock_http::{DEADLINE, Gate, Reply, Response},
     token_review::{DEFAULT_AUDIENCE, ServiceAccountToken, TOKEN_REVIEW_PATH, TokenReviewMock},
 };
 
@@ -64,10 +68,10 @@ fn status(answer: &Answer, token: &str) -> Value {
 #[test]
 fn a_known_token_is_authenticated_with_its_service_account_and_pod() {
     let mock = TokenReviewMock::start(REVIEWER);
-    assert_eq!(
-        mock.review_url(),
-        format!("{}{TOKEN_REVIEW_PATH}", mock.endpoint())
-    );
+    let base = mock.server().base_url();
+    assert!(base.starts_with("http://127.0.0.1:"), "{base}");
+    assert_eq!(mock.endpoint(), format!("{base}/"), "the API server URL");
+    assert_eq!(mock.review_url(), format!("{base}{TOKEN_REVIEW_PATH}"));
     mock.issue(
         "projected-1",
         workload()
@@ -272,7 +276,7 @@ fn malformed_requests_are_refused() {
         assert_eq!(answer.status, 400, "{}", String::from_utf8_lossy(body));
         assert_eq!(answer.json()["reason"], "BadRequest");
     }
-    let other = format!("{}/api/v1/namespaces", mock.endpoint());
+    let other = format!("{}api/v1/namespaces", mock.endpoint());
     assert_eq!(request("POST", &other, &auth, b"{}").status, 404);
     assert_eq!(
         mock.calls().len(),
@@ -319,6 +323,7 @@ fn a_replaced_or_held_reply_is_given_to_an_authorized_reviewer() {
     for call in calls {
         assert_eq!(call.join().unwrap(), 201);
     }
+    assert_eq!(gate.expired(), 0);
     assert_eq!(mock.server().in_flight_peak(), 2);
     assert_eq!(mock.calls_for("t"), 4);
 }
@@ -361,5 +366,30 @@ fn the_mock_serves_tls_with_the_fixture_leaf() {
     assert!(
         skyoauth_scenarios::mock_http::tls_server_ca_pem()
             .starts_with("-----BEGIN CERTIFICATE-----")
+    );
+}
+
+#[test]
+fn contact_outside_a_parsed_review_is_only_in_the_server_counts() {
+    let mock = TokenReviewMock::start(REVIEWER);
+    assert_eq!(mock.server().connections(), 0, "no contact yet");
+    drop(TcpStream::connect(mock.server().address()).unwrap());
+    assert!(mock.server().wait_for_connections(1));
+    let mut stream = TcpStream::connect(mock.server().address()).unwrap();
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    let chunked = format!(
+        "POST {TOKEN_REVIEW_PATH} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {REVIEWER}\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"
+    );
+    stream.write_all(chunked.as_bytes()).unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    assert!(answer.starts_with(b"HTTP/1.1 501 "));
+    assert_eq!(mock.server().connections(), 2);
+    assert!(mock.calls().is_empty(), "calls() sees parsed reviews only");
+    let logged = mock.server().requests();
+    assert_eq!(logged.len(), 1);
+    assert_eq!(
+        (logged[0].target.as_str(), logged[0].refused),
+        (TOKEN_REVIEW_PATH, Some(501))
     );
 }

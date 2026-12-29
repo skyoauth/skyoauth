@@ -10,8 +10,19 @@
 //! bodies are not read (501): the mocks' clients send bodies of known size.
 //!
 //! What a test can observe and steer, with no sleep anywhere:
+//! - every accepted TCP connection (`MockServer::connections`), counted by
+//!   the accept loop before anything is read, so a bare connect, a failed
+//!   TLS handshake or plain HTTP sent to a TLS mock counts too, and a wait
+//!   until a given number arrived (`wait_for_connections`). **A "no contact"
+//!   assertion (no fetch, no probe of a source that was not selected)
+//!   checks `connections() == 0`**: a mock's own counters (the GitHub
+//!   mock's `fetches`, the TokenReview mock's `calls`) see only requests
+//!   that were parsed, or, for `fetches`, refused by the parser;
 //! - every request, in arrival order (`MockServer::requests`), logged
 //!   before the handler runs, so a request still held is already there;
+//!   a request the parser refuses (400, 413, 431, 501) is logged too, with
+//!   its status in `Logged::refused`, and never reaches the handler
+//!   (`MockServer::refusals` counts them);
 //! - how many requests are inside a handler now and at most so far
 //!   (`in_flight`, `in_flight_peak`), and a wait, on a condition variable
 //!   up to a deadline, until a given number are (`wait_for_in_flight`): the
@@ -19,7 +30,14 @@
 //!   ("Outbound calls (#589)") is tested with these and a [`Gate`];
 //! - a [`Gate`] a handler blocks on until the test opens it (a held answer
 //!   for a time-out test, or several held calls for a concurrency test),
-//!   with a wait until a given number of requests are held on it.
+//!   with a wait until a given number of requests are held on it, and a
+//!   count of waits its deadline ended (`Gate::expired`).
+//!
+//! A mock that a component of the service talks to is started with TLS:
+//! the service's discovery, JWKS and TokenReview clients reach HTTPS
+//! destinations (design §5.4: a fixed HTTPS API endpoint for TokenReview).
+//! Plain HTTP is for the mocks' own self-tests and for clients that are not
+//! the service's.
 //!
 //! With TLS the server presents the fixture leaf `server_localhost`
 //! (`_tls/tls.test-key.json`, SAN `localhost`, `127.0.0.1`, `::1`), which
@@ -169,16 +187,35 @@ impl Reply {
 /// waits with [`Gate::wait_for_waiters`]: a request is counted before it
 /// waits here, while [`MockServer::wait_for_in_flight`] can return before
 /// the handler has counted anything.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Gate {
-    /// (open, requests waiting now)
-    state: Mutex<(bool, usize)>,
+    /// (open, requests waiting now, waits the deadline ended)
+    state: Mutex<(bool, usize, usize)>,
     changed: Condvar,
+    deadline: Duration,
 }
 
 impl Gate {
+    /// A closed gate whose waits end after [`DEADLINE`].
     pub fn closed() -> Arc<Self> {
-        Arc::new(Self::default())
+        Self::closed_with_deadline(DEADLINE)
+    }
+
+    /// A closed gate whose waits end after `deadline` (a test of the
+    /// expiry itself; a held request should use [`Gate::closed`]).
+    pub fn closed_with_deadline(deadline: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((false, 0, 0)),
+            changed: Condvar::new(),
+            deadline,
+        })
+    }
+
+    /// How many waits ended at the deadline with the gate still closed: a
+    /// test whose held request must have been released by `open` asserts
+    /// this is 0.
+    pub fn expired(&self) -> usize {
+        self.state.lock().unwrap().2
     }
 
     pub fn open(&self) {
@@ -186,17 +223,22 @@ impl Gate {
         self.changed.notify_all();
     }
 
-    /// Blocks until the gate is open; `false` if [`DEADLINE`] passed
-    /// first (the request then goes on, so a failing test never hangs).
+    /// Blocks until the gate is open; `false` if the gate's deadline
+    /// passed first (the request then goes on, so a failing test never
+    /// hangs, and [`Gate::expired`] counts it).
     pub fn wait(&self) -> bool {
         let mut guard = self.state.lock().unwrap();
         guard.1 += 1;
         self.changed.notify_all();
         let (mut guard, _) = self
             .changed
-            .wait_timeout_while(guard, DEADLINE, |state| !state.0)
+            .wait_timeout_while(guard, self.deadline, |state| !state.0)
             .unwrap();
         guard.1 -= 1;
+        if !guard.0 {
+            guard.2 += 1;
+        }
+        self.changed.notify_all();
         guard.0
     }
 
@@ -217,15 +259,20 @@ pub trait Handler: Send + Sync + 'static {
     fn handle(&self, request: &Request) -> Response;
 }
 
-/// One logged request: what arrived, in order.
+/// One logged request: what arrived, in order. For a request the parser
+/// refused, `method` and `target` are what its request line held (empty
+/// when it had none that could be read) and `refused` is the status sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Logged {
     pub method: String,
     pub target: String,
+    pub refused: Option<u16>,
 }
 
 #[derive(Default)]
 struct Shared {
+    /// Accepted connections.
+    connections: Mutex<usize>,
     log: Mutex<Vec<Logged>>,
     /// (now, peak)
     in_flight: Mutex<(usize, usize)>,
@@ -290,6 +337,8 @@ impl MockServer {
                         break;
                     }
                     let Ok(stream) = stream else { continue };
+                    *shared.connections.lock().unwrap() += 1;
+                    shared.changed.notify_all();
                     let (handler, shared, tls) = (handler.clone(), shared.clone(), tls.clone());
                     std::thread::spawn(move || serve(stream, tls, &*handler, &shared));
                 }
@@ -314,9 +363,38 @@ impl MockServer {
         format!("{scheme}://{}", self.address)
     }
 
-    /// Every request so far, in arrival order.
+    /// Every TCP connection accepted so far, whether or not a request
+    /// was read from it. `0` is the "no contact" assertion.
+    pub fn connections(&self) -> usize {
+        *self.shared.connections.lock().unwrap()
+    }
+
+    /// Waits until at least `count` connections were accepted; `false` if
+    /// [`DEADLINE`] passed first.
+    pub fn wait_for_connections(&self, count: usize) -> bool {
+        let guard = self.shared.connections.lock().unwrap();
+        let (guard, _) = self
+            .shared
+            .changed
+            .wait_timeout_while(guard, DEADLINE, |n| *n < count)
+            .unwrap();
+        *guard >= count
+    }
+
+    /// Every request so far, in arrival order, refused ones included.
     pub fn requests(&self) -> Vec<Logged> {
         self.shared.log.lock().unwrap().clone()
+    }
+
+    /// How many requests the parser refused (logged with `refused`).
+    pub fn refusals(&self) -> u64 {
+        self.shared
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.refused.is_some())
+            .count() as u64
     }
 
     /// Requests inside a handler now.
@@ -385,12 +463,21 @@ fn exchange(stream: &mut impl ReadWrite, handler: &dyn Handler, shared: &Shared)
             shared.log.lock().unwrap().push(Logged {
                 method: request.method.clone(),
                 target: request.target.clone(),
+                refused: None,
             });
             let _inside = shared.enter();
             handler.handle(&request)
         }
         Err(Refused::Io) => return,
-        Err(Refused::Status(status)) => Response::status(status),
+        Err(Refused::Status(status, line)) => {
+            let mut parts = line.split(' ');
+            shared.log.lock().unwrap().push(Logged {
+                method: parts.next().unwrap_or_default().to_owned(),
+                target: parts.next().unwrap_or_default().to_owned(),
+                refused: Some(status),
+            });
+            Response::status(status)
+        }
     };
     let _ = write_response(stream, &response);
 }
@@ -400,7 +487,18 @@ impl<T: Read + Write> ReadWrite for T {}
 
 enum Refused {
     Io,
-    Status(u16),
+    /// The status sent and the request line, as far as it could be read.
+    Status(u16, String),
+}
+
+/// The first line of `buffer`, lossily, at most 256 bytes.
+fn first_line(buffer: &[u8]) -> String {
+    let end = buffer
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(buffer.len())
+        .min(256);
+    String::from_utf8_lossy(&buffer[..end]).into_owned()
 }
 
 fn read_request(stream: &mut impl Read) -> Result<Request, Refused> {
@@ -412,7 +510,7 @@ fn read_request(stream: &mut impl Read) -> Result<Request, Refused> {
             break end;
         }
         if buffer.len() > MAX_HEAD {
-            return Err(Refused::Status(431));
+            return Err(Refused::Status(431, first_line(&buffer)));
         }
         if started.elapsed() > DEADLINE {
             return Err(Refused::Io);
@@ -422,20 +520,22 @@ fn read_request(stream: &mut impl Read) -> Result<Request, Refused> {
             Ok(n) => buffer.extend_from_slice(&chunk[..n]),
         }
     };
-    let head = std::str::from_utf8(&buffer[..head_end]).map_err(|_| Refused::Status(400))?;
+    let line = first_line(&buffer[..head_end]);
+    let refuse = |status: u16| Refused::Status(status, line.clone());
+    let head = std::str::from_utf8(&buffer[..head_end]).map_err(|_| refuse(400))?;
     let mut lines = head.split("\r\n");
     let mut start = lines.next().unwrap_or_default().split(' ');
     let (Some(method), Some(target), Some(version), None) =
         (start.next(), start.next(), start.next(), start.next())
     else {
-        return Err(Refused::Status(400));
+        return Err(refuse(400));
     };
     if !version.starts_with("HTTP/1.") || method.is_empty() || !target.starts_with('/') {
-        return Err(Refused::Status(400));
+        return Err(refuse(400));
     }
     let mut headers = Vec::new();
     for line in lines {
-        let (name, value) = line.split_once(':').ok_or(Refused::Status(400))?;
+        let (name, value) = line.split_once(':').ok_or_else(|| refuse(400))?;
         headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
     }
     let mut request = Request {
@@ -445,14 +545,14 @@ fn read_request(stream: &mut impl Read) -> Result<Request, Refused> {
         body: Vec::new(),
     };
     if request.header("transfer-encoding").is_some() {
-        return Err(Refused::Status(501));
+        return Err(refuse(501));
     }
     let length = match request.header("content-length") {
         None => 0,
-        Some(value) => value.parse::<usize>().map_err(|_| Refused::Status(400))?,
+        Some(value) => value.parse::<usize>().map_err(|_| refuse(400))?,
     };
     if length > MAX_BODY {
-        return Err(Refused::Status(413));
+        return Err(refuse(413));
     }
     let mut body = buffer.split_off(head_end + 4);
     while body.len() < length {

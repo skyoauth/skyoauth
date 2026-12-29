@@ -8,7 +8,16 @@
 //! non-selected source") is one [`GithubOidc::fetches`] per source: start a
 //! mock per source and assert each one's counts. A request counts when it
 //! arrives, before any held reply, whatever its method and whatever the
-//! answer; a request to another path counts as `other`.
+//! answer; a request to another path counts as `other`, and so does one
+//! the server's parser refused (400, 413, 431, 501), whatever its path.
+//! Contact that never becomes a request (a bare connect, a failed TLS
+//! handshake, plain HTTP sent to a TLS mock) is in no fetch count: a "no
+//! fetch" negative of a source that was not selected asserts
+//! `server().connections() == 0` as well as `fetches() == Fetches::default()`.
+//!
+//! A mock that the service's fetcher reads is started with
+//! [`GithubOidcBuilder::tls`] (`mock_http`: mocks facing the service are
+//! TLS); plain HTTP is for the self-tests.
 //!
 //! The issuer a mock advertises (`issuer` in its discovery document, `iss`
 //! in its tokens) is independent of where it is served. By default it is
@@ -62,7 +71,7 @@ pub const JWKS_PATH: &str = "/.well-known/jwks";
 pub struct Fetches {
     pub discovery: u64,
     pub jwks: u64,
-    /// Requests to any other path.
+    /// Requests to any other path, and requests the parser refused.
     pub other: u64,
 }
 
@@ -323,9 +332,11 @@ impl GithubOidc {
         &self.server
     }
 
-    /// The fetches counted so far.
+    /// The fetches counted so far, the parser's refusals in `other`.
     pub fn fetches(&self) -> Fetches {
-        *self.state.fetches.lock().unwrap()
+        let mut fetches = *self.state.fetches.lock().unwrap();
+        fetches.other += self.server.refusals();
+        fetches
     }
 
     /// Every request so far, in arrival order.
@@ -453,9 +464,13 @@ pub const WORKFLOW_REF: &str = "example/release/.github/workflows/deploy.yml@ref
 
 impl GithubClaims {
     /// A `push` to `refs/heads/main` of [`REPOSITORY`] in environment
-    /// `production`, by an ordinary job: `job_workflow_ref` equals
-    /// `workflow_ref`. `aud` is GitHub's default for the owner; a test sets
-    /// the audience its source expects.
+    /// `production`, by an ordinary job, with `job_workflow_ref` equal to
+    /// `workflow_ref`. **Unverified:** whether a real token of an ordinary
+    /// job carries `job_workflow_ref`, and byte-equal to `workflow_ref`, is
+    /// to be checked on real `push` and `pull_request` tokens before WP4
+    /// (M2 decision record, "Bindings (#588; WP21)"); a test that depends on
+    /// either sets or removes the claim itself. `aud` is GitHub's default
+    /// for the owner; a test sets the audience its source expects.
     pub fn push(issuer: &str, iat: i64, jti: &str) -> Self {
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let claims = json!({

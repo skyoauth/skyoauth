@@ -29,7 +29,18 @@
 //!
 //! Like the GitHub mock it serves plain HTTP or TLS with the fixture leaf
 //! `server_localhost` ([`TokenReviewMock::start_tls`]); the source's CA
-//! bundle is then `mock_http::tls_server_ca_pem`.
+//! bundle is then `mock_http::tls_server_ca_pem`. A mock the service's
+//! TokenReview client calls is started with TLS: the source's endpoint is a
+//! fixed HTTPS API endpoint (design §5.4); plain HTTP is for the
+//! self-tests.
+//!
+//! [`TokenReviewMock::calls`] records only requests to
+//! [`TOKEN_REVIEW_PATH`] that the server parsed: a request to another path
+//! (404) and one the parser refused are in `server().requests()` only, and
+//! contact that never became a request (a bare connect, a failed TLS
+//! handshake) only in `server().connections()`. A "no probe" negative of a
+//! cluster that was not selected (A28) asserts `server().connections() ==
+//! 0`.
 
 use std::{
     collections::BTreeMap,
@@ -203,9 +214,11 @@ impl TokenReviewMock {
         Self { server, state }
     }
 
-    /// The API server URL: the source's `token_review_endpoint` base.
+    /// The API server URL, `<scheme>://127.0.0.1:<port>/` with its
+    /// trailing slash: the source's `token_review_endpoint` base. The full
+    /// review URL is [`TokenReviewMock::review_url`].
     pub fn endpoint(&self) -> String {
-        self.server.base_url()
+        format!("{}/", self.server.base_url())
     }
 
     /// The full TokenReview URL.

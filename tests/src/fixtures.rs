@@ -2,11 +2,13 @@
 //! file that the provider mocks use (docs/testing/conformance-layout.md
 //! §1.3).
 //!
-//! `fixtures_dir` is this package's one reader of the fixture path: it
+//! `fixtures_dir` is how this library resolves the fixture path: it
 //! asserts that the directory exists (§1.3, "Each reader has its own fixture
-//! path"). The `pg` target's `harness::admin_tls` has a fuller reader of
-//! `_tls/tls.test-key.json`; this library cannot use a module of a test
-//! target, so it keeps this small one, which reads a certificate entry by
+//! path"). It is not the package's only resolver: modules of the test
+//! targets build the same path themselves (for example `harness::admin_tls`
+//! of the `pg` target, which also has a fuller reader of
+//! `_tls/tls.test-key.json`). This library cannot use a module of a test
+//! target, so it keeps this small reader, which reads a certificate entry by
 //! name and nothing else.
 
 use std::path::PathBuf;
