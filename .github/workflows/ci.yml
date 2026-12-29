@@ -1795,9 +1795,9 @@ jobs:
   # Environment `envoy-k3s`, leg string `scenarios-envoy-k3s/x86_64`
   # (docs/testing/conformance-layout.md §1.1): one k3s server in a container
   # with Envoy Gateway, every image and the chart pinned by digest
-  # (the pins.env files of tests/integration/env/). So far the environment has no
-  # PostgreSQL and no backend, and the target only smoke tests, so there is
-  # no scenario count step yet.
+  # (the pins.env files of tests/integration/env/), with the test-only
+  # reference backend behind it. So far the environment has no PostgreSQL, and
+  # the target only smoke tests, so there is no scenario count step yet.
   scenarios-envoy-k3s:
     name: Scenarios (Envoy on k3s, x86_64)
     needs: changes
@@ -1825,7 +1825,19 @@ jobs:
         with:
           tool: cargo-nextest@0.9.151
 
-      # Appends SKYOAUTH_IT_GATEWAY to $GITHUB_ENV. The runner is discarded
+      # For up.sh's npm ci, the backend's tests and the registry check.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            scripts/ci/package-lock.json
+            tests/integration/backend/package-lock.json
+
+      - name: Test the capture's bookkeeping
+        run: npm test --prefix tests/integration/backend
+
+      # Appends SKYOAUTH_IT_GATEWAY and SKYOAUTH_IT_CAPTURE to $GITHUB_ENV. The runner is discarded
       # with the job, so nothing stops the cluster.
       - name: Start the environment
         run: tests/integration/env/up.sh
@@ -1856,13 +1868,6 @@ jobs:
             target/nextest/ci/junit.xml
             target/nextest/ci/leg
           if-no-files-found: warn
-
-      - uses: actions/setup-node@v7
-        if: success() || failure()
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: scripts/ci/package-lock.json
 
       - name: Install check dependencies
         if: success() || failure()
