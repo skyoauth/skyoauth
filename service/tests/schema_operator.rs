@@ -1264,8 +1264,9 @@ async fn every_key_column_of_the_schema_has_a_named_bound() {
                            OR pg_get_constraintdef(c.oid)
                                ~ ('^CHECK \(\(\(octet_length\(' || k.col || '\) >= 32\) AND \(octet_length\('
                                   || k.col || '\) <= 64\)\)\)$')
-                           OR pg_get_constraintdef(c.oid)
-                               ~ ('^CHECK \(\(octet_length\(' || k.col || '\) = 32\)\)$')))
+                           OR (k.tbl = 'policy_revision' AND k.col = 'snapshot_digest'
+                               AND pg_get_constraintdef(c.oid)
+                                   ~ ('^CHECK \(\(octet_length\(' || k.col || '\) = 32\)\)$'))))
                   OR (c.conname = k.tbl || '_' || k.col || '_check'
                       AND (pg_get_constraintdef(c.oid)
                                ~ ('^CHECK \(\(' || k.col || ' = ANY \(ARRAY\[''[a-z_]+''::text(, ''[a-z_]+''::text)*\]\)\)\)$')

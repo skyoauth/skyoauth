@@ -1371,6 +1371,42 @@ async fn a_delete_whose_grant_is_enabled_at_the_approve_is_not_approvable() {
     db.drop([pool]).await;
 }
 
+/// A grant that a policy snapshot names since the request has issued: the
+/// delete's approve is refused, 409 `not_approvable` (the registry's
+/// `Guard`), nothing is written and it stays pending.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_delete_whose_grant_issued_since_the_request_is_not_approvable() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(4);
+    let delete = pending(&pool, &ids, &Write::Delete("grt_off")).await;
+    sqlx::query(
+        "INSERT INTO policy_revision (id, tenant_id, profile, resource_server_id, \
+         dependency_revisions, selected_binding_id, grant_id, effective_scopes, \
+         effective_constraints, snapshot_digest) \
+         SELECT 'pr_1', tenant_id, 'wif', resource_server_id, '[{}]', \
+         (SELECT binding_id FROM service_grant_binding WHERE grant_id = 'grt_off' LIMIT 1), \
+         'grt_off', '[\"read\"]', '{}', decode(repeat('01', 32), 'hex') \
+         FROM service_grant_resource_server WHERE grant_id = 'grt_off' LIMIT 1",
+    )
+    .execute(&pool)
+    .await
+    .map(|done| assert_eq!(done.rows_affected(), 1))
+    .unwrap();
+    let prepared = prepare(&pool, KEY_SEC2, &delete.id).await.unwrap();
+    let before = snapshot(&pool).await;
+    let result = approve(&pool, KEY_SEC2, &prepared, &echo(&delete), 10).await;
+    assert_eq!(
+        wire(&from_approval(result.as_ref().unwrap_err())),
+        (409, "not_approvable")
+    );
+    refused(result, "Grant(Registry(Guard))");
+    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(operation(&pool, &delete.id).await.outcome, "pending");
+    assert!(grant(&pool, "grt_off").await.is_some());
+    db.drop([pool]).await;
+}
+
 /// A tenant disabled since the request is refused at the approve of each
 /// kind, `TenantDisabled` inside `Grant`, 409 `tenant_disabled`, after the
 /// operation row and before any domain row; nothing is written and each

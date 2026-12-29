@@ -1643,7 +1643,18 @@ async fn the_binding_delete_refuses_a_referenced_binding() {
         delete_in(&mut tx, &pool, &ids, "bnd_op").await,
         "Registry(Guard)",
     );
-    tx.rollback().await.unwrap();
+    // Committed, so that a write of the refused delete would show.
+    tx.commit().await.unwrap();
+    assert_eq!(snapshot(&pool).await, before);
+    // Gated, the request is refused too: nothing is queued.
+    set_policy(&pool, true, false).await;
+    let before = snapshot(&pool).await;
+    let mut tx = pool.begin().await.unwrap();
+    refused(
+        delete_in(&mut tx, &pool, &ids, "bnd_op").await,
+        "Registry(Guard)",
+    );
+    tx.commit().await.unwrap();
     assert_eq!(snapshot(&pool).await, before);
     db.drop([pool]).await;
 }

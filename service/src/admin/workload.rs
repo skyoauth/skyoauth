@@ -2772,10 +2772,11 @@ pub async fn disable_service_grant(
 /// grant but its own list rows and the `0017` policy snapshots (inferred:
 /// no approval or audit-required record names a grant in M1a). A grant that
 /// a `policy_revision` row names has issued and is disable-only: its delete
-/// is [`RegistryError::Guard`] (409 `conflict`), checked before the gate, so
-/// it writes and queues nothing. A snapshot written after that check, or
-/// after a pending delete's request, makes the `DELETE` fail on
-/// `policy_revision_grant_id_fkey` (at the approve, 409 `not_approvable`).
+/// is [`RegistryError::Guard`] (409 `conflict`), checked after the tenant and
+/// before anything is queued, so it writes nothing. A snapshot written after
+/// a pending delete's request is refused at its approve (409
+/// `not_approvable`); one written after an applied delete's check makes the
+/// `DELETE` fail on `policy_revision_grant_id_fkey` (409 `conflict`).
 /// A widening
 /// write (D3: "DELETE of a disabled, unreferenced binding or grant"), gated
 /// as [`create_service_grant`] is, and refused in a disabled tenant, as
@@ -2809,9 +2810,9 @@ pub async fn delete_service_grant(
         let before = registry::get_service_grant(&mut **transaction, tenant_id, id).await?;
         check_revision(before.revision, expected_revision)?;
         check_deletable(&before)?;
-        check_no_policy_snapshot(transaction, tenant_id, id).await?;
         let mode = widening_mode(transaction, acknowledge_widening, gated.security_admin()).await?;
         check_tenant(transaction, tenant_id, false).await?;
+        check_no_policy_snapshot(transaction, tenant_id, id).await?;
         let outcome = match mode {
             Mode::Apply(outcome) => outcome,
             Mode::Pending => {
@@ -2852,11 +2853,13 @@ pub(crate) fn check_deletable(grant: &ServiceGrant) -> Result<(), AdminWriteErro
 }
 
 /// A grant that a `policy_revision` row names has issued and is disable-only
-/// (ADR-008, Context): its delete is [`RegistryError::Guard`], read before
-/// the gate so that it is not requested as pending either. A row written
-/// after this read is refused by `policy_revision_grant_id_fkey` as the
-/// `DELETE` runs.
-async fn check_no_policy_snapshot(
+/// (ADR-008, Context): its delete is [`RegistryError::Guard`], read after the
+/// tenant check, so that it is not requested as pending either, and again at
+/// the approve of a pending delete, under the grant's `FOR UPDATE` lock,
+/// which a snapshot's insert waits for. A row written after the unlocked
+/// read of an applied delete is refused by `policy_revision_grant_id_fkey` as
+/// the `DELETE` runs.
+pub(crate) async fn check_no_policy_snapshot(
     transaction: &mut Transaction<'_, Postgres>,
     tenant_id: &str,
     grant_id: &str,

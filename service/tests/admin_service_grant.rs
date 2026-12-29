@@ -1787,12 +1787,12 @@ async fn a_grant_a_policy_snapshot_names_is_not_deleted() {
     tx.commit().await.unwrap();
     // Applied directly or gated, refused at the request: nothing is written
     // or queued, so the transaction commits.
-    for (gated, acknowledged) in [(false, ACK), (true, false)] {
+    for gated in [false, true] {
         set_policy(&pool, gated, false).await;
         let before = snapshot(&pool).await;
         let mut tx = pool.begin().await.unwrap();
         refused(
-            admin::delete_service_grant(&mut tx, &r, ("ten_a", "grt_off", 1), acknowledged).await,
+            admin::delete_service_grant(&mut tx, &r, ("ten_a", "grt_off", 1), ACK).await,
             "Registry(Guard)",
         );
         tx.commit().await.unwrap();

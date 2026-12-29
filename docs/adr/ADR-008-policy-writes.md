@@ -273,3 +273,6 @@ New questions raised by this ADR:
   except an impersonation grant, which is never hard-deleted (disabled only):
   deleting and recreating a dormant impersonation grant under
   caller-supplied IDs would revive it. Registry guard: migration `0006`.
+- 2026-12-29: item 3 allows hard delete only of a binding or grant that no
+  policy snapshot names: one that has issued is disable-only (Context).
+  Foreign keys: migration `0017`.

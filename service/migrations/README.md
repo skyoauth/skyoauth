@@ -3603,6 +3603,9 @@ its finalize transaction (`docs/proposals/m2-decision-record.md`).
   not a constraint): one row per tenant and `snapshot_digest` while it is
   not invalidated, so an issuance with the same snapshot reuses the live
   row; once it is invalidated a new row may take the digest (inferred).
+  The issuance writer (WP6) must take the live row on a conflict
+  (`ON CONFLICT` on this index's columns and predicate) or map this
+  index's violation and read the row: two issuances of one snapshot race.
 - **Fixed at insert** (`policy_revision_immutable`): every column but
   `invalidated_at`, which is **set once** (`policy_revision_invalidated_once`:
   a disable and re-enable cycle cannot revive old evidence).
@@ -3616,10 +3619,10 @@ its finalize transaction (`docs/proposals/m2-decision-record.md`).
   (ADR-008, Context). Every name is in `KNOWN_CONSTRAINTS`, so the registry
   maps the refusal to `Invariant` `ForeignKey` and the admin writes answer
   409 `conflict` (`not_approvable` at the approve of a pending delete).
-  The binding delete also counts a snapshot among its references, so it
-  refuses one at the request, pending or applied, before the `DELETE`
-  (409 `conflict`); the grant delete has no reference read, so a grant
-  delete can still be requested as pending and is refused at its approve.
+  The binding and grant deletes also read for a snapshot, so they refuse
+  one at the request, pending or applied, before the `DELETE`
+  (409 `conflict`), and again at the approve of a pending delete
+  (409 `not_approvable`).
 - **Indexes:** the referencing side of each foreign key no key leads (the
   `0007` rule); the binding, grant and policy ones also serve the
   foreign-key check of their deletes.
