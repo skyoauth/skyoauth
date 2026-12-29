@@ -485,13 +485,6 @@ async fn serve() -> Result<(), String> {
     // listener fails or ends without one, or when the socket's task ends
     // early.
     let (stop, _) = watch::channel(());
-    let stopped = |stop: &watch::Sender<()>| {
-        let mut stopped = stop.subscribe();
-        async move {
-            // Only the sender's drop ends the wait: nothing is ever sent.
-            let _ = stopped.changed().await;
-        }
-    };
     let sink_task = match sink_config {
         Ok(None) => {
             tracing::warn!(
@@ -545,15 +538,67 @@ async fn serve() -> Result<(), String> {
     });
     // The pool stays open while serving; the app takes no state yet.
     let http = listen(listener, stopped(&stop));
+    let (result, local_joined, admin_joined) =
+        until_stopped(http, &mut shutdown, &mut local_task, &mut admin_task, stop).await;
+    // The socket's open requests, the admin listener's drain and the sink
+    // task, at once, before the pool closes: no request of the socket or
+    // the admin listener loses its connection to it. The admin task's join
+    // also keeps the process alive for a request holding no pool connection
+    // (its head or body still arriving), which the pool's close does not
+    // wait for.
+    let local_done = async {
+        if !local_joined {
+            let _ = (&mut local_task).await;
+        }
+    };
+    let admin_done = async {
+        if let Some(task) = admin_task.as_mut()
+            && !admin_joined
+        {
+            let _ = task.await;
+        }
+    };
+    let sink_done = async {
+        if let Some(task) = sink_task {
+            task.wait().await;
+        }
+    };
+    tokio::join!(local_done, admin_done, sink_done);
+    pool.close().await;
+    result
+}
+
+/// A future that resolves once `stop` is dropped.
+#[cfg(unix)]
+fn stopped(stop: &watch::Sender<()>) -> impl Future<Output = ()> + Send + use<> {
+    let mut stopped = stop.subscribe();
+    async move {
+        // Only the sender's drop ends the wait: nothing is ever sent.
+        let _ = stopped.changed().await;
+    }
+}
+
+/// Serves until the first of the HTTP listener, the stop signal and a
+/// sibling task ends, then drops `stop`, on which the others stop, and
+/// waits for the HTTP listener to drain. Returns the server's result, and
+/// whether the socket's and the admin listener's tasks are joined already.
+#[cfg(unix)]
+async fn until_stopped(
+    http: impl Future<Output = std::io::Result<()>>,
+    shutdown: impl Future<Output = ()>,
+    local_task: &mut tokio::task::JoinHandle<()>,
+    admin_task: &mut Option<tokio::task::JoinHandle<()>>,
+    stop: watch::Sender<()>,
+) -> (Result<(), String>, bool, bool) {
     tokio::pin!(http);
     let ended = tokio::select! {
         result = &mut http => Ended::Http(result),
-        () = &mut shutdown => Ended::Signal,
-        joined = &mut local_task => Ended::Local(joined),
-        joined = early_end(&mut admin_task) => Ended::Admin(joined),
+        () = shutdown => Ended::Signal,
+        joined = local_task => Ended::Local(joined),
+        joined = early_end(admin_task) => Ended::Admin(joined),
     };
     drop(stop);
-    let (result, local_joined, admin_joined) = match ended {
+    match ended {
         Ended::Http(result) => (result.map_err(|err| err.to_string()), false, false),
         Ended::Signal => (http.await.map_err(|err| err.to_string()), false, false),
         Ended::Local(joined) => {
@@ -583,33 +628,7 @@ async fn serve() -> Result<(), String> {
                 true,
             )
         }
-    };
-    // The socket's open requests, the admin listener's drain and the sink
-    // task, at once, before the pool closes: no request of the socket or
-    // the admin listener loses its connection to it. The admin task's join
-    // also keeps the process alive for a request holding no pool connection
-    // (its head or body still arriving), which the pool's close does not
-    // wait for.
-    let local_done = async {
-        if !local_joined {
-            let _ = (&mut local_task).await;
-        }
-    };
-    let admin_done = async {
-        if let Some(task) = admin_task.as_mut()
-            && !admin_joined
-        {
-            let _ = task.await;
-        }
-    };
-    let sink_done = async {
-        if let Some(task) = sink_task {
-            task.wait().await;
-        }
-    };
-    tokio::join!(local_done, admin_done, sink_done);
-    pool.close().await;
-    result
+    }
 }
 
 /// The end of the admin listener's task, if there is one; never, if there
@@ -1109,9 +1128,8 @@ async fn listen(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     tracing::info!(addr = %listener.local_addr()?, "listening");
-    axum::serve(listener, skyoauth_service::app())
-        .with_graceful_shutdown(shutdown)
-        .await
+    skyoauth_service::public_http::serve(listener, skyoauth_service::app(), shutdown).await;
+    Ok(())
 }
 
 /// Applies pending migrations. This is the only path that changes the
@@ -1161,4 +1179,70 @@ async fn migrate_and_grant(
         tracing::info!(runtime_role = role, "runtime role privileges applied");
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::{oneshot, watch},
+        time::{Instant, timeout},
+    };
+
+    use super::{listen, stopped, until_stopped};
+
+    /// A sibling task that ends while an HTTP client holds a partly sent
+    /// head fails the server, which exits after the drain's 10 s grace.
+    #[tokio::test]
+    async fn a_stalled_http_client_does_not_hold_a_sibling_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, _) = watch::channel(());
+        let http = listen(listener, stopped(&stop));
+        let (end, ended) = oneshot::channel::<()>();
+        let mut local_task = tokio::spawn(async {
+            let _ = ended.await;
+        });
+        let server = tokio::spawn(async move {
+            let shutdown = std::future::pending();
+            until_stopped(http, shutdown, &mut local_task, &mut None, stop).await
+        });
+        let mut stalled = TcpStream::connect(addr).await.unwrap();
+        stalled
+            .write_all(b"GET /healthz HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        // A later connection answered: the stalled one has been accepted.
+        let mut other = TcpStream::connect(addr).await.unwrap();
+        other
+            .write_all(b"GET /healthz HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = [0; 64];
+        let read = timeout(Duration::from_secs(20), other.read(&mut answer))
+            .await
+            .expect("an answer")
+            .unwrap();
+        assert!(answer[..read].starts_with(b"HTTP/1.1 200"));
+
+        let asked = Instant::now();
+        end.send(()).unwrap();
+        let (result, local_joined, admin_joined) = timeout(Duration::from_secs(30), server)
+            .await
+            .expect("the server exits")
+            .unwrap();
+        let waited = asked.elapsed();
+        assert_eq!(
+            result,
+            Err("the server stopped: the deployment-local socket stopped serving".to_owned())
+        );
+        assert!(local_joined && !admin_joined);
+        assert!(
+            waited >= Duration::from_secs(9) && waited < Duration::from_secs(13),
+            "{waited:?}"
+        );
+    }
 }
