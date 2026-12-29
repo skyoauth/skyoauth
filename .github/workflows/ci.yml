@@ -1768,6 +1768,89 @@ jobs:
           fi
           echo "$count scenario tests ran on PostgreSQL 15." >> "$GITHUB_STEP_SUMMARY"
 
+  # Environment `envoy-k3s`, leg string `scenarios-envoy-k3s/x86_64`
+  # (docs/testing/conformance-layout.md §1.1): one k3s server in a container
+  # with Envoy Gateway, every image and the chart pinned by digest
+  # (the pins.env files of tests/integration/env/). So far the environment has no
+  # PostgreSQL and no backend, and the target only smoke tests, so there is
+  # no scenario count step yet.
+  scenarios-envoy-k3s:
+    name: Scenarios (Envoy on k3s, x86_64)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      junit-artifact: ${{ steps.junit.outputs.artifact-id && format('junit-scenarios-envoy-k3s-x86_64-attempt-{0}', github.run_attempt) || '' }}
+    env:
+      SKYOAUTH_CONFORMANCE_LEG: scenarios-envoy-k3s/x86_64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.151
+
+      # Appends SKYOAUTH_IT_GATEWAY to $GITHUB_ENV. The runner is discarded
+      # with the job, so nothing stops the cluster.
+      - name: Start the environment
+        run: tests/integration/env/up.sh
+
+      - name: Run scenario tests
+        run: cargo nextest run --locked -p skyoauth-scenarios --test envoy_k3s --profile ci
+
+      - name: Show the cluster
+        if: failure()
+        run: |
+          docker exec skyoauth-k3s kubectl get pods,gateways,httproutes -A -o wide || true
+          docker exec skyoauth-k3s kubectl -n envoy-gateway-system logs deployment/envoy-gateway --tail 100 || true
+          docker logs --tail 100 skyoauth-k3s || true
+
+      - name: Record the leg
+        if: always()
+        run: |
+          mkdir -p target/nextest/ci
+          printf '%s\n' "$SKYOAUTH_CONFORMANCE_LEG" > target/nextest/ci/leg
+
+      - name: Upload JUnit report
+        id: junit
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-scenarios-envoy-k3s-x86_64-attempt-${{ github.run_attempt }}
+          path: |
+            target/nextest/ci/junit.xml
+            target/nextest/ci/leg
+          if-no-files-found: warn
+
+      - uses: actions/setup-node@v7
+        if: success() || failure()
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: scripts/ci/package-lock.json
+
+      - name: Install check dependencies
+        if: success() || failure()
+        working-directory: scripts/ci
+        run: npm ci --ignore-scripts
+
+      - name: Check that the registered tests exist
+        if: success() || failure()
+        run: |
+          cargo nextest list --locked -p skyoauth-scenarios --test envoy_k3s --profile ci --message-format json > "$RUNNER_TEMP/nextest-list.json"
+          node scripts/ci/check-conformance-registry.mjs --job scenarios-envoy-k3s --nextest-list "$RUNNER_TEMP/nextest-list.json"
+
   # Informational conformance report: runs scripts/ci/report-conformance.mjs
   # on the leg artifacts of this run (docs/testing/conformance-layout.md §3
   # "Leg artifacts"), appends its Markdown to the step summary and uploads
@@ -1804,6 +1887,7 @@ jobs:
       - changes
       - operator
       - recovery-offline
+      - scenarios-envoy-k3s
       - scenarios-hermetic
       - scenarios-pg
     if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
@@ -1862,6 +1946,13 @@ jobs:
           name: ${{ needs.scenarios-pg.outputs.junit-artifact }}
           path: ${{ runner.temp }}/conformance-download/scenarios-pg
 
+      - name: Download the scenarios-envoy-k3s leg artifact
+        if: needs.scenarios-envoy-k3s.outputs.junit-artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.scenarios-envoy-k3s.outputs.junit-artifact }}
+          path: ${{ runner.temp }}/conformance-download/scenarios-envoy-k3s
+
       - name: Download the scenarios-hermetic/x86_64 leg artifact
         if: needs.scenarios-hermetic.outputs.junit-artifact-x86_64 != ''
         uses: actions/download-artifact@v8
@@ -1885,6 +1976,7 @@ jobs:
             scenarios-hermetic/x86_64=${{ needs.scenarios-hermetic.outputs.junit-artifact-x86_64 }}
             scenarios-hermetic/aarch64=${{ needs.scenarios-hermetic.outputs.junit-artifact-aarch64 }}
             scenarios-pg=${{ needs.scenarios-pg.outputs.junit-artifact }}
+            scenarios-envoy-k3s=${{ needs.scenarios-envoy-k3s.outputs.junit-artifact }}
           ARTIFACTS: ${{ runner.temp }}/conformance-artifacts
           REPORT_JSON: ${{ runner.temp }}/conformance-report.json
         run: sh scripts/ci/report-conformance-ci.sh
@@ -2155,6 +2247,7 @@ jobs:
       - recovery-offline-sign
       - recovery-offline
       - release-features
+      - scenarios-envoy-k3s
       - scenarios-hermetic
       - scenarios-pg
       - typescript
