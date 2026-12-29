@@ -163,8 +163,9 @@ profiles, by the OQ-ERR-3 decision; see OQ-ERR-3 for the rest.
   `temporarily_unavailable` as the body's `error` (an extension: RFC 6749 does
   not define it for the token endpoint) and no source or grant in the body.
   "Cannot answer" means a transport error, a time-out or a 5xx or 429 reply; a
-  definitive answer that refuses or cannot be used is not one. A JWKS endpoint
-  matters only when verification needs an answer the cache does not hold. An
+  definitive answer that refuses or cannot be used is not one. An OIDC
+  discovery document or a JWKS counts only when verification needs an answer
+  the cache does not hold. An
   unknown `kid` whose key refetch is suppressed, by the rate limit or the
   negative cache, is not such an outage and MUST return `invalid_grant`.
   (lead decision, 2026-12-29, OQ-ERR-7)
