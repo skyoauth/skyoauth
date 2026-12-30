@@ -55,6 +55,12 @@ fn each_encoding_of_a_secret_is_refused_and_not_repeated() {
         .map(|(name, needle)| (*name, needle.as_slice()))
         .collect();
     assert_eq!(scanned, forms);
+    // The raw form above is not UTF-8, so no message could repeat it: a
+    // text canary shows that the message names it and no more.
+    assert_eq!(
+        refusal(CANARY).as_deref(),
+        Some("a log holds the canary as raw")
+    );
     let secrets = [("the secret".to_owned(), secret.to_vec())];
     for (encoding, needle) in forms {
         let log = [b"before ", needle, b" after"].concat();
