@@ -45,7 +45,7 @@ releases:
 
 | Column | Content |
 | --- | --- |
-| `id` | the row's identity, an increasing number the database assigns |
+| `id` | the row's identity, an increasing integer the database assigns |
 | `issued_at` | the token's `iat` |
 | `expires_at` | its `exp` |
 | `kid` | the key that signs |
@@ -75,12 +75,13 @@ authority locks (AIP-0001, "Final issuance after a wait"):
 1. the signer picks the active key, whose `kid` goes into the header, and
    the transaction locks that issuer key row until it ends, so a disable
    does not overtake the signature;
-2. the record is inserted, with that `kid`, the permit's claims and the
-   digest of the signing input;
+2. the record is inserted, with that `kid`, the proposed claims and the
+   digest of their signing input;
 3. after all these waits, the final clock is sampled and the finalizer's
    checks run (AIP-0001): an expired proof, grant or proposed token rolls
    back with nothing signed;
-4. the signer signs, consuming the permit;
+4. the signer signs, consuming the permit, only if the digest of the
+   permit's signing input is the recorded one;
 5. the transaction commits;
 6. the token is released only on a confirmed commit.
 
@@ -212,9 +213,10 @@ the receiver never saw leaves no trace there.
 The exchange role (Q-roles of the
 [runtime-role proposal](runtime-role-split.md)) may insert records and
 select only `id`, `issued_at` and `delivered_at`, for the bound. Its
-`FOR SHARE` lock on the issuer key row needs `UPDATE` on at least one column:
-it gets it on a column that cannot change, as for the list rows of `0010`
-(migrations README), an exception Q-roles has to state. The runtime
+`FOR SHARE` locks, on the issuer key row and on every other authority row of
+finalization, need `UPDATE` on at least one column of each table: it gets it
+on a column that cannot change, as for the list rows of `0010` (migrations
+README), an exception Q-roles has to state. The runtime
 role, in which the sealing loop and the forwarder run, may select records and
 update `seal_sequence` and `delivered_at`. A trigger lets `seal_sequence` be
 set where it is null, and cleared again only while `delivered_at` is null
@@ -286,6 +288,6 @@ WP6 and the later packages that build each part are held to:
 Tasks T20.2, T50.6 and §3 (the table); design §6 (OQ-TM-16); the threat
 model rows named above; IR-057 and IR-059 (the seal event); the audit sink
 proposal (the records sent with a seal event); the runtime-role proposal
-(the lock grant of Q-roles); the migrations README (the table and grants);
+(the lock grants of Q-roles); the migrations README (the table and grants);
 and the decision record (the table and the insert with
 WP6; sealing, delivery and pruning before the WP6 gate).
