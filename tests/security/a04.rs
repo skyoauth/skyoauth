@@ -176,7 +176,7 @@
 //!   unknown member and another key type's member, `use` `enc`, `key_ops`
 //!   other than `["verify"]`, a 19-octet `x5t`, and an `x` padded, with `+`
 //!   or empty. The bounds' accepted sides pass: 2048 and 8192 bits, a
-//!   32-octet exponent, a 128-byte `kid`, 20 keys and a P-256 key without
+//!   33-bit exponent, a 128-byte `kid`, 20 keys and a P-256 key without
 //!   `alg`. Nothing is written, and no refusal prints a `kid` or key member.
 //!   Private members and `x5u`, `x5c`, `jku` are A05's
 //!   (`tests/security/a05.rs`) and not repeated here
@@ -3343,7 +3343,7 @@ async fn a04_neg_upload_checks_refuse_a_bad_key_set_before_any_write() {
         assert_eq!(state(&pool).await, before, "{label}");
     }
 
-    // The bounds' accepted sides: 2048 and 8192 bits, a 32-octet exponent,
+    // The bounds' accepted sides: 2048 and 8192 bits, a 33-bit exponent,
     // a 128-byte kid, 20 distinct keys, and a P-256 key without alg.
     let twenty: Vec<Value> = (0..20)
         .map(|i| ec_point_key(&format!("k{i:02}"), P256_POINTS[i]))
@@ -3355,8 +3355,12 @@ async fn a04_neg_upload_checks_refuse_a_bad_key_set_before_any_write() {
             key_set(vec![rsa_parts("ok", &modulus(8192), &[1, 0, 1])]),
         ),
         (
-            "a 32-octet exponent",
-            key_set(vec![rsa_parts("ok", &modulus(2048), &[1; 32])]),
+            "a 33-bit exponent",
+            key_set(vec![rsa_parts(
+                "ok",
+                &modulus(2048),
+                &[0x01, 0xff, 0xff, 0xff, 0xff],
+            )]),
         ),
         (
             "a 128-byte kid",

@@ -12,9 +12,13 @@ pub mod audit_sink;
 mod config_file;
 // Crate-private: the lowercase hex encoder the transports share.
 mod hex;
+// Crate-private: the body read and response write bounds and the log
+// throttle both HTTP listeners share.
+mod http_bounds;
 pub mod identity;
 pub mod ids;
 pub mod jwk;
+pub mod jws;
 // Unix-domain sockets: see the module docs, "Security".
 #[cfg(unix)]
 pub mod local_transport;
@@ -40,9 +44,13 @@ async fn healthz() -> Json<Health> {
     })
 }
 
+/// The path of the health probe, which the public listener still answers
+/// over its connection cap ([`public_http`]).
+pub(crate) const HEALTH_PATH: &str = "/healthz";
+
 /// Builds the HTTP router for the service.
 pub fn app() -> Router {
-    Router::new().route("/healthz", get(healthz))
+    Router::new().route(HEALTH_PATH, get(healthz))
 }
 
 #[cfg(test)]

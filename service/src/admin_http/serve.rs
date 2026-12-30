@@ -39,6 +39,9 @@
 //! `ACCEPT_BACKOFF` (50 ms), so a persistent error does not spin. The
 //! backoff yields to the shutdown future: one that resolves during it ends
 //! the loop at once, and the drain starts without waiting the backoff out.
+//! It is logged at WARN, at most once in 10 s, with the count of the
+//! failures since that got no line, so a listener that cannot accept is
+//! seen at the default log level without flooding it.
 //!
 //! **The handshake caps** (S7b-1, the note's 7.3). After its slot, the
 //! stream's handshake takes a count of its source (the per-source handshake
@@ -184,9 +187,9 @@
 //! or failed one is the acceptor's line, one per handshake), a stream
 //! closed over a cap or a body not read within its bound at DEBUG, a
 //! deadline passed at WARN, with its class only, and the requests over the
-//! in-flight cap at WARN, in aggregate (one line with their count at most
-//! every 10 s); never a peer identity, a source address or a request's
-//! content.
+//! in-flight cap and the failed accepts at WARN, in aggregate (one line
+//! with their count at most every 10 s); never a peer identity, a source
+//! address or a request's content.
 
 use std::{
     collections::HashMap,
@@ -194,24 +197,23 @@ use std::{
     fmt, io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     ops::RangeInclusive,
-    pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
+    task::Poll,
     time::Duration,
 };
 
 use axum::{
-    BoxError, Router,
-    body::{Body, Bytes},
+    Router,
+    body::Body,
     extract::Request,
     http::{HeaderValue, Version, header},
     response::{IntoResponse, Response},
 };
 use hyper::{
-    body::{Body as HttpBody, Frame, Incoming, SizeHint},
+    body::{Body as HttpBody, Incoming},
     server::conn::http1,
     service::{Service as _, service_fn},
 };
@@ -220,17 +222,17 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::{JoinError, JoinSet},
-    time::Sleep,
 };
 
 use super::{
     AdminHttpError, AdminPeer, AdminState, ErrorCode, admin_router, request_deadline,
     response_headers, route_class,
 };
+use crate::http_bounds::{BodyReadBounded, Throttled, WriteBounded};
 
 /// The seal of [`Accepted`]: a trait no code outside this module can name,
 /// so no type outside it can implement [`Accepted`].
@@ -934,88 +936,6 @@ fn may_be_unreceived(body: &Body) -> bool {
             .is_none_or(|length| length > RECEIVED_BODY)
 }
 
-/// A request body whose whole read is bounded by the body read timeout
-/// ([`ServeLimits::with_body_read_timeout`]): the bound starts the first
-/// time the body is polled (when the handler starts to read it, not when
-/// the head arrived) and covers the whole body, however its bytes trickle
-/// in (not an idle bound per chunk). Past it every poll fails, so the
-/// handler's read (`to_bytes` in `AdminWrite`, the one reader of an admin
-/// body) fails and the router answers 400 `invalid_request` through its
-/// error encoder; `timed_out` tells the connection's service, which adds
-/// `Connection: close` to that answer. A body never polled (a `GET`'s, or
-/// one past the full cap) starts no bound. Its end and size are the inner
-/// body's.
-struct BodyReadBounded<B> {
-    body: B,
-    timeout: Duration,
-    deadline: Option<Pin<Box<Sleep>>>,
-    timed_out: Arc<AtomicBool>,
-    /// Set once the body has been read to its end.
-    finished: Arc<AtomicBool>,
-}
-
-impl<B> BodyReadBounded<B> {
-    fn new(
-        body: B,
-        timeout: Duration,
-        timed_out: Arc<AtomicBool>,
-        finished: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            body,
-            timeout,
-            deadline: None,
-            timed_out,
-            finished,
-        }
-    }
-}
-
-impl<B> HttpBody for BodyReadBounded<B>
-where
-    B: HttpBody<Data = Bytes> + Unpin,
-    B::Error: Into<BoxError>,
-{
-    type Data = Bytes;
-    type Error = BoxError;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        let this = self.get_mut();
-        let timeout = this.timeout;
-        let deadline = this
-            .deadline
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
-        // Checked first, so a steady trickle cannot outrun it; the poll
-        // also registers the waker, so a stalled body fails at its bound.
-        if deadline.as_mut().poll(cx).is_ready() {
-            this.timed_out.store(true, Ordering::Relaxed);
-            let late = io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the request body was not read within its bound",
-            );
-            return Poll::Ready(Some(Err(late.into())));
-        }
-        let polled = Pin::new(&mut this.body).poll_frame(cx).map_err(Into::into);
-        if matches!(polled, Poll::Ready(None))
-            || (matches!(polled, Poll::Ready(Some(Ok(_)))) && this.body.is_end_stream())
-        {
-            this.finished.store(true, Ordering::Relaxed);
-        }
-        polled
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
-    }
-}
-
 /// How often the refusals of a full in-flight cap are logged: one WARN with
 /// their count per interval, never a line per request, so a flood of
 /// requests cannot flood the log.
@@ -1163,106 +1083,6 @@ async fn not_http_1_1() -> Response {
         .headers_mut()
         .insert(header::CONNECTION, HeaderValue::from_static("close"));
     response
-}
-
-/// A connection's stream whose writes are bounded: a *write phase* opens at
-/// the first write, flush or shutdown after the stream was last flushed (or
-/// shut down), and must end, by a flush or a shutdown that completes, within
-/// the response write timeout; past it every write, flush and shutdown
-/// fails with `TimedOut`, so `hyper` drops the connection and its task ends,
-/// freeing its slot. `hyper` flushes the stream only once its buffer is
-/// written out, so a phase covers a whole response (head and body, the
-/// router's bodies being in one piece), and a close is a phase of its own.
-/// The request deadline ends when the handler answers; this bound takes
-/// over from there, so a client that stops reading cannot hold the
-/// connection, at its lifetime or the drain included. Reads are not
-/// bounded here (`header_read_timeout` bounds the wait for a head).
-struct WriteBounded<I> {
-    io: I,
-    timeout: Duration,
-    phase: Option<Pin<Box<Sleep>>>,
-}
-
-impl<I> WriteBounded<I> {
-    fn new(io: I, timeout: Duration) -> Self {
-        Self {
-            io,
-            timeout,
-            phase: None,
-        }
-    }
-}
-
-impl<I: AsyncWrite + Unpin> WriteBounded<I> {
-    /// `operation` within the open phase, which it opens if none is;
-    /// `ends_phase`: a completed flush or shutdown closes it.
-    fn bounded<T>(
-        &mut self,
-        cx: &mut Context<'_>,
-        ends_phase: bool,
-        operation: impl FnOnce(Pin<&mut I>, &mut Context<'_>) -> Poll<io::Result<T>>,
-    ) -> Poll<io::Result<T>> {
-        let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "the response write timed out");
-        if let Some(phase) = self.phase.as_mut()
-            && phase.as_mut().poll(cx).is_ready()
-        {
-            return Poll::Ready(Err(timed_out()));
-        }
-        let polled = operation(Pin::new(&mut self.io), cx);
-        if polled.is_ready() && ends_phase {
-            self.phase = None;
-        } else if self.phase.is_none() {
-            let mut phase = Box::pin(tokio::time::sleep(self.timeout));
-            // Registers the waker, so a stalled phase wakes at its bound.
-            if phase.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(timed_out()));
-            }
-            self.phase = Some(phase);
-        }
-        polled
-    }
-}
-
-impl<I: AsyncRead + Unpin> AsyncRead for WriteBounded<I> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
-    }
-}
-
-impl<I: AsyncWrite + Unpin> AsyncWrite for WriteBounded<I> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.get_mut()
-            .bounded(cx, false, |io, cx| io.poll_write(cx, buf))
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        self.get_mut()
-            .bounded(cx, false, |io, cx| io.poll_write_vectored(cx, bufs))
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.io.is_write_vectored()
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.get_mut().bounded(cx, true, AsyncWrite::poll_flush)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.get_mut().bounded(cx, true, AsyncWrite::poll_shutdown)
-    }
 }
 
 /// Resolves once the loop is stopping (or has gone).
@@ -1438,6 +1258,7 @@ async fn serve_loop<L, A, H, F>(
     let in_flight = Arc::new(InFlight::new(limits.requests_in_flight));
     let (stop, stopped) = watch::channel(false);
     let mut connections = JoinSet::new();
+    let mut accept_failures = Throttled::default();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
@@ -1464,8 +1285,10 @@ async fn serve_loop<L, A, H, F>(
                     // Closed at once, holding nothing.
                     None => drop(stream),
                 },
-                Err(_) => {
-                    tracing::debug!("the admin listener failed to accept");
+                Err(err) => {
+                    if let Some(unlogged) = accept_failures.note(tokio::time::Instant::now()) {
+                        tracing::warn!(%err, unlogged, "the admin listener failed to accept");
+                    }
                     // The backoff yields to the shutdown: one that resolves
                     // during it ends the loop at once.
                     tokio::select! {
@@ -1827,7 +1650,7 @@ pub(in crate::admin_http) mod stub {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, time::Instant};
+    use std::{collections::BTreeMap, pin::Pin, time::Instant};
 
     use axum::{
         extract::Path,
@@ -4156,6 +3979,44 @@ mod tests {
             let gap = pair[1] - pair[0];
             assert!(gap >= ACCEPT_BACKOFF, "an accept {gap:?} after the last");
         }
+        tokio::time::timeout(Duration::from_secs(5), served.shutdown())
+            .await
+            .expect("the loop ends at its shutdown")
+            .unwrap();
+    }
+
+    /// A listener that cannot accept is logged at WARN, at the default log
+    /// level, and at most once in 10 s: over 10.5 s of virtual time of
+    /// failing accepts (some 210 of them), two lines, the second counting
+    /// the failures that got none.
+    #[tokio::test(start_paused = true)]
+    async fn failed_accepts_are_logged_at_warn_once_per_interval() {
+        let capture = crate::audit_sink::test_logs::Capture::start();
+        let (source, addr, calls) = Scripted::bind(usize::MAX).await;
+        let gauge = Arc::default();
+        let served = spawn_loop(source, addr, stub::handshake(peers()), limits(), &gauge);
+        tokio::time::sleep(Duration::from_millis(10_500)).await;
+        let logs = capture.logs();
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("the admin listener failed to accept"))
+            .collect();
+        assert_eq!(lines.len(), 2, "{logs}");
+        assert!(lines.iter().all(|line| line.contains("WARN")), "{logs}");
+        let unlogged = |line: &str| -> usize {
+            let (_, count) = line.split_once("unlogged=").expect("a count");
+            count
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|digits| digits.parse().ok())
+                .expect("a number")
+        };
+        assert_eq!(unlogged(lines[0]), 0, "{logs}");
+        // The failures of the 10 s between the two lines: one per backoff,
+        // some 199, each of them an accept call.
+        let between = unlogged(lines[1]);
+        assert!((190..=200).contains(&between), "{logs}");
+        assert!(calls_of(&calls).len() > between + 2, "{logs}");
         tokio::time::timeout(Duration::from_secs(5), served.shutdown())
             .await
             .expect("the loop ends at its shutdown")
