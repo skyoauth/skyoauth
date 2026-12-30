@@ -105,7 +105,8 @@
 //! [`MaxProofLifetime`] is 1 to [`MaxProofLifetime::CEILING_SECONDS`]
 //! (86,400) seconds (inferred: the ceiling of the replay keys' maximum proof
 //! TTL, whose floor of 60 seconds is not applied here). There is no default
-//! lifetime: what an empty `proof_bounds` means is the caller's (WP3).
+//! lifetime: what an empty `proof_bounds` means is the caller's
+//! ([`crate::verifier`], identity-registry IR-153).
 //!
 //! # Result
 //!
@@ -562,15 +563,23 @@ fn select_key<'k>(
     selected.ok_or(JwsError::UnknownKid)
 }
 
-/// Verifies `token`, a compact JWS, with the keys of the selected source
-/// under `rules` at `now` (see the module docs for the rules and their
-/// order).
-pub fn verify_proof<'k>(
-    token: &str,
-    keys: impl IntoIterator<Item = &'k PublicJwk>,
-    rules: &ProofRules<'_>,
-    now: SystemTime,
-) -> Result<VerifiedProof, JwsError> {
+/// A token's parts, decoded, and its checked header.
+struct Parsed<'t> {
+    header: header::Header,
+    signing_input: &'t str,
+    payload_octets: Vec<u8>,
+    signature_octets: Vec<u8>,
+}
+
+/// The rules of `token` that need no key: its size, form and encodings,
+/// and its header against the `allowed` algorithms. A caller with a cost
+/// in getting the keys applies them first; [`verify_proof`] applies them
+/// too.
+pub(crate) fn check_header(token: &str, allowed: &[Algorithm]) -> Result<(), JwsError> {
+    parse(token, allowed).map(|_| ())
+}
+
+fn parse<'t>(token: &'t str, allowed: &[Algorithm]) -> Result<Parsed<'t>, JwsError> {
     if token.len() > MAX_TOKEN_BYTES {
         return Err(JwsError::TooLarge(Part::Token));
     }
@@ -589,13 +598,35 @@ pub fn verify_proof<'k>(
             part: Part::Signature,
             reason,
         })?;
-    let header = header::check(parse_part(&header_octets, Part::Header)?, rules.algorithms)?;
+    let header = header::check(parse_part(&header_octets, Part::Header)?, allowed)?;
+    Ok(Parsed {
+        header,
+        // The encoded header, `.`, the encoded payload.
+        signing_input: &token[..header_text.len() + 1 + payload_text.len()],
+        payload_octets,
+        signature_octets,
+    })
+}
+
+/// Verifies `token`, a compact JWS, with the keys of the selected source
+/// under `rules` at `now` (see the module docs for the rules and their
+/// order).
+pub fn verify_proof<'k>(
+    token: &str,
+    keys: impl IntoIterator<Item = &'k PublicJwk>,
+    rules: &ProofRules<'_>,
+    now: SystemTime,
+) -> Result<VerifiedProof, JwsError> {
+    let Parsed {
+        header,
+        signing_input,
+        payload_octets,
+        signature_octets,
+    } = parse(token, rules.algorithms)?;
     let key = select_key(&header.kid, keys)?;
     if header.alg != key.algorithm() {
         return Err(JwsError::AlgorithmKeyMismatch(header.alg));
     }
-    // The signing input: the encoded header, `.`, the encoded payload.
-    let signing_input = &token[..header_text.len() + 1 + payload_text.len()];
     signature::verify(key, signing_input.as_bytes(), &signature_octets)?;
     let now = now
         .duration_since(UNIX_EPOCH)

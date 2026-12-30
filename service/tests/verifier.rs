@@ -77,8 +77,13 @@ impl Signer {
 
     /// A proof issued at `NOW` that lives `lifetime` seconds.
     fn proof(&self, lifetime: u64) -> String {
+        self.signed(ISSUER, AUDIENCE, lifetime)
+    }
+
+    /// [`Self::proof`] of `issuer` for `audience`.
+    fn signed(&self, issuer: &str, audience: &str, lifetime: u64) -> String {
         let header = json!({"alg": "EdDSA", "kid": self.kid}).to_string();
-        let claims = json!({"iss": ISSUER, "aud": AUDIENCE, "sub": "job",
+        let claims = json!({"iss": issuer, "aud": audience, "sub": "job",
                             "iat": NOW, "exp": NOW + lifetime})
         .to_string();
         let input = format!(
@@ -361,6 +366,81 @@ async fn a_tenants_source_never_verifies_with_anothers_key_of_the_same_kid() {
     db.drop([pool]).await;
 }
 
+/// The source's issuer, audiences and `algorithms` bind a proof, and its
+/// `kid` selects a key, never stands for one.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_sources_issuer_audiences_and_algorithms_bind() {
+    let (db, pool) = seeded().await;
+    let (key, forged) = (Signer::new("k"), Signer::new("k"));
+    keyset(&pool, "ks", "ten_a").await;
+    version(&pool, "v1", "ks", &[&key], (NOW - 10, None)).await;
+    source(&pool, uploaded("src", "ks")).await;
+    source(
+        &pool,
+        NewTrustSource {
+            algorithms: Some(vec!["ES256".into()]),
+            ..uploaded("src_es", "ks")
+        },
+    )
+    .await;
+    let verifier = SourceVerifier::new();
+    let refusal = async |source_id: &str, token: String| match verify(
+        &verifier, &pool, source_id, &token, NOW,
+    )
+    .await
+    {
+        Err(VerifyError::Proof(error)) => error,
+        other => panic!("{other:?}"),
+    };
+
+    verify(&verifier, &pool, "src", &key.proof(600), NOW)
+        .await
+        .unwrap();
+    assert!(matches!(
+        refusal("src_es", key.proof(600)).await,
+        JwsError::AlgorithmNotAllowed(_)
+    ));
+    let issuer = key.signed("https://issuer.example/other", AUDIENCE, 600);
+    assert!(matches!(refusal("src", issuer).await, JwsError::Issuer));
+    let audience = key.signed(ISSUER, "https://other.example", 600);
+    assert!(matches!(refusal("src", audience).await, JwsError::Audience));
+    assert!(matches!(
+        refusal("src", forged.proof(600)).await,
+        JwsError::Signature
+    ));
+
+    db.drop([pool]).await;
+}
+
+/// A key in several active versions is reported under the one that expires
+/// last, then the one of the lowest ID.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_key_in_two_versions_is_reported_in_one_order() {
+    let (db, pool) = seeded().await;
+    let (later, tied) = (Signer::new("later"), Signer::new("tied"));
+    keyset(&pool, "ks", "ten_a").await;
+    let from = NOW - 10;
+    // The later expiry wins over the lower ID.
+    version(&pool, "v1", "ks", &[&later], (from, Some(NOW + 100))).await;
+    version(&pool, "v2", "ks", &[&later], (from, Some(NOW + 200))).await;
+    // Of equal expiries the lower ID, inserted second.
+    version(&pool, "v4", "ks", &[&tied], (from, Some(NOW + 300))).await;
+    version(&pool, "v3", "ks", &[&tied], (from, Some(NOW + 300))).await;
+    source(&pool, uploaded("src", "ks")).await;
+    let verifier = SourceVerifier::new();
+
+    for (key, version_id) in [(&later, "v2"), (&tied, "v3")] {
+        let evidence = verify(&verifier, &pool, "src", &key.proof(600), NOW)
+            .await
+            .unwrap();
+        assert_eq!(evidence.version_id(), version_id);
+    }
+
+    db.drop([pool]).await;
+}
+
 /// One conflict among the active versions refuses every proof, also one
 /// whose `kid` is not in it, until the conflicting version's window ends.
 #[tokio::test]
@@ -482,6 +562,12 @@ async fn an_unusable_source_or_keyset_refuses() {
     );
     let bad = verify(&verifier, &pool, "src_bad", &token, NOW).await;
     assert!(matches!(bad, Err(VerifyError::StoredData)), "{bad:?}");
+    // The token's form is checked before any key is parsed.
+    let malformed = verify(&verifier, &pool, "src_bad", "a.b", NOW).await;
+    assert!(
+        matches!(malformed, Err(VerifyError::Proof(JwsError::Malformed))),
+        "{malformed:?}"
+    );
 
     let off = verify(&verifier, &pool, "src_off", &token, NOW).await;
     assert!(matches!(off, Err(VerifyError::SourceDisabled)), "{off:?}");

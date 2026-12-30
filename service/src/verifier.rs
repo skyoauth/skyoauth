@@ -72,7 +72,7 @@ pub const DEFAULT_MAX_LIFETIME_SECONDS: u64 = 3600;
 /// The longest source ID looked up: the `0004` bound of a source's ID.
 const MAX_SOURCE_ID_BYTES: usize = 255;
 
-/// The most parsed versions kept; past it the cache starts again.
+/// The most parsed versions kept; past it one is dropped for a new one.
 const CACHED_VERSIONS: usize = 1024;
 
 /// The snapshot the rows are read in.
@@ -236,8 +236,12 @@ impl KeyCache {
             match versions.get(id) {
                 Some(cached) if cached.stored == stored => Arc::clone(cached),
                 _ => {
-                    if versions.len() >= CACHED_VERSIONS && !versions.contains_key(id) {
-                        versions.clear();
+                    // Full: one entry makes room, whichever.
+                    if versions.len() >= CACHED_VERSIONS
+                        && !versions.contains_key(id)
+                        && let Some(evicted) = versions.keys().next().cloned()
+                    {
+                        versions.remove(&evicted);
                     }
                     let cached = Arc::new(Cached {
                         stored: stored.to_owned(),
@@ -284,7 +288,8 @@ impl SourceVerifier {
     /// # Errors
     ///
     /// The first rule broken: of the source, then its `proof_bounds`, its
-    /// keyset, the keyset's versions and the proof. A token over
+    /// keyset, the token's form and header, the keyset's versions and the
+    /// rest of the proof. A token over
     /// [`MAX_TOKEN_BYTES`] is refused before the store is read, and
     /// [`VerifyError::Store`] or [`VerifyError::StoredData`] can come at any
     /// read.
@@ -317,6 +322,17 @@ impl SourceVerifier {
         if keyset.status != Status::Enabled {
             return Err(VerifyError::KeysetDisabled);
         }
+        // A name this build does not know accepts nothing.
+        let algorithms: Vec<Algorithm> = source
+            .algorithms
+            .iter()
+            .flatten()
+            .filter_map(|name| Algorithm::from_name(name))
+            .collect();
+        // Before any key is parsed: a malformed token, or one of an
+        // algorithm the source does not accept, costs no point arithmetic.
+        // The `kid` is matched against the parsed keys.
+        jws::check_header(token, &algorithms).map_err(VerifyError::Proof)?;
         let mut active = Vec::new();
         for row in versions {
             if holds(&row, now) {
@@ -331,13 +347,6 @@ impl SourceVerifier {
         if active.is_empty() {
             return Err(VerifyError::NoActiveVersion);
         }
-        // A name this build does not know accepts nothing.
-        let algorithms: Vec<Algorithm> = source
-            .algorithms
-            .iter()
-            .flatten()
-            .filter_map(|name| Algorithm::from_name(name))
-            .collect();
         let rules = ProofRules {
             issuer: &source.exact_issuer,
             audiences: &source.audiences,

@@ -1,5 +1,6 @@
 //! Trust keysets, their versions and trust sources (`0004`). All three are
-//! tenant-owned, so every read and update names the tenant.
+//! tenant-owned, so every read and update names the tenant, but the
+//! selected-source verifier's read of a source by its ID.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
