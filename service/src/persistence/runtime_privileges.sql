@@ -182,6 +182,11 @@ BEGIN
                 updates, schema_name, entry_table, runtime_role);
         END IF;
     END LOOP;
+    -- The function the `CHECK` on `signature_algorithm_policy` calls: the
+    -- role that writes the row needs `EXECUTE`, which it otherwise has only
+    -- through PUBLIC's default.
+    EXECUTE format('GRANT EXECUTE ON FUNCTION %I.skyoauth_is_signature_algorithm_policy(text) TO %I',
+        schema_name, runtime_role);
     -- `USAGE` on the schema: granted only when the migrate role may grant
     -- it, that is when it holds USAGE WITH GRANT OPTION (the schema's
     -- owner, a role with its privileges, or a role granted the option). A

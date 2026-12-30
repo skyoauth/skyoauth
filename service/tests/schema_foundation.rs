@@ -192,10 +192,11 @@ const TABLE_READING_FUNCTIONS: [&str; 3] = [
     "skyoauth_audit_event_head_reached",
 ];
 
-const BUILTIN_ONLY_FUNCTIONS: [&str; 4] = [
+const BUILTIN_ONLY_FUNCTIONS: [&str; 5] = [
     "skyoauth_check_policy_revision",
     "skyoauth_check_revision",
     "skyoauth_check_sink_validation",
+    "skyoauth_is_signature_algorithm_policy",
     "skyoauth_reject_immutable_change",
 ];
 
@@ -781,7 +782,7 @@ async fn instance_security_policy_is_one_row_with_safe_defaults() {
         23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', '')
         23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', 'ed25519=allowed,p256=Blocked,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed')
         23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', 'ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa2048=allowed,rsa=allowed')
-        23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', 'ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed')
+        23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', 'ed25519=allowed,p256=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed')
         23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', 'ED25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed')
         23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', 'ed25519=allowed, p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed')
         23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', E'ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed\n')
@@ -818,6 +819,55 @@ async fn instance_security_policy_is_one_row_with_safe_defaults() {
         23505 INSERT INTO instance_security_policy (instance_id, audit_sink_config_digest) VALUES ('inst_2', '\x02')
         23505 INSERT INTO instance_security_policy (instance_id) VALUES ('inst_2')
     ").await;
+    db.drop([pool]).await;
+}
+
+/// The policy column's `CHECK` names no key: it admits any keys in strictly
+/// increasing byte order, so a release that adds one needs no migration, and
+/// refuses a repeated key, another order and an empty or malformed entry,
+/// for keys it has never heard of as for the service's own.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_signature_algorithm_policy_check_orders_any_keys() {
+    let (db, pool) = migrated().await;
+    run(&pool, POLICY).await;
+    let update = |text: &'static str| {
+        sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+            .bind(text)
+            .execute(&pool)
+    };
+    for text in [
+        "a1=blocked,ed25519=allowed,mldsa65=refused,p256=allowed,x448=flagged",
+        "mldsa65=allowed",
+        // Byte-wise, a digit is before a letter and a prefix before a longer
+        // key.
+        "a=allowed,a1=allowed,a10=allowed,a2=allowed,aa=allowed",
+    ] {
+        assert_eq!(update(text).await.unwrap().rows_affected(), 1, "{text}");
+    }
+    for text in [
+        "b=allowed,a=allowed",
+        "a1=allowed,a=allowed",
+        "a=allowed,a=refused",
+        "a=allowed,b=allowed,a=allowed",
+        "a=allowed,",
+        ",a=allowed",
+        "a=allowed,,b=allowed",
+        "a=allowed b=allowed",
+        "a-1=allowed",
+        "A=allowed",
+        "=allowed",
+        "a=",
+        "a=allowed=refused",
+    ] {
+        let err = update(text).await.unwrap_err();
+        assert_eq!(sqlstate(&err), "23514", "{text:?}: {err}");
+        assert_eq!(
+            err.as_database_error().unwrap().constraint(),
+            Some("instance_security_policy_signature_algorithm_policy_check"),
+            "{text:?}"
+        );
+    }
     db.drop([pool]).await;
 }
 

@@ -349,6 +349,10 @@ pub enum RoleViolation {
     },
     /// The role lacks `USAGE` on the schema.
     SchemaUsageMissing { role: String, schema: String },
+    /// The role lacks `EXECUTE` on the function the `CHECK` on
+    /// `signature_algorithm_policy` calls, so a write of the policy would
+    /// fail (for [`RoleSubject::CurrentUser`], `role` is `current_user`).
+    ExecuteMissing { role: String, function: String },
     /// The role, or a role in _R_, has a privilege the grants file does not
     /// list: on the table when `columns` is empty (`DELETE`, `TRUNCATE`,
     /// `TRIGGER`, `REFERENCES`, `MAINTAIN`), else on those columns
@@ -551,6 +555,12 @@ impl fmt::Display for RoleViolation {
                 "role {role} lacks USAGE on schema {schema}; grant it (GRANT USAGE ON SCHEMA \
                  {schema} TO {role}) as the schema's owner, or give the migrate role USAGE \
                  WITH GRANT OPTION on it and rerun `skyoauth-service migrate`"
+            ),
+            Self::ExecuteMissing { role, function } => write!(
+                f,
+                "role {role} lacks EXECUTE on function {function}; rerun \
+                 `skyoauth-service migrate`, which grants it, or grant it (GRANT EXECUTE \
+                 ON FUNCTION {function} TO {role}) as the function's owner"
             ),
             Self::Extra {
                 role,
@@ -833,6 +843,14 @@ SELECT 'schema_usage_missing', format('%I', a.rolname), NULL, format('%I', n.nsp
 FROM actor AS a, nsp AS n
 WHERE NOT pg_catalog.has_schema_privilege(a.oid, n.oid, 'USAGE')
 UNION ALL
+SELECT 'execute_missing', format('%I', a.rolname), NULL,
+    format('%I.%I(text)', n.nspname, p.proname), 'EXECUTE', NULL, NULL, 0
+FROM actor AS a, nsp AS n
+JOIN pg_catalog.pg_proc AS p ON p.pronamespace = n.oid
+WHERE p.proname = 'skyoauth_is_signature_algorithm_policy'
+  AND p.pronargs = 1 AND p.proargtypes[0] = 'pg_catalog.text'::pg_catalog.regtype
+  AND NOT pg_catalog.has_function_privilege(a.oid, p.oid, 'EXECUTE')
+UNION ALL
 SELECT CASE WHEN x.listed THEN 'missing' ELSE 'extra' END,
     format('%I', CASE WHEN x.listed THEN a.rolname ELSE s.rolname END), NULL,
     format('%I', t.relname), x.privilege, NULL, NULL, 0
@@ -933,8 +951,10 @@ type CheckRow = (
 /// `TRUNCATE`, `TRIGGER`, `REFERENCES` or (17 or later) `MAINTAIN` on a
 /// table, a privilege on a sequence, or an `INSERT`, `UPDATE` (column by
 /// column) or `DELETE` the grants file does not list; when the role the
-/// queries run as lacks `USAGE` on the schema or a privilege the grants
-/// file lists (`SELECT` included); and when `PUBLIC` holds a write
+/// queries run as lacks `USAGE` on the schema, `EXECUTE` on the policy
+/// `CHECK`'s function
+/// (`skyoauth_is_signature_algorithm_policy(text)`) or a privilege the
+/// grants file lists (`SELECT` included); and when `PUBLIC` holds a write
 /// privilege on a table. An extra `SELECT`, and a role outside _R_ that is
 /// not the owner and can write a table, are warnings.
 ///
@@ -1091,6 +1111,12 @@ fn classify(rows: Vec<CheckRow>) -> Result<(Vec<RoleViolation>, Vec<RoleWarning>
                 violations.insert(RoleViolation::SchemaUsageMissing {
                     role,
                     schema: object,
+                });
+            }
+            "execute_missing" => {
+                violations.insert(RoleViolation::ExecuteMissing {
+                    role,
+                    function: object,
                 });
             }
             "extra" if privilege == "SELECT" => {

@@ -137,6 +137,28 @@ ALTER TABLE principal ENABLE ALWAYS TRIGGER principal_immutable;
 -- startup mirror. The revision versions the operator-owned columns only
 -- (skyoauth_check_policy_revision() below), so a mirror write does not make
 -- a pending policy toggle stale.
+-- Whether a text is a signature algorithm policy the column below may hold:
+-- entries `key=state` joined by commas, each state one of the four, the keys
+-- in strictly increasing byte order, so none twice. It names no key: which
+-- keys a row needs is the service's rule, so a release that adds a key needs
+-- no migration, and an older release can still write the row.
+CREATE FUNCTION skyoauth_is_signature_algorithm_policy(policy text) RETURNS boolean
+LANGUAGE sql IMMUTABLE STRICT
+SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT policy ~ ('^[a-z0-9]+=(allowed|flagged|refused|blocked)'
+               '(,[a-z0-9]+=(allowed|flagged|refused|blocked))*$')
+       AND NOT EXISTS (
+           SELECT FROM (
+               SELECT split_part(e.entry, '=', 1) COLLATE "C" AS key,
+                      lag(split_part(e.entry, '=', 1))
+                          OVER (ORDER BY e.position) COLLATE "C" AS previous
+               FROM unnest(string_to_array(policy, ',')) WITH ORDINALITY
+                   AS e(entry, position)
+           ) AS adjacent
+           WHERE adjacent.previous >= adjacent.key)
+$$;
+
 CREATE TABLE instance_security_policy (
     -- No format or source is given for the instance ID; it is not a foreign
     -- key (inferred; identity-registry OQ-IR-14).
@@ -150,21 +172,15 @@ CREATE TABLE instance_security_policy (
         CHECK (octet_length(audit_sink_config_digest) > 0),
     audit_sink_validated_at   timestamptz,
     -- The signature algorithm policy (docs/proposals/signature-algorithm-
-    -- policy.md, section 3; amended in place, pre-beta, 2026-12-04): the
-    -- canonical text of SKYOAUTH_SIGNATURE_ALGORITHMS, every key in
-    -- byte-wise order, each allowed, flagged, refused or blocked. Text, not
-    -- jsonb, so the row holds exactly the bytes the mirror compares. The
-    -- DEFAULT is every key allowed (the user, 2026-12-04, U1); the CHECK
-    -- admits only the canonical form, so a reader never sees another.
-    -- blocked is admitted ahead of its enforcement (slice 4, promoted to
-    -- release scope by the owner, 2026-12-12; amended in place, pre-beta), so
-    -- enforcing it later needs no migration; no service text parses it yet.
+    -- policy.md, section 3; amended in place, pre-beta): the canonical text
+    -- of SKYOAUTH_SIGNATURE_ALGORITHMS, its keys in byte-wise order, each
+    -- allowed, flagged, refused or blocked. Text, not jsonb, so the row
+    -- holds exactly the bytes the mirror compares. The DEFAULT is every key
+    -- allowed (the user, 2026-12-04, U1); the CHECK admits only the
+    -- canonical form, of any keys (the function above).
     signature_algorithm_policy text COLLATE "C" NOT NULL
         DEFAULT 'ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed'
-        CHECK (signature_algorithm_policy ~ ('^ed25519=(allowed|flagged|refused|blocked),'
-            'p256=(allowed|flagged|refused|blocked),p384=(allowed|flagged|refused|blocked),'
-            'p521=(allowed|flagged|refused|blocked),rsa=(allowed|flagged|refused|blocked),'
-            'rsa2048=(allowed|flagged|refused|blocked)$')),
+        CHECK (skyoauth_is_signature_algorithm_policy(signature_algorithm_policy)),
     revision                  bigint      NOT NULL DEFAULT 1 CHECK (revision >= 1),
     -- Only a configured sink can have been validated.
     CHECK (audit_sink_validated_at IS NULL OR audit_sink_config_digest IS NOT NULL)
