@@ -226,14 +226,17 @@
 //! with D27's again, each with the [`RegistryError::Invariant`] the
 //! database gives (400 `invalid_request` on the wire), the domain first and
 //! then by name, as the statement would (`check_create_values`,
-//! `check_update_values`). An applied write leaves them to its statement,
-//! which refuses the same, in the same place. So these come after the
+//! `check_update_values`). An applied write runs them too, in the same
+//! place, before its statement. The shape of `proof_bounds`
+//! (identity-registry IR-153: `trust_source_proof_bounds_check`) is one of
+//! them, and theirs alone: the column admits any object, so another writer
+//! can store another shape, which verification refuses. So these come after the
 //! authorization, the acknowledgement, the tenant's status, the
 //! signature algorithm policy and the egress entries (and an update's
 //! after its `NotFound` and `StaleRevision`), as they did with the gate
 //! off. A disable-only update and the short disable are never pending and
 //! never refused by them (a disable-only update writes the stored members,
-//! which hold every check). The checks of a destination are the syntax
+//! `proof_bounds` of any shape included). The checks of a destination are the syntax
 //! rules' (an empty one, a space or a control character) and its egress
 //! entry's: no entry holds a destination over 2048 bytes (the bound of
 //! `egress_allowlist_entry.exact_destination`), so such a destination is
@@ -246,7 +249,8 @@
 //! routes); a pending create or update checks none of them, and its
 //! approve refuses them. The other checks of the table (`kind`,
 //! `assertion_profile`, `replay_mode` and `status` among the stored names,
-//! `proof_bounds` an object, `revision`) hold by the types and the server.
+//! `proof_bounds` a JSON object, `revision`) hold by the types and the
+//! server.
 //! A source parses nothing in the transaction, so no request waits for a
 //! validation permit and none is `ValidationBusy`.
 //!
@@ -499,9 +503,11 @@
 //! can carry (`serde_json` parsed them, so each number is within `f64`
 //! range and the nesting under 128 levels) are `jsonb`-equal to such
 //! stored bounds, so `proof_bounds` is always a changed member, and the
-//! replace widening (an echo of the answer's clamped number included; an
-//! echo of its `null` is no object, 400). The replace writes the request's
-//! bounds, as any replace does.
+//! replace widening (an echo of the answer's clamped number included,
+//! whose bounds then have no IR-153 shape, so `check_update_values`
+//! refuses it, 400; an echo of its `null` is no object, 400). The replace
+//! writes the request's bounds, of that shape, as any widening replace
+//! does.
 //!
 //! `FOR SHARE` on the entry conflicts with the `UPDATE` that disables it,
 //! which takes a `FOR NO KEY UPDATE` row lock, and not with another
@@ -659,6 +665,7 @@ use crate::persistence::registry::{
     RegistryError, ReplayMode, Status, TrustSource, TrustSourceChanges, TrustSourceKind,
     TrustSourceText, append_audit_event, create_trust_source, update_trust_source,
 };
+use crate::verifier::proof_bounds_hold;
 
 /// The member name of a trust source's discovery URL, as errors name it.
 pub const DISCOVERY_URL: &str = "discovery_url";
@@ -688,6 +695,10 @@ const STATUS_MEMBER: &str = "status";
 /// The `0003` domain check of a list of names: a JSON array of non-empty
 /// strings.
 const STRING_LIST_CHECK: &str = "skyoauth_string_list_check";
+
+/// The name a `proof_bounds` of the wrong shape is refused under (IR-153):
+/// the `0004` check of the column, which admits any object.
+const PROOF_BOUNDS_CHECK: &str = "trust_source_proof_bounds_check";
 
 /// Step 2 of an update: the stored row, every column, locked before any
 /// entry so that a concurrent update of the source waits here and holds no
@@ -1288,6 +1299,7 @@ struct SourceShape<'a> {
     assertion_profile: AssertionProfile,
     stale_revocation_acknowledged: Option<bool>,
     replay_mode: ReplayMode,
+    proof_bounds: &'a JsonObject,
 }
 
 impl<'a> SourceShape<'a> {
@@ -1307,6 +1319,7 @@ impl<'a> SourceShape<'a> {
             assertion_profile: new.assertion_profile,
             stale_revocation_acknowledged: new.stale_revocation_acknowledged,
             replay_mode: new.replay_mode,
+            proof_bounds: &new.proof_bounds,
         }
     }
 
@@ -1327,6 +1340,7 @@ impl<'a> SourceShape<'a> {
             assertion_profile: changes.assertion_profile,
             stale_revocation_acknowledged: changes.stale_revocation_acknowledged,
             replay_mode: changes.replay_mode,
+            proof_bounds: &changes.proof_bounds,
         }
     }
 }
@@ -1513,6 +1527,10 @@ fn shape_refusals(shape: &SourceShape<'_>) -> Vec<&'static str> {
             "trust_source_stale_revocation_kind_check",
         ),
         (
+            !proof_bounds_hold(shape.kind, shape.proof_bounds),
+            PROOF_BOUNDS_CHECK,
+        ),
+        (
             !token_review_fields.iter().all(|set| *set == review),
             "trust_source_token_review_fields_kind_check",
         ),
@@ -1646,6 +1664,9 @@ pub(crate) async fn apply_create_source(
         new.token_review_endpoint.as_deref(),
     );
     check_egress(transaction, &destinations).await?;
+    // The insert's checks of the values, and the shape of `proof_bounds`,
+    // which only this service checks.
+    check_create_values(new)?;
     let source = create_trust_source(&mut **transaction, new).await?;
     let event = unstamped(requester, CREATE_ACTION, None, &source);
     warn_flagged_keys(CREATE_SURFACE, &source.id, &flagged);
@@ -2083,6 +2104,12 @@ pub(crate) async fn apply_locked_update(
     (changes, policy): (&TrustSourceChanges, Option<&AlgorithmPolicy>),
 ) -> Result<SourceApplied, SourceWriteError> {
     let flagged = check_update(transaction, stored, changes, policy).await?;
+    // As a create's, but a disable-only update writes back the stored
+    // members, `proof_bounds` of any shape included, and always applies.
+    let equal = proof_bounds_equal(transaction, stored, &changes.proof_bounds).await?;
+    if classify_source_update(stored, changes, equal) == UpdateClass::Widening {
+        check_update_values(stored, changes)?;
+    }
     let source = update_trust_source(
         &mut **transaction,
         &stored.tenant_id,
@@ -3413,7 +3440,22 @@ mod tests {
         // The kind, profile and replay checks.
         type Change = fn(&mut NewTrustSource);
         type Base = fn() -> NewTrustSource;
-        let shapes: [(Base, Change, &str); 16] = [
+        let shapes: [(Base, Change, &str); 19] = [
+            (
+                k8s_new,
+                |n| n.proof_bounds = object(serde_json::json!({"max_lifetime_seconds": 600})),
+                "trust_source_proof_bounds_check",
+            ),
+            (
+                projected_new,
+                |n| n.proof_bounds = object(serde_json::json!({"max_lifetime_seconds": 86401})),
+                "trust_source_proof_bounds_check",
+            ),
+            (
+                projected_new,
+                |n| n.proof_bounds = object(serde_json::json!({"max_lifetime_seconds": 86400})),
+                "",
+            ),
             (
                 k8s_new,
                 |n| n.algorithms = Some(vec!["ES256".into()]),
@@ -3531,10 +3573,16 @@ mod tests {
         );
 
         // An update's values, with the stored kind, keyset and cluster.
-        let source = stored(Status::Enabled);
+        let mut source = stored(Status::Enabled);
+        source.proof_bounds = object(serde_json::json!({}));
         for (change, expected) in [
             (
-                (|c| c.name = "a b".into()) as fn(&mut TrustSourceChanges),
+                (|c| c.proof_bounds = object(serde_json::json!({"a": 1})))
+                    as fn(&mut TrustSourceChanges),
+                Some("trust_source_proof_bounds_check"),
+            ),
+            (
+                |c| c.name = "a b".into(),
                 Some("trust_source_name_no_space_check"),
             ),
             (
@@ -3592,6 +3640,7 @@ mod tests {
         // The stored immutable members count: a TokenReview source's
         // cluster with the other five members gone.
         let mut review = stored(Status::Enabled);
+        review.proof_bounds = object(serde_json::json!({}));
         review.kind = TrustSourceKind::KubernetesTokenReview;
         review.discovery_url = None;
         review.algorithms = None;

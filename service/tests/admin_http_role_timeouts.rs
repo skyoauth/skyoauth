@@ -295,7 +295,7 @@ fn oidc(name: &str) -> Value {
         "review_timeout_ms": null,
         "audiences": ["https://identity.example.com"],
         "algorithms": ["ES256"],
-        "proof_bounds": {"max_ttl_s": 600},
+        "proof_bounds": {"max_lifetime_seconds": 600},
         "assertion_profile": "on_demand_jwt",
         "stale_revocation_acknowledged": null,
         "replay_mode": "single_use",

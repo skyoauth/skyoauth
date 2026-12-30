@@ -3667,6 +3667,17 @@ its finalize transaction (`docs/proposals/m2-decision-record.md`).
   `invalidated_at` not before `created_at`; no assignment guard and no
   future-row guard.
 
+## What 0018 adds
+
+`0018_proof_bounds_shape.sql` adds nothing to the schema and changes no
+row. It checks once that every stored `trust_source.proof_bounds` has the
+shape of identity-registry IR-153 (`{}`, or, but for a
+`kubernetes_token_review` source, the one member `max_lifetime_seconds`, an
+integer from 1 to 86400) and fails the migration otherwise. An operator
+then mends the named shape with a privileged `UPDATE` and migrates again.
+It adds no constraint: the service's writes refuse other shapes, and
+verification refuses a source that another writer gave one.
+
 ## Limits
 
 - The guard triggers are a tripwire against application DML, not a

@@ -330,7 +330,7 @@ fn oidc(name: &str) -> Value {
         "review_timeout_ms": null,
         "audiences": ["https://identity.example.com"],
         "algorithms": ["ES256"],
-        "proof_bounds": {"max_ttl_s": 600, "skew": 1.5},
+        "proof_bounds": {"max_lifetime_seconds": 600},
         "assertion_profile": "on_demand_jwt",
         "stale_revocation_acknowledged": null,
         "replay_mode": "single_use",
@@ -353,6 +353,7 @@ fn k8s(name: &str) -> Value {
         ("reviewer_credential_ref", json!("reviewer_k3s")),
         ("review_timeout_ms", json!(5000)),
         ("algorithms", Value::Null),
+        ("proof_bounds", json!({})),
         ("assertion_profile", json!("projected_service_account")),
         ("replay_mode", json!("reusable")),
     ] {
@@ -540,7 +541,7 @@ async fn each_source_reads_as_its_writes_answer_it() {
     // second: their 200s replace their 201s.
     let mut body = echo(&oidc_source);
     body["audiences"] = json!(["https://identity.example.com", "https://two.example"]);
-    body["proof_bounds"] = json!({"max_ttl_s": 300, "nested": {"a": [1, 2.5, "x"]}});
+    body["proof_bounds"] = json!({"max_lifetime_seconds": 300});
     body["acknowledge_widening"] = json!(true);
     let oidc_source = applied(
         &patch(
@@ -623,7 +624,7 @@ async fn each_source_reads_as_its_writes_answer_it() {
     }
     assert_eq!(
         sources[0]["proof_bounds"],
-        json!({"max_ttl_s": 300, "nested": {"a": [1, 2.5, "x"]}})
+        json!({"max_lifetime_seconds": 300})
     );
     assert_eq!(
         listed(&router, KEY_TRUST_B, SOURCES_B).await,
@@ -1341,13 +1342,43 @@ fn model(
     (pages, trims)
 }
 
-/// The create body of the largest `kubernetes_token_review` source the
-/// service accepts, named after `n`, as JSON text of at most 64 KiB (the
+/// Creates the source of the create body `text` with the gate off, but with
+/// the empty `proof_bounds`, the only bounds a `kubernetes_token_review`
+/// source's write takes (IR-153), then stores the body's `proof_bounds` by
+/// raw SQL, the revision one more, as the service once stored a create's:
+/// each number as `serde_json` reads it, written back as it writes it.
+/// Returns the source's ID.
+async fn created_with_bounds(router: &Router, pool: &PgPool, text: &str) -> String {
+    let mut body: Value = serde_json::from_str(text).unwrap();
+    let bounds = std::mem::replace(&mut body["proof_bounds"], json!({}));
+    let answer = send(
+        router,
+        Some(KEY_TRUST),
+        Method::POST,
+        SOURCES_A,
+        &body.to_string(),
+    )
+    .await;
+    let id = id_of(&applied(&answer, StatusCode::CREATED));
+    sqlx::query(
+        "UPDATE trust_source SET proof_bounds = $2::jsonb, revision = revision + 1 WHERE id = $1",
+    )
+    .bind(&id)
+    .bind(bounds.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// The create body of the largest `kubernetes_token_review` source a create
+/// could once write, named after `n`, as JSON text of at most 64 KiB (the
 /// write's bound): its five free strings at their database bound of 2048
 /// bytes, each of a character JSON escapes (`"` or `\`, two bytes on the
 /// wire), and `proof_bounds` an array of `1e15` up to the bound, each of
 /// which the service stores and answers as `1000000000000000.0` (18 bytes
 /// for 4), so the source's object is about three times its create body.
+/// A create now takes no such bounds: [`created_with_bounds`] stores them.
 fn largest_create(n: usize) -> String {
     let mut body = k8s("x");
     body["name"] = json!(format!("{}{n:04}", "\"".repeat(2044)));
@@ -1402,7 +1433,8 @@ async fn check_walks(router: &Router, pool: &PgPool, ids: &[String], limits: &[u
 }
 
 /// Each page body of the list, as sent, is at most 1 MiB, with the
-/// largest sources the service accepts ([`largest_create`]): twelve of
+/// largest sources a create could once write ([`largest_create`], their
+/// bounds stored by [`created_with_bounds`]): twelve of
 /// them, each object about 190 KB (twelve make over 2 MiB, so no `limit`
 /// alone keeps a page within 1 MiB), are listed in the pages the budget
 /// cuts (with any `limit` from 500 down), following `next` until it is
@@ -1416,15 +1448,7 @@ async fn each_page_body_of_the_sources_read_is_at_most_1_mib() {
     set_policy(&pool, false, false).await;
     let mut ids = Vec::new();
     for n in 0..12 {
-        let answer = send(
-            &router,
-            Some(KEY_TRUST),
-            Method::POST,
-            SOURCES_A,
-            &largest_create(n),
-        )
-        .await;
-        ids.push(id_of(&applied(&answer, StatusCode::CREATED)));
+        ids.push(created_with_bounds(&router, &pool, &largest_create(n)).await);
     }
     let mut total = 0;
     for (id, (object, len)) in ids.iter().zip(objects(&router, &ids).await) {
@@ -1443,8 +1467,9 @@ async fn each_page_body_of_the_sources_read_is_at_most_1_mib() {
 /// as JSON text of at most 64 KiB (the write's bound), whose
 /// `proof_bounds` is an array of integers just beyond the 64-bit ones,
 /// alternately `18446744073709551616` (`u64::MAX` + 1) and
-/// `-9223372036854775809` (`i64::MIN` - 1). The service reads each as an
-/// `f64`, so PostgreSQL stores `18446744073709552000` and
+/// `-9223372036854775809` (`i64::MIN` - 1), for [`created_with_bounds`].
+/// It reads each as an `f64`, as a create once did, so PostgreSQL stores
+/// `18446744073709552000` and
 /// `-9223372036854776000` (20 bytes, and a space after each comma) and the
 /// service answers `1.8446744073709552e+19` and `-9.223372036854776e+18`
 /// (22 bytes): each object is longer than PostgreSQL's estimate of it.
@@ -1473,7 +1498,8 @@ fn beyond_64_bit_create(n: usize) -> String {
 
 /// PostgreSQL's estimate bounds what a page fetches, and so what it holds,
 /// even where the bytes would fit more: twelve sources whose
-/// `proof_bounds` is an array of `1` up to the 64 KiB body (PostgreSQL
+/// `proof_bounds` is an array of `1` up to a 64 KiB create body (stored by
+/// [`created_with_bounds`]; PostgreSQL
 /// writes `1, ` where the page writes `1,`, so each estimate is about one
 /// and a half times its object) are listed in pages the estimate cuts
 /// (exactly the [`model`]'s), the first with `next` although its body
@@ -1491,8 +1517,7 @@ async fn the_estimate_bounds_what_a_page_fetches() {
         let text = body.to_string();
         let ones = vec!["1"; (65_536 - text.len()) / 2].join(",");
         let text = text.replacen(r#""p":[]"#, &format!(r#""p":[{ones}]"#), 1);
-        let answer = send(&router, Some(KEY_TRUST), Method::POST, SOURCES_A, &text).await;
-        ids.push(id_of(&applied(&answer, StatusCode::CREATED)));
+        ids.push(created_with_bounds(&router, &pool, &text).await);
     }
     check_walks(&router, &pool, &ids, &[100, 500]).await;
     let lens: Vec<usize> = (objects(&router, &ids).await)
@@ -1509,7 +1534,8 @@ async fn the_estimate_bounds_what_a_page_fetches() {
     db.drop([pool]).await;
 }
 
-/// A number the service writes beyond the 64-bit integers reads back longer
+/// A number stored beyond the 64-bit integers, as a create once wrote it,
+/// reads back longer
 /// than PostgreSQL writes it, so PostgreSQL's estimate of a source is no
 /// bound of its object (the estimate only bounds what the read fetches):
 /// twenty sources of [`beyond_64_bit_create`], each object about 3,000
@@ -1526,15 +1552,7 @@ async fn numbers_beyond_64_bits_keep_each_page_body_within_1_mib() {
     set_policy(&pool, false, false).await;
     let mut ids = Vec::new();
     for n in 0..20 {
-        let answer = send(
-            &router,
-            Some(KEY_TRUST),
-            Method::POST,
-            SOURCES_A,
-            &beyond_64_bit_create(n),
-        )
-        .await;
-        ids.push(id_of(&applied(&answer, StatusCode::CREATED)));
+        ids.push(created_with_bounds(&router, &pool, &beyond_64_bit_create(n)).await);
     }
     let estimates = measured(&pool, &ids).await;
     for ((id, (object, len)), estimate) in

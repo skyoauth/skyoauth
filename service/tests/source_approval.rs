@@ -166,8 +166,8 @@ impl Clock for TestClock {
     }
 }
 
-/// An `oidc_discovery` source of `ten_a` named after its ID, with proof
-/// bounds that hold a fraction.
+/// An `oidc_discovery` source of `ten_a` named after its ID, with a proof
+/// lifetime bound (IR-153).
 fn oidc(id: &str, discovery_url: &str) -> NewTrustSource {
     NewTrustSource {
         id: id.into(),
@@ -185,7 +185,7 @@ fn oidc(id: &str, discovery_url: &str) -> NewTrustSource {
         review_timeout_ms: None,
         audiences: vec!["https://identity.example.com".into()],
         algorithms: Some(vec!["RS256".into()]),
-        proof_bounds: object(json!({"max_ttl_s": 600, "skew": 1.5})),
+        proof_bounds: object(json!({"max_lifetime_seconds": 600})),
         assertion_profile: AssertionProfile::OnDemandJwt,
         stale_revocation_acknowledged: None,
         replay_mode: ReplayMode::SingleUse,
@@ -206,6 +206,7 @@ fn k8s(id: &str) -> NewTrustSource {
         reviewer_credential_ref: Some("reviewer_k3s".into()),
         review_timeout_ms: Some(5000),
         algorithms: None,
+        proof_bounds: object(json!({})),
         assertion_profile: AssertionProfile::ProjectedServiceAccount,
         replay_mode: ReplayMode::Reusable,
         ..oidc(id, DISCOVERY)
@@ -1324,7 +1325,7 @@ async fn a_gated_create_is_pending_until_a_second_approver_applies_it() {
     assert_eq!(stored_op.immutable_plan, create_plan(&new));
     assert_eq!(
         stored_op.immutable_plan["proof_bounds"],
-        json!(r#"{"max_ttl_s":600,"skew":1.5}"#)
+        json!(r#"{"max_lifetime_seconds":600}"#)
     );
     assert_eq!(
         (
@@ -1513,7 +1514,7 @@ async fn a_gated_update_and_re_enable_are_pending_until_approved() {
 
     let mut update = renamed(&source, "renamed");
     update.discovery_url = Some(DISCOVERY_2.into());
-    update.proof_bounds = object(json!({"skew": 1.5, "max_ttl_s": 600}));
+    update.proof_bounds = object(json!({"max_lifetime_seconds": 600}));
     let op = pending(submit_update(&pool, "key_trust", "op_1", true, ("src_1", 1), &update).await);
     assert_eq!(
         (op.kind, op.expected_revision),
@@ -3114,12 +3115,19 @@ async fn a_name_taken_before_the_approval_refuses_it() {
     db.drop([pool]).await;
 }
 
-/// Proof bounds whose floats need the shortest round-trip parse survive
-/// the plan's text: a gated rename's plan names only `name` as changed, its
-/// approval recomputes the same list from the stored row and applies it;
-/// and a disable whose changes went through JSON text (as a request body
-/// does) is still disable-only. Each value is stored by `jsonb` in its own
-/// decimal spelling (`1.132605069600529e-13` as
+/// The refusal of a `proof_bounds` of another shape (IR-153).
+const BOUNDS_REFUSED: &str =
+    "Registry(Invariant { kind: Check, constraint: Some(\"trust_source_proof_bounds_check\") })";
+
+/// Proof bounds whose floats need the shortest round-trip parse, stored
+/// as a create once wrote them (by raw SQL now: no write takes such bounds,
+/// IR-153), survive the request text: a disable whose changes went through
+/// JSON text (as a request body does) is still disable-only, applied at
+/// once with outcome `success` under the gate. A gated rename echoing them
+/// is refused with nothing queued; one that sets conforming bounds names
+/// `name` and `proof_bounds` as changed, and its approval recomputes the
+/// same list from the stored row and applies it. Each value is stored by
+/// `jsonb` in its own decimal spelling (`1.132605069600529e-13` as
 /// `0.0000000000001132605069600529`).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
@@ -3136,29 +3144,21 @@ async fn proof_bound_floats_survive_the_plan_and_the_request_text() {
     ];
     for (n, value) in values.into_iter().enumerate() {
         let id = format!("src_{n}");
-        let new = NewTrustSource {
-            proof_bounds: object(json!({ "x": value })),
-            ..uploaded(&id)
-        };
-        let source = direct_create(&pool, &new).await;
-        let op = format!("op_{n}");
-        let pending = pending(
-            submit_update(
-                &pool,
-                "key_trust",
-                &op,
-                true,
-                (&id, 1),
-                &renamed(&source, &format!("renamed-{n}")),
-            )
-            .await,
+        direct_create(&pool, &uploaded(&id)).await;
+        sqlx::query(
+            "UPDATE trust_source SET proof_bounds = $2::jsonb, revision = revision + 1 \
+             WHERE id = $1",
+        )
+        .bind(&id)
+        .bind(json!({ "x": value }).to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let row = source_row(&pool, &id).await.unwrap();
+        assert_eq!(
+            Value::Object(row.proof_bounds.clone()),
+            json!({ "x": value })
         );
-        let plan = operation(&pool, &op).await.immutable_plan;
-        assert_eq!(plan["changed"], json!(["name"]), "{value}");
-        let prepared = prepare(&pool, "key_sec1", &op).await.unwrap();
-        let row =
-            applied_source(approve(&pool, "key_sec1", &prepared, &echo(&pending), &*clock).await);
-        assert_eq!(row.revision, 2, "{value}");
         // A disable whose changes went through JSON text.
         let text =
             serde_json::to_string(&with_status(&row, Status::Disabled).proof_bounds).unwrap();
@@ -3183,6 +3183,36 @@ async fn proof_bound_floats_survive_the_plan_and_the_request_text() {
             "{value}"
         );
         assert_eq!(last_event(&pool).await.7, "success", "{value}");
+        // A gated rename: echoing the bounds, refused; setting conforming
+        // ones, pending with both members changed, then applied.
+        let op = format!("op_{n}");
+        let before = snapshot(&pool).await;
+        refused(
+            submit_update(
+                &pool,
+                "key_trust",
+                &op,
+                true,
+                (&id, 3),
+                &renamed(&disabled, &format!("renamed-{n}")),
+            )
+            .await,
+            BOUNDS_REFUSED,
+        );
+        assert_eq!(snapshot(&pool).await, before, "{value}");
+        let rename = TrustSourceChanges {
+            proof_bounds: object(json!({"max_lifetime_seconds": 600})),
+            ..renamed(&disabled, &format!("renamed-{n}"))
+        };
+        let pending =
+            pending(submit_update(&pool, "key_trust", &op, true, (&id, 3), &rename).await);
+        let plan = operation(&pool, &op).await.immutable_plan;
+        assert_eq!(plan["changed"], json!(["name", "proof_bounds"]), "{value}");
+        let prepared = prepare(&pool, "key_sec1", &op).await.unwrap();
+        let row =
+            applied_source(approve(&pool, "key_sec1", &prepared, &echo(&pending), &*clock).await);
+        assert_eq!(row.revision, 4, "{value}");
+        assert_eq!(row.proof_bounds, rename.proof_bounds, "{value}");
     }
     db.drop([pool]).await;
 }
@@ -3405,9 +3435,12 @@ async fn a_short_disable_waits_for_the_tenant_row_and_the_source_row() {
 /// `jsonb` equality, exact for the stored numbers: on a row whose numbers
 /// are beyond `f64` precision (written by raw SQL; the service cannot write
 /// them), a disable that echoes the row as read is widening, since the echo
-/// rounds them, and a gated rename names `proof_bounds` as changed at the
-/// request and at the approval alike. Key order and a number's spelling
-/// (`600` and `600.0`) are no change.
+/// rounds them (422 without the acknowledgement; with it, refused for the
+/// shape, IR-153, as a gated rename echoing them is, nothing queued), and a
+/// gated rename that sets conforming bounds names `proof_bounds` as changed
+/// at the request and at the approval alike. Key order and a number's
+/// spelling (`600` and `600.0`) are no change, on a row of two members
+/// (raw SQL) and on one of the lifetime bound alike.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn proof_bounds_compare_exactly_with_the_stored_jsonb() {
@@ -3438,8 +3471,20 @@ async fn proof_bounds_compare_exactly_with_the_stored_jsonb() {
         .await,
         "WideningNotAcknowledged",
     );
+    for echoed in [
+        with_status(&row, Status::Disabled),
+        renamed(&row, "renamed"),
+    ] {
+        refused(
+            submit_update(&pool, "key_trust", "op_x", true, ("src_1", 2), &echoed).await,
+            BOUNDS_REFUSED,
+        );
+    }
     assert_eq!(snapshot(&pool).await, before);
-    let rename = renamed(&row, "renamed");
+    let rename = TrustSourceChanges {
+        proof_bounds: object(json!({"max_lifetime_seconds": 600})),
+        ..renamed(&row, "renamed")
+    };
     let op = pending(submit_update(&pool, "key_trust", "op_1", true, ("src_1", 2), &rename).await);
     assert_eq!(
         operation(&pool, "op_1").await.immutable_plan["changed"],
@@ -3451,12 +3496,28 @@ async fn proof_bounds_compare_exactly_with_the_stored_jsonb() {
 
     // Key order and a number's spelling are no change: a disable-only update.
     let source = direct_create(&pool, &oidc("src_2", DISCOVERY)).await;
+    sqlx::query(
+        "UPDATE trust_source SET proof_bounds = '{\"max_ttl_s\": 600, \"skew\": 1.5}', \
+         revision = revision + 1 WHERE id = 'src_2'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let disable = TrustSourceChanges {
         proof_bounds: object(json!({"skew": 1.5, "max_ttl_s": 600.0})),
         ..with_status(&source, Status::Disabled)
     };
     let disabled =
-        applied(submit_update(&pool, "key_trust", "op_2", false, ("src_2", 1), &disable).await);
+        applied(submit_update(&pool, "key_trust", "op_2", false, ("src_2", 2), &disable).await);
+    assert_eq!(disabled.status, Status::Disabled);
+    assert_eq!(last_event(&pool).await.7, "success");
+    let source = direct_create(&pool, &oidc("src_3", DISCOVERY)).await;
+    let disable = TrustSourceChanges {
+        proof_bounds: object(json!({"max_lifetime_seconds": 600.0})),
+        ..with_status(&source, Status::Disabled)
+    };
+    let disabled =
+        applied(submit_update(&pool, "key_trust", "op_3", false, ("src_3", 1), &disable).await);
     assert_eq!(disabled.status, Status::Disabled);
     assert_eq!(last_event(&pool).await.7, "success");
     db.drop([pool]).await;
