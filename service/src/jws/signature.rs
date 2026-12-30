@@ -47,8 +47,9 @@ fn signature_len(key: &PublicJwk) -> usize {
 
 /// Verifies `signature` on `message` (the JWS signing input) with `key`
 /// under its one algorithm. The two refusals are a signature of the wrong
-/// length and one that does not verify.
-pub(super) fn verify(key: &PublicJwk, message: &[u8], signature: &[u8]) -> Result<(), JwsError> {
+/// length and one that does not verify. The signer's unit tests
+/// ([`crate::signer`]) verify the tokens it signs with it too.
+pub(crate) fn verify(key: &PublicJwk, message: &[u8], signature: &[u8]) -> Result<(), JwsError> {
     if signature.len() != signature_len(key) {
         return Err(JwsError::SignatureLength);
     }

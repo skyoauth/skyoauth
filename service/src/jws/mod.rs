@@ -157,6 +157,10 @@ use serde_json::{Map, Value};
 pub use claims::MAX_NUMERIC_DATE;
 pub use header::{ACCEPTED_TYP, HEADER_MEMBERS, REFUSED_HEADER_MEMBERS};
 pub use json::MAX_DEPTH;
+/// The signature check alone, for the signer's unit tests: an access token
+/// is no proof, so [`verify_proof`] refuses its `typ`.
+#[cfg(test)]
+pub(crate) use signature::verify as verify_signature;
 
 use crate::jwk::{Algorithm, Base64urlError, Kid, PublicJwk, Thumbprint, base64url};
 use json::JsonRefusal;
