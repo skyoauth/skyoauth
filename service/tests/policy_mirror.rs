@@ -34,7 +34,7 @@ use skyoauth_service::{
         submit_widening_toggle,
     },
     persistence::{
-        self, PgPool,
+        self, DatabaseConfig, PgPool, RoleCheckError, RoleSubject, RoleViolation, check_role,
         registry::{
             self, AdminRole, BootstrapError, BootstrapRequest, ChainVerdict,
             InstanceSecurityPolicy, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding,
@@ -1900,8 +1900,20 @@ async fn the_mirror_keeps_the_entries_of_unknown_algorithm_keys() {
     db.drop([pool, runtime]).await;
 }
 
+/// The violations of the role check of `subject` on a connection of `pool`.
+async fn role_violations(pool: &PgPool, subject: RoleSubject<'_>) -> Vec<RoleViolation> {
+    let mut conn = pool.acquire().await.unwrap();
+    match check_role(&mut conn, subject).await {
+        Ok(_) => Vec::new(),
+        Err(RoleCheckError::Violations(violations)) => violations,
+        Err(err) => panic!("the role check failed: {err}"),
+    }
+}
+
 /// With `PUBLIC`'s default `EXECUTE` on the `CHECK`'s function revoked, the
-/// runtime role still writes the policy: the grants step grants it.
+/// runtime role still writes the policy: the grants step grants it. Without
+/// that grant the role check refuses the role, by name and as the login,
+/// until the grants step runs again.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_runtime_role_writes_the_policy_without_publics_execute() {
@@ -1914,12 +1926,53 @@ async fn the_runtime_role_writes_the_policy_without_publics_execute() {
     .execute(&pool)
     .await
     .unwrap();
-    let runtime = db.runtime_pool().await;
+    let group = db.runtime_role().await;
+    let (login, connect) = db.runtime_login().await;
+    let config = DatabaseConfig::new(connect, None, 2, Duration::from_secs(10)).unwrap();
+    let runtime = persistence::connect(&config).await.unwrap();
 
     sync_algorithms(&runtime, "p256=refused", None, 1, 5)
         .await
         .unwrap();
     assert_eq!(stored_algorithms(&pool).await, NO_P256);
+    assert_eq!(
+        role_violations(&runtime, RoleSubject::CurrentUser).await,
+        []
+    );
+
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "REVOKE EXECUTE ON FUNCTION skyoauth_is_signature_algorithm_policy(text) FROM {group}"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let schema: String = sqlx::query_scalar("SELECT format('%I', current_schema())")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let function = format!("{schema}.skyoauth_is_signature_algorithm_policy(text)");
+    for (subject, conn, role) in [
+        (RoleSubject::CurrentUser, &runtime, &login),
+        (RoleSubject::Named(&group), &pool, &group),
+    ] {
+        assert_eq!(
+            role_violations(conn, subject).await,
+            [RoleViolation::ExecuteMissing {
+                role: role.clone(),
+                function: function.clone(),
+            }]
+        );
+    }
+
+    persistence::apply_runtime_privileges(&pool, &group)
+        .await
+        .unwrap();
+    for (subject, conn) in [
+        (RoleSubject::CurrentUser, &runtime),
+        (RoleSubject::Named(&group), &pool),
+    ] {
+        assert_eq!(role_violations(conn, subject).await, []);
+    }
     db.drop([pool, runtime]).await;
 }
 

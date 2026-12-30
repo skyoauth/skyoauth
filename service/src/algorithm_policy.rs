@@ -248,13 +248,13 @@ pub const INITIAL_EVENT: &str = "initial";
 /// canonical text; a policy is not secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AlgorithmPolicy {
-    states: [AlgorithmState; 6],
+    states: [AlgorithmState; POLICY_KEYS.len()],
 }
 
 impl Default for AlgorithmPolicy {
     fn default() -> Self {
         Self {
-            states: [AlgorithmState::Allowed; 6],
+            states: [AlgorithmState::Allowed; POLICY_KEYS.len()],
         }
     }
 }
@@ -368,7 +368,7 @@ impl AlgorithmPolicy {
         if text.is_empty() {
             return Ok(policy);
         }
-        let mut named = [false; 6];
+        let mut named = [false; POLICY_KEYS.len()];
         for entry in entries(text)? {
             let (key, state) = entry?;
             let key = PolicyKey::from_name(key).ok_or(PolicyTextError::UnknownKey)?;
@@ -396,7 +396,7 @@ impl AlgorithmPolicy {
             return Err(PolicyTextError::NotCanonical);
         }
         let mut policy = Self::default();
-        let mut named = [false; 6];
+        let mut named = [false; POLICY_KEYS.len()];
         let mut previous = "";
         for entry in entries(text)? {
             let (name, state) = entry?;

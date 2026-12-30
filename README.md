@@ -166,7 +166,8 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   role check refuses the runtime role: its
   privileges differ from the grants file column by column (a grant made by
   another grantor, held through `PUBLIC` or through a membership, survives
-  the revoke), it lacks `USAGE` on the schema, or it, or a role it is a
+  the revoke), it lacks `USAGE` on the schema or `EXECUTE` on
+  `skyoauth_is_signature_algorithm_policy(text)`, or it, or a role it is a
   member of with or without `INHERIT`, is a superuser, has `CREATEROLE`,
   owns the schema, an object of it (types included) or the database, has
   `CREATE` on the schema or on the database (directly, through `PUBLIC` or
