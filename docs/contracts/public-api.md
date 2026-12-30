@@ -49,9 +49,21 @@ The server's HTTP listener (`SKYOAUTH_ADDR`) closes a connection whose
 request head is not read within 60 s, an idle keep-alive connection
 included, so a gateway that pools connections to it keeps its upstream
 idle timeout below 60 s. On shutdown it gives the requests in flight 10 s
-and then aborts what is still open (lead ruling on #630). Request bodies,
-response writes, handler time and the number of connections are not yet
-bounded (#631), which they are to be before it serves a token endpoint.
+and then aborts what is still open (lead ruling on #630). Every request,
+whatever its route, is bounded by the listener (#631): a body of at most
+64 KiB (a longer declared `Content-Length` is answered 413, the route never
+called), read whole within 10 s of its first read; an answer within 30 s,
+else 503 with no `Retry-After`; each response written out within 10 s, a
+total deadline a client that reads slowly cannot stretch, else the
+connection is dropped. An answer given before its body was read to the end
+carries `Connection: close`. At most 512 connections are served at once;
+past them, 16 probe connections serve one request each (head within 5 s,
+`Connection: close`), answering a `GET` or `HEAD` of `/healthz` and
+refusing any other request with 503 and `Retry-After: 1`; a connection
+past both is closed unanswered. A gateway keeps its connections to one
+instance, summed over its replicas, at 512 or fewer. The probe connections
+keep a probe answered under load; they do not protect it from a client
+that deliberately holds them as well.
 
 - **API-001** Private gateway, policy, trust, control and operator listeners
   MUST NOT be exposed as public gateway routes. External clients MUST NOT be

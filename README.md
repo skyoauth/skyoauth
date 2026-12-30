@@ -36,9 +36,17 @@ The HTTP listener at `SKYOAUTH_ADDR` closes a connection whose request head
 is not read within 60 seconds, an idle keep-alive connection included, so
 a gateway in front of it keeps its upstream idle timeout below 60 seconds.
 At a SIGTERM or Ctrl-C it stops accepting, gives the requests in flight 10
-seconds to be answered and then aborts what is still open. It does not yet
-bound a request body, a response write, a handler's time or the number of
-connections.
+seconds to be answered and then aborts what is still open. A request body
+is at most 64 KiB (a longer declared one is answered 413) and must arrive
+within 10 seconds of its first read; a handler that does not answer within
+30 seconds is answered 503; a response that is not written out within 10
+seconds (a client that does not read) drops its connection. It serves at
+most 512 connections at once; past them, 16 more serve one request each,
+answering only `/healthz` (any other request is 503 with `Retry-After:
+1`), and a connection past those is closed at once. A gateway therefore
+keeps its connections to one instance, summed over the gateway's replicas,
+at 512 or fewer. The 16 extra connections keep a probe answered under
+load, not against a client that deliberately holds them too.
 
 `cargo coverage` is an alias (in `.cargo/config.toml`) for `cargo llvm-cov`
 that fails if line coverage is below 85%. It needs `cargo install
