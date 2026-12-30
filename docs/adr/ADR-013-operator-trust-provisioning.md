@@ -100,7 +100,11 @@ tenant preparation and instance approval (design §4.2).
    verified with `aws-lc-rs` inside `restore_operator`, by the stored
    key's algorithm; Ed25519 stays behind the `ed25519-recovery` switch,
    on by default until the release-time change
-   (docs/proposals/recovery-hybrid-key.md).
+   (docs/proposals/recovery-hybrid-key.md). Amended (the owner,
+   2026-12-27, relayed by the lead): no alpha is tagged before a
+   hybrid-aware build, so no tagged release has the Ed25519 recovery
+   path. This supersedes "`ed25519-dalek` holds for alpha releases"
+   above, and leaves no tagged alpha deployment to move by restoration.
 8. **Break-glass recovery.** The restricted local service emits a
    short-lived, single-use challenge with the instance identity, the
    operation/arguments digest and the expected revision. The workstation
