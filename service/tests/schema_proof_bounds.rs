@@ -60,10 +60,11 @@ async fn the_upgrade_fails_on_stored_bounds_of_another_shape() {
         set(id, bounds).await;
         let before = rows(&pool).await;
         let error = persistence::migrate(&pool).await.unwrap_err();
-        let text = format!("{error:?}");
+        // As `skyoauth-service migrate` prints it: `Display`.
+        let text = error.to_string();
         assert!(
             text.contains("proof_bounds of an unsupported shape")
-                && text.contains(&format!("sources by ID: {id}\"")),
+                && text.contains(&format!(r#"sources by ID: ["{id}"]"#)),
             "{id} {bounds}: {text}"
         );
         assert_eq!(rows(&pool).await, before, "{id} {bounds}");
