@@ -43,7 +43,7 @@
 //! predicate alone would deny it and the `event_name` predicate would go
 //! untested.
 //! Every case runs on two bases: the push claim set with the ordinary
-//! job's `job_workflow_ref` ([`ORDINARY_JOB`]), and the same with claims no
+//! job's `job_workflow_ref` ([`bases`]), and the same with claims no
 //! predicate names ([`UNNAMED_CLAIMS`]), as a real token has. Each test
 //! first matches the unchanged base (the in-test control), so a no-match
 //! can only come from the change.
@@ -175,11 +175,6 @@ const PUSH_CLAIMS: [(&str, &str); 7] = [
     ),
 ];
 
-/// A claim of an ordinary job's push token that no push binding names:
-/// GitHub sends `job_workflow_ref`, equal to `workflow_ref`, when no
-/// reusable workflow runs (docs/proposals/m2-decision-record.md, "Bindings").
-const ORDINARY_JOB: [(&str, &str); 1] = [("job_workflow_ref", PUSH_CLAIMS[6].1)];
-
 /// Claims of a push token that no predicate names.
 const UNNAMED_CLAIMS: [(&str, &str); 3] = [
     ("sub", "repo:example/release:environment:production"),
@@ -198,10 +193,13 @@ fn claims(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The bases every case is applied to: (name, claims).
+/// The bases every case is applied to: (name, claims). Each is an ordinary
+/// job's push token: GitHub sends `job_workflow_ref`, equal to
+/// `workflow_ref`, when no reusable workflow runs, and no push binding names
+/// it (docs/proposals/m2-decision-record.md, "Bindings").
 fn bases() -> [(&'static str, BTreeMap<String, String>); 2] {
     let mut push = claims(&PUSH_CLAIMS);
-    push.extend(claims(&ORDINARY_JOB));
+    push.insert("job_workflow_ref".into(), push["workflow_ref"].clone());
     let mut with_unnamed = push.clone();
     with_unnamed.extend(claims(&UNNAMED_CLAIMS));
     [
@@ -601,8 +599,9 @@ const JOB_WORKFLOW_REF: &str = "example/release/.github/workflows/reusable.yml@r
 /// `GITHUB_JOB_WORKFLOW_REF`) in addition to the push claim set matches
 /// only a token whose `job_workflow_ref` is exactly the pinned value: a
 /// different, absent, empty, case-variant or only-extended value gives no
-/// binding, in both tenants. The binding is written through the registry
-/// API and matched directly (`policy::match_binding`), without
+/// binding, in both tenants. A token that carries the pinned value but no
+/// `workflow_ref` gives none either. The binding is written through the
+/// registry API and matched directly (`policy::match_binding`), without
 /// `select_grant`, since the shared fixture's grants list only its own
 /// bindings. The control is the pinned value, which matches the binding as
 /// stored.
@@ -656,6 +655,14 @@ async fn a02_neg_reusable_workflow_identity_pinned_by_binding() {
                 match_binding(eligible, &with(Some(JOB_WORKFLOW_REF))),
                 Some(&binding),
                 "{label}: control"
+            );
+            let mut without_workflow_ref = base.clone();
+            without_workflow_ref.insert("job_workflow_ref".into(), JOB_WORKFLOW_REF.into());
+            without_workflow_ref.remove("workflow_ref");
+            assert_eq!(
+                match_binding(eligible, &Evidence::new(without_workflow_ref)),
+                None,
+                "{label} workflow_ref absent"
             );
             let longer = format!("{JOB_WORKFLOW_REF}2");
             let upper = JOB_WORKFLOW_REF.to_uppercase();
