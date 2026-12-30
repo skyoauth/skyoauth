@@ -868,6 +868,14 @@ fn log_algorithm_policy(outcome: &SyncOutcome, policy: &AlgorithmPolicy) {
              it was ignored; remove it from the deployment"
         ),
     }
+    if !outcome.unknown_algorithm_keys.is_empty() {
+        tracing::warn!(
+            alert = "signature_algorithm.unknown_keys",
+            keys = %outcome.unknown_algorithm_keys.join(","),
+            "the instance security policy row holds signature algorithm keys this release does \
+             not know; it does not enforce them and keeps them in the row"
+        );
+    }
     if policy.recovery_key_exempt() {
         tracing::warn!(
             alert = "signature_algorithm.recovery_key_exempt",
