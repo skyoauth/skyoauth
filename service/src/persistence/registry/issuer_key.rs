@@ -172,9 +172,52 @@ pub async fn get_active_issuer_key<'e>(
     .await?)
 }
 
-/// Whether an enabled key exists, for the start's warning. A retired key
-/// counts: a JWKS may still publish it while tokens it signed are valid, and
-/// no row records when it was retired, so the warning errs towards warning.
+/// The rows the JWKS publishes, by the database's clock: enabled, and
+/// neither retired (`0020`'s `retired_at`) nor past `valid_until` by 420
+/// seconds or more, the longest access token lifetime (300 s) and the clock
+/// skew's ceiling (120 s) (TP-061; lead decision, 2026-12-30, for
+/// `valid_until`). Standby and active keys are both published; a disabled
+/// key never is (API-043).
+macro_rules! published {
+    () => {
+        "status = 'enabled' \
+         AND (retired_at IS NULL OR retired_at > now() - interval '420 seconds') \
+         AND (valid_until IS NULL OR valid_until > now() - interval '420 seconds')"
+    };
+}
+
+/// The published keys, by `kid`: those of one statement's snapshot, so
+/// committed rows only. Bounded, cancel-safe and read only as
+/// [`any_published_issuer_key`].
+///
+/// # Errors
+///
+/// [`RegistryError`] of the read, a timeout among them.
+pub(crate) async fn list_published_issuer_keys(
+    pool: &PgPool,
+    bound: Duration,
+) -> Result<Vec<IssuerKeyVersion>, RegistryError> {
+    let mut guard = CloseUnlessKept::acquire(pool).await?;
+    let mut transaction = guard.connection().begin_with(COUNT_BEGIN).await?;
+    sqlx::query(SET_TIMEOUTS)
+        .bind(format!("{}ms", bound.as_millis().max(1)))
+        .execute(&mut *transaction)
+        .await?;
+    let keys = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM issuer_key_version WHERE ",
+        published!(),
+        " ORDER BY kid COLLATE \"C\""
+    ))
+    .fetch_all(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    guard.keep();
+    Ok(keys)
+}
+
+/// Whether a key is published (the JWKS's rule), for the start's warning.
 ///
 /// Bounded, cancel-safe and read only as
 /// [`security_admin_lockout`](super::security_admin_lockout): one connection
@@ -195,9 +238,11 @@ pub async fn any_published_issuer_key(
         .bind(format!("{}ms", bound.as_millis().max(1)))
         .execute(&mut *transaction)
         .await?;
-    let published: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM issuer_key_version WHERE status = 'enabled')",
-    )
+    let published: bool = sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT FROM issuer_key_version WHERE ",
+        published!(),
+        ")"
+    ))
     .fetch_one(&mut *transaction)
     .await?;
     transaction.commit().await?;

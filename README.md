@@ -48,6 +48,13 @@ keeps its connections to one instance, summed over the gateway's replicas,
 at 512 or fewer. The 16 extra connections keep a probe answered under
 load, not against a client that deliberately holds them too.
 
+The same listener serves `GET /.well-known/jwks.json`, the public keys that
+verify access tokens, read from the database at each request and marked
+`Cache-Control: public, max-age=300`: a cache in front of the service must
+not keep it longer, or a disabled key stays trusted. It is answered 503 when
+the keys cannot be read, or when four requests are reading them already.
+Rate limiting is the gateway's.
+
 `cargo coverage` is an alias (in `.cargo/config.toml`) for `cargo llvm-cov`
 that fails if line coverage is below 85%. It needs `cargo install
 cargo-llvm-cov` and `rustup component add llvm-tools-preview`. Plain

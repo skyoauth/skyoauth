@@ -60,7 +60,10 @@ fn the_local_transport_is_served_by_main_only() {
     // no Unix socket of its own.
     let main = read_stripped("main.rs");
     let main_squeezed = squeezed(&main);
-    assert!(main_squeezed.contains("skyoauth_service::app()"), "{main}");
+    assert!(
+        main_squeezed.contains("skyoauth_service::app(pool.clone())"),
+        "{main}"
+    );
     assert_eq!(
         main_squeezed.matches("LocalTransport::new(").count(),
         1,
@@ -70,9 +73,9 @@ fn the_local_transport_is_served_by_main_only() {
         assert_eq!(identifier_count(&main, word), 0, "main.rs names `{word}`");
     }
 
-    // `app()` routes `/healthz` only and names no transport: no merge,
-    // nest or fallback service could pull one in.
-    let start = lib.find("pub fn app()").expect("lib.rs defines `app()`");
+    // `app()` routes `/healthz` and the JWKS only and names no transport: no
+    // merge, nest or fallback service could pull one in.
+    let start = lib.find("pub fn app(").expect("lib.rs defines `app()`");
     let body = &lib[start..start + lib[start..].find("\n}").unwrap()];
     for word in TRANSPORT_NAMES {
         assert_eq!(identifier_count(body, word), 0, "`app()` names `{word}`");
@@ -92,5 +95,5 @@ fn the_local_transport_is_served_by_main_only() {
             "`app()` calls `{word}`: {body}"
         );
     }
-    assert_eq!(identifier_count(body, "route"), 1, "{body}");
+    assert_eq!(identifier_count(body, "route"), 2, "{body}");
 }

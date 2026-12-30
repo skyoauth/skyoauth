@@ -389,6 +389,8 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "issuer_key_version_public_key_check",
     "issuer_key_version_publication_wait_check",
     "issuer_key_version_published_at_range_check",
+    "issuer_key_version_retired_at_check",
+    "issuer_key_version_retired_at_range_check",
     "issuer_key_version_signing_key_reference_check",
     "issuer_key_version_signing_state_check",
     "issuer_key_version_status_check",

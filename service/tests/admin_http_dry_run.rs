@@ -129,7 +129,10 @@ const SETS: [(&str, &str, &str, &str, &str); 4] = [
 
 /// The columns that no object shows, `(table, column)`, each with the
 /// reason it need not be in a preview.
-const IGNORED: [(&str, &str); 3] = [
+const IGNORED: [(&str, &str); 4] = [
+    // Stamped by the database when a key is retired; no object shows it, and
+    // the write's time is not one the dry run can give.
+    ("issuer_key_version", "retired_at"),
     // Always `service`: the column only lets the foreign key name the
     // principal's kind; the service's principal row shows it as `kind`.
     ("service_identity", "principal_kind"),

@@ -575,8 +575,9 @@ async fn serve() -> Result<(), String> {
         }
         tokio::spawn(admin.serve(state, stopped(&stop)))
     });
-    // The pool stays open while serving; the app takes no state yet.
-    let http = listen(listener, stopped(&stop));
+    // The pool stays open while serving.
+    let app = skyoauth_service::app(pool.clone());
+    let http = listen(listener, app, stopped(&stop));
     let (result, local_joined, admin_joined) =
         until_stopped(http, &mut shutdown, &mut local_task, &mut admin_task, stop).await;
     // The socket's open requests, the admin listener's drain and the sink
@@ -1172,10 +1173,11 @@ async fn listen_addr() -> Result<Vec<SocketAddr>, String> {
 /// Serves on `listener`, bound before the mirror, until `shutdown`.
 async fn listen(
     listener: TcpListener,
+    app: axum::Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     tracing::info!(addr = %listener.local_addr()?, "listening");
-    skyoauth_service::public_http::serve(listener, skyoauth_service::app(), shutdown).await;
+    skyoauth_service::public_http::serve(listener, app, shutdown).await;
     Ok(())
 }
 
@@ -1276,7 +1278,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, _) = watch::channel(());
-        let http = listen(listener, stopped(&stop));
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let http = listen(listener, skyoauth_service::app(pool), stopped(&stop));
         let (end, ended) = oneshot::channel::<()>();
         let mut local_task = tokio::spawn(async {
             let _ = ended.await;

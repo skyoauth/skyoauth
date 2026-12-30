@@ -19,6 +19,8 @@ mod http_bounds;
 pub mod identity;
 pub mod ids;
 pub mod jwk;
+// Crate-private: the public listener's JWKS route.
+mod jwks;
 pub mod jws;
 // Unix-domain sockets: see the module docs, "Security".
 #[cfg(unix)]
@@ -51,9 +53,14 @@ async fn healthz() -> Json<Health> {
 /// over its connection cap ([`public_http`]).
 pub(crate) const HEALTH_PATH: &str = "/healthz";
 
-/// Builds the HTTP router for the service.
-pub fn app() -> Router {
-    Router::new().route(HEALTH_PATH, get(healthz))
+/// Builds the HTTP router for the service: the health probe, which reads
+/// nothing, and the JWKS, which reads the issuer keys of `pool` at each
+/// request (the private `jwks` module's docs).
+pub fn app(pool: persistence::PgPool) -> Router {
+    Router::new()
+        .route(HEALTH_PATH, get(healthz))
+        .route(jwks::PATH, get(jwks::serve))
+        .with_state(jwks::JwksState::new(pool))
 }
 
 #[cfg(test)]
@@ -66,9 +73,16 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    /// A pool that opens no connection until a query asks for one.
+    fn idle_pool() -> persistence::PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn healthz_reports_ok() {
-        let response = app()
+        let response = app(idle_pool())
             .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -81,7 +95,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_route_is_not_found() {
-        let response = app()
+        let response = app(idle_pool())
             .oneshot(Request::get("/nope").body(Body::empty()).unwrap())
             .await
             .unwrap();
