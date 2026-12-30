@@ -32,7 +32,7 @@ use skyoauth_service::{
         AdminRequest, AdminWriteError, Audited,
         issuer_key::{
             self, IssuerKeyEnrollment, PUBLICATION_WAIT, PromotedIssuerKey, disable_issuer_key,
-            enroll_issuer_key, retire_issuer_key,
+            retire_issuer_key,
         },
     },
     identity::IdentityError,
@@ -70,6 +70,17 @@ impl Clock for TestClock {
     fn now(&self) -> SystemTime {
         *self.0.lock().unwrap()
     }
+}
+
+/// [`issuer_key::enroll_issuer_key`] with a clock that stands at the
+/// request's time.
+async fn enroll_issuer_key(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    new: &IssuerKeyEnrollment,
+) -> Result<Audited<IssuerKeyVersion>, AdminWriteError> {
+    let clock = TestClock(Mutex::new(request.now));
+    issuer_key::enroll_issuer_key(transaction, request, new, &clock).await
 }
 
 /// [`issuer_key::promote_issuer_key`] with a clock that stands at the
@@ -717,6 +728,48 @@ async fn an_unreadable_sink_state_stops_no_promotion_and_no_disable() {
     let stored = keys(&pool).await;
     assert_eq!(stored, [disabled.disabled.row]);
     assert_eq!(key_events(&pool).await.len(), 3);
+    db.drop([pool]).await;
+}
+
+/// A key is published from the time after the wait for the policy lock, not
+/// from the request's.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_publication_starts_after_the_policy_lock() {
+    let (db, pool) = seeded().await;
+    set_sink(&pool, true, true).await;
+    let ids = SequentialIds::default();
+    let new = enrollment(Algorithm::Es256);
+    let request = AdminRequest {
+        public_identity: KEY_SEC,
+        ids: &ids,
+        now: at(0),
+    };
+    let clock = TestClock(Mutex::new(at(0)));
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT instance_id FROM instance_security_policy FOR NO KEY UPDATE")
+        .fetch_all(&mut *held)
+        .await
+        .unwrap();
+    let waiting = async {
+        let mut transaction = pool.begin().await.unwrap();
+        let result = issuer_key::enroll_issuer_key(&mut transaction, &request, &new, &clock).await;
+        transaction.commit().await.unwrap();
+        result
+    };
+    let release = async {
+        until_blocked(&pool).await;
+        *clock.0.lock().unwrap() = at(100);
+        held.commit().await.unwrap();
+    };
+    let (enrolled, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(waiting, release)
+    })
+    .await
+    .unwrap();
+    let row = enrolled.unwrap().row;
+    assert_eq!(row.published_at, at(100));
+    assert_eq!(row.activate_after, at(100 + PUBLICATION_WAIT.as_secs()));
     db.drop([pool]).await;
 }
 

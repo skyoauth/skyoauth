@@ -30,7 +30,9 @@
 //!
 //! # Not here
 //!
-//! The JWKS (part 5c), the loading of the private key and the check of the
+//! The JWKS (part 5c, which is to serve it from committed rows with no cache
+//! in the server, as [`PUBLICATION_WAIT`] counts on), the loading of the
+//! private key and the check of the
 //! configured signing algorithm ([`crate::signer`], whose first caller is
 //! WP6), and the `refused`, `flagged` and `blocked` states of the signature
 //! algorithm policy on these keys (WP17).
@@ -56,10 +58,18 @@ use crate::persistence::registry::{
 use crate::signer::is_plain_file_name;
 use crate::trust::write::in_savepoint;
 
-/// How long after its enrollment a key may first be promoted: the JWKS cache
-/// time of 300 s (API-042) plus the clock skew's ceiling of 120 s (OQ-TP-10;
-/// lead decision, 2026-12-30: no skew setting exists).
-pub const PUBLICATION_WAIT: Duration = Duration::from_secs(420);
+/// How long after its `published_at` a key may first be promoted: the JWKS
+/// cache time of 300 s (API-042), the clock skew's ceiling of 120 s
+/// (OQ-TP-10; no skew setting exists), which the database holds too
+/// (`0019`), and 30 s for the time from the sample of `published_at` to the
+/// enrollment's commit, before which no one sees the key (lead decisions,
+/// 2026-12-30).
+///
+/// The 30 s are not an enforced bound. An admin write's `lock_timeout` and
+/// `statement_timeout` bound each statement, not the transaction, and do not
+/// bound a commit that waits for a synchronous standby. A commit later than
+/// that leaves verifiers less than the 420 s.
+pub const PUBLICATION_WAIT: Duration = Duration::from_secs(450);
 
 const CREATE: &str = "issuer_key_version.create";
 const UPDATE: &str = "issuer_key_version.update";
@@ -189,22 +199,25 @@ async fn current(
 }
 
 /// Enrolls a key as an enabled standby under a generated `kid`
-/// ([`IdKind::IssuerKey`]), published from `request.now` and promotable
-/// [`PUBLICATION_WAIT`] later, and appends `issuer_key_version.create`.
+/// ([`IdKind::IssuerKey`]), published from the time `clock` gives after the
+/// policy lock (not `request.now`, which a wait for that lock leaves behind)
+/// and promotable [`PUBLICATION_WAIT`] later, and appends
+/// `issuer_key_version.create`.
 ///
 /// After the authorization: a public key that is not the accepted form of
-/// its algorithm is [`AdminWriteError::PublicKey`], a reference that is not
-/// a plain file name [`AdminWriteError::InvalidKeyReference`], a
-/// `valid_until` not after the `activate_after`
-/// [`AdminWriteError::InvalidKeyValidity`]; then, with the policy row
-/// locked `FOR SHARE`, a sink not ready is
-/// [`AdminWriteError::AuditSinkRequired`] (no row:
-/// [`AdminWriteError::PolicyUnavailable`]). A public key that another row
-/// holds, whatever its state, is [`RegistryError::AlreadyExists`].
+/// its algorithm is [`AdminWriteError::PublicKey`] and a reference that is
+/// not a plain file name [`AdminWriteError::InvalidKeyReference`]; then,
+/// with the policy row locked `FOR SHARE` (no row:
+/// [`AdminWriteError::PolicyUnavailable`]), a `valid_until` not after the
+/// `activate_after` is [`AdminWriteError::InvalidKeyValidity`] and a sink
+/// not ready [`AdminWriteError::AuditSinkRequired`]. A public key that
+/// another row holds, whatever its state, is
+/// [`RegistryError::AlreadyExists`].
 pub async fn enroll_issuer_key(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     new: &IssuerKeyEnrollment,
+    clock: &dyn Clock,
 ) -> Result<Audited<IssuerKeyVersion>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
@@ -214,19 +227,22 @@ pub async fn enroll_issuer_key(
         if !is_plain_file_name(&new.signing_key_reference) {
             return Err(AdminWriteError::InvalidKeyReference);
         }
+        let policy = match registry::lock_instance_security_policy_shared(transaction).await {
+            Ok(policy) => policy,
+            Err(RegistryError::NotFound) => return Err(AdminWriteError::PolicyUnavailable),
+            Err(err) => return Err(err.into()),
+        };
         // Both bounds as the database stores them.
-        let activate_after = floor_to_microsecond(request.now)
+        let published_at = floor_to_microsecond(clock.now());
+        let activate_after = published_at
             .checked_add(PUBLICATION_WAIT)
             .ok_or(AdminWriteError::InvalidKeyValidity)?;
         let valid_until = new.valid_until.map(floor_to_microsecond);
         if valid_until.is_some_and(|end| end <= activate_after) {
             return Err(AdminWriteError::InvalidKeyValidity);
         }
-        match registry::lock_instance_security_policy_shared(transaction).await {
-            Ok(policy) if is_sink_ready(&policy) => {}
-            Ok(_) => return Err(AdminWriteError::AuditSinkRequired),
-            Err(RegistryError::NotFound) => return Err(AdminWriteError::PolicyUnavailable),
-            Err(err) => return Err(err.into()),
+        if !is_sink_ready(&policy) {
+            return Err(AdminWriteError::AuditSinkRequired);
         }
         let kid = request.ids.new_id(IdKind::IssuerKey)?;
         let row = registry::create_issuer_key(
@@ -236,7 +252,7 @@ pub async fn enroll_issuer_key(
                 algorithm: new.algorithm.name(),
                 public_key: &new.public_key,
                 signing_key_reference: &new.signing_key_reference,
-                published_at: request.now,
+                published_at,
                 activate_after,
                 valid_until,
             },
@@ -415,8 +431,8 @@ mod tests {
 
     /// The wait is the JWKS cache bound plus the skew's ceiling.
     #[test]
-    fn the_publication_wait_is_the_cache_and_the_skew() {
-        assert_eq!(PUBLICATION_WAIT.as_secs(), 300 + 120);
+    fn the_publication_wait_is_the_cache_the_skew_and_the_commit_margin() {
+        assert_eq!(PUBLICATION_WAIT.as_secs(), 300 + 120 + 30);
     }
 
     /// The DER the signer compares with is accepted for its algorithm only;

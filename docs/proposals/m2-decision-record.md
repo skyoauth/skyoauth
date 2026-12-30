@@ -137,8 +137,14 @@ Lead decisions on the audit issues
   refused while no sink is configured" gates the enrollment (which is the
   publication), and "emergency disable and standby promotion MUST NOT be
   refused" covers every activation. A disabled key stays disabled. A key may
-  be promoted no sooner than 420 s after its enrollment: the 300 s JWKS
-  cache and the skew's ceiling of 120 s.
+  be promoted no sooner than 420 s after it is published: the 300 s JWKS
+  cache and the skew's ceiling of 120 s. The service sets `published_at`
+  after the enrollment's policy lock and `activate_after` 450 s later; the
+  database holds at least 420 s. The extra 30 s cover the time to the commit
+  and are not an enforced bound: an admin write's lock and statement
+  timeouts bound each statement, not the transaction, and do not bound a
+  commit that waits for a synchronous standby. The JWKS (WP5 5c) must be
+  served from committed rows with no server-side cache.
 - **The `Check` channel and references (#590).** mTLS with a pinned client
   identity. Reviewer credentials, CA bundles, signing and digest keys are
   mounted files (U3 to U5).
