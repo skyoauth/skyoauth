@@ -74,6 +74,8 @@
 
 use std::fmt;
 
+use crate::algorithm_registry::{ALGORITHM_REGISTRY, Surface};
+
 /// A policy key: a key algorithm the policy names (see the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PolicyKey {
@@ -109,14 +111,7 @@ pub const POLICY_KEYS: [PolicyKey; 6] = [
 impl PolicyKey {
     /// The key's name in both texts.
     pub const fn name(self) -> &'static str {
-        match self {
-            Self::Ed25519 => "ed25519",
-            Self::P256 => "p256",
-            Self::P384 => "p384",
-            Self::P521 => "p521",
-            Self::Rsa => "rsa",
-            Self::Rsa2048 => "rsa2048",
-        }
+        ALGORITHM_REGISTRY[self.index()].name
     }
 
     /// The key named `name`, byte for byte.
@@ -403,7 +398,11 @@ impl AlgorithmPolicy {
         if POLICY_KEYS.into_iter().all(refused) {
             return Err(NothingUsable::Everything);
         }
-        if refused(PolicyKey::Ed25519) && refused(PolicyKey::P256) {
+        if ALGORITHM_REGISTRY
+            .iter()
+            .filter(|row| row.surfaces.contains(&Surface::OperatorCredential))
+            .all(|row| refused(row.key))
+        {
             return Err(NothingUsable::Identities);
         }
         Ok(())
