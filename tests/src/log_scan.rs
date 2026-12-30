@@ -7,6 +7,9 @@
 //! A caller still has to show that the log covers what it judges, for
 //! example by waiting for a line about its own request.
 
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
 use crate::secret_scan;
 
 /// The shapes of secrets `log` holds, each named once.
@@ -27,12 +30,41 @@ pub fn shapes(log: &[u8]) -> Vec<&'static str> {
 /// too.
 fn is_compact_jws(text: &[u8]) -> bool {
     let segment = |text: &[u8]| {
+        // The prefix first: counting from every offset of a long run of
+        // these characters would take quadratic time.
+        if !text.starts_with(b"eyJ") {
+            return None;
+        }
         let length = (text.iter())
             .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-' || **b == b'_')
             .count();
-        (text.starts_with(b"eyJ") && text.get(length) == Some(&b'.')).then_some(length + 1)
+        (text.get(length) == Some(&b'.')).then_some(length + 1)
     };
     segment(text).is_some_and(|header| segment(&text[header..]).is_some())
+}
+
+/// Takes a snapshot of a log, `pause` apart, until one holds `marker`, and
+/// returns that one. The marker names one request: it must be new for it
+/// and delimited, so that no line about another request holds it. Panics
+/// after `patience`.
+pub fn wait_for_marker(
+    marker: &str,
+    patience: Duration,
+    pause: Duration,
+    mut snapshot: impl FnMut() -> Vec<u8>,
+) -> Vec<u8> {
+    let deadline = Instant::now() + patience;
+    loop {
+        let log = snapshot();
+        if secret_scan::holds(&log, marker.as_bytes()) {
+            return log;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no line with {marker} in the log"
+        );
+        sleep(pause);
+    }
 }
 
 /// Panics if the log `log` of `what` is empty, or holds one of `secrets`

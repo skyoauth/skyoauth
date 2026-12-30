@@ -3,9 +3,10 @@
 //! for it. Not a scenario.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Duration;
 
-use skyoauth_scenarios::log_scan::{assert_clean, shapes};
-use skyoauth_scenarios::secret_scan::encodings;
+use skyoauth_scenarios::log_scan::{assert_clean, shapes, wait_for_marker};
+use skyoauth_scenarios::secret_scan::{encodings, holds};
 
 const CANARY: &[u8] = b"canary-7f2c9a41-credential";
 
@@ -36,12 +37,33 @@ fn an_empty_log_is_refused() {
 
 #[test]
 fn each_encoding_of_a_secret_is_refused_and_not_repeated() {
-    for (encoding, needle) in encodings(CANARY) {
-        let log = [b"before ", needle.as_slice(), b" after"].concat();
-        let message = refusal(&log).unwrap_or_else(|| panic!("{encoding} passed"));
-        assert!(message.contains("the canary as "), "{encoding}: {message}");
+    // Bytes whose base64 has `+` and `/` where base64url has `-` and `_`,
+    // and padding. The forms are written out here, so that one the scanner
+    // loses fails this test.
+    let secret: &[u8] = &[0xfb, 0xef, 0xbe, 0xfb, 0xff, 0xfa, 0xff];
+    let forms: [(&str, &[u8]); 7] = [
+        ("raw", secret),
+        ("lowercase hex", b"fbefbefbfffaff"),
+        ("uppercase hex", b"FBEFBEFBFFFAFF"),
+        ("base64", b"+++++//6/w=="),
+        ("unpadded base64", b"+++++//6/w"),
+        ("base64url", b"-----__6_w=="),
+        ("unpadded base64url", b"-----__6_w"),
+    ];
+    let scanned = encodings(secret);
+    let scanned: Vec<(&str, &[u8])> = (scanned.iter())
+        .map(|(name, needle)| (*name, needle.as_slice()))
+        .collect();
+    assert_eq!(scanned, forms);
+    let secrets = [("the secret".to_owned(), secret.to_vec())];
+    for (encoding, needle) in forms {
+        let log = [b"before ", needle, b" after"].concat();
+        let panic = catch_unwind(AssertUnwindSafe(|| assert_clean("a log", &log, &secrets)))
+            .expect_err(encoding);
+        let message = panic.downcast::<String>().expect("a message");
+        assert!(message.contains("the secret as "), "{encoding}: {message}");
         assert!(
-            !message.contains(std::str::from_utf8(&needle).expect("ASCII")),
+            !holds(message.as_bytes(), needle),
             "{encoding}: the message repeats the secret"
         );
     }
@@ -61,6 +83,10 @@ fn a_token_or_a_private_key_nobody_named_is_refused() {
     }
     let pem = b"-----BEGIN EC PRIVATE KEY-----";
     assert_eq!(shapes(pem), ["a PEM private key"]);
+    assert_eq!(
+        refusal(pem).as_deref(),
+        Some("a log holds a PEM private key")
+    );
     for not_a_token in [
         "eyJhbGciOiJFUzI1NiJ9",
         "a.b.c",
@@ -69,4 +95,27 @@ fn a_token_or_a_private_key_nobody_named_is_refused() {
     ] {
         assert!(shapes(not_a_token.as_bytes()).is_empty(), "{not_a_token}");
     }
+}
+
+#[test]
+fn a_stale_snapshot_keeps_the_wait_going_until_the_request_shows() {
+    // Another request's line, whose ID starts like this one's.
+    let stale = b"user-agent=\"[log-scan-00000000000001230]\"".to_vec();
+    let current = [&stale[..], b"\nuser-agent=\"[log-scan-0000000000000123]\""].concat();
+    let mut snapshots = [stale.clone(), stale, current.clone()].into_iter();
+    let log = wait_for_marker(
+        "[log-scan-0000000000000123]",
+        Duration::from_secs(60),
+        Duration::ZERO,
+        || snapshots.next().expect("no further snapshot"),
+    );
+    assert_eq!(log, current);
+}
+
+#[test]
+#[should_panic(expected = "no line with [log-scan-1] in the log")]
+fn the_wait_gives_up_on_a_log_that_never_names_the_request() {
+    wait_for_marker("[log-scan-1]", Duration::ZERO, Duration::ZERO, || {
+        b"another line".to_vec()
+    });
 }
