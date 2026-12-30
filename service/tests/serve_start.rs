@@ -91,7 +91,10 @@ fn sigterm(pid: u32) {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_server_starts_as_a_runtime_login_on_a_migrated_schema() {
     let runtime = RuntimeDb::create().await;
-    let (mut child, lines) = spawn_until_listening(server_command(Some(&runtime.url)));
+    // A pool of one, so that the sessions tell the JWKS's pool apart.
+    let mut command = server_command(Some(&runtime.url));
+    command.env("SKYOAUTH_DATABASE_MAX_CONNECTIONS", "1");
+    let (mut child, lines) = spawn_until_listening(command);
     let passed = lines
         .lines()
         .find(|line| line.contains("start checks passed"))
@@ -104,20 +107,23 @@ async fn the_server_starts_as_a_runtime_login_on_a_migrated_schema() {
 
     let response = get_healthz(&listening_addr(&lines));
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    // The runtime pool stays open while the server serves.
+    let sessions = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM pg_catalog.pg_stat_activity \
+             WHERE usename = $1 AND datname = current_database()",
+        )
+        .bind(&runtime.login)
+        .fetch_one(&runtime.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(sessions().await, 1);
     // The JWKS's own pool connects as the same login when first asked.
     let response = get(&listening_addr(&lines), "/.well-known/jwks.json");
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
     assert!(response.ends_with(r#"{"keys":[]}"#), "{response}");
-    // The runtime pool stays open while the server serves.
-    let sessions: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_catalog.pg_stat_activity \
-         WHERE usename = $1 AND datname = current_database()",
-    )
-    .bind(&runtime.login)
-    .fetch_one(&runtime.pool)
-    .await
-    .unwrap();
-    assert!(sessions >= 1, "{sessions}");
+    assert_eq!(sessions().await, 2);
 
     sigterm(child.id());
     let status = child.wait().unwrap();

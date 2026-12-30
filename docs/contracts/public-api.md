@@ -258,10 +258,14 @@ committed rows; a set that cannot be read whole is 503 with
 `Cache-Control: no-store`. A set is `Cache-Control: public, max-age=300,
 must-revalidate`, so that no cache serves it stale (API-043). The reads have
 a database pool of their own, of two connections beside the server's, and at
-most eight run or wait at once. A verifier
-with a key cache duration of its own (Envoy's, for one) MUST keep the set for
-300 s at most: the 420 s wait before a new key signs, and the bound on a
-disabled key's trust, assume it.
+most eight run or wait at once.
+
+The 300 s count from the origin, caches on the way included: the 420 s wait
+before a new key signs, and the bound on a disabled key's trust, assume it. A
+verifier MUST keep the set only for the remaining freshness lifetime of the
+answer (`max-age` less `Age`). A verifier with a key cache duration of its
+own (Envoy's, for one) MUST fetch with no intermediary cache and keep the set
+for 300 s at most.
 
 `/.well-known/oauth-authorization-server` is not served yet (lead decision,
 2026-12-30): RFC 8414 requires `token_endpoint`, so the document, and the

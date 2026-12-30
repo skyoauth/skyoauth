@@ -29,10 +29,7 @@ use axum::{
 use common::TestDb;
 use serde_json::{Value, json};
 use skyoauth_service::persistence::{self, PgPool};
-use sqlx::{
-    AssertSqlSafe,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use tower::ServiceExt;
 
 const PATH: &str = "/.well-known/jwks.json";
@@ -278,10 +275,9 @@ async fn dropped_requests_do_not_add_database_sessions() {
     let db = TestDb::create().await;
     let owner = db.pool().await;
     persistence::migrate(&owner).await.unwrap();
-    let options: PgConnectOptions = db.database_url().parse().unwrap();
     let pool = PgPoolOptions::new()
         .max_connections(2)
-        .connect_with(options.application_name(NAME))
+        .connect_with(db.connect_options().application_name(NAME))
         .await
         .unwrap();
     let app = skyoauth_service::app(pool.clone());
@@ -313,7 +309,8 @@ async fn dropped_requests_do_not_add_database_sessions() {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()[header::RETRY_AFTER], "1");
     let sessions: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE application_name = $1",
+        "SELECT count(*) FROM pg_catalog.pg_stat_activity \
+         WHERE application_name = $1 AND datname = current_database()",
     )
     .bind(NAME)
     .fetch_one(&owner)

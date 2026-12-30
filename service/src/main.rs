@@ -305,7 +305,7 @@ async fn serve() -> Result<(), String> {
     // The JWKS reads on connections of its own: the route is
     // unauthenticated, and takes none from the listeners, the socket or the
     // audit sink.
-    let jwks_pool = runtime.side_pool(JWKS_POOL_SIZE);
+    let jwks_pool = runtime.side_pool(skyoauth_service::JWKS_POOL_SIZE);
     let pool = runtime.into_pool();
     // Both listeners are bound before the mirror and served only after it
     // and the sink task's start: a start that cannot bind either writes
@@ -769,10 +769,6 @@ async fn replay_keys() -> Result<Option<ReplayKeys>, String> {
 /// sink one connection or none.
 #[cfg(unix)]
 const ADMIN_MIN_POOL_SIZE: u32 = 3;
-
-/// The connections of the JWKS's own pool, beside those
-/// `SKYOAUTH_DATABASE_MAX_CONNECTIONS` allows.
-const JWKS_POOL_SIZE: u32 = 2;
 
 /// What ended serving first.
 #[cfg(unix)]

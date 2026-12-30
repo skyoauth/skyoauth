@@ -53,6 +53,10 @@ async fn healthz() -> Json<Health> {
 /// over its connection cap ([`public_http`]).
 pub(crate) const HEALTH_PATH: &str = "/healthz";
 
+/// The connections of the JWKS's own pool, beside those
+/// `SKYOAUTH_DATABASE_MAX_CONNECTIONS` allows.
+pub const JWKS_POOL_SIZE: u32 = 2;
+
 /// Builds the HTTP router for the service: the health probe, which reads
 /// nothing, and the JWKS, which reads the issuer keys of `jwks_pool` at each
 /// request (the private `jwks` module's docs).

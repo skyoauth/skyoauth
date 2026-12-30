@@ -59,9 +59,12 @@ The reads have a pool of their own, of two connections, so each replica may
 open `SKYOAUTH_DATABASE_MAX_CONNECTIONS` plus two: size PostgreSQL's
 `max_connections`, and a pooler's limits, for that.
 
-A verifier that keeps the keys for a duration of its own, as Envoy does,
-keeps them for 300 seconds at most: the 420 seconds a new key waits before
-it signs, and the time a disabled key stays trusted, assume it.
+The 300 seconds count from this service, caches on the way included: the
+420 seconds a new key waits before it signs, and the time a disabled key
+stays trusted, assume it. A verifier keeps the keys only for what is left of
+the answer's freshness (`max-age` less `Age`). One that keeps them for a
+duration of its own, as Envoy does, fetches them with no cache in between
+and keeps them for 300 seconds at most.
 
 `cargo coverage` is an alias (in `.cargo/config.toml`) for `cargo llvm-cov`
 that fails if line coverage is below 85%. It needs `cargo install

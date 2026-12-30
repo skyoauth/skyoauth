@@ -9,7 +9,8 @@
 //! for a keyset create's projection, plus sqlx's host lookups and file
 //! reads (that module's docs, "Cost"): at most one host lookup per
 //! concurrent connect (inferred), so in steady state at most the pool's
-//! `SKYOAUTH_DATABASE_MAX_CONNECTIONS`, which is at most 100. The unit
+//! `SKYOAUTH_DATABASE_MAX_CONNECTIONS`, which is at most 100, and the
+//! [`JWKS_POOL_SIZE`](crate::JWKS_POOL_SIZE) of the JWKS's pool. The unit
 //! test `the_server_runtime_pins_its_blocking_threads` checks that
 //! [`SERVER_MAX_BLOCKING_THREADS`] holds all of them with a reserve of 64
 //! spare threads. That reserve is a steady-state estimate, not a
@@ -63,7 +64,8 @@ mod tests {
     #[test]
     fn the_server_runtime_pins_its_blocking_threads() {
         assert_eq!(SERVER_MAX_BLOCKING_THREADS, 512);
-        let lookups = usize::try_from(*MAX_CONNECTIONS.end()).unwrap();
+        // The server's pool and the JWKS's own.
+        let lookups = usize::try_from(*MAX_CONNECTIONS.end() + crate::JWKS_POOL_SIZE).unwrap();
         let needed = VALIDATION_WORKERS + IN_TRANSACTION_WORKERS + lookups + BLOCKING_RESERVE;
         assert!(
             SERVER_MAX_BLOCKING_THREADS >= needed,
