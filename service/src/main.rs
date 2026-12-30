@@ -2,11 +2,7 @@
 // deployment-local socket), so the steps it would run are unused there.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
-use std::{
-    net::SocketAddr,
-    process::ExitCode,
-    time::{Duration, SystemTime},
-};
+use std::{net::SocketAddr, process::ExitCode, time::SystemTime};
 
 #[cfg(unix)]
 use std::{os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
@@ -479,6 +475,21 @@ async fn serve() -> Result<(), String> {
             }
         }
     }
+    // For the warning below; read here, where the stop signal still ends
+    // the start.
+    let published = tokio::select! {
+        published = tokio::time::timeout(
+            bound.saturating_mul(2),
+            registry::any_published_issuer_key(&pool, bound),
+        ) => Some(published),
+        () = &mut shutdown => None,
+    };
+    let Some(published) = published else {
+        tracing::info!("stop signal received while reading the issuer keys; not serving");
+        drop((local, listener, admin));
+        pool.close().await;
+        return Ok(());
+    };
     let mirrored_digest = if outcome.mirror.created || outcome.mirror.digest_changed {
         MirroredDigest::Changed
     } else {
@@ -534,17 +545,34 @@ async fn serve() -> Result<(), String> {
             }
         }
     };
+    // A usable sink whose task did not start: the row may still hold an
+    // earlier start's validation, which the issuer key writes must not
+    // trust.
+    let forwarder_failed = sink_usable && sink_task.is_none();
     // No health signal carries it, so the start says so (IR-053): issuer
-    // keys are published, and nothing forwards their events, the sink
-    // being unusable or its task not started.
-    if !sink_usable || sink_task.is_none() {
-        warn_unforwarded_issuer_keys(&pool, bound).await;
+    // keys are published, and nothing forwards their events.
+    if !sink_usable || forwarder_failed {
+        match published {
+            Ok(Ok(false)) => {}
+            Ok(Ok(true)) => tracing::warn!(
+                alert = "issuer_key.audit_sink_not_ready",
+                "issuer keys are published and no usable audit sink is configured"
+            ),
+            Ok(Err(_)) | Err(_) => tracing::warn!(
+                alert = "issuer_key.check_failed",
+                "no usable audit sink is configured, and whether issuer keys are published could not be read"
+            ),
+        }
     }
     // The socket first, then the admin listener, then HTTP: nothing is
     // served before the checks, the mirror and the sink task's start.
     let mut local_task = tokio::spawn(local.serve(stopped(&stop)));
     let mut admin_task = admin.map(|(admin, timeouts)| {
-        let state = AdminState::new(pool.clone(), Arc::new(SystemClock)).with_timeouts(timeouts);
+        let mut state =
+            AdminState::new(pool.clone(), Arc::new(SystemClock)).with_timeouts(timeouts);
+        if forwarder_failed {
+            state = state.with_failed_sink_forwarder();
+        }
         tokio::spawn(admin.serve(state, stopped(&stop)))
     });
     // The pool stays open while serving; the app takes no state yet.
@@ -577,29 +605,6 @@ async fn serve() -> Result<(), String> {
     tokio::join!(local_done, admin_done, sink_done);
     pool.close().await;
     result
-}
-
-/// A WARN when an enabled issuer key that is not retired exists, for a start
-/// with no usable sink configuration or no sink task. Never a refusal: a read that fails or
-/// runs out of twice `bound` is a WARN too.
-#[cfg(unix)]
-async fn warn_unforwarded_issuer_keys(pool: &PgPool, bound: Duration) {
-    let published = tokio::time::timeout(
-        bound.saturating_mul(2),
-        registry::any_published_issuer_key(pool),
-    )
-    .await;
-    match published {
-        Ok(Ok(false)) => {}
-        Ok(Ok(true)) => tracing::warn!(
-            alert = "issuer_key.audit_sink_not_ready",
-            "issuer keys are published and no usable audit sink is configured"
-        ),
-        Ok(Err(_)) | Err(_) => tracing::warn!(
-            alert = "issuer_key.check_failed",
-            "no usable audit sink is configured, and whether issuer keys are published could not be read"
-        ),
-    }
 }
 
 /// A future that resolves once `stop` is dropped.

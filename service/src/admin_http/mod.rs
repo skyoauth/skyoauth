@@ -2820,6 +2820,9 @@ pub struct AdminState {
     /// have no store: the write extractor skips its credential check. Read
     /// only under `cfg!(test)`.
     reads_bodies_unchecked: bool,
+    /// Whether the configured sink's forwarder failed to start: the policy
+    /// row's validation is then not trusted by the issuer keys' alert.
+    sink_forwarder_failed: bool,
 }
 
 impl AdminState {
@@ -2838,6 +2841,18 @@ impl AdminState {
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
             statement_timeout: DEFAULT_STATEMENT_TIMEOUT,
             reads_bodies_unchecked: false,
+            sink_forwarder_failed: false,
+        }
+    }
+
+    /// The same state for a server whose configured sink's forwarder failed
+    /// to start: a promotion or a disable alerts, whatever the policy row
+    /// holds (public-api API-153).
+    #[must_use]
+    pub fn with_failed_sink_forwarder(self) -> Self {
+        Self {
+            sink_forwarder_failed: true,
+            ..self
         }
     }
 

@@ -543,6 +543,48 @@ async fn a_stop_signal_during_the_start_checks_exits_without_listening() {
     runtime.drop().await;
 }
 
+/// A stop signal while the start's read of the issuer keys waits on a lock
+/// stops the server at once, without listening.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_stop_signal_during_the_issuer_key_read_exits_without_listening() {
+    let runtime = RuntimeDb::create().await;
+    let mut lock = PgConnection::connect(&runtime.db.database_url())
+        .await
+        .unwrap();
+    sqlx::raw_sql("BEGIN; LOCK TABLE issuer_key_version IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut lock)
+        .await
+        .unwrap();
+    let mut command = server_command(Some(&runtime.url));
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut server = Server::spawn(command);
+    let start = Instant::now();
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT FROM pg_catalog.pg_locks \
+         WHERE relation = 'issuer_key_version'::regclass AND NOT granted)",
+    )
+    .fetch_one(&runtime.pool)
+    .await
+    .unwrap()
+    {
+        assert!(server.try_wait().unwrap().is_none(), "the server ended");
+        assert!(start.elapsed() < EXIT_DEADLINE, "the read never waited");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    sigterm(server.id());
+    let output = server.wait_with_output_within(Duration::from_secs(10));
+    let text = all_output(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("stop signal received while reading the issuer keys; not serving"),
+        "{text}"
+    );
+    assert!(!text.contains("listening"), "{text}");
+    lock.close().await.unwrap();
+    runtime.drop().await;
+}
+
 /// The start checks must finish within the acquire timeout: a check that
 /// waits on a lock longer is refused with a message that names the
 /// variable, and the server exits 1 without listening.

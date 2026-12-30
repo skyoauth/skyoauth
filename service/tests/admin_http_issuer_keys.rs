@@ -610,6 +610,44 @@ async fn a_promotion_without_a_sink_alerts() {
     db.drop([pool]).await;
 }
 
+/// A sink the row holds as validated, by a server whose forwarder failed to
+/// start: a promotion and a disable alert, their dry runs do not.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_failed_forwarder_alerts_whatever_the_row_holds() {
+    let Instance {
+        db, pool, clock, ..
+    } = seeded().await;
+    let router = admin_router(
+        AdminState::new(pool.clone(), clock.clone())
+            .with_ids(Arc::new(SequentialIds::new()))
+            .with_failed_sink_forwarder(),
+    );
+    let logs = Captured::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    set_sink(&pool, true).await;
+    let body = enrollment(&public_key());
+    let enrolled = write(&router, Method::POST, KEYS, &body, StatusCode::CREATED).await;
+    clock.set(PUBLICATION_WAIT.as_secs());
+    let (uri, dry_uri) = uris(&enrolled);
+    for (revision, change) in [(1, promotion(1)), (2, disable(2))] {
+        write(&router, Method::PATCH, &dry_uri, &change, StatusCode::OK).await;
+        assert_eq!(logs.alerts(), Vec::<String>::new(), "{revision}");
+        write(&router, Method::PATCH, &uri, &change, StatusCode::OK).await;
+        let alerts = logs.alerts();
+        assert_eq!(alerts.len(), 1, "{revision}: {alerts:?}");
+        let head = head_fields(&pool).await;
+        assert!(alerts[0].contains(&head), "{head}: {}", alerts[0]);
+    }
+    db.drop([pool]).await;
+}
+
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn refused_requests_write_nothing() {

@@ -217,6 +217,7 @@ pub(super) async fn update<R: Runner>(
     let head = Head::default();
     let noted = Arc::clone(&head);
     let logged_kid = kid.clone();
+    let forwarding = !state.sink_forwarder_failed;
     let answer = R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let request = admin_request(&call);
@@ -230,7 +231,8 @@ pub(super) async fn update<R: Runner>(
                         call.clock,
                     )
                     .await?;
-                    note(&noted, written.sink_ready, &written.promoted.event);
+                    let ready = forwarding && written.sink_ready;
+                    note(&noted, ready, &written.promoted.event);
                     written.promoted.row
                 }
                 Change::Retire => {
@@ -241,7 +243,8 @@ pub(super) async fn update<R: Runner>(
                 Change::Disable => {
                     let written =
                         disable_issuer_key(transaction, &request, &kid, expected_revision).await?;
-                    note(&noted, written.sink_ready, &written.disabled.event);
+                    let ready = forwarding && written.sink_ready;
+                    note(&noted, ready, &written.disabled.event);
                     written.disabled.row
                 }
             };

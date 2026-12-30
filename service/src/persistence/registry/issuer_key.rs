@@ -4,16 +4,18 @@
 //! life-cycle rule beyond the database's, so only the writes of
 //! [`crate::admin::issuer_key`] call them.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use sqlx::{FromRow, PgExecutor, Row as _, postgres::PgRow};
+use sqlx::{Connection as _, FromRow, PgExecutor, PgPool, Row as _, postgres::PgRow};
 
 use super::{
     Page, RegistryError, Status,
+    mirror::{CloseUnlessKept, SET_TIMEOUTS},
     model::{
         Origin, SigningState, optional_since_epoch, required_timestamp, since_epoch, text,
         timestamp,
     },
+    trust::COUNT_BEGIN,
     updated,
 };
 
@@ -171,16 +173,36 @@ pub async fn get_active_issuer_key<'e>(
 }
 
 /// Whether an enabled key that is not retired exists: a key a JWKS is to
-/// publish.
-pub async fn any_published_issuer_key<'e>(
-    executor: impl PgExecutor<'e>,
+/// publish. For the start's warning.
+///
+/// Bounded, cancel-safe and read only as
+/// [`security_admin_lockout`](super::security_admin_lockout): one connection
+/// of `pool`, a `READ ONLY` transaction with `lock_timeout` and
+/// `statement_timeout` at `bound`, a connection dropped mid-statement closed
+/// rather than returned.
+///
+/// # Errors
+///
+/// [`RegistryError`] of the read, a timeout among them.
+pub async fn any_published_issuer_key(
+    pool: &PgPool,
+    bound: Duration,
 ) -> Result<bool, RegistryError> {
-    Ok(sqlx::query_scalar(
+    let mut guard = CloseUnlessKept::acquire(pool).await?;
+    let mut transaction = guard.connection().begin_with(COUNT_BEGIN).await?;
+    sqlx::query(SET_TIMEOUTS)
+        .bind(format!("{}ms", bound.as_millis().max(1)))
+        .execute(&mut *transaction)
+        .await?;
+    let published: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM issuer_key_version \
          WHERE signing_state <> 'retired' AND status = 'enabled')",
     )
-    .fetch_one(executor)
-    .await?)
+    .fetch_one(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    guard.keep();
+    Ok(published)
 }
 
 /// Every key that is not retired, by `kid`, locked `FOR NO KEY UPDATE` in
