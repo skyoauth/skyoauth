@@ -1857,6 +1857,12 @@
 //! is failing is the forwarder's case, not this alert's: it logs the chain
 //! head as `audit_sink.outage_head`.
 //!
+//! Known limit: the alert is lost when the write's outcome is unknown (a
+//! `COMMIT` that failed with no SQLSTATE, answered 503, or a request dropped
+//! past its deadline or at the drain's abort) though the write may have
+//! committed. The next start's warning covers it only if the sink is still
+//! missing.
+//!
 //! **The reads** (`GET /admin/v1/issuer-keys` and `GET
 //! /admin/v1/issuer-keys/{kid}`, [`ISSUER_KEY_READ_ROUTES`]) are the egress
 //! allowlist reads' in their role and order. The page is
