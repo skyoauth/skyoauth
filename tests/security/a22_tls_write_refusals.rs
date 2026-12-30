@@ -37,7 +37,9 @@
 //! their reads return. The admin listener of `security::tls_fixture`
 //! serves that database on `127.0.0.1:0` from its own pool, trusting one
 //! reference whose bundle holds every CA the leaves chain to ([`BUNDLES`],
-//! `a49_tls`'s).
+//! `a49_tls`'s). The stage also holds the standby issuer key
+//! [`ISSUER_KEY_ID`], and its audit sink is set and validated
+//! ([`seed_issuer_key`]).
 //!
 //! **What is asserted.** Every refusal is the catalogue's error (status,
 //! `Content-Type`, `Cache-Control`, body bytes) and, where the request
@@ -84,12 +86,12 @@ use skyoauth_service::{
         ADMIN_WRITE_ROUTES, BINDING, BINDINGS, CHECKER_IDENTITIES, CHECKER_IDENTITY,
         CHECKER_TENANT, CHECKER_TENANTS, EGRESS_ALLOWLIST, EGRESS_ENTRY, GRANT, GRANT_AUDIENCE,
         GRANT_AUDIENCES, GRANT_BINDING, GRANT_BINDINGS, GRANTS, INSTANCE_APPROVE, INSTANCE_CANCEL,
-        INSTANCE_IDENTITY, INSTANCE_REJECT, INSTANCE_SECURITY_POLICY, KEYSET, KEYSET_VERSION,
-        KEYSET_VERSIONS, KEYSETS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS,
-        OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, PRINCIPAL, PRINCIPALS, RESOURCE_ACTION,
-        RESOURCE_ACTIONS, RESOURCE_SERVER, RESOURCE_SERVERS, SERVICE, SERVICE_AUDIENCE,
-        SERVICE_AUDIENCES, SERVICES, TENANT, TENANT_APPROVE, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS,
-        TENANT_CANCEL, TENANT_REJECT, TENANTS, TRUST_SOURCE, TRUST_SOURCES,
+        INSTANCE_IDENTITY, INSTANCE_REJECT, INSTANCE_SECURITY_POLICY, ISSUER_KEY, ISSUER_KEYS,
+        KEYSET, KEYSET_VERSION, KEYSET_VERSIONS, KEYSETS, OPERATOR, OPERATOR_CREDENTIAL,
+        OPERATOR_CREDENTIALS, OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, PRINCIPAL, PRINCIPALS,
+        RESOURCE_ACTION, RESOURCE_ACTIONS, RESOURCE_SERVER, RESOURCE_SERVERS, SERVICE,
+        SERVICE_AUDIENCE, SERVICE_AUDIENCES, SERVICES, TENANT, TENANT_APPROVE, TENANT_ASSIGNMENT,
+        TENANT_ASSIGNMENTS, TENANT_CANCEL, TENANT_REJECT, TENANTS, TRUST_SOURCE, TRUST_SOURCES,
     },
     ids::{IdGenerator, test_support::SequentialIds},
     persistence::{
@@ -228,6 +230,37 @@ pub(super) const GRANT_BINDING_IDS: [&str; 2] = ["bnd_g", "bnd_h"];
 /// write of one route moves another's revision.
 pub(super) const GRANT_IDS: [&str; 6] = ["grt_x", "grt_y", "grt_ba", "grt_br", "grt_aa", "grt_ar"];
 
+/// The stage's issuer key: an enabled standby at revision 1.
+pub(super) const ISSUER_KEY_ID: &str = "isk_x";
+
+/// The P-256 `SubjectPublicKeyInfo` (DER, unpadded base64url) an issuer key
+/// enrollment sends; its private half was thrown away.
+pub(super) const ISSUER_PUBLIC_KEY: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAELqg3A2Mnw1yeJY-dpAwuJ_CckU33LKSy6Fs8qdJ_Mjus69D6HQl4EKyhx29985ktrwY9LqPct5cMd5UOTvFsrQ";
+
+/// Seeds [`ISSUER_KEY_ID`]'s row under `kid` and sets the audit sink as
+/// validated, without which an issuer key's enrollment is 409 (IR-053).
+pub(super) async fn seed_issuer_key(pool: &PgPool, kid: &str) {
+    sqlx::query(
+        "INSERT INTO issuer_key_version \
+           (kid, algorithm, public_key, signing_key_reference, published_at, activate_after, \
+            signing_state, status, revision) VALUES \
+           ($1, 'ES256', '\\x01', 'issuer.pem', timestamptz '2026-01-01T00:00:00Z', \
+            timestamptz '2026-01-01T01:00:00Z', 'standby', 'enabled', 1)",
+    )
+    .bind(kid)
+    .execute(pool)
+    .await
+    .unwrap();
+    let sink = sqlx::query(
+        "UPDATE instance_security_policy SET audit_sink_config_digest = '\\x0102', \
+         audit_sink_validated_at = timestamptz '2026-01-01T00:00:00Z'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(sink.rows_affected(), 1, "the policy row");
+}
+
 /// What `leaf` presents: its certificate, and for `client_cross_leaf` its
 /// intermediate `client_cross_ca` (under `cross_root_a`).
 fn presented(leaf: &'static str) -> Presentation {
@@ -285,6 +318,7 @@ pub(super) async fn stage(ids: Option<Arc<dyn IdGenerator>>) -> Stage {
     .await
     .unwrap();
     transaction.commit().await.unwrap();
+    seed_issuer_key(&pool, ISSUER_KEY_ID).await;
     for tenant in ["ten_a", "ten_b"] {
         registry::test_support::create_tenant(
             &pool,
@@ -731,8 +765,9 @@ impl Case {
 /// disabled `grt_y` (acknowledged), add `bnd_h` to `grt_ba`
 /// (acknowledged), remove it from `grt_br`, add [`RESOURCE_SERVER_ID`] to
 /// `grt_aa` (acknowledged) and remove it from `grt_ar` ([`GRANT_IDS`],
-/// [`GRANT_BINDING_IDS`]). Panics for a route it does not know: a new write
-/// route needs a case here.
+/// [`GRANT_BINDING_IDS`]), and the issuer key routes enroll
+/// [`ISSUER_PUBLIC_KEY`] or disable [`ISSUER_KEY_ID`]. Panics for a route it
+/// does not know: a new write route needs a case here.
 fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String, String)) -> Case {
     let found = |writes: &[(Method, String, String)], uri: String| {
         let (_, uri, body) = writes
@@ -1034,6 +1069,18 @@ fn case_of(method: &Method, route: &'static str, tenant: &str, digests: &(String
                 .replace("{grant}", GRANT_IDS[5])
                 .replace("{rs}", RESOURCE_SERVER_ID),
             json!({"expected_revision": 1}).to_string(),
+        ),
+        ISSUER_KEYS => (
+            route.to_owned(),
+            json!({
+                "algorithm": "ES256", "public_key_der": ISSUER_PUBLIC_KEY,
+                "signing_key_reference": "issuer-2.pem",
+            })
+            .to_string(),
+        ),
+        ISSUER_KEY => (
+            route.replace("{kid}", ISSUER_KEY_ID),
+            json!({"status": "disabled", "expected_revision": 1}).to_string(),
         ),
         other => panic!("no case for the write route {method} {other}: add one"),
     };
