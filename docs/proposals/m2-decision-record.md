@@ -370,10 +370,14 @@ alike, V2's `ProofFacts` must carry what the verifier read for an uploaded
 key (`service/src/verifier.rs`): the keyset ID and its revision and the key
 version's revision and fingerprint, which `SourceEvidence` holds, and the
 validity interval (`effective_at`, `expires_at`) of the version row it
-selected, which `SourceEvidence` does not hold yet, besides the version ID
-`ProofFacts` carries now. A version ID alone cannot show that the version was
-not revised in place between the decision and the finalizer, so V3's check
-of the exact version is made against those values.
+selected, which `SourceEvidence` did not hold before WP8, besides the version
+ID `ProofFacts` carried then. A version ID alone cannot show that the
+version was not revised in place between the decision and the finalizer, so
+V3's check of the exact version is made against those values. Met for the
+reusable path in WP8: `ProofFacts` carries them, `SourceEvidence` holds the
+selected version's window, and `finish_reusable` checks the keyset and
+version rows against them. The single-use path (`finish_consumption`) is
+still to come.
 
 Follow-up, for the work package that adds the first production caller of the
 service's `match_binding`: tighten `EligibleBindings`
@@ -457,6 +461,8 @@ pub fn finish_reusable(
     current: &Authority,
     snapshot: &PolicySnapshot,
     final_now: Microseconds,
+    issuer: &Issuer,               // from configuration
+    algorithm: &SigningAlgorithm,  // the active signing key's
 ) -> Result<IssuancePermit, FinishRefusal>;
 
 pub fn finish_consumption(
@@ -489,6 +495,18 @@ pub fn decide_live_check(
 adapter writes or resolves the `PolicyRevision` inside the finalize
 transaction and passes it back as `PolicySnapshot`. Consumption commits before
 that transaction begins, so a refusal at the end can burn a proof.
+
+A `PolicySnapshot` holds the revision's ID, tenant, profile, resource server,
+dependency revisions, binding, grant, human policy, effective scopes,
+effective constraints and invalidated flag. A WIF permit requires one that is
+not invalidated, has no human policy and matches the decision exactly.
+
+Amended in WP8: the finalizer also takes the permit's `iss` and `alg`. The
+caller takes the issuer from configuration and the algorithm from the active
+signing key, never from the request. The signer checks both again
+(`check_signable` takes the configured issuer and signs with the checked
+`alg`), so a wrong value is refused, not signed. `typ` is the constant
+`skyoauth-access+jwt`.
 
 ## For the lead
 

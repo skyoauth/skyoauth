@@ -61,7 +61,9 @@
 //! dimension the grant does not name; they are proved to meet the signing
 //! core's constraint rule (version 1, names and values nonempty and
 //! distinct). With them come the dependencies to
-//! snapshot, each with its revision, and the facts of the proof.
+//! snapshot, each with its revision, and the facts of the proof: a token's
+//! `exp` and, for an uploaded key, its keyset and version as verified, or a
+//! TokenReview result's time.
 //!
 //! What the decision leaves to its callers:
 //!
@@ -72,7 +74,8 @@
 //!   request and the grant name, and every row of the grant's allowed
 //!   bindings;
 //! - which `GrantRefusal` the response names: none;
-//! - consuming a single-use proof (V1) and the finalize transaction (V3).
+//! - consuming a single-use proof (V1) and the finalize transaction, whose
+//!   decision is V3's ([`crate::finish`]).
 //!
 //! Nothing outside the crate can make a candidate:
 //!
@@ -103,9 +106,9 @@ use crate::bytes::{Order, compare, equal};
 use crate::issuance::{Allowlist, Dimension, ExchangeMode, check_dimensions};
 use crate::opaque::{
     AssignmentId, AssignmentKind, Audience, BindingId, BindingKind, DimensionName, DimensionValue,
-    GrantId, GrantKind, Issuer, Jti, KeyVersionId, Microseconds, Opaque, PrincipalId,
-    PrincipalKind, ResourceServerId, ResourceServerKind, Revision, ScopeToken, Seconds, SourceId,
-    SourceKind, TenantId, TenantKind, all_distinct, contains, copy, copy_all,
+    Fingerprint, GrantId, GrantKind, Issuer, Jti, KeyVersionId, KeysetId, Microseconds, Opaque,
+    PrincipalId, PrincipalKind, ResourceServerId, ResourceServerKind, Revision, ScopeToken,
+    Seconds, SourceId, SourceKind, TenantId, TenantKind, all_distinct, contains, copy, copy_all,
 };
 use crate::scope::{ScopeRequest, insert_unique, is_scope_token};
 
@@ -156,13 +159,26 @@ pub struct ExchangeRequest {
     pub scope: ScopeRequest,
 }
 
+/// The uploaded keyset version whose key verified a token, as the verifier
+/// read it with its keyset (WP8 obligation of the M2 decision record).
+pub struct KeyVersion {
+    pub keyset: KeysetId,
+    pub keyset_revision: Revision,
+    pub id: KeyVersionId,
+    pub revision: Revision,
+    pub fingerprint: Fingerprint,
+    /// The version's validity window, `[effective_at, expires_at)`.
+    pub effective_at: Microseconds,
+    pub expires_at: Option<Microseconds>,
+}
+
 /// A token the source's verifier accepted.
 pub struct VerifiedToken {
     pub exp: Seconds,
     pub jti: Option<Jti>,
     /// The keyset version whose key verified it, for an `uploaded_jwks`
     /// source.
-    pub key_version: Option<KeyVersionId>,
+    pub key_version: Option<KeyVersion>,
 }
 
 /// A TokenReview result.
@@ -289,6 +305,27 @@ pub struct AssignmentRow {
     pub revision: Revision,
 }
 
+/// An uploaded trust keyset.
+pub struct KeysetRow {
+    pub id: KeysetId,
+    pub tenant: TenantId,
+    pub status: Status,
+    pub revision: Revision,
+}
+
+/// A version of an uploaded trust keyset.
+pub struct KeyVersionRow {
+    pub id: KeyVersionId,
+    pub tenant: TenantId,
+    /// Its keyset.
+    pub keyset: KeysetId,
+    pub fingerprint: Fingerprint,
+    pub effective_at: Microseconds,
+    pub expires_at: Option<Microseconds>,
+    pub status: Status,
+    pub revision: Revision,
+}
+
 /// The rows the decision reads, as read; an absent one is `None`.
 pub struct Authority {
     /// The tenant of the source.
@@ -309,6 +346,11 @@ pub struct Authority {
     pub resource_server: Option<ResourceServerRow>,
     /// Its assignment to the tenant.
     pub assignment: Option<AssignmentRow>,
+    /// The keyset of an `uploaded_jwks` token's key version; only the
+    /// finalizers read it.
+    pub keyset: Option<KeysetRow>,
+    /// That key version; only the finalizers read it.
+    pub key_version: Option<KeyVersionRow>,
 }
 
 /// Why the source, grant, binding or proof refuses: one `invalid_grant`.
@@ -380,7 +422,7 @@ pub struct ProofFacts {
     /// A TokenReview result's time.
     pub reviewed_at: Option<Microseconds>,
     /// An `uploaded_jwks` token's key version.
-    pub key_version: Option<KeyVersionId>,
+    pub key_version: Option<KeyVersion>,
 }
 
 /// An exchange the decision permits. No function outside the crate makes
@@ -443,6 +485,14 @@ impl Candidate {
             *facts == self.spec_facts(),
     {
         &self.facts
+    }
+
+    /// The claims, for the crate's finalizers, which consume the candidate.
+    pub(crate) fn into_proposed(self) -> (proposed: Proposed)
+        ensures
+            proposed == self.spec_proposed(),
+    {
+        self.proposed
     }
 }
 
@@ -954,6 +1004,39 @@ pub open spec fn keyed<Kind>(key: ObjectKey<Kind>, id: Seq<u8>, revision: Revisi
     key.id.bytes@ == id && key.revision == revision
 }
 
+/// Whether `copied` holds what `version` does.
+pub open spec fn same_key_version(copied: KeyVersion, version: KeyVersion) -> bool {
+    &&& copied.keyset.bytes@ == version.keyset.bytes@
+    &&& copied.keyset_revision == version.keyset_revision
+    &&& copied.id.bytes@ == version.id.bytes@
+    &&& copied.revision == version.revision
+    &&& copied.fingerprint.bytes@ == version.fingerprint.bytes@
+    &&& copied.effective_at == version.effective_at
+    &&& copied.expires_at == version.expires_at
+}
+
+/// Whether `facts` are those of `shown`.
+pub open spec fn facts_of(facts: ProofFacts, shown: Proof) -> bool {
+    match shown {
+        Proof::Token(token) => {
+            &&& facts.exp == Some(token.exp)
+            &&& facts.reviewed_at is None
+            &&& match token.key_version {
+                Some(version) => facts.key_version is Some && same_key_version(
+                    facts.key_version->0,
+                    version,
+                ),
+                None => facts.key_version is None,
+            }
+        },
+        Proof::Review(review) => {
+            &&& facts.exp is None
+            &&& facts.reviewed_at == Some(review.reviewed_at)
+            &&& facts.key_version is None
+        },
+    }
+}
+
 /// Whether `candidate` is what the decision issues.
 pub open spec fn candidate_holds(
     candidate: Candidate,
@@ -1024,22 +1107,7 @@ pub open spec fn candidate_holds(
         )
     &&& keyed(dependencies.resource_server, server.id.bytes@, server.revision)
     &&& keyed(dependencies.assignment, assignment.id.bytes@, assignment.revision)
-    &&& match evidence.proof {
-        Proof::Token(token) => {
-            &&& facts.exp == Some(token.exp)
-            &&& facts.reviewed_at is None
-            &&& match token.key_version {
-                Some(version) => facts.key_version is Some && facts.key_version->0.bytes@
-                    == version.bytes@,
-                None => facts.key_version is None,
-            }
-        },
-        Proof::Review(review) => {
-            &&& facts.exp is None
-            &&& facts.reviewed_at == Some(review.reviewed_at)
-            &&& facts.key_version is None
-        },
-    }
+    &&& facts_of(facts, evidence.proof)
 }
 
 /// The decision's specification: the first rule broken, or, when none is,
@@ -1261,32 +1329,40 @@ fn expires(grant: &GrantRow, now: &Microseconds) -> (exp: i64)
     }
 }
 
+/// A copy of `version`.
+// The verifier has no specification of `Option::map` with a closure.
+#[allow(clippy::manual_map)]
+fn copy_key_version(version: &KeyVersion) -> (copied: KeyVersion)
+    ensures
+        same_key_version(copied, *version),
+{
+    KeyVersion {
+        keyset: copy(&version.keyset),
+        keyset_revision: Revision(version.keyset_revision.0),
+        id: copy(&version.id),
+        revision: Revision(version.revision.0),
+        fingerprint: copy(&version.fingerprint),
+        effective_at: Microseconds(version.effective_at.0),
+        expires_at: match &version.expires_at {
+            Some(end) => Some(Microseconds(end.0)),
+            None => None,
+        },
+    }
+}
+
 /// The facts of the proof.
+// The verifier has no specification of `Option::map` with a closure.
+#[allow(clippy::manual_map)]
 fn proof_facts(shown: &Proof) -> (facts: ProofFacts)
     ensures
-        match *shown {
-            Proof::Token(token) => {
-                &&& facts.exp == Some(token.exp)
-                &&& facts.reviewed_at is None
-                &&& match token.key_version {
-                    Some(version) => facts.key_version is Some && facts.key_version->0.bytes@
-                        == version.bytes@,
-                    None => facts.key_version is None,
-                }
-            },
-            Proof::Review(review) => {
-                &&& facts.exp is None
-                &&& facts.reviewed_at == Some(review.reviewed_at)
-                &&& facts.key_version is None
-            },
-        },
+        facts_of(facts, *shown),
 {
     match shown {
         Proof::Token(token) => ProofFacts {
             exp: Some(Seconds(token.exp.0)),
             reviewed_at: None,
             key_version: match &token.key_version {
-                Some(version) => Some(copy(version)),
+                Some(version) => Some(copy_key_version(version)),
                 None => None,
             },
         },
@@ -1298,7 +1374,7 @@ fn proof_facts(shown: &Proof) -> (facts: ProofFacts)
     }
 }
 
-fn enabled(status: &Status) -> (holds: bool)
+pub(crate) fn enabled(status: &Status) -> (holds: bool)
     ensures
         holds == (*status is Enabled),
 {
@@ -1336,30 +1412,13 @@ fn check_grant(
     if !check_grant_row(request, grant) {
         return Some(GrantRefusal::Grant);
     }
-    let tenant_holds = equal(grant.tenant.bytes.as_slice(), source.tenant.bytes.as_slice())
-        && match &authority.tenant {
-        Some(tenant) => equal(tenant.id.bytes.as_slice(), source.tenant.bytes.as_slice())
-            && enabled(&tenant.status),
-        None => false,
-    };
-    if !tenant_holds {
+    if !check_tenant(source, grant, &authority.tenant) {
         return Some(GrantRefusal::Tenant);
     }
-    let unexpired = match &grant.valid_until {
-        Some(until) => until.0 >= 0 && until.0 / 1_000_000 > now.0 / 1_000_000,
-        None => true,
-    };
-    if !unexpired {
+    if !check_unexpired(grant, now) {
         return Some(GrantRefusal::Expired);
     }
-    let actor_holds = match &authority.actor {
-        Some(actor) => equal(actor.id.bytes.as_slice(), grant.actor.bytes.as_slice()) && equal(
-            actor.tenant.bytes.as_slice(),
-            grant.tenant.bytes.as_slice(),
-        ) && matches!(actor.kind, PrincipalType::Workload) && enabled(&actor.status),
-        None => false,
-    };
-    if !actor_holds {
+    if !check_actor(grant, &authority.actor) {
         return Some(GrantRefusal::Actor);
     }
     if !check_service(grant, &authority.service, &authority.service_principal) {
@@ -1388,8 +1447,48 @@ fn check_grant(
     None
 }
 
+/// Rule 4.
+pub(crate) fn check_tenant(source: &SourceRow, grant: &GrantRow, tenant: &Option<TenantRow>) -> (holds:
+    bool)
+    ensures
+        holds == tenant_holds(*source, *grant, *tenant),
+{
+    equal(grant.tenant.bytes.as_slice(), source.tenant.bytes.as_slice()) && match tenant {
+        Some(tenant) => equal(tenant.id.bytes.as_slice(), source.tenant.bytes.as_slice())
+            && enabled(&tenant.status),
+        None => false,
+    }
+}
+
+/// Rule 5.
+pub(crate) fn check_unexpired(grant: &GrantRow, now: &Microseconds) -> (holds: bool)
+    requires
+        now.0 >= 0,
+    ensures
+        holds == grant_unexpired(*grant, *now),
+{
+    match &grant.valid_until {
+        Some(until) => until.0 >= 0 && until.0 / 1_000_000 > now.0 / 1_000_000,
+        None => true,
+    }
+}
+
+/// Rule 6.
+pub(crate) fn check_actor(grant: &GrantRow, actor: &Option<PrincipalRow>) -> (holds: bool)
+    ensures
+        holds == actor_holds(*grant, *actor),
+{
+    match actor {
+        Some(actor) => equal(actor.id.bytes.as_slice(), grant.actor.bytes.as_slice()) && equal(
+            actor.tenant.bytes.as_slice(),
+            grant.tenant.bytes.as_slice(),
+        ) && matches!(actor.kind, PrincipalType::Workload) && enabled(&actor.status),
+        None => false,
+    }
+}
+
 /// Rule 3.
-fn check_grant_row(request: &ExchangeRequest, grant: &GrantRow) -> (holds: bool)
+pub(crate) fn check_grant_row(request: &ExchangeRequest, grant: &GrantRow) -> (holds: bool)
     ensures
         holds == grant_holds(*request, Some(*grant)),
 {
@@ -1405,7 +1504,7 @@ fn check_grant_row(request: &ExchangeRequest, grant: &GrantRow) -> (holds: bool)
 }
 
 /// Rule 7.
-fn check_service(
+pub(crate) fn check_service(
     grant: &GrantRow,
     service: &Option<ServiceRow>,
     principal: &Option<PrincipalRow>,
@@ -1649,7 +1748,7 @@ fn check_rows(allowed: &[BindingId], rows: &[BindingRow], evidence: &[Claim]) ->
 }
 
 /// Rule 12.
-fn check_target(
+pub(crate) fn check_target(
     request: &ExchangeRequest,
     grant: &GrantRow,
     service: &Option<ServiceRow>,

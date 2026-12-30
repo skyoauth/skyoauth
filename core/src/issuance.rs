@@ -176,6 +176,17 @@ impl IssuancePermit {
     {
         &self.claims
     }
+
+    /// A permit of `claims`, for the crate's finalizers.
+    pub(crate) fn new(claims: WifClaims, workload: PrincipalId, service: Option<PrincipalId>) -> (permit:
+        Self)
+        ensures
+            permit.spec_claims() == claims,
+            permit.spec_workload() == workload,
+            permit.spec_service() == service,
+    {
+        IssuancePermit { claims, workload, service }
+    }
 }
 
 impl Signable {

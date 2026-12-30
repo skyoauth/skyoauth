@@ -703,6 +703,8 @@ fn exchange(
             status: Status::Enabled,
             revision: Revision(1),
         }),
+        keyset: None,
+        key_version: None,
     };
     decide_exchange(
         &request,

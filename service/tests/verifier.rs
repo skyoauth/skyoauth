@@ -240,6 +240,8 @@ async fn only_the_named_sources_keyset_verifies() {
     assert_eq!(evidence.version_id(), "v_ks_a");
     assert_eq!(evidence.version_revision(), 1);
     assert_eq!(evidence.version_fingerprint(), "fp-v_ks_a");
+    assert_eq!(evidence.version_effective_at(), at(NOW - 10));
+    assert_eq!(evidence.version_expires_at(), None);
     assert_eq!(evidence.replay_mode(), ReplayMode::Reusable);
     assert_eq!(evidence.assertion_profile(), AssertionProfile::OnDemandJwt);
     assert_eq!(evidence.proof().subject(), Some("job"));
@@ -431,11 +433,14 @@ async fn a_key_in_two_versions_is_reported_in_one_order() {
     source(&pool, uploaded("src", "ks")).await;
     let verifier = SourceVerifier::new();
 
-    for (key, version_id) in [(&later, "v2"), (&tied, "v3")] {
+    for (key, version_id, until) in [(&later, "v2", NOW + 200), (&tied, "v3", NOW + 300)] {
         let evidence = verify(&verifier, &pool, "src", &key.proof(600), NOW)
             .await
             .unwrap();
         assert_eq!(evidence.version_id(), version_id);
+        // The window is the reported version's.
+        assert_eq!(evidence.version_effective_at(), at(from));
+        assert_eq!(evidence.version_expires_at(), Some(at(until)));
     }
 
     db.drop([pool]).await;
