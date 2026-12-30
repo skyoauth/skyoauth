@@ -434,6 +434,30 @@ fn alert_line<'a>(lines: &'a str, alert: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no {alert} line: {lines}"))
 }
 
+/// A start over a row with keys this release does not know warns once,
+/// naming them, and keeps the row.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_start_warns_of_the_unknown_algorithm_keys_of_the_row() {
+    let runtime = RuntimeDb::create().await;
+    let (server, lines) = spawn_until_listening(server_command(Some(&runtime.url)));
+    let text = stop(server, &lines);
+    assert!(!text.contains("signature_algorithm.unknown_keys"), "{text}");
+
+    let stored = format!("a1=blocked,{ALL_ALLOWED},x448=refused");
+    sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+        .bind(&stored)
+        .execute(&runtime.pool)
+        .await
+        .unwrap();
+    let (server, lines) = spawn_until_listening(server_command(Some(&runtime.url)));
+    let unknown = alert_line(&lines, "signature_algorithm.unknown_keys");
+    assert!(unknown.contains(" WARN "), "{unknown}");
+    assert!(unknown.ends_with("keys=a1,x448"), "{unknown}");
+    stop(server, &lines);
+    assert_eq!(algorithms(&runtime.pool).await, Some(stored));
+}
+
 /// `SKYOAUTH_SIGNATURE_ALGORITHMS` with an unknown key or state, a repeated
 /// key, white space or any other syntax, or one that leaves nothing usable,
 /// refuses the start with exit 1 before the server connects, naming the

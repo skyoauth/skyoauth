@@ -240,6 +240,8 @@ async fn only_the_named_sources_keyset_verifies() {
     assert_eq!(evidence.version_id(), "v_ks_a");
     assert_eq!(evidence.version_revision(), 1);
     assert_eq!(evidence.version_fingerprint(), "fp-v_ks_a");
+    assert_eq!(evidence.version_effective_at(), at(NOW - 10));
+    assert_eq!(evidence.version_expires_at(), None);
     assert_eq!(evidence.replay_mode(), ReplayMode::Reusable);
     assert_eq!(evidence.assertion_profile(), AssertionProfile::OnDemandJwt);
     assert_eq!(evidence.proof().subject(), Some("job"));
@@ -421,21 +423,27 @@ async fn a_key_in_two_versions_is_reported_in_one_order() {
     let (db, pool) = seeded().await;
     let (later, tied) = (Signer::new("later"), Signer::new("tied"));
     keyset(&pool, "ks", "ten_a").await;
-    let from = NOW - 10;
+    // Each version has its own start, so another row's window shows.
     // The later expiry wins over the lower ID.
-    version(&pool, "v1", "ks", &[&later], (from, Some(NOW + 100))).await;
-    version(&pool, "v2", "ks", &[&later], (from, Some(NOW + 200))).await;
+    version(&pool, "v1", "ks", &[&later], (NOW - 40, Some(NOW + 100))).await;
+    version(&pool, "v2", "ks", &[&later], (NOW - 30, Some(NOW + 200))).await;
     // Of equal expiries the lower ID, inserted second.
-    version(&pool, "v4", "ks", &[&tied], (from, Some(NOW + 300))).await;
-    version(&pool, "v3", "ks", &[&tied], (from, Some(NOW + 300))).await;
+    version(&pool, "v4", "ks", &[&tied], (NOW - 20, Some(NOW + 300))).await;
+    version(&pool, "v3", "ks", &[&tied], (NOW - 10, Some(NOW + 300))).await;
     source(&pool, uploaded("src", "ks")).await;
     let verifier = SourceVerifier::new();
 
-    for (key, version_id) in [(&later, "v2"), (&tied, "v3")] {
+    for (key, version_id, from, until) in [
+        (&later, "v2", NOW - 30, NOW + 200),
+        (&tied, "v3", NOW - 10, NOW + 300),
+    ] {
         let evidence = verify(&verifier, &pool, "src", &key.proof(600), NOW)
             .await
             .unwrap();
         assert_eq!(evidence.version_id(), version_id);
+        // The window is the reported version's.
+        assert_eq!(evidence.version_effective_at(), at(from));
+        assert_eq!(evidence.version_expires_at(), Some(at(until)));
     }
 
     db.drop([pool]).await;

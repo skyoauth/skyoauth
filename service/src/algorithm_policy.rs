@@ -50,6 +50,16 @@
 //!   before `rsa2048`), `key=state` joined by commas. The all-`allowed`
 //!   text is [`DEFAULT_CANONICAL`], the column's `DEFAULT`.
 //!
+//! # A row written by another release
+//!
+//! The row may hold keys this release does not know, or lack a key added
+//! after the first release. The six first-release keys are required; a
+//! later key that is missing reads `allowed`, and an unknown key is not
+//! enforced ([`unknown_keys`]). A write keeps every unknown entry as it is
+//! ([`AlgorithmPolicy::canonical_keeping`]), so an older release never
+//! removes what a newer one configured. The setting still refuses an
+//! unknown key.
+//!
 //! # Widening (W1)
 //!
 //! A move of a key out of `refused` (to `flagged` or `allowed`) is a
@@ -62,7 +72,8 @@
 //! `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` is exactly
 //! [`acknowledgement`]`(event, from, to)`: the ID of the latest
 //! `instance_security_policy.change_algorithms` event (or `initial`), the
-//! row's canonical text and the configured canonical text.
+//! row's canonical text and the configured canonical text, the row's unknown
+//! entries kept in it, so they never count as widened.
 //!
 //! # Nothing usable
 //!
@@ -200,6 +211,34 @@ impl fmt::Display for AlgorithmState {
 pub const DEFAULT_CANONICAL: &str =
     "ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
 
+/// The keys a row's text must hold: those of the first release. Frozen: a
+/// key added later is not required, so a row written before it stays
+/// readable.
+const FIRST_RELEASE_KEYS: [PolicyKey; 6] = [
+    PolicyKey::Ed25519,
+    PolicyKey::P256,
+    PolicyKey::P384,
+    PolicyKey::P521,
+    PolicyKey::Rsa,
+    PolicyKey::Rsa2048,
+];
+
+/// The entries of the row's text `text` whose key this release does not
+/// know, in the text's order. `text` is one
+/// [`AlgorithmPolicy::parse_canonical`] accepts.
+fn unknown_entries(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.split(',').filter_map(|entry| {
+        let (key, _) = entry.split_once('=')?;
+        PolicyKey::from_name(key).is_none().then_some((key, entry))
+    })
+}
+
+/// The keys of the row's text `text` that this release does not know and so
+/// does not enforce.
+pub fn unknown_keys(text: &str) -> Vec<&str> {
+    unknown_entries(text).map(|(key, _)| key).collect()
+}
+
 /// The `<event>` of an [`acknowledgement`] while the instance has no
 /// `instance_security_policy.change_algorithms` event.
 pub const INITIAL_EVENT: &str = "initial";
@@ -209,13 +248,13 @@ pub const INITIAL_EVENT: &str = "initial";
 /// canonical text; a policy is not secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AlgorithmPolicy {
-    states: [AlgorithmState; 6],
+    states: [AlgorithmState; POLICY_KEYS.len()],
 }
 
 impl Default for AlgorithmPolicy {
     fn default() -> Self {
         Self {
-            states: [AlgorithmState::Allowed; 6],
+            states: [AlgorithmState::Allowed; POLICY_KEYS.len()],
         }
     }
 }
@@ -235,7 +274,7 @@ pub enum PolicyTextError {
     /// A key named twice.
     RepeatedKey,
     /// A well-formed text that is not the canonical one (the row's text
-    /// only): a key missing or out of order.
+    /// only): a first-release key missing, or a key out of order.
     NotCanonical,
 }
 
@@ -253,7 +292,10 @@ impl fmt::Display for PolicyTextError {
                 "names an unknown state; the states are allowed, flagged, refused and blocked"
             }
             Self::RepeatedKey => "names a key more than once",
-            Self::NotCanonical => "is not the canonical text: every key once, in order",
+            Self::NotCanonical => {
+                "is not the canonical text: each key once, in order, none of the first \
+                 release's missing"
+            }
         })
     }
 }
@@ -326,20 +368,9 @@ impl AlgorithmPolicy {
         if text.is_empty() {
             return Ok(policy);
         }
-        if !text
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"=,".contains(&byte))
-        {
-            return Err(PolicyTextError::Syntax);
-        }
-        let mut named = [false; 6];
-        for entry in text.split(',') {
-            let Some((key, state)) = entry.split_once('=') else {
-                return Err(PolicyTextError::Syntax);
-            };
-            if key.is_empty() || state.is_empty() || state.contains('=') {
-                return Err(PolicyTextError::Syntax);
-            }
+        let mut named = [false; POLICY_KEYS.len()];
+        for entry in entries(text)? {
+            let (key, state) = entry?;
             let key = PolicyKey::from_name(key).ok_or(PolicyTextError::UnknownKey)?;
             let state = AlgorithmState::from_name(state).ok_or(PolicyTextError::UnknownState)?;
             if named[key.index()] {
@@ -351,23 +382,55 @@ impl AlgorithmPolicy {
         Ok(policy)
     }
 
-    /// Parses the canonical text, byte for byte: every key once, in
-    /// canonical order (the row's `CHECK` admits nothing else; a reader
-    /// that finds another text, its `CHECK` dropped, treats the row as no
-    /// policy at all).
+    /// Parses the row's text, byte for byte: each key once, in byte-wise
+    /// order, none of the first release's missing (the module docs, "A row
+    /// written by another release"). The row's `CHECK` admits no other order
+    /// or syntax; a reader that finds a text refused here treats the row as
+    /// no policy at all.
     ///
     /// # Errors
     ///
-    /// [`PolicyTextError`].
+    /// [`PolicyTextError`], never [`PolicyTextError::UnknownKey`].
     pub fn parse_canonical(text: &str) -> Result<Self, PolicyTextError> {
         if text.is_empty() {
             return Err(PolicyTextError::NotCanonical);
         }
-        let policy = Self::parse_setting(text)?;
-        if policy.canonical() != text {
+        let mut policy = Self::default();
+        let mut named = [false; POLICY_KEYS.len()];
+        let mut previous = "";
+        for entry in entries(text)? {
+            let (name, state) = entry?;
+            let state = AlgorithmState::from_name(state).ok_or(PolicyTextError::UnknownState)?;
+            if name == previous {
+                return Err(PolicyTextError::RepeatedKey);
+            }
+            if name < previous {
+                return Err(PolicyTextError::NotCanonical);
+            }
+            previous = name;
+            if let Some(key) = PolicyKey::from_name(name) {
+                named[key.index()] = true;
+                policy = policy.with(key, state);
+            }
+        }
+        if FIRST_RELEASE_KEYS.iter().any(|key| !named[key.index()]) {
             return Err(PolicyTextError::NotCanonical);
         }
         Ok(policy)
+    }
+
+    /// The text that writes this policy over the row's text `stored`: the
+    /// canonical text, with the entries of `stored` this release does not
+    /// know kept, each in its place in the order.
+    pub fn canonical_keeping(&self, stored: &str) -> String {
+        let mut entries: Vec<(&str, String)> = POLICY_KEYS
+            .into_iter()
+            .map(|key| (key.name(), format!("{key}={}", self.state(key))))
+            .collect();
+        entries.extend(unknown_entries(stored).map(|(key, entry)| (key, entry.to_owned())));
+        entries.sort_unstable_by_key(|&(key, _)| key);
+        let entries: Vec<String> = entries.into_iter().map(|(_, entry)| entry).collect();
+        entries.join(",")
     }
 
     /// The keys this policy (the configured one) widens against `from`
@@ -433,13 +496,41 @@ impl fmt::Display for AlgorithmPolicy {
 /// `<event>;<from>;<to>`, where `<event>` is the ID of the instance's
 /// latest `instance_security_policy.change_algorithms` event by `sequence`,
 /// or [`INITIAL_EVENT`] while there is none, `<from>` the row's canonical
-/// text and `<to>` the configured canonical text.
+/// text and `<to>` the configured canonical text. A row holding unknown
+/// keys has them in both texts ([`acknowledgement_of_texts`]).
 pub fn acknowledgement(
     event: Option<&str>,
     from: &AlgorithmPolicy,
     to: &AlgorithmPolicy,
 ) -> String {
+    acknowledgement_of_texts(event, &from.canonical(), &to.canonical())
+}
+
+/// [`acknowledgement`] from the two texts themselves: `from` the row's text
+/// and `to` the text the start would write
+/// ([`AlgorithmPolicy::canonical_keeping`]).
+pub fn acknowledgement_of_texts(event: Option<&str>, from: &str, to: &str) -> String {
     format!("{};{from};{to}", event.unwrap_or(INITIAL_EVENT))
+}
+
+/// The `key=state` entries of a policy text, in its order, each refused as
+/// [`PolicyTextError::Syntax`] unless it is one. The whole text is refused
+/// for a byte outside lowercase letters, digits, `=` and `,`.
+fn entries(
+    text: &str,
+) -> Result<impl Iterator<Item = Result<(&str, &str), PolicyTextError>>, PolicyTextError> {
+    if !text
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"=,".contains(&byte))
+    {
+        return Err(PolicyTextError::Syntax);
+    }
+    Ok(text.split(',').map(|entry| match entry.split_once('=') {
+        Some((key, state)) if !key.is_empty() && !state.is_empty() && !state.contains('=') => {
+            Ok((key, state))
+        }
+        _ => Err(PolicyTextError::Syntax),
+    }))
 }
 
 #[cfg(test)]
@@ -680,6 +771,55 @@ mod tests {
             "ed25519=allowed, p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
         ] {
             assert!(AlgorithmPolicy::parse_canonical(text).is_err(), "{text:?}");
+        }
+    }
+
+    /// A row another release wrote: unknown entries, before, between and
+    /// after the known ones, are read over, named, and kept by the write.
+    #[test]
+    fn a_row_with_unknown_keys_is_read_and_kept() {
+        let stored = "a1=blocked,ed25519=allowed,mldsa65=refused,p256=flagged,p384=allowed,\
+                      p521=allowed,rsa=allowed,rsa2048=allowed,x448=flagged";
+        let policy = AlgorithmPolicy::parse_canonical(stored).unwrap();
+        assert_eq!(policy, AlgorithmPolicy::default().with(P256, Flagged));
+        assert_eq!(unknown_keys(stored), ["a1", "mldsa65", "x448"]);
+        assert_eq!(policy.canonical_keeping(stored), stored);
+        assert_eq!(
+            AlgorithmPolicy::default()
+                .with(Rsa2048, Refused)
+                .canonical_keeping(stored),
+            "a1=blocked,ed25519=allowed,mldsa65=refused,p256=allowed,p384=allowed,\
+             p521=allowed,rsa=allowed,rsa2048=refused,x448=flagged"
+        );
+        assert!(unknown_keys(DEFAULT_CANONICAL).is_empty());
+        assert_eq!(
+            policy.canonical_keeping(DEFAULT_CANONICAL),
+            policy.canonical()
+        );
+        // An unknown key follows the same rules as a known one.
+        for (text, expected) in [
+            (
+                "a1=allowed,a1=allowed,ed25519=allowed,p256=allowed,p384=allowed,\
+                 p521=allowed,rsa=allowed,rsa2048=allowed",
+                PolicyTextError::RepeatedKey,
+            ),
+            (
+                "ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,\
+                 rsa2048=allowed,a1=allowed",
+                PolicyTextError::NotCanonical,
+            ),
+            (
+                "a1=warn,ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,\
+                 rsa2048=allowed",
+                PolicyTextError::UnknownState,
+            ),
+            ("a1=allowed", PolicyTextError::NotCanonical),
+        ] {
+            assert_eq!(
+                AlgorithmPolicy::parse_canonical(text),
+                Err(expected),
+                "{text}"
+            );
         }
     }
 

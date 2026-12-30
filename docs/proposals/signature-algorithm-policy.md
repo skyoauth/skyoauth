@@ -586,6 +586,16 @@ The recovery key needs no rule: it is exempt.
   cannot parse the row's value (a constraint dropped by hand, say)
   treats it as no policy at all: the start refuses, and a request that reads it is refused as a
   missing row is (`PolicyUnavailable`), never read as all `allowed`.
+- **Keys of another release** (built; replaces "the six keys in order" of
+  the bullet above): the `CHECK` names no key. It admits entries
+  `key=state`, each of the four states, with the keys in strictly
+  increasing byte order, so a release that adds a key needs no migration.
+  The reader requires the six first-release keys; a later key that is
+  missing reads `allowed`; a key it does not know is not enforced, is named
+  in a start WARN (`signature_algorithm.unknown_keys`) and is kept by every
+  write of the column, in both texts of W1's acknowledgement too, so it
+  never counts as widened. The setting still refuses an unknown key. A
+  pre-beta database created from the earlier `0002` is recreated.
 - **Migration and inserts:** in the served path the row always carries
   the configured value: the mirror inserts a missing row with it
   (`mirror.rs`:110-113, whose text a unit test pins, :591-594), and both

@@ -34,7 +34,7 @@ use skyoauth_service::{
         submit_widening_toggle,
     },
     persistence::{
-        self, PgPool,
+        self, DatabaseConfig, PgPool, RoleCheckError, RoleSubject, RoleViolation, check_role,
         registry::{
             self, AdminRole, BootstrapError, BootstrapRequest, ChainVerdict,
             InstanceSecurityPolicy, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding,
@@ -1429,6 +1429,7 @@ async fn a_changed_algorithm_policy_is_mirrored_at_the_same_revision_after_the_o
                 validated_at_cleared: false,
             },
             algorithms_changed_from: Some(AlgorithmPolicy::default()),
+            unknown_algorithm_keys: Vec::new(),
             acknowledgement: Acknowledgement::Ignored,
         }
     );
@@ -1824,6 +1825,154 @@ async fn racing_starts_apply_a_widening_once() {
     assert_eq!(stored_algorithms(&pool).await, DEFAULT_CANONICAL);
     first.close().await.unwrap();
     assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
+/// A row another release wrote, holding keys this one does not know: the
+/// mirror starts over it, names those keys and keeps their entries through a
+/// write of another column, a narrowing and an acknowledged widening, and
+/// they never count as widened.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_mirror_keeps_the_entries_of_unknown_algorithm_keys() {
+    let (db, pool, runtime) = seeded().await;
+    let with_unknown = |known: &str| format!("a1=blocked,{known},x448=refused");
+    sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+        .bind(with_unknown(DEFAULT_CANONICAL))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // The same known keys: nothing written, though the configuration names
+    // neither unknown one.
+    let before = (xmin(&pool).await, event_count(&pool).await);
+    let same = sync_algorithms(&runtime, "", None, 1, 5).await.unwrap();
+    assert_eq!(same.unknown_algorithm_keys, ["a1", "x448"]);
+    assert_eq!(same.algorithms_changed_from, None);
+    assert_eq!((xmin(&pool).await, event_count(&pool).await), before);
+
+    // A write of another column leaves the policy byte for byte.
+    let toggled = mirror::sync_with_algorithms(
+        &runtime,
+        &deployment(true, None),
+        &configured("", None),
+        &SequentialIds::with_seed(9),
+        at(5),
+        BOUND,
+    )
+    .await
+    .unwrap();
+    assert_eq!(toggled.unknown_algorithm_keys, ["a1", "x448"]);
+    assert_eq!(toggled.algorithms_changed_from, None);
+    assert_ne!(xmin(&pool).await, before.0);
+    assert_eq!(
+        stored_algorithms(&pool).await,
+        with_unknown(DEFAULT_CANONICAL)
+    );
+
+    let narrowed = sync_algorithms(&runtime, "p256=refused", None, 2, 6)
+        .await
+        .unwrap();
+    assert_eq!(narrowed.unknown_algorithm_keys, ["a1", "x448"]);
+    assert_eq!(stored_algorithms(&pool).await, with_unknown(NO_P256));
+
+    // The acknowledgement carries the unknown entries in both texts.
+    let (keys, expected) = not_acknowledged(sync_algorithms(&runtime, "", None, 3, 7).await);
+    assert_eq!(keys, [PolicyKey::P256]);
+    let latest = latest_algorithm_event(&pool).await;
+    assert_eq!(
+        expected,
+        format!(
+            "{latest};{};{}",
+            with_unknown(NO_P256),
+            with_unknown(DEFAULT_CANONICAL)
+        )
+    );
+    let widened = sync_algorithms(&runtime, "", Some(&expected), 4, 8)
+        .await
+        .unwrap();
+    assert_eq!(widened.acknowledgement, Acknowledgement::Applied);
+    assert_eq!(
+        stored_algorithms(&pool).await,
+        with_unknown(DEFAULT_CANONICAL)
+    );
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
+/// The violations of the role check of `subject` on a connection of `pool`.
+async fn role_violations(pool: &PgPool, subject: RoleSubject<'_>) -> Vec<RoleViolation> {
+    let mut conn = pool.acquire().await.unwrap();
+    match check_role(&mut conn, subject).await {
+        Ok(_) => Vec::new(),
+        Err(RoleCheckError::Violations(violations)) => violations,
+        Err(err) => panic!("the role check failed: {err}"),
+    }
+}
+
+/// With `PUBLIC`'s default `EXECUTE` on the `CHECK`'s function revoked, the
+/// runtime role still writes the policy: the grants step grants it. Without
+/// that grant the role check refuses the role, by name and as the login,
+/// until the grants step runs again.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_runtime_role_writes_the_policy_without_publics_execute() {
+    let mut db = TestDb::create().await;
+    let pool = db.pool().await;
+    persistence::migrate(&pool).await.unwrap();
+    sqlx::raw_sql(
+        "REVOKE EXECUTE ON FUNCTION skyoauth_is_signature_algorithm_policy(text) FROM PUBLIC",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let group = db.runtime_role().await;
+    let (login, connect) = db.runtime_login().await;
+    let config = DatabaseConfig::new(connect, None, 2, Duration::from_secs(10)).unwrap();
+    let runtime = persistence::connect(&config).await.unwrap();
+
+    sync_algorithms(&runtime, "p256=refused", None, 1, 5)
+        .await
+        .unwrap();
+    assert_eq!(stored_algorithms(&pool).await, NO_P256);
+    assert_eq!(
+        role_violations(&runtime, RoleSubject::CurrentUser).await,
+        []
+    );
+
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "REVOKE EXECUTE ON FUNCTION skyoauth_is_signature_algorithm_policy(text) FROM {group}"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let schema: String = sqlx::query_scalar("SELECT format('%I', current_schema())")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let function = format!("{schema}.skyoauth_is_signature_algorithm_policy(text)");
+    for (subject, conn, role) in [
+        (RoleSubject::CurrentUser, &runtime, &login),
+        (RoleSubject::Named(&group), &pool, &group),
+    ] {
+        assert_eq!(
+            role_violations(conn, subject).await,
+            [RoleViolation::ExecuteMissing {
+                role: role.clone(),
+                function: function.clone(),
+            }]
+        );
+    }
+
+    persistence::apply_runtime_privileges(&pool, &group)
+        .await
+        .unwrap();
+    for (subject, conn) in [
+        (RoleSubject::CurrentUser, &runtime),
+        (RoleSubject::Named(&group), &pool),
+    ] {
+        assert_eq!(role_violations(conn, subject).await, []);
+    }
     db.drop([pool, runtime]).await;
 }
 

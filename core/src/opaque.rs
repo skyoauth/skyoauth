@@ -154,6 +154,15 @@ pub type PolicyRevisionId = Opaque<PolicyRevisionKind>;
 /// The kind of [`AssignmentId`].
 pub struct AssignmentKind;
 
+/// The kind of [`Fingerprint`].
+pub struct FingerprintKind;
+
+/// The kind of [`HumanPolicyId`].
+pub struct HumanPolicyKind;
+
+/// The kind of [`KeysetId`].
+pub struct KeysetKind;
+
 /// The kind of [`KeyVersionId`].
 pub struct KeyVersionKind;
 
@@ -162,6 +171,15 @@ pub struct SourceKind;
 
 /// An audience tenant assignment's ID.
 pub type AssignmentId = Opaque<AssignmentKind>;
+
+/// An uploaded trust keyset version's fingerprint, as stored.
+pub type Fingerprint = Opaque<FingerprintKind>;
+
+/// A human access policy's ID.
+pub type HumanPolicyId = Opaque<HumanPolicyKind>;
+
+/// An uploaded trust keyset's ID.
+pub type KeysetId = Opaque<KeysetKind>;
 
 /// An uploaded trust keyset version's ID.
 pub type KeyVersionId = Opaque<KeyVersionKind>;

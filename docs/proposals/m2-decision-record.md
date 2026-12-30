@@ -358,7 +358,7 @@ survive restore.
 | Theorem | Requirements |
 | --- | --- |
 | A permit requires the candidate's identities and revision vector to equal the current authority's | A21, T12.6 |
-| Every eligibility and audience rule of V2 holds again at `final_now`, and no proof, grant or proposed token is expired then | A21 |
+| Every eligibility and audience rule of V2 that reads a row or the time holds again at `final_now` (the binding match against the evidence and the scope and constraint rules rest on unchanged revisions), and no proof, grant or proposed token is expired then | A21 |
 | The source is at the revision the evidence was verified under; an uploaded key's parent and exact version are enabled and in their validity interval at `final_now`; a TokenReview result is at most 10 s old then (proposed, as in V2) | T12.6, T24.2, A04, A21 |
 | The permit's `sub`, `act.sub` and `jti` are the candidate's, on both paths | TP-043, T21.4 |
 | The snapshot matches the decision's tenant, profile, resource server, dependencies, binding, grant, scopes and constraints and is not invalidated; its ID is the signed `skyoauth_policy_revision` | TP-035, tasks §3 "Policy revisions" |
@@ -373,10 +373,20 @@ alike, V2's `ProofFacts` must carry what the verifier read for an uploaded
 key (`service/src/verifier.rs`): the keyset ID and its revision and the key
 version's revision and fingerprint, which `SourceEvidence` holds, and the
 validity interval (`effective_at`, `expires_at`) of the version row it
-selected, which `SourceEvidence` does not hold yet, besides the version ID
-`ProofFacts` carries now. A version ID alone cannot show that the version was
-not revised in place between the decision and the finalizer, so V3's check
-of the exact version is made against those values.
+selected, which `SourceEvidence` did not hold before WP8, besides the version
+ID `ProofFacts` carried then. A version ID alone cannot show that the
+version was not revised in place between the decision and the finalizer, so
+V3's check of the exact version is made against those values. Met for the
+reusable path in WP8: `ProofFacts` carries them, `SourceEvidence` holds the
+selected version's window, and `finish_reusable` checks the keyset and
+version rows against them. The single-use path (`finish_consumption`) is
+still to come.
+
+WP6 obligation: the core's `VerifiedEvidence` names its source and no tenant,
+so the adapter that makes it of `SourceEvidence` refuses, before
+`decide_exchange` and so before either path, evidence whose `tenant_id` is not
+the source row's (equivalently the decision's, which the core requires of the
+source and the grant), with a test of that refusal.
 
 Follow-up, for the work package that adds the first production caller of the
 service's `match_binding`: tighten `EligibleBindings`
@@ -460,6 +470,8 @@ pub fn finish_reusable(
     current: &Authority,
     snapshot: &PolicySnapshot,
     final_now: Microseconds,
+    issuer: &Issuer,               // from configuration
+    algorithm: &SigningAlgorithm,  // the active signing key's
 ) -> Result<IssuancePermit, FinishRefusal>;
 
 pub fn finish_consumption(
@@ -468,6 +480,8 @@ pub fn finish_consumption(
     current: &Authority,
     snapshot: &PolicySnapshot,
     final_now: Microseconds,
+    issuer: &Issuer,
+    algorithm: &SigningAlgorithm,
 ) -> Result<IssuancePermit, FinishRefusal>;
 
 impl Pending {
@@ -492,6 +506,18 @@ pub fn decide_live_check(
 adapter writes or resolves the `PolicyRevision` inside the finalize
 transaction and passes it back as `PolicySnapshot`. Consumption commits before
 that transaction begins, so a refusal at the end can burn a proof.
+
+A `PolicySnapshot` holds the revision's ID, tenant, profile, resource server,
+dependency revisions, binding, grant, human policy, effective scopes,
+effective constraints and invalidated flag. A WIF permit requires one that is
+not invalidated, has no human policy and matches the decision exactly.
+
+Amended in WP8: the finalizer also takes the permit's `iss` and `alg`. The
+caller takes the issuer from configuration and the algorithm from the active
+signing key, never from the request. The signer checks both again
+(`check_signable` takes the configured issuer and signs with the checked
+`alg`), so a wrong value is refused, not signed. `typ` is the constant
+`skyoauth-access+jwt`.
 
 ## For the lead
 
