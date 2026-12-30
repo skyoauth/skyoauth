@@ -5,9 +5,9 @@ use crate::approval::{ActivationState, GrantMode, Status};
 use crate::binding::{Binding, Claim, is_github_issuer};
 use crate::exchange::{
     AssertionProfile, AssignmentRow, Authority, BindingRow, Candidate, Decision, ExchangeRequest,
-    GrantRefusal, GrantRow, PrincipalRow, PrincipalType, Proof, Refusal, ReplayFacts, ReplayMode,
-    ResourceServerRow, ReviewResult, SchemaDimension, ServiceRow, SourceRow, SourceType, TenantRow,
-    VerifiedEvidence, VerifiedToken, decide_exchange,
+    GrantRefusal, GrantRow, KeyVersion, KeyVersionRow, KeysetRow, PrincipalRow, PrincipalType,
+    Proof, Refusal, ReplayFacts, ReplayMode, ResourceServerRow, ReviewResult, SchemaDimension,
+    ServiceRow, SourceRow, SourceType, TenantRow, VerifiedEvidence, VerifiedToken, decide_exchange,
 };
 use crate::issuance::{Dimension, ExchangeMode};
 use crate::opaque::{Microseconds, Opaque, Revision, Seconds};
@@ -15,11 +15,11 @@ use crate::scope::ScopeRequest;
 
 const GITHUB: &str = "https://token.actions.githubusercontent.com";
 
-fn text<Kind>(text: &str) -> Opaque<Kind> {
+pub(super) fn text<Kind>(text: &str) -> Opaque<Kind> {
     Opaque::new(text.as_bytes().to_vec())
 }
 
-fn texts<Kind>(texts: &[&str]) -> Vec<Opaque<Kind>> {
+pub(super) fn texts<Kind>(texts: &[&str]) -> Vec<Opaque<Kind>> {
     texts.iter().map(|item| text(item)).collect()
 }
 
@@ -30,14 +30,14 @@ fn claim(name: &str, value: &str) -> Claim {
     }
 }
 
-fn dimension(name: &str, values: &[&str]) -> Dimension {
+pub(super) fn dimension(name: &str, values: &[&str]) -> Dimension {
     Dimension {
         name: text(name),
         values: texts(values),
     }
 }
 
-fn binding_row(id: &str, policy: Vec<Claim>, revision: i64) -> BindingRow {
+pub(super) fn binding_row(id: &str, policy: Vec<Claim>, revision: i64) -> BindingRow {
     BindingRow {
         binding: Binding {
             id: text(id),
@@ -52,13 +52,13 @@ fn binding_row(id: &str, policy: Vec<Claim>, revision: i64) -> BindingRow {
 }
 
 /// The inputs of one decision.
-struct Case {
-    request: ExchangeRequest,
-    evidence: VerifiedEvidence,
-    authority: Authority,
-    now: Microseconds,
-    output_jti: Opaque<crate::opaque::JtiKind>,
-    replay: ReplayFacts,
+pub(super) struct Case {
+    pub(super) request: ExchangeRequest,
+    pub(super) evidence: VerifiedEvidence,
+    pub(super) authority: Authority,
+    pub(super) now: Microseconds,
+    pub(super) output_jti: Opaque<crate::opaque::JtiKind>,
+    pub(super) replay: ReplayFacts,
 }
 
 impl Case {
@@ -75,7 +75,7 @@ impl Case {
 }
 
 /// A direct exchange that holds every rule, at a reusable OIDC source.
-fn direct() -> Case {
+pub(super) fn direct() -> Case {
     Case {
         request: ExchangeRequest {
             mode: ExchangeMode::Direct,
@@ -172,6 +172,8 @@ fn direct() -> Case {
                 status: Status::Enabled,
                 revision: Revision(6),
             }),
+            keyset: None,
+            key_version: None,
         },
         now: Microseconds(1_000_500_000),
         output_jti: text("jti_out"),
@@ -180,7 +182,7 @@ fn direct() -> Case {
 }
 
 /// A delegation to `svc_1` that holds every rule.
-fn delegation() -> Case {
+pub(super) fn delegation() -> Case {
     let mut case = direct();
     case.request.mode = ExchangeMode::Delegation;
     if let Some(grant) = case.authority.grant.as_mut() {
@@ -210,7 +212,7 @@ fn delegation() -> Case {
 }
 
 /// A reusable decision's candidate.
-fn reusable(case: Case) -> Option<Candidate> {
+pub(super) fn reusable(case: Case) -> Option<Candidate> {
     match case.decide() {
         Decision::Reusable(candidate) => Some(candidate),
         _ => None,
@@ -224,25 +226,25 @@ fn refusal(case: Case) -> Option<Refusal> {
     }
 }
 
-fn grant(case: &mut Case) -> &mut GrantRow {
+pub(super) fn grant(case: &mut Case) -> &mut GrantRow {
     case.authority.grant.as_mut().expect("the case has a grant")
 }
 
-fn source(case: &mut Case) -> &mut SourceRow {
+pub(super) fn source(case: &mut Case) -> &mut SourceRow {
     case.authority
         .source
         .as_mut()
         .expect("the case has a source")
 }
 
-fn server(case: &mut Case) -> &mut ResourceServerRow {
+pub(super) fn server(case: &mut Case) -> &mut ResourceServerRow {
     case.authority
         .resource_server
         .as_mut()
         .expect("the case has a resource server")
 }
 
-fn assignment(case: &mut Case) -> &mut AssignmentRow {
+pub(super) fn assignment(case: &mut Case) -> &mut AssignmentRow {
     case.authority
         .assignment
         .as_mut()
@@ -456,30 +458,83 @@ fn a_token_review_source_takes_a_fresh_review() {
     assert_eq!(facts, Some((true, Some(990_500_000))));
 }
 
-/// The direct case for an uploaded JWKS, verified with key version
-/// `kv_1` and `exp` 2000.
-fn uploaded() -> Case {
+/// Key version `kv_1` of keyset `ks_1`, effective from second 900 and
+/// expiring at second 1100, as the verifier read it.
+pub(super) fn key_version() -> KeyVersion {
+    KeyVersion {
+        keyset: text("ks_1"),
+        keyset_revision: Revision(11),
+        id: text("kv_1"),
+        revision: Revision(12),
+        fingerprint: text("fp_1"),
+        effective_at: Microseconds(900_000_000),
+        expires_at: Some(Microseconds(1_100_000_000)),
+    }
+}
+
+/// The direct case for an uploaded JWKS, verified with [`key_version`]
+/// and `exp` 2000, its keyset and version rows read as verified.
+pub(super) fn uploaded() -> Case {
     let mut case = direct();
     source(&mut case).kind = SourceType::UploadedJwks;
     case.evidence.proof = Proof::Token(VerifiedToken {
         exp: Seconds(2_000),
         jti: Some(text("tok_1")),
-        key_version: Some(text("kv_1")),
+        key_version: Some(key_version()),
+    });
+    case.authority.keyset = Some(KeysetRow {
+        id: text("ks_1"),
+        tenant: text("ten_1"),
+        status: Status::Enabled,
+        revision: Revision(11),
+    });
+    case.authority.key_version = Some(KeyVersionRow {
+        id: text("kv_1"),
+        tenant: text("ten_1"),
+        keyset: text("ks_1"),
+        fingerprint: text("fp_1"),
+        effective_at: Microseconds(900_000_000),
+        expires_at: Some(Microseconds(1_100_000_000)),
+        status: Status::Enabled,
+        revision: Revision(12),
     });
     case
 }
 
+/// The members of a key version.
+type KeyMembers = (Vec<u8>, i64, Vec<u8>, i64, Vec<u8>, i64, Option<i64>);
+
 /// A candidate's proof facts: `exp`, whether `reviewed_at` is absent, and
-/// the key version.
-fn token_facts(candidate: &Candidate) -> (Option<i64>, bool, Option<Vec<u8>>) {
+/// the key version's members.
+fn token_facts(candidate: &Candidate) -> (Option<i64>, bool, Option<KeyMembers>) {
     let facts = candidate.facts();
     (
         facts.exp.as_ref().map(|exp| exp.0),
         facts.reviewed_at.is_none(),
-        facts
-            .key_version
-            .as_ref()
-            .map(|version| version.bytes.clone()),
+        facts.key_version.as_ref().map(|version| {
+            (
+                version.keyset.bytes.clone(),
+                version.keyset_revision.0,
+                version.id.bytes.clone(),
+                version.revision.0,
+                version.fingerprint.bytes.clone(),
+                version.effective_at.0,
+                version.expires_at.as_ref().map(|end| end.0),
+            )
+        }),
+    )
+}
+
+/// [`key_version`]'s members.
+fn key_members() -> KeyMembers {
+    (
+        b"ks_1".to_vec(),
+        11,
+        b"kv_1".to_vec(),
+        12,
+        b"fp_1".to_vec(),
+        900_000_000,
+        Some(1_100_000_000),
     )
 }
 
@@ -488,8 +543,17 @@ fn an_uploaded_jwks_candidate_keeps_the_key_version_and_exp() {
     let candidate = reusable(uploaded()).expect("the exchange is reusable");
     assert_eq!(
         token_facts(&candidate),
-        (Some(2_000), true, Some(b"kv_1".to_vec()))
+        (Some(2_000), true, Some(key_members()))
     );
+    // A version that never expires.
+    let mut case = uploaded();
+    if let Proof::Token(token) = &mut case.evidence.proof
+        && let Some(version) = token.key_version.as_mut()
+    {
+        version.expires_at = None;
+    }
+    let expires = reusable(case).map(|candidate| token_facts(&candidate).2.map(|key| key.6));
+    assert_eq!(expires, Some(Some(None)));
 }
 
 #[test]
@@ -502,7 +566,7 @@ fn a_single_use_uploaded_jwks_candidate_keeps_the_key_version_and_exp() {
             assert_eq!(pending.jti().bytes, b"tok_1");
             assert_eq!(
                 token_facts(pending.candidate()),
-                (Some(2_000), true, Some(b"kv_1".to_vec()))
+                (Some(2_000), true, Some(key_members()))
             );
         }
         _ => panic!("the exchange needs consumption"),
@@ -724,7 +788,7 @@ fn the_proof_is_the_source_kinds_and_current() {
                 case.evidence.proof = Proof::Token(VerifiedToken {
                     exp: Seconds(2_000),
                     jti: None,
-                    key_version: Some(text("kv_1")),
+                    key_version: Some(key_version()),
                 })
             },
             |case| source(case).kind = SourceType::UploadedJwks,

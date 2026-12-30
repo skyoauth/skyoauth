@@ -4,6 +4,7 @@
 
 mod approval;
 mod exchange;
+mod finish;
 mod issuance;
 
 use core::any::TypeId;

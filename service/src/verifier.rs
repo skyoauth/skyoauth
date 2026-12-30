@@ -20,9 +20,11 @@
 //!   with the source's `exact_issuer`, `audiences` and `algorithms`, the
 //!   instance's skew and the source's proof lifetime bound (IR-153).
 //! - **Evidence.** [`SourceEvidence`] names what was verified under: the
-//!   source and keyset revisions and the one version whose key matched. A
-//!   key in several active versions is reported under the version that
-//!   expires last (one that never expires first), then the lowest ID.
+//!   source and keyset revisions and the one version whose key matched,
+//!   with its revision, fingerprint and window, which the finalizer checks
+//!   again (the core's `finish` module). A key in several active versions is
+//!   reported under the version that expires last (one that never expires
+//!   first), then the lowest ID.
 //!
 //! Not checked here: the tenant's status and the grant (the decision core,
 //! WP4), replay (WP6, WP9), and keys the signature algorithm policy blocks
@@ -148,6 +150,8 @@ pub struct SourceEvidence {
     version_id: String,
     version_revision: i64,
     version_fingerprint: String,
+    version_effective_at: SystemTime,
+    version_expires_at: Option<SystemTime>,
     replay_mode: ReplayMode,
     assertion_profile: AssertionProfile,
     proof: VerifiedProof,
@@ -186,6 +190,16 @@ impl SourceEvidence {
 
     pub fn version_fingerprint(&self) -> &str {
         &self.version_fingerprint
+    }
+
+    /// The start of the version's window `[effective_at, expires_at)`.
+    pub fn version_effective_at(&self) -> SystemTime {
+        self.version_effective_at
+    }
+
+    /// The end of the version's window; `None` for one that never expires.
+    pub fn version_expires_at(&self) -> Option<SystemTime> {
+        self.version_expires_at
     }
 
     pub fn replay_mode(&self) -> ReplayMode {
@@ -397,6 +411,8 @@ impl SourceVerifier {
             version_id: row.version.id,
             version_revision: row.version.revision,
             version_fingerprint: row.fingerprint,
+            version_effective_at: row.version.effective_at,
+            version_expires_at: row.version.expires_at,
             replay_mode: source.replay_mode,
             assertion_profile: source.assertion_profile,
             proof,
