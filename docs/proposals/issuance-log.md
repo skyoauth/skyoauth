@@ -19,12 +19,13 @@ the owner's are collected under "For the owner", each with a default.
   a sink is configured; emergency disable and standby promotion never are
   (API-153).
 
-## Why the audit chain does not fit
+## One audit event per issuance does not fit
 
 Every audit append locks the one chain-head row, so all issuance would wait
 on it (the effect on throughput is inferred, not measured). The IR-056
 envelope is fixed by its hash and has no member for `kid`, `jti`, audience or
-subject. The audit chain stays as it is.
+subject. So issuance writes a record of its own, and the audit chain carries
+a digest of records in batches ("Delivery and tamper detection").
 
 ## What the sink can confirm
 
@@ -32,13 +33,13 @@ The forwarder knows a batch arrived only when the receiver answers its
 `close_notify` ("Reading and forwarding" of its proposal): delivery is at
 least once, per connection, and a message has no acknowledgement of its own.
 So a token request cannot practically wait for the sink to confirm its
-record. What can happen before the signature is a durable record that the
-server then delivers.
+record. What can happen before the token leaves the server is a durable
+record that the server then delivers.
 
 ## The record
 
-**(pick)** A table `issuance_record`, one row for each signature the server
-is about to make:
+**(pick)** A table `issuance_record`, one row for each token the server
+releases:
 
 | Column | Content |
 | --- | --- |
@@ -49,81 +50,167 @@ is about to make:
 | `jti`, `tenant_id`, `grant_id`, `mode` | as in the claims |
 | `sub`, `act_sub`, `audience` | as in the claims; `act_sub` is null for a direct token |
 | `policy_revision_id` | as in the claims |
-| `stream_sequence`, `prev_hash`, `hash` | null until the forwarder sends the row |
+| `signing_input_sha256` | SHA-256 of the JWS signing input, so a token found outside can be matched to its record |
+| `seal_sequence` | the audit event that sealed the row; null until then |
+| `delivered_at` | when the sink's receipt of the row was recorded; null until then |
 
 It holds no token, signature, proof or key material, and no scope or
 constraint: `policy_revision_id` names those.
 
-The row is inserted in the finalize transaction (WP6, WP9), with the active
-key's `kid`, and the signature is made only after the commit. The signer
-takes the `kid` of the record and refuses if that key may no longer sign. So
-an honest server makes no signature without a committed record. A crash
-after the commit leaves a record of a token never sent, which over-reports
-and is harmless. Inserts take no shared lock beyond the transaction's own.
+This needs a migration (the next free number when it is written).
 
-The runtime role may insert and select, and may update only the three stream
-columns, once. A trigger refuses any other change. This needs a migration
-(the next free number when it is written).
+## Issuance
+
+The record is part of the finalize transaction of WP6 and WP9, under the
+authority locks (AIP-0001, "Final issuance after a wait"):
+
+1. the signer picks the active key, whose `kid` goes into the header;
+2. the record is inserted, with that `kid` and the digest of the signing
+   input;
+3. the signer signs;
+4. the transaction commits;
+5. the token is released only on a confirmed commit.
+
+**No token is released without a committed record.** A transaction that
+rolls back can leave a signature that was made and never released. A commit
+whose outcome is unknown can leave a record of a token that was never
+released, which over-reports and is harmless. An insert takes no lock that
+another issuance waits on.
 
 ## Delivery and tamper detection
 
-**(pick)** The forwarder of the audit sink carries a second stream over the
-same configured endpoint, with `MSGID` `issuance`, under a lease of its own:
+There is one chain per instance, the audit chain (OQ-TM-12), and no second
+one (the D6 ruling). **(pick)** Records are sealed into it in batches:
 
-- it takes committed rows that have no `stream_sequence`, gives each the
-  next sequence number and the hash
-  `SHA-256("skyoauth.issuance.v1" 0x00 prev_hash JCS(record))`, then sends
-  the batch. A row is given its number once, so a resend carries the same
-  number and hash;
-- the chain is built at delivery, not at issuance, so issuance never waits
-  on a chain head, and rows that commit out of order leave no gap;
-- the heartbeat carries this stream's head as well.
+- the forwarder, under the lease it already holds, takes up to 100
+  committed rows that have no `seal_sequence`;
+- in one transaction it appends the audit event `issuance_record.seal`
+  (actor `system`, no tenant, no revisions) and writes that event's
+  `sequence` on those rows. The event's `object_id` is the lowercase hex of
+  `SHA-256("skyoauth.issuance.v1" 0x00 h1 h2 ... hn)`, where `hi` is
+  `SHA-256(JCS(record))` and the records are in `id` order. A row is sealed
+  once: the transaction checks the lease and updates only unsealed rows;
+- when the forwarder reaches that event, it sends the batch's records as
+  messages with `MSGID` `issuance`, each naming the event's `sequence` and
+  the batch size, and then the event, on the same connection;
+- the cursor moves only on a clean close, as for any event, and the same
+  transaction sets `delivered_at` on the rows.
 
-A receiver that checks the linkage against an anchor it holds finds a record
-altered, removed or reordered **after** it was numbered. It cannot find a row
-that never reached the database, or one removed or altered before it was
-numbered: whoever controls a token-issuing replica or can write to the
-database can do either. That is within the risk OQ-TM-16 accepts for v0.1;
-the key's custody, not the log, is what limits such an attacker.
+The IR-056 envelope takes the event unchanged: `object_id` is non-empty text
+of at most 255 bytes, and the digest is 64. One contract amendment is
+needed: IR-057 makes the `instance_id` the `object_id` of an instance-scope
+event, and this event names its batch instead.
+
+A receiver recomputes the digest from the records and compares it with the
+event, whose place in the chain it already checks. A record's frame stays
+within the forwarder's 8 KiB limit: a request whose record would not is
+refused before signing.
+
+## What this does not protect against
+
+The log **does not hold** against:
+
+- a compromised token-issuing replica. It can have the signer sign without
+  inserting a record;
+- anyone who can write to the database before delivery. They can alter or
+  remove a row before it is sealed, or remove sealed rows and the unsent
+  end of the chain together.
+
+After the sink holds a seal event, altering or removing its records is
+detected. OQ-TM-16 accepts that the signer does not re-check policy on the
+understanding that every signature is logged, and this narrows that, so it
+is the owner's choice (A4 below). The threat model's "Token-issuing replica"
+row would then read: "each token an unmodified replica releases is recorded
+before release and delivered to the sink later; a compromised replica can
+have the signer sign without a record", and the "Public signer" and
+"PostgreSQL write" rows would say the same of the log.
 
 ## When delivery fails
 
-Issuance goes on while the record can be committed: the database row is the
-local append-only record, delivery resumes where it stopped, and the server
-alerts as for the audit stream (`audit_sink.delivery_failed`, with the lag of
-this stream). If the row cannot be committed, the request is refused as
-unavailable (OQ-ERR-7) and nothing is signed. This is the owner's choice 1
-below.
+Issuance goes on while the record can be committed, **up to a bound**, so
+that an outage cannot fill the database and block an emergency disable.
+**(pick)** The bound is 1,000,000 undelivered rows or an oldest undelivered
+row of 24 hours, both set in deployment configuration. The forwarder writes
+whether the backlog is over the bound, and when it looked, into a one-row
+table. The finalize transaction reads that row and refuses as unavailable
+(OQ-ERR-7) when the backlog is over the bound or the reading is more than 60
+seconds old. So the bound can be overshot by at most 60 seconds of issuance.
+An emergency disable and every other operator write are never refused for
+the backlog.
 
-A sink that is no longer configured after keys were published is the same
-case: rows accumulate, and the server alerts at start and every 60 seconds.
+The server alerts as for the audit stream (`audit_sink.delivery_failed`,
+with the number and age of undelivered records), and again at half the
+bound. If the record cannot be committed, the request is refused as
+unavailable and no token is released.
 
-## Retention
+**No configured sink.** Issuance is refused. Key enrollment, activation and
+publication already are (API-153), and a sink removed later is the same
+condition.
 
-**(pick)** A delivered row is kept for 30 days, then removed by a
-maintenance step that runs with a role of its own, not the runtime role. An
-undelivered row is never removed. The owner's choice 3 below.
+**A changed sink.** The new sink's stream starts at the change event.
+Undelivered rows sealed before it are unsealed and sealed again, so their
+records and a seal event reach the new sink. Delivered rows are not sent
+again.
+
+**A restored database.** Rows written after the backup are gone; the sink
+still holds those that were delivered, and those that were not are lost.
+Restored rows with no `delivered_at` are delivered again. The chain's fork
+is handled as the forwarder already handles a restore.
+
+## Grants and retention
+
+The exchange role (Q-roles of the
+[runtime-role proposal](runtime-role-split.md)) may only insert records, and
+select the backlog row. The runtime role, in which the forwarder runs, may
+select records and update `seal_sequence` and `delivered_at`; a trigger
+refuses any other change, and any change to a delivered row. It may delete a
+row only through a trigger that allows that 30 days after `delivered_at`, as
+`consumed_assertion` allows a delete only after `retain_until`; the grant is
+added with the writer that uses it (F6 of that proposal). An undelivered row
+is never removed.
+
+## Tests
+
+- No release without a record: a failed insert, a failed commit and an
+  unknown commit outcome each release no token.
+- One seal per row with two forwarders; a lost lease seals nothing.
+- The receiver's recomputed digest matches; an altered, missing or added
+  record does not.
+- A sink outage, the bound, a stale backlog reading and no sink each refuse
+  as stated, while an emergency disable succeeds.
+- A sink change delivers the undelivered records to the new sink.
+- The grants and the trigger refuse every other change and an early delete.
 
 ## For the owner
 
-1. **A sink outage.** Default: issue, keep the record in the database, alert,
-   deliver later. This matches what OQ-TM-12 rules for key operations.
-   Alternatives: refuse issuance once the oldest undelivered record is older
-   than a bound (an outage of the sink then stops all workload exchange
-   after that time); or refuse whenever delivery is failing.
+1. **A sink outage.** Default: issue and deliver later, up to the bound above
+   (1,000,000 rows or 24 hours), then refuse. Alternatives: a shorter or
+   longer bound; or refuse whenever delivery is failing.
 2. **What "logs every signature to the external sink" means.** Default: a
-   record committed before the signature and delivered to the sink at least
-   once, later. The alternative, confirmed delivery before each signature,
-   needs a sink protocol with an acknowledgement per message, which syslog
-   over TLS does not have.
+   record committed before the token is released and delivered to the sink
+   at least once, later. The alternative, confirmed delivery before each
+   token, needs a sink protocol with an acknowledgement per message, which
+   syslog over TLS does not have.
 3. **How long delivered records stay in the database.** Default: 30 days.
    Alternatives: keep them all; or remove them as soon as they are
    delivered.
+4. **The chain (A1).** Default: the one audit chain, sealed in batches as
+   above. The alternative is a second chain for records alone, which changes
+   the D6 ruling and OQ-TM-12.
+5. **No configured sink (A2).** Default: refuse issuance. The alternative is
+   to issue and only alert.
+6. **A live check of `jti` (A3).** Default: none in v0.1. The alternative is
+   a tripwire at the live check (WP13): a validly signed token whose `jti`
+   has no record is denied and alerted. It finds a signature made without a
+   record, not one by an attacker who also inserted a record.
+7. **A compromised replica (A4).** Default: accept the limit stated above.
+   The alternative is a separately deployed signer that writes the record
+   itself, under its own database role, before it signs.
 
 ## Amendments when implemented
 
-Tasks T20.2, T50.6 and §3 (the table), design §6 (OQ-TM-16) and the threat
-model's public-signer rows state the record-then-deliver reading; the audit
-sink proposal gains the second stream; the migrations README the table and
-its grants; the decision record the work: the table and its insert with WP6,
-the stream and the retention step before the WP6 gate.
+Tasks T20.2, T50.6 and §3 (the tables); design §6 (OQ-TM-16); the threat
+model rows named above; IR-057 and IR-059 (the seal event); the audit sink
+proposal (the records sent with a seal event); the migrations README (the
+tables and grants); and the decision record (the tables and the insert with
+WP6; sealing, delivery and pruning before the WP6 gate).
