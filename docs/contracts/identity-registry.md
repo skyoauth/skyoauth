@@ -899,8 +899,9 @@ slice 1a)
   canonical scope string is the space-joined, bytewise ASCII-sorted unique
   tokens. For comparison v1, and therefore for the `/oauth/authorize` request
   whose comparison value it derives, duplicate and invalid tokens MUST be
-  rejected. Whether other request surfaces reject duplicate tokens is
-  OQ-IR-11. (design §5.2.1)
+  rejected. Elsewhere, a token repeated within one WIF `scope` value is
+  removed: the value is taken as the set of its tokens (OQ-IR-11, decided).
+  A duplicated request parameter is still rejected. (design §5.2.1)
 - **IR-066** A scope token MUST match the RFC 6749 §3.3 `scope-token` grammar,
   `1*( %x21 / %x23-5B / %x5D-7E )`; scope tokens are case-sensitive. A token
   outside this grammar is invalid. (lead decision, OQ-IR-3)
@@ -1394,15 +1395,16 @@ follow-up. All other items are not resolved by this contract.
   constraints carry no dimensions, while actions may list
   `required_resource_dimensions`. Whether required dimensions apply to human
   profiles (checked by backend RBAC) or only to `wif` allowlists is not stated.
-- **OQ-IR-11 — Duplicate scope tokens outside comparison v1.** Design §5.2.1
-  rejects duplicate and invalid scope tokens only when computing comparison
-  v1. Design §5.7 and §5.2.2 deny duplicate request parameters and excessive
-  scopes at `/oauth/token`, but do not say whether a WIF or refresh `scope`
-  parameter containing the same token twice is rejected or treated as a set.
-
-  Lead lean (not decided): keep duplicate scope tokens tolerated outside
-  comparison v1 unless a source says otherwise. Set semantics everywhere is
-  not adopted. (triage: spec-amendments PR)
+- **OQ-IR-11 — Duplicate scope tokens outside comparison v1.** **Decided**
+  (docs/proposals/m2-decision-record.md, M2 WP4): a token repeated within one
+  WIF `scope` value is removed, as the verified core's sorted unique answer
+  already does (IR-060). A duplicated request parameter is still rejected
+  (design §5.7, §5.2.2), and duplicate tokens are still rejected for
+  comparison v1 (design §5.2.1). Design §5.2.1 rejects duplicate and invalid
+  scope tokens only when computing comparison v1; design §5.7 and §5.2.2 deny
+  duplicate request parameters and excessive scopes at `/oauth/token`. The
+  decision covers the WIF exchange; a refresh `scope` parameter is not
+  decided by it.
 
 - **OQ-IR-12 — Degraded trust sources after an egress entry is disabled.**
   **Decided** (lead decision, 2026-11-20): degraded is a derived health

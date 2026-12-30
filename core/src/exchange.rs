@@ -58,7 +58,9 @@
 //! its `valid_until`; `jti` the output `jti`; the resolved scopes; and the
 //! constraints: each of the grant's dimensions, narrowed for delegation to
 //! the values every service dimension of its name holds, then each service
-//! dimension the grant does not name. With them come the dependencies to
+//! dimension the grant does not name; they are proved to meet the signing
+//! core's constraint rule (version 1, names and values nonempty and
+//! distinct). With them come the dependencies to
 //! snapshot, each with its revision, and the facts of the proof.
 //!
 //! What the decision leaves to its callers:
@@ -1004,7 +1006,7 @@ pub open spec fn candidate_holds(
     &&& strictly_sorted(views(proposed.scope@))
     &&& forall|token: Seq<u8>|
         views(proposed.scope@).contains(token) <==> chosen_scopes(request, grant)->0.contains(token)
-    &&& proposed.constraints.version == 1
+    &&& crate::issuance::constraints_hold(proposed.constraints)
     &&& issued(
         proposed.constraints.dimensions@,
         grant.resource_constraints@,
@@ -1793,6 +1795,7 @@ fn constraints(
                     grant.resource_constraints@,
                     ceiling_dimensions(*grant, *service),
                 )
+                &&& crate::issuance::dimensions_hold(dimensions@)
             },
             None => !constraints_fit(*grant, *service, *server, *assignment),
         },
@@ -1957,6 +1960,8 @@ fn in_every_ceiling(ceiling: &[Dimension], name: &[u8], value: &[u8]) -> (holds:
 
 /// The narrowing of `dimension` within `ceiling`, in its order.
 fn narrow(dimension: &Dimension, ceiling: &[Dimension]) -> (narrowed_dimension: Dimension)
+    requires
+        crate::issuance::dimension_holds(*dimension),
     ensures
         narrowed_dimension.name.bytes@ == dimension.name.bytes@,
         forall|value: Seq<u8>|
@@ -1965,6 +1970,10 @@ fn narrow(dimension: &Dimension, ceiling: &[Dimension]) -> (narrowed_dimension: 
                 ceiling@,
                 value,
             ),
+        forall|i: int|
+            0 <= i < narrowed_dimension.values@.len()
+                ==> (#[trigger] narrowed_dimension.values@[i]).bytes@.len() > 0,
+        views(narrowed_dimension.values@).no_duplicates(),
 {
     let values = dimension.values.as_slice();
     let name = dimension.name.bytes.as_slice();
@@ -1977,14 +1986,18 @@ fn narrow(dimension: &Dimension, ceiling: &[Dimension]) -> (narrowed_dimension: 
             all == views(values@),
             values@ == dimension.values@,
             name@ == dimension.name.bytes@,
+            crate::issuance::dimension_holds(*dimension),
             forall|value: Seq<u8>|
                 views(kept@).contains(value) <==> (all.take(at as int).contains(value)
                     && narrowed(*dimension, ceiling@, value)),
+            forall|i: int| 0 <= i < kept@.len() ==> (#[trigger] kept@[i]).bytes@.len() > 0,
+            views(kept@).no_duplicates(),
         decreases values@.len() - at,
     {
         let value = values[at].bytes.as_slice();
         assert(value@ == all[at as int]);
         let ghost before = views(kept@);
+        let ghost before_kept = kept@;
         let keep = in_every_ceiling(ceiling, name, value);
         if keep {
             kept.push(copy(&values[at]));
@@ -1995,6 +2008,36 @@ fn narrow(dimension: &Dimension, ceiling: &[Dimension]) -> (narrowed_dimension: 
             assert(all.contains(all[at as int]));
             if keep {
                 assert(views(kept@) =~= before.push(value@));
+                assert(!before.contains(value@)) by {
+                    if before.contains(value@) {
+                        assert(taken.contains(value@));
+                        let k = choose|k: int|
+                            0 <= k < taken.len() && #[trigger] taken[k] == value@;
+                        assert(all[k] == all[at as int]);
+                    }
+                }
+                let pushed = before.push(value@);
+                assert forall|i: int, j: int|
+                    0 <= i < pushed.len() && 0 <= j < pushed.len() && i != j
+                        implies #[trigger] pushed[i] != #[trigger] pushed[j] by {
+                    if i < before.len() {
+                        assert(pushed[i] == before[i]);
+                        assert(before.contains(before[i]));
+                    }
+                    if j < before.len() {
+                        assert(pushed[j] == before[j]);
+                        assert(before.contains(before[j]));
+                    }
+                }
+                assert(pushed.no_duplicates());
+                assert forall|i: int| 0 <= i < kept@.len() implies (
+                #[trigger] kept@[i]).bytes@.len() > 0 by {
+                    if i < before_kept.len() {
+                        assert(kept@[i] == before_kept[i]);
+                    } else {
+                        assert(dimension.values@[at as int].bytes@.len() > 0);
+                    }
+                }
             } else {
                 assert(views(kept@) =~= before);
             }
@@ -2027,27 +2070,39 @@ fn copy_dimension(dimension: &Dimension) -> (copied: Dimension)
 
 /// The issued dimensions, or `None` when a narrowing is empty.
 fn narrow_all(dimensions: &[Dimension], ceiling: &[Dimension]) -> (out: Option<Vec<Dimension>>)
+    requires
+        crate::issuance::dimensions_hold(dimensions@),
+        crate::issuance::dimensions_hold(ceiling@),
     ensures
         match out {
             Some(issued_dimensions) => {
                 &&& forall|i: int|
                     0 <= i < dimensions@.len() ==> narrowable(#[trigger] dimensions@[i], ceiling@)
                 &&& issued(issued_dimensions@, dimensions@, ceiling@)
+                &&& crate::issuance::dimensions_hold(issued_dimensions@)
             },
             None => !forall|i: int|
                 0 <= i < dimensions@.len() ==> narrowable(#[trigger] dimensions@[i], ceiling@),
         },
 {
     let ghost named = crate::issuance::dimension_names(dimensions@);
+    let ghost ceiling_names = crate::issuance::dimension_names(ceiling@);
     let mut out: Vec<Dimension> = Vec::new();
     let mut at: usize = 0;
     while at < dimensions.len()
         invariant
             at <= dimensions@.len(),
             out@.len() == at,
+            named == crate::issuance::dimension_names(dimensions@),
+            crate::issuance::dimensions_hold(dimensions@),
             forall|i: int| 0 <= i < at ==> narrowable(#[trigger] dimensions@[i], ceiling@),
             forall|i: int|
                 0 <= i < at ==> narrowing(#[trigger] out@[i], dimensions@[i], ceiling@),
+            forall|i: int|
+                0 <= i < out@.len() ==> crate::issuance::dimension_holds(#[trigger] out@[i]),
+            forall|i: int, j: int|
+                0 <= i < j < out@.len() ==> (#[trigger] out@[i]).name.bytes@ != (
+                #[trigger] out@[j]).name.bytes@,
         decreases dimensions@.len() - at,
     {
         let dimension = narrow(&dimensions[at], ceiling);
@@ -2068,11 +2123,20 @@ fn narrow_all(dimensions: &[Dimension], ceiling: &[Dimension]) -> (out: Option<V
             assert(views(dimension.values@).contains(witness));
             assert(narrowed(dimensions@[at as int], ceiling@, witness));
         }
+        assert(crate::issuance::dimension_holds(dimension)) by {
+            assert(crate::issuance::dimension_holds(dimensions@[at as int]));
+        }
         let ghost before = out@;
         out.push(dimension);
         proof {
             assert forall|i: int| 0 <= i < at implies (#[trigger] out@[i]) == before[i] by {}
             assert(narrowing(out@[at as int], dimensions@[at as int], ceiling@));
+            assert forall|i: int, j: int|
+                0 <= i < j < out@.len() implies (#[trigger] out@[i]).name.bytes@ != (
+                #[trigger] out@[j]).name.bytes@ by {
+                assert(named[i] == dimensions@[i].name.bytes@);
+                assert(named[j] == dimensions@[j].name.bytes@);
+            }
         }
         at += 1;
     }
@@ -2099,11 +2163,32 @@ fn narrow_all(dimensions: &[Dimension], ceiling: &[Dimension]) -> (out: Option<V
             forall|j: int|
                 0 <= j < from && !named.contains((#[trigger] ceiling@[j]).name.bytes@)
                     ==> issued_from(out@, dimensions@.len() as int, ceiling@[j]),
+            ceiling_names == crate::issuance::dimension_names(ceiling@),
+            crate::issuance::dimensions_hold(ceiling@),
+            forall|i: int|
+                0 <= i < out@.len() ==> crate::issuance::dimension_holds(#[trigger] out@[i]),
+            forall|i: int, j: int|
+                0 <= i < j < out@.len() ==> (#[trigger] out@[i]).name.bytes@ != (
+                #[trigger] out@[j]).name.bytes@,
+            forall|k: int, j: int|
+                dimensions@.len() <= k < out@.len() && from <= j < ceiling@.len() ==> (
+                #[trigger] out@[k]).name.bytes@ != (#[trigger] ceiling@[j]).name.bytes@,
         decreases ceiling@.len() - from,
     {
         let dimension = &ceiling[from];
         if !names_dimension(dimensions, dimension.name.bytes.as_slice()) {
             let copied = copy_dimension(dimension);
+            proof {
+                let source = ceiling@[from as int];
+                assert(crate::issuance::dimension_holds(source));
+                assert(copied.values@.len() == views(copied.values@).len());
+                assert forall|i: int| 0 <= i < copied.values@.len() implies (
+                #[trigger] copied.values@[i]).bytes@.len() > 0 by {
+                    assert(views(copied.values@)[i] == copied.values@[i].bytes@);
+                    assert(views(source.values@)[i] == source.values@[i].bytes@);
+                }
+                assert(crate::issuance::dimension_holds(copied));
+            }
             let ghost before = out@;
             out.push(copied);
             proof {
@@ -2112,6 +2197,34 @@ fn narrow_all(dimensions: &[Dimension], ceiling: &[Dimension]) -> (out: Option<V
                 assert(ceiling@[from as int] == *dimension);
                 assert(same_dimension(out@[last], ceiling@[from as int]));
                 assert forall|k: int| 0 <= k < last implies (#[trigger] out@[k]) == before[k] by {}
+                assert forall|i: int, j: int|
+                    0 <= i < j < out@.len() implies (#[trigger] out@[i]).name.bytes@ != (
+                    #[trigger] out@[j]).name.bytes@ by {
+                    if j == last {
+                        if i < dimensions@.len() {
+                            assert(narrowing(out@[i], dimensions@[i], ceiling@));
+                            assert(named[i] == dimensions@[i].name.bytes@);
+                            assert(named.contains(named[i]));
+                        } else {
+                            assert(before[i] == out@[i]);
+                            assert(ceiling@[from as int].name.bytes@ == out@[j].name.bytes@);
+                        }
+                    } else {
+                        assert(before[i] == out@[i]);
+                        assert(before[j] == out@[j]);
+                    }
+                }
+                assert forall|k: int, j: int|
+                    dimensions@.len() <= k < out@.len() && from + 1 <= j < ceiling@.len()
+                        implies (#[trigger] out@[k]).name.bytes@ != (
+                    #[trigger] ceiling@[j]).name.bytes@ by {
+                    if k == last {
+                        assert(ceiling_names[from as int] == ceiling@[from as int].name.bytes@);
+                        assert(ceiling_names[j] == ceiling@[j].name.bytes@);
+                    } else {
+                        assert(before[k] == out@[k]);
+                    }
+                }
                 assert forall|k: int|
                     dimensions@.len() <= k < out@.len() implies from_ceiling(
                         #[trigger] out@[k],
@@ -2142,6 +2255,18 @@ fn narrow_all(dimensions: &[Dimension], ceiling: &[Dimension]) -> (out: Option<V
             }
         }
         from += 1;
+    }
+    proof {
+        let names = crate::issuance::dimension_names(out@);
+        assert forall|i: int, j: int|
+            0 <= i < names.len() && 0 <= j < names.len() && i != j implies #[trigger] names[i]
+            != #[trigger] names[j] by {
+            assert(names[i] == out@[i].name.bytes@);
+            assert(names[j] == out@[j].name.bytes@);
+            if i > j {
+                assert(out@[j].name.bytes@ != out@[i].name.bytes@);
+            }
+        }
     }
     Some(out)
 }

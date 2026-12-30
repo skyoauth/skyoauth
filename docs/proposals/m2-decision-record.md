@@ -88,7 +88,7 @@ holds the question is updated by the work package that implements the answer.
 | OQ-ERR-7, store or verifier unavailable at `/oauth/token` | A store, a JWKS endpoint or TokenReview that cannot answer gives 503 with a bounded `Retry-After` and `no-store`, never `invalid_grant`, and a body that names no source or grant (ERR-020). The body's `error`, `temporarily_unavailable`, is an extension: RFC 6749 does not define it for the token endpoint. ERR-024 is the wire rule. A verifier's 503, unlike a store's, is reached only once the selected source and grant are found, enabled and belong together, so a verifier outage reveals that much (accepted). A suppressed key refetch (rate limit or negative cache) is `invalid_grant`, not 503 (ERR-020, ERR-024). | WP6, WP7, WP9, WP10 |
 | OQ-ERR-9, bearer stream end | The backend ends the stream at `exp`, a gRPC stream with `UNAUTHENTICATED` (proposed), and the client gets a new token and reconnects (T26.6); Envoy `max_stream_duration` is the backstop. | WP11 |
 | OQ-LT-11, cache values | Unknown-`kid` refetch at most once a minute per source; negative cache 60 s; discovery refresh at most 1 h; hard staleness at most 24 h. | WP7 |
-| OQ-IR-11, repeated scope tokens | Deduplicated, as the core's sorted unique output already does. | WP4 |
+| OQ-IR-11, repeated scope tokens | Deduplicated within one WIF `scope` value, as the core's sorted unique output already does; a duplicated request parameter and comparison v1 duplicates are still rejected (IR-060). | WP4 |
 | OQ-TP-7, versions | `skyoauth_profile_version` and the constraints `version` are independent; both are 1. | WP5 |
 | OQ-IR-6, export names | Export v1 uses the storage names of tasks §3. | WP14 |
 | Standby key at a live check | A token verifying under a `standby` key is denied and alerted (TP-082). | WP13 |
@@ -355,6 +355,16 @@ survive restore.
 
 Outside: the locks, their order and writer progress (two-connection tests), the
 time sample, and that the permit is used once inside the transaction.
+
+WP8 obligation: before finalization, on the reusable and the single-use path
+alike, V2's `ProofFacts` must carry what the verifier read for an uploaded
+key (`service/src/verifier.rs`): the keyset ID and its revision and the key
+version's revision and fingerprint, which `SourceEvidence` holds, and the
+validity interval (`effective_at`, `expires_at`) of the version row it
+selected, which `SourceEvidence` does not hold yet, besides the version ID
+`ProofFacts` carries now. A version ID alone cannot show that the version was
+not revised in place between the decision and the finalizer, so V3's check
+of the exact version is made against those values.
 
 ### V5: live check (WP13)
 

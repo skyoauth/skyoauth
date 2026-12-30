@@ -456,6 +456,80 @@ fn a_token_review_source_takes_a_fresh_review() {
     assert_eq!(facts, Some((true, Some(990_500_000))));
 }
 
+/// The direct case for an uploaded JWKS, verified with key version
+/// `kv_1` and `exp` 2000.
+fn uploaded() -> Case {
+    let mut case = direct();
+    source(&mut case).kind = SourceType::UploadedJwks;
+    case.evidence.proof = Proof::Token(VerifiedToken {
+        exp: Seconds(2_000),
+        jti: Some(text("tok_1")),
+        key_version: Some(text("kv_1")),
+    });
+    case
+}
+
+/// A candidate's proof facts: `exp`, whether `reviewed_at` is absent, and
+/// the key version.
+fn token_facts(candidate: &Candidate) -> (Option<i64>, bool, Option<Vec<u8>>) {
+    let facts = candidate.facts();
+    (
+        facts.exp.as_ref().map(|exp| exp.0),
+        facts.reviewed_at.is_none(),
+        facts
+            .key_version
+            .as_ref()
+            .map(|version| version.bytes.clone()),
+    )
+}
+
+#[test]
+fn an_uploaded_jwks_candidate_keeps_the_key_version_and_exp() {
+    let candidate = reusable(uploaded()).expect("the exchange is reusable");
+    assert_eq!(
+        token_facts(&candidate),
+        (Some(2_000), true, Some(b"kv_1".to_vec()))
+    );
+}
+
+#[test]
+fn a_single_use_uploaded_jwks_candidate_keeps_the_key_version_and_exp() {
+    let mut case = uploaded();
+    source(&mut case).replay_mode = ReplayMode::SingleUse;
+    source(&mut case).assertion_profile = AssertionProfile::OnDemandJwt;
+    match case.decide() {
+        Decision::NeedsConsumption(pending) => {
+            assert_eq!(pending.jti().bytes, b"tok_1");
+            assert_eq!(
+                token_facts(pending.candidate()),
+                (Some(2_000), true, Some(b"kv_1".to_vec()))
+            );
+        }
+        _ => panic!("the exchange needs consumption"),
+    }
+}
+
+#[test]
+fn a_single_use_token_review_source_is_refused() {
+    refused(
+        || {
+            let mut case = direct();
+            source(&mut case).kind = SourceType::KubernetesTokenReview;
+            source(&mut case).assertion_profile = AssertionProfile::ProjectedServiceAccount;
+            source(&mut case).replay_mode = ReplayMode::SingleUse;
+            case.evidence.proof = Proof::Review(ReviewResult {
+                reviewed_at: Microseconds(990_500_000),
+            });
+            case
+        },
+        "grant replay",
+        &[
+            |_| {},
+            |case| source(case).assertion_profile = AssertionProfile::OnDemandJwt,
+        ],
+    );
+}
+
 #[test]
 fn malformed_input_is_refused_first() {
     refused(
