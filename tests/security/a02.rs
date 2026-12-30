@@ -42,10 +42,11 @@
 //! differs at least in `ref` as well as in the event, but then the `ref`
 //! predicate alone would deny it and the `event_name` predicate would go
 //! untested.
-//! Every case runs on two bases: exactly the push claim set, and the same
-//! with claims no predicate names ([`UNNAMED_CLAIMS`]), as a real token
-//! has. Each test first matches the unchanged base (the in-test control),
-//! so a no-match can only come from the change.
+//! Every case runs on two bases: the push claim set with the ordinary
+//! job's `job_workflow_ref` ([`ORDINARY_JOB`]), and the same with claims no
+//! predicate names ([`UNNAMED_CLAIMS`]), as a real token has. Each test
+//! first matches the unchanged base (the in-test control), so a no-match
+//! can only come from the change.
 //!
 //! - **Positive.** The exact push claim set, and the same with unnamed
 //!   claims, match the grant's own binding, as stored (ID, policy and
@@ -174,6 +175,11 @@ const PUSH_CLAIMS: [(&str, &str); 7] = [
     ),
 ];
 
+/// A claim of an ordinary job's push token that no push binding names:
+/// GitHub sends `job_workflow_ref`, equal to `workflow_ref`, when no
+/// reusable workflow runs (docs/proposals/m2-decision-record.md, "Bindings").
+const ORDINARY_JOB: [(&str, &str); 1] = [("job_workflow_ref", PUSH_CLAIMS[6].1)];
+
 /// Claims of a push token that no predicate names.
 const UNNAMED_CLAIMS: [(&str, &str); 3] = [
     ("sub", "repo:example/release:environment:production"),
@@ -194,10 +200,12 @@ fn claims(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 
 /// The bases every case is applied to: (name, claims).
 fn bases() -> [(&'static str, BTreeMap<String, String>); 2] {
-    let mut with_unnamed = claims(&PUSH_CLAIMS);
+    let mut push = claims(&PUSH_CLAIMS);
+    push.extend(claims(&ORDINARY_JOB));
+    let mut with_unnamed = push.clone();
     with_unnamed.extend(claims(&UNNAMED_CLAIMS));
     [
-        ("exact push claims", claims(&PUSH_CLAIMS)),
+        ("exact push claims", push),
         ("push claims with unnamed claims", with_unnamed),
     ]
 }
@@ -222,7 +230,9 @@ impl Change {
 /// A row of the claim-mutation table: a name and its changes.
 type Case = (&'static str, &'static [Change]);
 
-/// `base` with `changes` applied.
+/// `base` with `changes` applied. The job stays an ordinary one: its
+/// `job_workflow_ref` follows a changed `workflow_ref`, so that a case is
+/// refused for its `workflow_ref` and not for a reusable workflow.
 fn mutated(base: &BTreeMap<String, String>, changes: &[Change]) -> BTreeMap<String, String> {
     let mut claims = base.clone();
     for change in changes {
@@ -234,6 +244,12 @@ fn mutated(base: &BTreeMap<String, String>, changes: &[Change]) -> BTreeMap<Stri
                 claims.remove(claim);
             }
         }
+    }
+    if claims.get("workflow_ref") != base.get("workflow_ref") {
+        match claims.get("workflow_ref").cloned() {
+            Some(value) => claims.insert("job_workflow_ref".into(), value),
+            None => claims.remove("job_workflow_ref"),
+        };
     }
     claims
 }
@@ -343,6 +359,9 @@ async fn assert_every_case_matches_nothing(cases: &[Case]) {
                     .iter()
                     .map(|change| change.claim().to_string())
                     .collect();
+                if named.iter().any(|claim| claim == "workflow_ref") {
+                    named.push("job_workflow_ref".to_owned());
+                }
                 named.sort();
                 named.dedup();
                 assert_eq!(differing(&base, &changed), named, "{label} {name}");
