@@ -638,11 +638,13 @@ use operator::insert_admin_credential;
 // Crate-private: `bootstrap` and `recovery` enroll an operator with the
 // creates, and `crate::admin::operator` calls them all from its audited,
 // authorized writes (S5b); tests reach them through `test_support`.
+pub(crate) use grant::binding_profiles_of_source;
 pub(crate) use operator::{
     create_admin_credential, create_admin_identity, create_admin_role_binding,
     disable_enabled_admin_identity, lock_active_security_admin, revoke_unrevoked_admin_credential,
     update_admin_role_binding, usable_security_admin_exists,
 };
+pub(crate) use predicate::template_fits;
 pub use predicate::{GITHUB_JOB_WORKFLOW_REF, required_claims, validate_claim_match_policy};
 #[cfg(feature = "test-support")]
 pub use recovery::IssueChallenge;

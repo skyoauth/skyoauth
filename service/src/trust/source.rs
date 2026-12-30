@@ -664,7 +664,8 @@ use crate::operation::{
 use crate::persistence::registry::{
     AssertionProfile, AuditActor, EgressPurpose, InvariantKind, JsonObject, NewTrustSource,
     RegistryError, ReplayMode, Status, StoredBounds, TrustSource, TrustSourceChanges,
-    TrustSourceKind, TrustSourceText, append_audit_event, create_trust_source, update_trust_source,
+    TrustSourceKind, TrustSourceText, append_audit_event, binding_profiles_of_source,
+    create_trust_source, template_fits, update_trust_source,
 };
 use crate::verifier::proof_bounds_hold;
 
@@ -1638,6 +1639,38 @@ fn check_update_values(
     first_refusal(lists, refused)
 }
 
+/// When `changes` moves the exact issuer or the `assertion_profile` of
+/// `stored`, checks that every binding of the source still fits it
+/// (ADR-016 item 4; [`template_fits`]). The caller has locked the source,
+/// and a binding's writer locks it `FOR SHARE` before its write, so none
+/// appears or changes its profile between this read and the commit.
+async fn check_bindings_fit(
+    transaction: &mut Transaction<'_, Postgres>,
+    stored: &TrustSource,
+    changes: &TrustSourceChanges,
+) -> Result<(), SourceWriteError> {
+    if changes.exact_issuer == stored.exact_issuer
+        && changes.assertion_profile == stored.assertion_profile
+    {
+        return Ok(());
+    }
+    let profiles =
+        binding_profiles_of_source(&mut **transaction, &stored.tenant_id, &stored.id).await?;
+    let fits = profiles.into_iter().all(|profile| {
+        template_fits(
+            profile,
+            &changes.exact_issuer,
+            stored.kind,
+            changes.assertion_profile,
+        )
+    });
+    if fits {
+        Ok(())
+    } else {
+        Err(RegistryError::TemplateMisfit.into())
+    }
+}
+
 /// The post-authorization steps of a create (D26): steps 3 and 4, by
 /// `requester`, whom the caller authorized: the syntax of the destinations
 /// and the algorithm names (again, for the approve, whose plan no request
@@ -2116,6 +2149,7 @@ pub(crate) async fn apply_locked_update(
         UpdateClass::DisableOnly => StoredBounds::Keep,
         UpdateClass::Widening => {
             check_update_values(stored, changes)?;
+            check_bindings_fit(transaction, stored, changes).await?;
             StoredBounds::Replace
         }
     };
@@ -2504,6 +2538,7 @@ async fn submit_update_steps(
                     // write, where it would run them: none is queued that
                     // no approve can apply.
                     check_update_values(&stored, changes)?;
+                    check_bindings_fit(transaction, &stored, changes).await?;
                     let plan =
                         UpdateSourcePlan::new(&requester.credential_id, &stored, changes, equal);
                     let request = PendingRequest {

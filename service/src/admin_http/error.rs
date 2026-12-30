@@ -303,9 +303,9 @@ pub fn from_registry(err: &RegistryError) -> AdminHttpError {
         RegistryError::UnreadableTimestamp { .. } => code(ErrorCode::ServerError),
         RegistryError::Retry(_) => AdminHttpError::retry(ErrorCode::AuthUnavailable),
         RegistryError::Other(err) => from_store_failure(err),
-        RegistryError::ReservedActorId | RegistryError::RequiredPredicate { .. } => {
-            code(ErrorCode::InvalidRequest)
-        }
+        RegistryError::ReservedActorId
+        | RegistryError::RequiredPredicate { .. }
+        | RegistryError::TemplateMisfit => code(ErrorCode::InvalidRequest),
     }
 }
 
@@ -431,7 +431,8 @@ fn from_applied_registry(err: &RegistryError) -> AdminHttpError {
         RegistryError::Invariant {
             kind: InvariantKind::Check | InvariantKind::NotNull,
             ..
-        } => code(ErrorCode::NotApprovable),
+        }
+        | RegistryError::TemplateMisfit => code(ErrorCode::NotApprovable),
         RegistryError::Invariant {
             kind:
                 InvariantKind::ForeignKey
@@ -558,7 +559,9 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             ),
         )
         | ApprovalError::Source(SourceWriteError::Registry(
-            RegistryError::StaleRevision | RegistryError::AlreadyExists { .. },
+            RegistryError::StaleRevision
+            | RegistryError::AlreadyExists { .. }
+            | RegistryError::TemplateMisfit,
         )) => code(ErrorCode::NotApprovable),
         // A trust source plan's `jwks_keyset_id` that names no keyset of
         // the tenant (`ForeignKey`): the create checked no foreign key at
@@ -613,6 +616,7 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | RegistryError::AlreadyExists { .. }
             | RegistryError::Guard
             | RegistryError::RequiredPredicate { .. }
+            | RegistryError::TemplateMisfit
             | RegistryError::Invariant {
                 kind:
                     InvariantKind::ForeignKey

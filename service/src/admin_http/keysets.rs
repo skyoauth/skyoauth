@@ -243,7 +243,8 @@ fn after_the_version_read(err: &KeysetWriteError) -> bool {
             | RegistryError::Retry(_)
             | RegistryError::Other(_)
             | RegistryError::ReservedActorId
-            | RegistryError::RequiredPredicate { .. } => false,
+            | RegistryError::RequiredPredicate { .. }
+            | RegistryError::TemplateMisfit => false,
         },
         KeysetWriteError::Unauthorized
         | KeysetWriteError::PrivateMemberInProvenance

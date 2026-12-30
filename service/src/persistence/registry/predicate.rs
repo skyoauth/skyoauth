@@ -24,15 +24,36 @@
 //!
 //! A profile change that drops a predicate is such a removal too: moving a
 //! binding from `github_production` to `generic_production` with a policy
-//! of only `sub` meets the new set, and this check passes it, although every
-//! GitHub predicate is gone. The check that the template fits the source
-//! and its `assertion_profile` (ADR-016 item 4) is the only stop on that
-//! downgrade, and it is not built: no task in the task list names it, so it
-//! is an open follow-up, closest to T12.2.
+//! of only `sub` meets the new set, although every GitHub predicate is
+//! gone. The check that the template fits the source and its
+//! `assertion_profile` (ADR-016 item 4; [`template_fits`]) stops that
+//! downgrade. The admin writers run it, on a binding's write and on a
+//! source's that changes either; the writers here and the database do not.
 
 use std::collections::BTreeMap;
 
-use super::{BindingProfile, PredicateProblem, RegistryError};
+use super::{AssertionProfile, BindingProfile, PredicateProblem, RegistryError, TrustSourceKind};
+use crate::policy::is_github_issuer;
+
+/// Whether a binding of `profile` fits a source of these values (ADR-016
+/// item 4; lead decision, 2026-12-29). A GitHub source, taken from its
+/// exact issuer ([`is_github_issuer`]), takes `github_production` alone,
+/// and a source of Kubernetes service accounts (`projected_service_account`
+/// or `kubernetes_token_review`) takes `kubernetes_production` alone, so
+/// one that is both takes none. Any other source takes every template: the
+/// two specific ones require claims that such a source has no reason to
+/// carry, so they accept no more on it than they name.
+pub(crate) fn template_fits(
+    profile: BindingProfile,
+    exact_issuer: &str,
+    kind: TrustSourceKind,
+    assertion_profile: AssertionProfile,
+) -> bool {
+    let service_accounts = kind == TrustSourceKind::KubernetesTokenReview
+        || assertion_profile == AssertionProfile::ProjectedServiceAccount;
+    (!is_github_issuer(exact_issuer) || profile == BindingProfile::GithubProduction)
+        && (!service_accounts || profile == BindingProfile::KubernetesProduction)
+}
 
 /// `github_production`: the ADR-016 item 3 set, as the keys of the design
 /// section 5.7 example: immutable owner and repository IDs, explicit event,
@@ -136,6 +157,51 @@ mod tests {
                 assert_eq!((named, found), (claim, problem), "{profile}");
             }
             other => panic!("{profile}: expected {claim} {problem}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_template_fits_its_source() {
+        const GITHUB: &str = "https://token.actions.githubusercontent.com";
+        const OTHER: &str = "https://ci.partner.example";
+        use AssertionProfile::{OnDemandJwt, ProjectedServiceAccount};
+        use TrustSourceKind::{KubernetesTokenReview, OidcDiscovery, UploadedJwks};
+        // Whether `github_production`, `kubernetes_production` and
+        // `generic_production` fit, in that order.
+        for (issuer, kind, assertion, fits) in [
+            (GITHUB, OidcDiscovery, OnDemandJwt, [true, false, false]),
+            (GITHUB, UploadedJwks, OnDemandJwt, [true, false, false]),
+            (OTHER, OidcDiscovery, OnDemandJwt, [true, true, true]),
+            (
+                OTHER,
+                UploadedJwks,
+                ProjectedServiceAccount,
+                [false, true, false],
+            ),
+            (
+                OTHER,
+                KubernetesTokenReview,
+                ProjectedServiceAccount,
+                [false, true, false],
+            ),
+            (
+                OTHER,
+                KubernetesTokenReview,
+                OnDemandJwt,
+                [false, true, false],
+            ),
+            (
+                GITHUB,
+                OidcDiscovery,
+                ProjectedServiceAccount,
+                [false, false, false],
+            ),
+        ] {
+            assert_eq!(
+                PROFILES.map(|profile| template_fits(profile, issuer, kind, assertion)),
+                fits,
+                "{issuer} {kind} {assertion}"
+            );
         }
     }
 

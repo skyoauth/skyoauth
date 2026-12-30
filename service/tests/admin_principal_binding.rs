@@ -258,8 +258,9 @@ fn grant_of(id: &str, binding: &str) -> NewServiceGrant {
 /// A bootstrapped instance (its policy row with both flags off) when
 /// `bootstrap`, and: tenants `ten_a` and `ten_b`; in `ten_a` the workload
 /// `wld_1`, the service principal `svc_1`, `rs_1` assigned, the source
-/// `src_a`, the enabled bindings `bnd_1` to `bnd_5` (the policy of `bnd_5`
-/// also has `sub`, so it meets the generic profile too), the disabled bindings `bnd_off`,
+/// `src_a`, the enabled bindings `bnd_1` to `bnd_5` (`bnd_5` on the
+/// non-GitHub source `src_g`, its policy with `sub` too, so that the generic
+/// profile fits it), the disabled bindings `bnd_off`,
 /// `bnd_off2` and `bnd_op`, the disabled binding `bnd_ref` that the
 /// disabled grant `grt_ref` names; in `ten_b` the workload `wld_b`, `src_b`
 /// and the disabled binding `bnd_b`; and the operators of [`KEY_TRUST_A`],
@@ -362,6 +363,16 @@ async fn seeded_with(bootstrap: bool) -> (TestDb, PgPool) {
             .await
             .unwrap();
     }
+    // A source that is not GitHub's, where every template fits: `bnd_5`'s,
+    // whose profile one write changes.
+    let partner = NewTrustSource {
+        name: "partner".into(),
+        exact_issuer: "https://ci.partner.example".into(),
+        ..source("ten_a", "src_g")
+    };
+    registry::test_support::create_trust_source(&pool, &partner)
+        .await
+        .unwrap();
     for (tenant, id, status) in [
         ("ten_a", "bnd_1", Status::Enabled),
         ("ten_a", "bnd_2", Status::Enabled),
@@ -376,6 +387,7 @@ async fn seeded_with(bootstrap: bool) -> (TestDb, PgPool) {
     ] {
         let mut new = seed_binding(tenant, id, status);
         if id == "bnd_5" {
+            new.trust_source_id = "src_g".into();
             new.claim_match_policy.insert(
                 "sub".into(),
                 "repo:acme/platform:environment:production".into(),
@@ -954,6 +966,54 @@ async fn every_binding_write_refuses_every_other_operator() {
     }
     assert_eq!(snapshot(&pool).await, before);
     no_id_taken(&ids, 9);
+    db.drop([pool]).await;
+}
+
+/// ADR-016 item 4: `src_a` is GitHub's, so no write gives a binding of it
+/// another template. The refusal writes nothing.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_binding_write_refuses_a_template_that_misfits_its_source() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(9);
+    let before = snapshot(&pool).await;
+    let mut claims = github_claims();
+    claims.insert("sub".into(), "repo:acme/platform".into());
+    let request = request(KEY_TRUST_A, &ids);
+
+    let new = BindingCreate {
+        profile: BindingProfile::GenericProduction,
+        claim_match_policy: claims.clone(),
+        ..binding_create("misfit", Status::Disabled)
+    };
+    let mut transaction = pool.begin().await.unwrap();
+    refused(
+        admin::create_principal_binding(&mut transaction, &request, "ten_a", &new, ACK).await,
+        "Registry(TemplateMisfit)",
+    );
+    transaction.commit().await.unwrap();
+
+    let stored = binding(&pool, "bnd_1").await;
+    let changes = PrincipalBindingChanges {
+        profile: BindingProfile::GenericProduction,
+        claim_match_policy: claims,
+        ..changes_of(&stored)
+    };
+    let mut transaction = pool.begin().await.unwrap();
+    refused(
+        admin::update_principal_binding(
+            &mut transaction,
+            &request,
+            ("ten_a", "bnd_1", stored.revision),
+            &changes,
+            ACK,
+        )
+        .await,
+        "Registry(TemplateMisfit)",
+    );
+    transaction.commit().await.unwrap();
+
+    assert_eq!(snapshot(&pool).await, before);
     db.drop([pool]).await;
 }
 

@@ -1199,6 +1199,20 @@ Other allowlists in the registry, each with the rule its source states:
 | `ResourceServerChecker.allowed_tenant_ids`      | Instance `security_admin`                                       | Explicit tenant set                                                                                                                                                                                                                                                           | design §6.1                                                                                                         |
 | `PrincipalBinding` match predicates             | Tenant `trust_admin`                                            | ANDed exact strings; a configured claim absent from evidence is a non-match; omitted optional predicates are unconstrained; required production predicates cannot be omitted                                                                                                  | design §5.3                                                                                                         |
 
+A binding's `profile` MUST fit its trust source (ADR-016 item 4; #588). A
+source is a **GitHub source** when its `exact_issuer` is
+`https://token.actions.githubusercontent.com`, with or without a path, is
+`https://token.actions.<subdomain>.ghe.com`, with or without a path, or ends
+in `/_services/token` (GitHub Enterprise Server). `generic_production` is
+refused on a GitHub source, and only `kubernetes_production` fits a
+`kubernetes_token_review` source or one of `assertion_profile`
+`projected_service_account`. A binding write, and a source update that moves
+`exact_issuer` or `assertion_profile`, is refused when it would leave a
+binding that does not fit; a disable never is. On a GitHub source a binding
+matches only evidence that carries `job_workflow_ref`, and, when that differs
+from `workflow_ref`, only if the binding pins it. A binding MAY pin
+`runner_environment`.
+
 - **IR-151** `TrustSource.kind` is `oidc_discovery`, `uploaded_jwks` or
   `kubernetes_token_review`; there is no fourth kind. Kubernetes local JWT
   validation is an `uploaded_jwks` or `oidc_discovery` source with

@@ -1044,6 +1044,12 @@ pub enum RegistryError {
         /// Whether the key is absent or its value is empty.
         problem: PredicateProblem,
     },
+    /// A binding's profile does not fit its trust source, at the binding's
+    /// write or at a write of the source that changes its exact issuer or
+    /// `assertion_profile` (ADR-016 item 4; the predicate module's docs,
+    /// which say what fits). Returned before the write; nothing was
+    /// written.
+    TemplateMisfit,
 }
 
 /// Why a required predicate is unmet, in [`RegistryError::RequiredPredicate`].
@@ -1318,6 +1324,12 @@ impl fmt::Display for RegistryError {
                 f,
                 "registry binding's required predicate {claim} is {problem}"
             ),
+            Self::TemplateMisfit => {
+                write!(
+                    f,
+                    "registry binding's profile does not fit its trust source"
+                )
+            }
         }
     }
 }
@@ -1359,6 +1371,7 @@ impl fmt::Debug for RegistryError {
                 .field("claim", claim)
                 .field("problem", problem)
                 .finish(),
+            Self::TemplateMisfit => f.write_str("TemplateMisfit"),
         }
     }
 }
