@@ -42,9 +42,9 @@ pub const RSA_MAX_MODULUS_BITS: usize = 8192;
 /// The smallest RSA public exponent (lead pick, inferred; FIPS 186-4
 /// appendix B.3.1 requires `2^16 < e < 2^256`, odd).
 pub const RSA_MIN_EXPONENT: u32 = 65537;
-/// The longest RSA public exponent, in octets: `e < 2^256` (inferred, FIPS
-/// 186-4 appendix B.3.1).
-pub const RSA_MAX_EXPONENT_OCTETS: usize = 32;
+/// The longest RSA public exponent, in bits: the most `aws-lc-rs` verifies
+/// with ([`crate::jws`]), so that a key accepted here can verify.
+pub const RSA_MAX_EXPONENT_BITS: usize = 33;
 /// The longest `kid`, in bytes (inferred).
 pub const KID_MAX_BYTES: usize = 128;
 
@@ -482,7 +482,7 @@ pub enum JwkError {
     RsaModulusEven,
     /// The RSA exponent has a leading zero octet.
     RsaExponentLeadingZero,
-    /// The RSA exponent is longer than [`RSA_MAX_EXPONENT_OCTETS`].
+    /// The RSA exponent is longer than [`RSA_MAX_EXPONENT_BITS`].
     RsaExponentTooLong,
     /// The RSA exponent is below [`RSA_MIN_EXPONENT`].
     RsaExponentTooSmall,
@@ -571,7 +571,7 @@ impl fmt::Display for JwkError {
             }
             Self::RsaExponentTooLong => write!(
                 f,
-                "the RSA exponent is longer than {RSA_MAX_EXPONENT_OCTETS} octets"
+                "the RSA exponent is longer than {RSA_MAX_EXPONENT_BITS} bits"
             ),
             Self::RsaExponentTooSmall => {
                 write!(f, "the RSA exponent is under {RSA_MIN_EXPONENT}")
@@ -655,7 +655,8 @@ fn rsa(jwk: &Map<String, Value>) -> Result<PublicKey, JwkError> {
     if e.first() == Some(&0) {
         return Err(JwkError::RsaExponentLeadingZero);
     }
-    if e.len() > RSA_MAX_EXPONENT_OCTETS {
+    // No leading zero octet, so the bit count is the value's.
+    if modulus_bits(&e) > RSA_MAX_EXPONENT_BITS {
         return Err(JwkError::RsaExponentTooLong);
     }
     // Without leading zeros, more octets is a larger value, so the
