@@ -484,11 +484,7 @@ async fn serve() -> Result<(), String> {
     } else {
         MirroredDigest::Unchanged
     };
-    // No health signal carries it, so the start says so (IR-053): issuer
-    // keys are published, and nothing forwards their events.
-    if !matches!(sink_config, Ok(Some(_))) {
-        warn_unforwarded_issuer_keys(&pool, bound).await;
-    }
+    let sink_usable = matches!(sink_config, Ok(Some(_)));
     // One stop for the HTTP listener, the socket and the sink task: each
     // waits until `stop` is dropped, on the stop signal, when the HTTP
     // listener fails or ends without one, or when the socket's task ends
@@ -538,6 +534,12 @@ async fn serve() -> Result<(), String> {
             }
         }
     };
+    // No health signal carries it, so the start says so (IR-053): issuer
+    // keys are published, and nothing forwards their events, the sink
+    // being unusable or its task not started.
+    if !sink_usable || sink_task.is_none() {
+        warn_unforwarded_issuer_keys(&pool, bound).await;
+    }
     // The socket first, then the admin listener, then HTTP: nothing is
     // served before the checks, the mirror and the sink task's start.
     let mut local_task = tokio::spawn(local.serve(stopped(&stop)));
@@ -578,7 +580,7 @@ async fn serve() -> Result<(), String> {
 }
 
 /// A WARN when an enabled issuer key that is not retired exists, for a start
-/// with no usable sink configuration. Never a refusal: a read that fails or
+/// with no usable sink configuration or no sink task. Never a refusal: a read that fails or
 /// runs out of twice `bound` is a WARN too.
 #[cfg(unix)]
 async fn warn_unforwarded_issuer_keys(pool: &PgPool, bound: Duration) {
