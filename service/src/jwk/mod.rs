@@ -8,8 +8,11 @@
 //! never the reverse (as for `policy`, lead ruling, 2026-11-21). Uploaded
 //! sets are validated on the keyset version write path,
 //! [`crate::trust::keyset`], which the admin API's keyset version routes
-//! call (see [`crate::admin_http`], "Keyset versions"). Verification with
-//! the keys (T11.7) is not built yet (see "Follow-ups").
+//! call (see [`crate::admin_http`], "Keyset versions"). The pure
+//! verification of a proof with the keys, its header, signature and
+//! claims, is [`crate::jws`] (M2 WP2); selecting the live keys of the
+//! explicitly selected source (T11.7, WP3) is not built yet (see
+//! "Follow-ups").
 //!
 //! # Sources
 //!
@@ -127,8 +130,9 @@
 //!   provisional lead pick, 2026-11-21). A
 //!   point with a torsion component (a prime-order point plus a
 //!   small-order one) is accepted and not claimed safe: cofactor handling
-//!   belongs to the verifier (T11.7, strict verification). This is not a
-//!   full strict-verification validation;
+//!   belongs to the verifier ([`crate::jws`], whose verification is
+//!   cofactorless; see "Points" under "Follow-ups"). This is not a full
+//!   strict-verification validation;
 //! - has `alg`, when present, in the allowed set and consistent with its
 //!   type and curve: `RS256` or `PS256` for `RSA`, `ES256` for `P-256`,
 //!   `ES384` for `P-384`, `ES512` for `P-521`, `EdDSA` for `Ed25519`;
@@ -269,9 +273,13 @@
 //!
 //! - **Points.** The former gate is met: EC points are checked on-curve
 //!   with `x`, `y` < p, and Ed25519 keys canonical (y < p, no negative
-//!   zero) and not small-order. T11.7 must still use strict Ed25519
-//!   verification (a key with a torsion component passes this module), and
-//!   T24.3's "fake keys" negative stays the acceptance test. Validation is
+//!   zero) and not small-order. The verifier, [`crate::jws`], verifies
+//!   Ed25519 with `aws-lc-rs`, which refuses an `S` at or above the group
+//!   order and a noncanonical `R`, and refuses an `R` of small order
+//!   itself; its verification is cofactorless, and a key with a torsion
+//!   component (which passes this module) is still accepted, an open
+//!   point. T24.3's "fake keys" negative is a unit test there; its
+//!   acceptance test over the selected source is WP3's. Validation is
 //!   CPU-bound (about 8.8 ms per Ed25519 key in release, about 0.18 s per
 //!   20-key set): the write path runs the upload's validation on bounded
 //!   blocking workers ([`crate::trust::validate_upload`]), and T11.7 must
@@ -280,7 +288,10 @@
 //!   deferred.
 //! - The allowed algorithm set (OQ-TP-3, open; the admin API passes
 //!   [`DEFAULT_ALLOWED_ALGORITHMS`] meanwhile) and its intersection with a
-//!   source's `algorithms` allowlist.
+//!   source's `algorithms` allowlist: [`crate::jws`] takes the source's
+//!   list as given and requires a token's `alg` to be in it and to be its
+//!   key's [`PublicJwk::algorithm`]; how a source without `algorithms`
+//!   maps to that list is WP3's.
 //! - The trust keyset write path (T11.9, T24.2), [`crate::trust::keyset`],
 //!   calls [`validate_keyset`] on an upload and stores its
 //!   [`ValidatedKeyset::public_json`], never the raw upload. Its writes take

@@ -15,6 +15,7 @@ mod hex;
 pub mod identity;
 pub mod ids;
 pub mod jwk;
+pub mod jws;
 // Unix-domain sockets: see the module docs, "Security".
 #[cfg(unix)]
 pub mod local_transport;
