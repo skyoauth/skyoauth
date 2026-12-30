@@ -500,12 +500,21 @@ mod tests {
         loop {
             let mut client = TcpStream::connect(addr).await.unwrap();
             let _ = client.write_all(REQUEST).await;
-            let mut answer = [0; 256];
-            if let Ok(Ok(n @ 1..)) = timeout(DEADLINE, client.read(&mut answer)).await {
-                let answer = String::from_utf8_lossy(&answer[..n]);
-                if answer.starts_with("HTTP/1.1 200") && !answer.contains("connection: close") {
-                    return client;
+            // The whole answer, so that none of it is left for the caller.
+            let mut answer = Vec::new();
+            let mut buffer = [0; 256];
+            while !answer.ends_with(b"served") {
+                match timeout(DEADLINE, client.read(&mut buffer)).await {
+                    Ok(Ok(n @ 1..)) => answer.extend_from_slice(&buffer[..n]),
+                    _ => break,
                 }
+            }
+            let answer = String::from_utf8_lossy(&answer);
+            if answer.starts_with("HTTP/1.1 200")
+                && answer.ends_with("served")
+                && !answer.contains("connection: close")
+            {
+                return client;
             }
             assert!(asked.elapsed() < DEADLINE, "the slot was not freed");
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -561,6 +570,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(until_closed(&mut client).await, "");
+        // The same listener serves again: the panic freed the slot.
+        drop(full_connection(addr).await);
 
         // The one probe slot, past a held connection: one probe after another.
         let bounds = Bounds {

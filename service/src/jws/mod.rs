@@ -126,8 +126,8 @@
 //! variant holds a `kid`, a claim value, an unexpected member's name or
 //! any of the token's octets, and the JSON parser's own message is
 //! dropped. [`VerifiedProof`]'s `Debug` prints the algorithm, the key's
-//! `kid` and thumbprint (the key's, which the token's `kid` matched), the
-//! times and the number of claims, never a claim's value.
+//! `kid` and thumbprint (the key's, which the token's `kid` matched) and
+//! the number of claims, never a claim's value, the times included.
 //!
 //! # Keys
 //!
@@ -510,9 +510,6 @@ impl fmt::Debug for VerifiedProof {
             .field("algorithm", &self.algorithm)
             .field("kid", &self.kid)
             .field("thumbprint", &self.thumbprint)
-            .field("issued_at", &self.issued_at)
-            .field("not_before", &self.not_before)
-            .field("expires_at", &self.expires_at)
             .field("claims", &self.claims.len())
             .finish_non_exhaustive()
     }

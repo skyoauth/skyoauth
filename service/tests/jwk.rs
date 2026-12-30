@@ -2581,6 +2581,12 @@ fn stored_parse_refuses_what_the_full_parse_refuses_for_shape_size_and_members()
         set_of(vec![with(rsa_key("k"), "n", json!(format!("{RSA_N}=")))]),
         set_of(vec![rsa_with("k", &modulus(255, 0x80, 0), &[1, 0, 1])]),
         set_of(vec![rsa_with("k", &modulus(256, 0x80, 0), &[3])]),
+        // A 34-bit exponent: one bit past the bound, in five octets.
+        set_of(vec![rsa_with(
+            "k",
+            &modulus(256, 0x80, 1),
+            &[0x03, 0xff, 0xff, 0xff, 0xff],
+        )]),
         // Members: kid, use, key_ops, kty, crv.
         set_of(vec![without(rsa_key("k"), "kid")]),
         set_of(vec![with(rsa_key("k"), "kid", json!("a b"))]),

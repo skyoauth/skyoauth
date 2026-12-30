@@ -1258,6 +1258,15 @@ Other allowlists in the registry, each with the rule its source states:
   (design §5.4, §7.2; tasks §3 "Egress and secret namespaces", T11.2, T11.8,
   T23.2; ADR-008 item 12; lead decision, OQ-TM-13; Decided (lead decision,
   2026-11-20), OQ-IR-12)
+- **IR-153** `TrustSource.proof_bounds` is a JSON object, either empty or
+  holding the one member `max_lifetime_seconds`: the longest lifetime
+  (`exp` minus `iat`) of a proof the source accepts, an integer from 1 to
+  86400, 3600 when the member is absent. Verification against a source
+  whose `proof_bounds` is anything else MUST be refused, with a reason of
+  its own. Writes do not yet check the shape. Two follow-ups: the writes
+  validate it before `/oauth/token` is served (M2 WP6), and for a
+  `single_use` source `max_lifetime_seconds` is at most the replay keys'
+  `max_proof_ttl_seconds` (WP9). (lead decision, 2026-12-30)
 
 ## 11. Claim and parameter namespace
 
