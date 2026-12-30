@@ -1,6 +1,7 @@
 //! The service's decisions and the verified core's (`skyoauth-core`,
 //! AIP-0001 step 2) on the same in-memory facts: scope resolution, binding
-//! selection and required predicates. No database and no production caller
+//! selection and required predicates, the first two also as
+//! `decide_exchange` takes them. No database and no production caller
 //! of the core: this compares the two off the write path.
 //!
 //! Each case is written once as strings and converted to both inputs. The
@@ -11,10 +12,18 @@
 
 use std::collections::BTreeMap;
 
+use skyoauth_core::approval::{ActivationState, GrantMode, Status};
 use skyoauth_core::binding::{
     Binding, Claim, is_github_issuer as core_is_github_issuer, select_binding,
 };
-use skyoauth_core::opaque::{BindingId, Opaque, Revision, ScopeToken};
+use skyoauth_core::exchange::{
+    AssertionProfile, AssignmentRow, Authority, BindingRow, Decision, ExchangeRequest,
+    GrantRefusal, GrantRow, PrincipalRow, PrincipalType, Proof, Refusal, ReplayFacts, ReplayMode,
+    ResourceServerRow, SchemaDimension, ServiceRow, SourceRow, SourceType, TenantRow,
+    VerifiedEvidence, VerifiedToken, decide_exchange,
+};
+use skyoauth_core::issuance::{Dimension, ExchangeMode};
+use skyoauth_core::opaque::{BindingId, Microseconds, Opaque, Revision, ScopeToken, Seconds};
 use skyoauth_core::predicate as core_predicate;
 use skyoauth_core::scope as core_scope;
 use skyoauth_service::persistence::registry::{
@@ -309,6 +318,18 @@ fn core_select(
     })))
 }
 
+/// Every order of every choice of distinct `ids`, none included.
+fn distinct_orders<'a>(ids: &[&'a str]) -> Vec<Vec<&'a str>> {
+    let mut orders = sequences(ids, ids.len());
+    orders.retain(|order| {
+        order
+            .iter()
+            .enumerate()
+            .all(|(at, id)| !order[..at].contains(id))
+    });
+    orders
+}
+
 /// Up to three rows with distinct IDs, in every order, every policy and
 /// every evidence of [`claim_maps`]. Both sides select the same input row,
 /// with its ID and revision, or none.
@@ -318,13 +339,7 @@ fn bindings_agree_over_every_small_grant() {
     // case-insensitive one.
     let ids = ["a", "ab", "B"];
     let maps = claim_maps();
-    let mut orders = sequences(&ids, 3);
-    orders.retain(|order| {
-        order
-            .iter()
-            .enumerate()
-            .all(|(at, id)| !order[..at].contains(id))
-    });
+    let orders = distinct_orders(&ids);
     // None, one, two and three of three.
     assert_eq!(orders.len(), 1 + 3 + 6 + 6);
     let places: Vec<usize> = (0..maps.len()).collect();
@@ -550,4 +565,295 @@ fn github_issuers_agree() {
             "{issuer:?}"
         );
     }
+}
+
+// The exchange decision (V2), which selects and resolves for itself.
+
+const GITHUB: &str = "https://token.actions.githubusercontent.com";
+
+/// A direct exchange that holds every rule but what the case sets: the
+/// source's issuer, the bindings (row `at` has revision `10 + at`), the
+/// evidence, the requested and default scopes and the ceilings.
+fn exchange(
+    issuer: &str,
+    rows: &[(&str, Claims)],
+    evidence: &[(&str, &str)],
+    scopes: &Scopes,
+) -> Decision {
+    let delegation = scopes.target_service.is_some();
+    let dimensions = || {
+        vec![Dimension {
+            name: opaque("projects"),
+            values: vec![opaque("a")],
+        }]
+    };
+    let principal = |id: &str, kind| PrincipalRow {
+        id: opaque(id),
+        tenant: opaque("ten"),
+        kind,
+        status: Status::Enabled,
+        revision: Revision(1),
+    };
+    let request = ExchangeRequest {
+        mode: if delegation {
+            ExchangeMode::Delegation
+        } else {
+            ExchangeMode::Direct
+        },
+        source: opaque("src"),
+        grant: opaque("grant"),
+        audience: opaque("api://backend"),
+        scope: match &scopes.request {
+            None => core_scope::ScopeRequest::Omitted,
+            Some(list) => core_scope::ScopeRequest::Explicit(tokens(list)),
+        },
+    };
+    let verified = VerifiedEvidence {
+        source: opaque("src"),
+        source_revision: Revision(1),
+        claims: claim_list(evidence),
+        proof: Proof::Token(VerifiedToken {
+            exp: Seconds(2_000),
+            jti: None,
+            key_version: None,
+        }),
+    };
+    let authority = Authority {
+        tenant: Some(TenantRow {
+            id: opaque("ten"),
+            status: Status::Enabled,
+            revision: Revision(1),
+        }),
+        source: Some(SourceRow {
+            id: opaque("src"),
+            tenant: opaque("ten"),
+            kind: SourceType::OidcDiscovery,
+            exact_issuer: opaque(issuer),
+            assertion_profile: AssertionProfile::ReusableJwt,
+            replay_mode: ReplayMode::Reusable,
+            status: Status::Enabled,
+            revision: Revision(1),
+        }),
+        grant: Some(GrantRow {
+            id: opaque("grant"),
+            tenant: opaque("ten"),
+            actor: opaque("workload"),
+            target_service: delegation.then(|| opaque("service")),
+            mode: if delegation {
+                GrantMode::Delegation
+            } else {
+                GrantMode::Direct
+            },
+            scopes: tokens(&scopes.grant),
+            default_scopes: scopes.defaults.as_deref().map(tokens),
+            resource_constraints: dimensions(),
+            max_ttl: 300,
+            valid_until: None,
+            status: Status::Enabled,
+            activation_state: ActivationState::NotRequired,
+            allowed_binding_ids: rows.iter().map(|(id, _)| opaque(id)).collect(),
+            resource_server_ids: vec![opaque("rs")],
+            revision: Revision(1),
+        }),
+        actor: Some(principal("workload", PrincipalType::Workload)),
+        service: scopes.target_service.as_deref().map(|ceiling| ServiceRow {
+            id: opaque("service"),
+            tenant: opaque("ten"),
+            max_scopes: tokens(ceiling),
+            max_resource_constraints: dimensions(),
+            resource_server_ids: vec![opaque("rs")],
+            status: Status::Enabled,
+            revision: Revision(1),
+        }),
+        service_principal: delegation.then(|| principal("service", PrincipalType::Service)),
+        bindings: rows
+            .iter()
+            .enumerate()
+            .map(|(at, (id, policy))| BindingRow {
+                binding: Binding {
+                    id: opaque(id),
+                    policy: claim_list(policy),
+                    revision: Revision(10 + at as i64),
+                },
+                tenant: opaque("ten"),
+                source: opaque("src"),
+                workload: opaque("workload"),
+                status: Status::Enabled,
+            })
+            .collect(),
+        resource_server: Some(ResourceServerRow {
+            id: opaque("rs"),
+            audience: opaque("api://backend"),
+            allows_wif: true,
+            scopes: tokens(&scopes.resource_server),
+            schema: Some(vec![SchemaDimension {
+                name: opaque("projects"),
+                required: true,
+            }]),
+            status: Status::Enabled,
+            revision: Revision(1),
+        }),
+        assignment: Some(AssignmentRow {
+            id: opaque("assignment"),
+            resource_server: opaque("rs"),
+            tenant: opaque("ten"),
+            allows_wif: true,
+            allowed_scopes: tokens(&scopes.assignment),
+            admits_version_1: true,
+            status: Status::Enabled,
+            revision: Revision(1),
+        }),
+    };
+    decide_exchange(
+        &request,
+        &verified,
+        &authority,
+        Microseconds(1_000_000_000),
+        opaque("jti"),
+        &ReplayFacts { skew: 60 },
+    )
+}
+
+/// On a GitHub source and on another, the decision selects the binding the
+/// service's matcher does, with its revision: over pinned and unpinned
+/// bindings in every order, and evidence of an ordinary and a reusable
+/// workflow's job, some without the claims the GitHub rule reads.
+#[test]
+fn the_exchange_selects_the_binding_the_service_does() {
+    let ordinary = "o/r/.github/workflows/w.yml@refs/heads/main";
+    let reusable = "o/shared/.github/workflows/s.yml@v1";
+    let policies: [Claims; 4] = [
+        vec![("repository", "o/r")],
+        vec![("job_workflow_ref", ordinary), ("repository", "o/r")],
+        vec![("job_workflow_ref", reusable), ("repository", "o/r")],
+        vec![("repository", "o/other")],
+    ];
+    let mut evidence = Vec::new();
+    for job in [None, Some(""), Some(ordinary), Some(reusable)] {
+        for workflow in [None, Some(""), Some(ordinary)] {
+            let claims = [
+                ("job_workflow_ref", job),
+                ("repository", Some("o/r")),
+                ("workflow_ref", workflow),
+            ];
+            evidence.push(
+                claims
+                    .into_iter()
+                    .filter_map(|(name, value)| Some((name, value?)))
+                    .collect::<Claims>(),
+            );
+        }
+    }
+    let scopes = Scopes {
+        request: Some(vec!["a"]),
+        resource_server: vec!["a"],
+        assignment: vec!["a"],
+        grant: vec!["a"],
+        ..Scopes::default()
+    };
+    let (mut selected, mut none) = (0, 0);
+    let mut orders = distinct_orders(&["b1", "b2", "b3"]);
+    orders.retain(|order| order.len() == 3);
+    assert_eq!(orders.len(), 6);
+    for order in &orders {
+        for first in &policies {
+            for second in &policies {
+                for third in &policies {
+                    let rows = [
+                        (order[0], first.clone()),
+                        (order[1], second.clone()),
+                        (order[2], third.clone()),
+                    ];
+                    for claims in &evidence {
+                        for issuer in [GITHUB, "https://issuer.example"] {
+                            let eligible = rows
+                                .iter()
+                                .enumerate()
+                                .map(|(at, (id, policy))| EligibleBinding {
+                                    id: id.to_string(),
+                                    claim_match_policy: map(policy),
+                                    revision: 10 + at as i64,
+                                })
+                                .collect();
+                            let eligible = EligibleBindings::on_source(issuer, eligible);
+                            let service = match_binding(&eligible, &Evidence::new(map(claims)))
+                                .map(|binding| (binding.id.clone().into_bytes(), binding.revision));
+                            let core = match exchange(issuer, &rows, claims, &scopes) {
+                                Decision::Reusable(candidate) => {
+                                    let binding = &candidate.dependencies().binding;
+                                    Some((binding.id.bytes.clone(), binding.revision.0))
+                                }
+                                Decision::Refused(Refusal::Grant(GrantRefusal::Binding)) => None,
+                                _ => panic!("another outcome: {issuer} {rows:?} {claims:?}"),
+                            };
+                            assert_eq!(service, core, "{issuer} {rows:?} {claims:?}");
+                            match service {
+                                Some(_) => selected += 1,
+                                None => none += 1,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(selected > 0 && none > 0);
+}
+
+/// The decision issues the scopes both resolvers answer, and refuses the
+/// scope when they do: every choice of the ceilings, the target service
+/// absent too, and of the requested and default scopes, over two tokens that
+/// differ only in case.
+#[test]
+fn the_exchange_issues_the_scopes_the_resolvers_answer() {
+    let subsets: [Vec<&str>; 4] = [vec![], vec!["a"], vec!["A"], vec!["a", "A"]];
+    let targets: Vec<Option<Vec<&str>>> = std::iter::once(None)
+        .chain(subsets.iter().cloned().map(Some))
+        .collect();
+    let lists: Vec<Option<Vec<&str>>> = std::iter::once(None)
+        .chain(sequences(&["a", "A"], 2).into_iter().map(Some))
+        .collect();
+    let rows = [("b1", vec![("sub", "x")])];
+    let mut outcomes = Outcomes::default();
+    for resource_server in &subsets {
+        for assignment in &subsets {
+            for grant in &subsets {
+                for target_service in &targets {
+                    for request in &lists {
+                        for defaults in &lists {
+                            let facts = Scopes {
+                                request: request.clone(),
+                                defaults: defaults.clone(),
+                                resource_server: resource_server.clone(),
+                                assignment: assignment.clone(),
+                                grant: grant.clone(),
+                                target_service: target_service.clone(),
+                            };
+                            let expected = resolve(&facts);
+                            let decision =
+                                exchange("https://issuer.example", &rows, &[("sub", "x")], &facts);
+                            let issued = match decision {
+                                Decision::Reusable(candidate) => Some(
+                                    candidate
+                                        .proposed()
+                                        .scope
+                                        .iter()
+                                        .map(|token| {
+                                            String::from_utf8(token.bytes.clone())
+                                                .expect("a scope is ASCII")
+                                        })
+                                        .collect::<Vec<_>>(),
+                                ),
+                                Decision::Refused(Refusal::Scope) => None,
+                                _ => panic!("another outcome: {facts:?}"),
+                            };
+                            assert_eq!(issued, expected, "{facts:?}");
+                            outcomes.count(expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(outcomes.resolved > 0 && outcomes.refused > 0);
 }

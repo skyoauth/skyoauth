@@ -190,7 +190,7 @@
 //! - The request layer that turns the `scope` parameter into tokens: an
 //!   absent parameter versus an empty one (T21.1, A26's M2 stage), and
 //!   repeated tokens inside one `scope` value, which [`resolve_scopes`]
-//!   tolerates following a lead lean on OQ-IR-11 (open; not pinned here).
+//!   removes (IR-060, OQ-IR-11; not pinned here).
 //! - The wire code for a request token outside the `scope-token` grammar
 //!   is undecided: `invalid_request` (malformed input) or `invalid_scope`
 //!   (T21.1).
