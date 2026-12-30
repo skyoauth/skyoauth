@@ -717,7 +717,6 @@ fn rsa_exponent_bounds() {
         &[1, 0, 3],
         &[0xff, 0xff, 0xff],
         &[1, 0, 0, 1],
-        &[0xff; 32],
     ] {
         accept(rsa_with("k", &n, e));
     }
@@ -753,13 +752,16 @@ fn rsa_exponent_bounds() {
         reject(rsa_with("k", &n, &[0, 1, 0, 1])),
         JwkError::RsaExponentLeadingZero
     );
-    // At most 32 octets.
-    let mut long = vec![0xff; 33];
-    long[0] = 0x01;
-    assert_eq!(
-        reject(rsa_with("k", &n, &long)),
-        JwkError::RsaExponentTooLong
-    );
+    // At most 33 bits, what the verifier takes: 34 bits fill the same five
+    // octets.
+    accept(rsa_with("k", &n, &[0x01, 0xff, 0xff, 0xff, 0xff]));
+    for long in [&[0x02, 0, 0, 0, 0x01][..], &[0x01; 33]] {
+        assert_eq!(
+            reject(rsa_with("k", &n, long)),
+            JwkError::RsaExponentTooLong,
+            "{long:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1212,7 +1214,7 @@ fn set_of_size(size: usize) -> Value {
     set
 }
 
-/// 20 RSA keys of 8192 bits, a 32-octet e, a 128-byte kid and every
+/// 20 RSA keys of 8192 bits, a 33-bit e, a 128-byte kid and every
 /// allowlisted member: the largest valid set, the bound the module docs
 /// state.
 fn largest_valid_set() -> Value {
@@ -1221,7 +1223,7 @@ fn largest_valid_set() -> Value {
             let jwk = rsa_with(
                 &format!("{i:02}{}", "k".repeat(126)),
                 &modulus(1024, 0xff, i),
-                &[0xff; 32],
+                &[0x01, 0xff, 0xff, 0xff, 0xff],
             );
             let jwk = with(jwk, "use", json!("sig"));
             let jwk = with(jwk, "key_ops", json!(["verify"]));
@@ -1235,7 +1237,7 @@ fn largest_valid_set() -> Value {
 #[test]
 fn the_largest_valid_set_is_well_under_the_size_bound() {
     let set = largest_valid_set();
-    assert_eq!(serde_json::to_string(&set).unwrap().len(), 34_290);
+    assert_eq!(serde_json::to_string(&set).unwrap().len(), 33_570);
     assert_eq!(parse(&set).unwrap().keys().len(), 20);
 }
 

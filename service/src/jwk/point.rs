@@ -16,9 +16,10 @@
 //!   refusal of the eight small-order points (provisional lead pick,
 //!   2026-11-21). A point with a torsion component (a
 //!   prime-order point plus a small-order point) is accepted: it is not
-//!   claimed safe, and cofactor handling belongs to the verifier (T11.7,
-//!   strict verification). This is not a full strict-verification
-//!   validation.
+//!   claimed safe, and cofactor handling belongs to the verifier
+//!   ([`crate::jws`], cofactorless). This is not a full strict-verification
+//!   validation. The verifier's refusal of a small-order signature `R`
+//!   shares the small-order `y`s ([`is_ed25519_small_order_encoding`]).
 //!
 //! The arithmetic is a fixed-width unsigned integer of [`LIMBS`] 64-bit
 //! limbs (576 bits: 521 bits plus headroom) with shift-and-add modular
@@ -307,17 +308,52 @@ pub(crate) fn check_ed25519(encoded: &[u8]) -> Result<(), JwkError> {
         // (p-1)/2 is p >> 1.
         return Err(JwkError::PointNotOnCurve);
     }
-    let small_order = [
+    if is_small_order_y(&y) {
+        return Err(JwkError::Ed25519SmallOrder);
+    }
+    Ok(())
+}
+
+/// Whether `y` is the `y` of one of the eight Ed25519 points of order
+/// dividing 8.
+fn is_small_order_y(y: &Uint) -> bool {
+    let p = ED25519_P;
+    [
         Uint::ZERO,
         Uint::ONE,
         p.sub(&Uint::ONE).0,
         ED25519_Y8,
         p.sub(&ED25519_Y8).0,
-    ];
-    if small_order.contains(&y) {
-        return Err(JwkError::Ed25519SmallOrder);
+    ]
+    .contains(y)
+}
+
+/// Whether `encoded`, 32 octets, is the canonical encoding's `y` of one of
+/// the eight Ed25519 points of order dividing 8, whatever its sign bit:
+/// the `R` refusal of the JWS verifier ([`crate::jws`]). Unlike
+/// [`check_ed25519`] it does not decode the point, so it costs a few
+/// comparisons. A `y` at or above `p` is not canonical and gives `false`:
+/// such an `R` never equals the canonical encoding the verification
+/// computes.
+pub(crate) fn is_ed25519_small_order_encoding(encoded: &[u8]) -> bool {
+    canonical_ed25519_y(encoded).is_some_and(|y| is_small_order_y(&y))
+}
+
+/// Whether the verifier must refuse `encoded`, 32 octets, as a public key:
+/// its `y` is not canonical or is that of a small-order point, under either
+/// sign bit (so `-0` too). It costs a few comparisons, for a key that may
+/// come from [`parse_stored`](super::parse_stored), which checks no point.
+pub(crate) fn is_weak_ed25519_key(encoded: &[u8]) -> bool {
+    canonical_ed25519_y(encoded).is_none_or(|y| is_small_order_y(&y))
+}
+
+/// The `y` of an encoding, its sign bit dropped, or `None` at or above `p`.
+fn canonical_ed25519_y(encoded: &[u8]) -> Option<Uint> {
+    let mut big_endian: Vec<u8> = encoded.iter().rev().copied().collect();
+    if let Some(top) = big_endian.first_mut() {
+        *top &= 0x7f;
     }
-    Ok(())
+    below(&big_endian, &ED25519_P)
 }
 
 #[cfg(test)]

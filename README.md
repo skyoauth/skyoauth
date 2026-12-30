@@ -792,9 +792,10 @@ The file is one JSON object:
   the same key (bytes that differ only in trailing zeros are one key).
   `cutover_at` is a whole number of seconds since the Unix epoch, at most
   30 days ahead.
-- A retiring key drains until `cutover_at + max_proof_ttl_seconds + 120`
-  seconds (120 s is the clock-skew ceiling, used until a skew setting
-  exists). While it drains, a consumption also writes a row under it; from
+- A retiring key drains until `cutover_at + max_proof_ttl_seconds + 240`
+  seconds (twice the clock-skew ceiling of 120 s, the skew a proof's `iat`
+  may be ahead and the skew its `exp` may be behind, used until a skew
+  setting exists). While it drains, a consumption also writes a row under it; from
   then on, nothing is. A drain that has already ended is a WARN naming the
   key's position in `retiring`, not a refusal: remove the key from the file.
 - An invalid file or key file refuses the start (exit 1). The refusal names
@@ -812,7 +813,7 @@ What the service cannot detect, and the deployment must keep:
 - A proof's lifetime is `exp − iat`, `iat` required; one longer than
   `max_proof_ttl_seconds` is to be refused (M2 WP9). Do not lower
   `max_proof_ttl_seconds` while a key drains, and cut over with a lower
-  value only once the old value plus 120 s has passed since the last
+  value only once the old value plus 240 s has passed since the last
   replica with the old value stopped: a proof it accepted could otherwise
   outlive the shorter drain.
 - Every replica's files must agree (the same versions, key bytes,

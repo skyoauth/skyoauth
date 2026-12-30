@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Release-build guard for the `test-support` feature.
 //
-//   node scripts/ci/check-release-features.mjs [--root DIR]
+//   node scripts/ci/check-release-features.mjs [--root DIR] [--tagged]
 //
 // `skyoauth-service`'s `test-support` feature exposes ungated writers to
 // tests (`persistence::registry::test_support`, `trust::test_support`), so
@@ -103,6 +103,14 @@
 //            the files it reads, and cargo configuration outside the
 //            repository (`$CARGO_HOME`, `CARGO_*` variables).
 //
+// `--tagged` is the check of a tagged release (the release workflow,
+// .github/workflows/release.yml): every check above applies to
+// `ed25519-recovery` as well as to `test-support`, as no tagged release
+// has the Ed25519 recovery path (docs/proposals/recovery-hybrid-key.md,
+// section 6; the owner, 2026-12-27). Without the flag that feature is not
+// checked, because it is on by default until the release-time change
+// (T13.11) turns it off; until then `--tagged` fails.
+//
 // Errors exit 1, one line each. Usage errors and internal failures (cargo
 // not found, unparsable output or TOML) exit 2. Needs Node (>=20), cargo on
 // PATH and smol-toml (scripts/ci lockfile: `npm ci --ignore-scripts` in
@@ -117,6 +125,8 @@ import { fileURLToPath } from 'node:url';
 import { parse as parseToml } from 'smol-toml';
 
 export const FEATURE = 'test-support';
+// Refused only by `--tagged`.
+export const TAGGED_FEATURE = 'ed25519-recovery';
 
 const SELF = fileURLToPath(import.meta.url);
 const SELF_FILES = new Set([basename(SELF), 'check-release-features.test.mjs']);
@@ -456,15 +466,17 @@ export function isReleaseProfile(name, profiles, seen = new Set()) {
 
 // The message of a release command that uses a forbidden flag, names the
 // feature or builds test targets.
-const RELEASE_MESSAGE = `a release build must not use --all-features or --all-targets, name ${FEATURE} or a feature that turns it on, or build test, bench or example targets`;
+const releaseMessage = (features) =>
+  `a release build must not use --all-features or --all-targets, name ${features.join(' or ')} or a feature that turns it on, or build test, bench or example targets`;
 
 // What is wrong with the cargo command `tokens` (the words after `cargo`,
-// or an alias value), or null: `RELEASE_MESSAGE` for a release command that
+// or an alias value), or null: `releaseMessage` for a release command that
 // uses a forbidden flag, names the feature or builds test targets, or an
 // unknown letter of a short-option cluster (`readShortOptions`), which is
 // refused whether the command is a release one or not. `context` holds
 // `profiles`, `aliases` (name to the values declared for it, each a token
-// list) and `leaking`, the features that turn the feature on (`F` and
+// list), `features`, the refused features (`[FEATURE]` when absent), and
+// `leaking`, the features that turn one of them on (`F` and
 // `PKG/F`, `leakingFeatures`): a release command's argument that is one of
 // them is refused as well. An alias is read with the table of the
 // subcommand it runs; its name is read as a subcommand of its own only when
@@ -502,10 +514,11 @@ function commandProblem(command, context, depth = 0) {
   const leaking = context.leaking ?? new Set();
   // A feature list is split at commas and white space (`-F a,b`, `--features "a b"`).
   const names = (arg) => arg.replace(/^(?:--features=|-F=?)/, '').split(/[\s,]+/);
+  const features = context.features ?? [FEATURE];
   const bad =
     TEST_COMMANDS.has(sub) ||
-    args.some((arg) => arg === '--all-features' || arg.includes(FEATURE) || TEST_TARGETS.test(arg) || names(arg).some((n) => leaking.has(n)));
-  return bad ? RELEASE_MESSAGE : null;
+    args.some((arg) => arg === '--all-features' || features.some((feature) => arg.includes(feature)) || TEST_TARGETS.test(arg) || names(arg).some((n) => leaking.has(n)));
+  return bad ? releaseMessage(features) : null;
 }
 
 // Whether `commandProblem` finds something wrong with the cargo command `command`.
@@ -558,7 +571,7 @@ function lineProblem(line, context, depth = 0) {
         const tokens = view.slice(at + 1);
         // `cargo-SUB` run directly is `cargo SUB`; cargo passes it `SUB` first.
         if (sub && tokens[0] !== sub) tokens.unshift(sub);
-        if (segment.includes(FEATURE)) tokens.push(FEATURE);
+        for (const feature of context.features ?? [FEATURE]) if (segment.includes(feature)) tokens.push(feature);
         const problem = commandProblem(tokens, context);
         if (problem) return problem;
       }
@@ -577,11 +590,11 @@ function lineProblem(line, context, depth = 0) {
 // for a release command that uses a forbidden flag, names the feature or
 // builds test targets, with `problem` when it is something else (an
 // unknown short option).
-export function badReleaseCommands(text, { yaml = false, profiles = new Map(), aliases = new Map(), leaking = new Set() } = {}) {
+export function badReleaseCommands(text, { yaml = false, profiles = new Map(), aliases = new Map(), features = [FEATURE], leaking = new Set() } = {}) {
   const bad = [];
   for (const { line, text: logical } of logicalLines(text, { yaml })) {
-    const problem = lineProblem(logical, { profiles, aliases, leaking });
-    if (problem) bad.push({ line, text: logical.trim().replace(/\s+/g, ' '), ...(problem === RELEASE_MESSAGE ? {} : { problem }) });
+    const problem = lineProblem(logical, { profiles, aliases, features, leaking });
+    if (problem) bad.push({ line, text: logical.trim().replace(/\s+/g, ' '), ...(problem === releaseMessage(features) ? {} : { problem }) });
   }
   return bad;
 }
@@ -618,11 +631,11 @@ const isTable = (value) => value !== null && typeof value === 'object' && !Array
 // The features of the workspace packages `packages` (`cargo metadata`)
 // that turn `FEATURE` on, but the `FEATURE` keys themselves:
 // `[{ pkg, feature }]`, sorted.
-export function leakingFeatures(packages) {
+export function leakingFeatures(packages, refused = FEATURE) {
   const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
   const on = new Set();
   const key = (pkg, feature) => `${pkg}\0${feature}`;
-  for (const pkg of packages) if (Object.hasOwn(pkg.features, FEATURE)) on.add(key(pkg.name, FEATURE));
+  for (const pkg of packages) if (Object.hasOwn(pkg.features, refused)) on.add(key(pkg.name, refused));
 
   // The normal and build dependencies of `pkg` under the name `dep`.
   const dependencies = (pkg, dep) => pkg.dependencies.filter((d) => (d.rename ?? d.name) === dep && d.kind !== 'dev');
@@ -630,13 +643,13 @@ export function leakingFeatures(packages) {
   const declarationLeaks = (declaration) => {
     const target = byName.get(declaration.name);
     const features = [...declaration.features, ...(declaration.uses_default_features ? ['default'] : [])];
-    return features.some((feature) => feature === FEATURE || (target && on.has(key(target.name, feature))));
+    return features.some((feature) => feature === refused || (target && on.has(key(target.name, feature))));
   };
   const valueLeaks = (pkg, value) => {
     const slash = /^([^/]+?)\??\/(.+)$/.exec(value);
     if (slash) {
       const [, dep, feature] = slash;
-      if (feature === FEATURE) return true;
+      if (feature === refused) return true;
       return dependencies(pkg, dep).some((d) => {
         const target = byName.get(d.name);
         return (target && on.has(key(target.name, feature))) || (d.optional && !value.includes('?/') && declarationLeaks(d));
@@ -661,7 +674,7 @@ export function leakingFeatures(packages) {
   }
   return [...on]
     .map((entry) => entry.split('\0'))
-    .filter(([, feature]) => feature !== FEATURE)
+    .filter(([, feature]) => feature !== refused)
     .map(([pkg, feature]) => ({ pkg, feature }))
     .sort((a, b) => a.pkg.localeCompare(b.pkg) || a.feature.localeCompare(b.feature));
 }
@@ -674,12 +687,13 @@ function readToml(root, path) {
   }
 }
 
-export function checkReleaseFeatures({ root }) {
+export function checkReleaseFeatures({ root, tagged = false }) {
+  const refused = tagged ? [FEATURE, TAGGED_FEATURE] : [FEATURE];
   const errors = [];
-  const stats = { binaries: [], declaring: [], scanned: 0 };
+  const stats = { binaries: [], declaring: new Map(refused.map((feature) => [feature, []])), scanned: 0 };
 
   const metadata = JSON.parse(cargo(root, ['metadata', '--locked', '--format-version', '1', '--no-deps']));
-  const leaks = leakingFeatures(metadata.packages);
+  const leaks = refused.flatMap((on) => leakingFeatures(metadata.packages, on).map((leak) => ({ ...leak, on })));
   const leaking = new Set(leaks.flatMap(({ pkg, feature }) => [feature, `${pkg}/${feature}`]));
 
   const files = walk(root, root, [])
@@ -714,14 +728,15 @@ export function checkReleaseFeatures({ root }) {
     const lines = text.split('\n');
     const lineOf = (pattern) => lines.findIndex((line) => pattern.test(line)) + 1 || 1;
     lines.forEach((line, index) => {
-      if (line.replace(/^\s*#.*$/, '').includes(FEATURE)) {
-        commandErrors.push({ path, line: index + 1, text: `cargo configuration applies to every build and must not name ${FEATURE}: ${line.trim()}` });
+      const named = refused.find((feature) => line.replace(/^\s*#.*$/, '').includes(feature));
+      if (named) {
+        commandErrors.push({ path, line: index + 1, text: `cargo configuration applies to every build and must not name ${named}: ${line.trim()}` });
       }
     });
     const toml = readToml(root, path);
     for (const [name, value] of Object.entries(isTable(toml.alias) ? toml.alias : {})) {
       const tokens = Array.isArray(value) ? value.map(String) : tokenize(String(value));
-      const problem = commandProblem(tokens, { profiles, aliases, leaking });
+      const problem = commandProblem(tokens, { profiles, aliases, features: refused, leaking });
       if (problem) {
         const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const line = lineOf(new RegExp(`^\\s*(?:alias\\.)?["']?${escaped}["']?\\s*=`));
@@ -733,7 +748,8 @@ export function checkReleaseFeatures({ root }) {
     if (kind !== 'file' && kind !== 'yaml') continue;
     stats.scanned++;
     const text = readFileSync(join(root, path), 'utf8');
-    for (const { line, text: command, problem = RELEASE_MESSAGE } of badReleaseCommands(text, { yaml: kind === 'yaml', profiles, aliases, leaking })) {
+    const context = { yaml: kind === 'yaml', profiles, aliases, features: refused, leaking };
+    for (const { line, text: command, problem = releaseMessage(refused) } of badReleaseCommands(text, context)) {
       commandErrors.push({ path, line, text: `${problem}: ${command}` });
     }
   }
@@ -742,16 +758,18 @@ export function checkReleaseFeatures({ root }) {
 
   for (const pkg of metadata.packages) {
     if (pkg.targets.some((target) => target.kind.includes('bin'))) stats.binaries.push(pkg.name);
-    if (Object.hasOwn(pkg.features, FEATURE)) stats.declaring.push(pkg.name);
+    for (const [feature, packages] of stats.declaring) if (Object.hasOwn(pkg.features, feature)) packages.push(pkg.name);
   }
   stats.binaries.sort();
-  stats.declaring.sort();
   if (stats.binaries.length === 0) errors.push(`resolve: the workspace has no binary package, so nothing was checked`);
-  if (stats.declaring.length === 0) errors.push(`control: no workspace package declares \`${FEATURE}\`, so the guard checks a feature that no longer exists`);
+  for (const [feature, packages] of stats.declaring) {
+    packages.sort();
+    if (packages.length === 0) errors.push(`control: no workspace package declares \`${feature}\`, so the guard checks a feature that no longer exists`);
+  }
 
-  for (const { pkg, feature } of leaks) {
+  for (const { pkg, feature, on } of leaks) {
     errors.push(
-      `features: feature \`${feature}\` of ${pkg} turns on \`${FEATURE}\`, so \`--features ${feature}\` or --all-features would build it into a release`,
+      `features: feature \`${feature}\` of ${pkg} turns on \`${on}\`, so \`--features ${feature}\` or --all-features would build it into a release`,
     );
   }
 
@@ -759,16 +777,18 @@ export function checkReleaseFeatures({ root }) {
   for (const selection of selections) {
     const shown = selection.join(' ');
     for (const [name, features] of resolution(root, selection)) {
-      if (features.has(FEATURE)) {
-        errors.push(`resolve: \`cargo build --release ${shown}\` would build ${name} with \`${FEATURE}\``);
+      for (const feature of refused.filter((on) => features.has(on))) {
+        errors.push(`resolve: \`cargo build --release ${shown}\` would build ${name} with \`${feature}\``);
       }
     }
   }
 
-  for (const name of stats.declaring) {
-    const features = resolution(root, ['-p', name], ['--features', FEATURE]).get(name);
-    if (!features?.has(FEATURE)) {
-      errors.push(`control: \`cargo tree -p ${name} --features ${FEATURE}\` does not show the feature, so the resolve check cannot see it`);
+  for (const [feature, packages] of stats.declaring) {
+    for (const name of packages) {
+      const features = resolution(root, ['-p', name], ['--features', feature]).get(name);
+      if (!features?.has(feature)) {
+        errors.push(`control: \`cargo tree -p ${name} --features ${feature}\` does not show the feature, so the resolve check cannot see it`);
+      }
     }
   }
   return { errors, stats };
@@ -776,6 +796,7 @@ export function checkReleaseFeatures({ root }) {
 
 function main(argv) {
   let root = resolve(dirname(SELF), '..', '..');
+  let tagged = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--root' || arg.startsWith('--root=')) {
@@ -785,8 +806,10 @@ function main(argv) {
         return 2;
       }
       root = resolve(value);
+    } else if (arg === '--tagged') {
+      tagged = true;
     } else if (arg === '--help' || arg === '-h') {
-      console.log('usage: node scripts/ci/check-release-features.mjs [--root DIR]');
+      console.log('usage: node scripts/ci/check-release-features.mjs [--root DIR] [--tagged]');
       return 0;
     } else {
       console.error(`check-release-features: unknown argument '${arg}'`);
@@ -795,7 +818,7 @@ function main(argv) {
   }
   let result;
   try {
-    result = checkReleaseFeatures({ root });
+    result = checkReleaseFeatures({ root, tagged });
   } catch (error) {
     if (!(error instanceof InternalError)) throw error;
     console.error(`check-release-features: ${error.message}`);
@@ -805,7 +828,7 @@ function main(argv) {
   for (const error of errors) console.log(`error: ${error}`);
   console.log(
     [
-      `check-release-features: binary packages: ${stats.binaries.join(', ') || 'none'}; declaring \`${FEATURE}\`: ${stats.declaring.join(', ') || 'none'}; ${stats.scanned} files scanned for release commands`,
+      `check-release-features: binary packages: ${stats.binaries.join(', ') || 'none'}; ${[...stats.declaring].map(([feature, packages]) => `declaring \`${feature}\`: ${packages.join(', ') || 'none'}`).join('; ')}; ${stats.scanned} files scanned for release commands`,
       errors.length ? `FAILED: ${errors.length} error(s)` : 'OK',
     ].join('\n'),
   );
