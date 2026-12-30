@@ -964,7 +964,7 @@ The database does not enforce these rules; the service must:
   version writes" under "Rust registry surface"). Exceptions: the raw request body is not bounded (only the
   parsed value is). The wiring PR must enforce a raw request-body size
   limit before parsing (64 KiB is consistent: a valid set is at most
-  34,290 bytes). The keyset write path stores the projection and its
+  33,570 bytes). The keyset write path stores the projection and its
   fingerprint in the `fingerprint` column, serializes the writes of one
   keyset on the parent keyset row, and meets the overlap input gap by
   parsing the compared stored versions again in full (about 0.18 s per
@@ -1554,7 +1554,8 @@ The database does not enforce these rules; the service must:
   with a replay digested under another. The protocol:
   - at the cutover (`cutover_at`) a new version becomes current, and each
     retiring version gets a fixed drain deadline
-    `drain_until = cutover_at + max_proof_ttl + skew`;
+    `drain_until = cutover_at + max_proof_ttl + 2 × skew` (twice: a proof
+    is accepted from `iat − skew` until `exp + skew`);
   - a consumption writes, in one transaction, a row under the current
     version with the proof's full `retain_until`, and, only while
     `consumed_at < drain_until`, a row under each retiring version with
@@ -1585,8 +1586,8 @@ The database does not enforce these rules; the service must:
   bytes, or dropping a retiring version from the file before its
   `drain_until`, is forbidden; `max_proof_ttl_seconds` is not lowered
   while a key drains, and a cutover uses a lower value only once the old
-  value plus `skew` has passed since the last replica with the old value
-  stopped (a proof that replica accepted could outlive the shorter drain);
+  value plus twice `skew` has passed since the last replica with the old
+  value stopped (a proof that replica accepted could outlive the shorter drain);
   every replica's files agree (the same versions, key bytes, `cutover_at`
   and `max_proof_ttl_seconds`). These keys are separate from the session
   and token hash keys (OQ-ADR003-1).
@@ -1595,8 +1596,9 @@ The database does not enforce these rules; the service must:
   at least one retained key. A proof consumed before the cutover has its
   row under the old version, written with its full `retain_until`, for its
   whole retention; a replay during the drain conflicts with that row, and
-  the proof expires by `drain_until`, since it was issued before
-  `cutover_at`. A proof consumed during the drain also has a row under the
+  the proof is refused from `drain_until` on, since it was first accepted
+  before `cutover_at`, so its `iat` is at most `skew` after that and its
+  `exp + skew` at most `max_proof_ttl + 2 × skew` after it. A proof consumed during the drain also has a row under the
   new version with its full `retain_until`, so capping its old-version row
   at `drain_until` loses nothing: from `drain_until` on, a proof is checked
   and consumed under the new version alone. The default is this write-side

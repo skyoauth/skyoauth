@@ -36,9 +36,17 @@ The HTTP listener at `SKYOAUTH_ADDR` closes a connection whose request head
 is not read within 60 seconds, an idle keep-alive connection included, so
 a gateway in front of it keeps its upstream idle timeout below 60 seconds.
 At a SIGTERM or Ctrl-C it stops accepting, gives the requests in flight 10
-seconds to be answered and then aborts what is still open. It does not yet
-bound a request body, a response write, a handler's time or the number of
-connections.
+seconds to be answered and then aborts what is still open. A request body
+is at most 64 KiB (a longer declared one is answered 413) and must arrive
+within 10 seconds of its first read; a handler that does not answer within
+30 seconds is answered 503; a response that is not written out within 10
+seconds (a client that does not read) drops its connection. It serves at
+most 512 connections at once; past them, 16 more serve one request each,
+answering only `/healthz` (any other request is 503 with `Retry-After:
+1`), and a connection past those is closed at once. A gateway therefore
+keeps its connections to one instance, summed over the gateway's replicas,
+at 512 or fewer. The 16 extra connections keep a probe answered under
+load, not against a client that deliberately holds them too.
 
 `cargo coverage` is an alias (in `.cargo/config.toml`) for `cargo llvm-cov`
 that fails if line coverage is below 85%. It needs `cargo install
@@ -784,9 +792,10 @@ The file is one JSON object:
   the same key (bytes that differ only in trailing zeros are one key).
   `cutover_at` is a whole number of seconds since the Unix epoch, at most
   30 days ahead.
-- A retiring key drains until `cutover_at + max_proof_ttl_seconds + 120`
-  seconds (120 s is the clock-skew ceiling, used until a skew setting
-  exists). While it drains, a consumption also writes a row under it; from
+- A retiring key drains until `cutover_at + max_proof_ttl_seconds + 240`
+  seconds (twice the clock-skew ceiling of 120 s, the skew a proof's `iat`
+  may be ahead and the skew its `exp` may be behind, used until a skew
+  setting exists). While it drains, a consumption also writes a row under it; from
   then on, nothing is. A drain that has already ended is a WARN naming the
   key's position in `retiring`, not a refusal: remove the key from the file.
 - An invalid file or key file refuses the start (exit 1). The refusal names
@@ -804,7 +813,7 @@ What the service cannot detect, and the deployment must keep:
 - A proof's lifetime is `exp − iat`, `iat` required; one longer than
   `max_proof_ttl_seconds` is to be refused (M2 WP9). Do not lower
   `max_proof_ttl_seconds` while a key drains, and cut over with a lower
-  value only once the old value plus 120 s has passed since the last
+  value only once the old value plus 240 s has passed since the last
   replica with the old value stopped: a proof it accepted could otherwise
   outlive the shorter drain.
 - Every replica's files must agree (the same versions, key bytes,

@@ -703,7 +703,7 @@ async fn replay_keys() -> Result<Option<ReplayKeys>, String> {
         if retiring.drain_until() <= now {
             tracing::warn!(
                 "retiring key {} of {REPLAY_KEYS_FILE_VAR} has drained (its cutover_at plus \
-                 max_proof_ttl_seconds plus 120 seconds has passed): nothing is written under \
+                 max_proof_ttl_seconds plus 240 seconds has passed): nothing is written under \
                  it any more, so it may be removed from the file",
                 index + 1
             );

@@ -19,9 +19,11 @@
 //! ```
 //!
 //! A retiring key drains until `drain_until = cutover_at +
-//! max_proof_ttl_seconds + 120` seconds after the Unix epoch, 120 s being
-//! the clock-skew ceiling (lifetimes, OQ-LT-16) until a skew setting
-//! exists: the drain rule of the migrations README ("keep replay detection
+//! max_proof_ttl_seconds + 240` seconds after the Unix epoch, 240 s being
+//! twice the clock-skew ceiling of 120 s (lifetimes, OQ-LT-16; twice
+//! until a skew setting exists, since a proof is accepted while `iat` is
+//! the skew ahead and until `exp` is the skew behind, so for its lifetime
+//! plus both after it was first consumed): the drain rule of the migrations README ("keep replay detection
 //! across digest-key rotation with a drain deadline"). While it drains, a
 //! consumption writes a row under it too, its `retain_until` capped at
 //! `drain_until`; from `drain_until` on, nothing is written under it
@@ -46,7 +48,7 @@
 //! - a version ID is never reused with other key bytes, and a retiring key
 //!   is not dropped from the file before its drain ends;
 //! - `max_proof_ttl_seconds` is not lowered while a key drains, and a
-//!   cutover uses a lower value only once the old value plus 120 s has
+//!   cutover uses a lower value only once the old value plus 240 s has
 //!   passed since the last replica with the old value stopped;
 //! - every replica's files agree (the same versions, bytes, `cutover_at`
 //!   and `max_proof_ttl_seconds`).
@@ -103,9 +105,11 @@ pub const MAX_RETIRING_KEYS: usize = MAX_ASSERTION_SET - 1;
 const DEFAULT_MAX_PROOF_TTL_SECONDS: u64 = 3600;
 /// The bounds of `max_proof_ttl_seconds`.
 const MAX_PROOF_TTL_SECONDS: std::ops::RangeInclusive<u64> = 60..=86_400;
-/// The clock-skew ceiling (lifetimes, OQ-LT-16), added to every drain
-/// until a skew setting exists.
-const SKEW_CEILING_SECONDS: u64 = 120;
+/// Added to every drain: the clock-skew ceiling of 120 s (lifetimes,
+/// OQ-LT-16) twice, the skew by which a proof's `iat` may be ahead and the
+/// skew its `exp` may be behind (see the module docs), until a skew setting
+/// exists.
+const DRAIN_SKEW_SECONDS: u64 = 2 * 120;
 /// The bounds of a key file's length, in bytes: at least the HMAC-SHA-256
 /// output, at most its block (a longer key would be hashed first).
 const KEY_LENGTH: std::ops::RangeInclusive<usize> = 32..=64;
@@ -371,7 +375,7 @@ impl RetiringKey {
         &self.key
     }
 
-    /// `cutover_at + max_proof_ttl_seconds + 120` seconds after the Unix
+    /// `cutover_at + max_proof_ttl_seconds + 240` seconds after the Unix
     /// epoch: a consumption before it writes a row under this key too, one
     /// at or after it does not.
     pub fn drain_until(&self) -> SystemTime {
@@ -581,12 +585,12 @@ fn is_valid_version(version: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-/// `cutover_at + max_proof_ttl_seconds + 120` seconds after the Unix epoch,
+/// `cutover_at + max_proof_ttl_seconds + 240` seconds after the Unix epoch,
 /// or `None` when it overflows or the system clock cannot represent it.
 fn drain_until(cutover_at: u64, max_proof_ttl_seconds: u64) -> Option<SystemTime> {
     let seconds = cutover_at
         .checked_add(max_proof_ttl_seconds)?
-        .checked_add(SKEW_CEILING_SECONDS)?;
+        .checked_add(DRAIN_SKEW_SECONDS)?;
     UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
 }
 
@@ -763,7 +767,7 @@ mod tests {
         assert_eq!(keys.current().version(), "r2");
         assert_eq!(keys.retiring().len(), 1);
         assert_eq!(keys.retiring()[0].key().version(), "r1");
-        assert_eq!(keys.retiring()[0].drain_until(), at(1_000_000 + 600 + 120));
+        assert_eq!(keys.retiring()[0].drain_until(), at(1_000_000 + 600 + 240));
         // The digests are the keys' own: r2 is 64 bytes of 0x22, r1 32 of
         // 0x11.
         assert_eq!(
@@ -798,7 +802,7 @@ mod tests {
             })))
             .unwrap()
             .unwrap();
-        assert_eq!(keys.retiring()[0].drain_until(), at(3600 + 120));
+        assert_eq!(keys.retiring()[0].drain_until(), at(3600 + 240));
     }
 
     #[test]
@@ -1152,15 +1156,15 @@ mod tests {
 
     #[test]
     fn the_drain_is_the_cutover_plus_the_proof_lifetime_plus_the_skew_ceiling() {
-        assert_eq!(drain_until(0, 60), Some(at(180)));
-        assert_eq!(drain_until(1_798_761_600, 3600), Some(at(1_798_765_320)));
-        assert_eq!(drain_until(1_798_761_600, 86_400), Some(at(1_798_848_120)));
+        assert_eq!(drain_until(0, 60), Some(at(300)));
+        assert_eq!(drain_until(1_798_761_600, 3600), Some(at(1_798_765_440)));
+        assert_eq!(drain_until(1_798_761_600, 86_400), Some(at(1_798_848_240)));
         // Overflow of the sum, at either addition, refuses.
         assert_eq!(drain_until(u64::MAX, 60), None);
-        assert_eq!(drain_until(u64::MAX - 60 - 119, 60), None);
+        assert_eq!(drain_until(u64::MAX - 60 - 239, 60), None);
         // The largest sum is what the system clock makes of it.
         assert_eq!(
-            drain_until(u64::MAX - 60 - 120, 60),
+            drain_until(u64::MAX - 60 - 240, 60),
             UNIX_EPOCH.checked_add(Duration::from_secs(u64::MAX))
         );
         // A sum past what `SystemTime` holds (i64 seconds on Unix) refuses.
@@ -1168,7 +1172,7 @@ mod tests {
         {
             let beyond = u64::try_from(i64::MAX).unwrap();
             assert_eq!(drain_until(beyond, 60), None);
-            let last = beyond - 60 - 120;
+            let last = beyond - 60 - 240;
             assert_eq!(
                 drain_until(last, 60),
                 Some(UNIX_EPOCH + Duration::from_secs(beyond))
@@ -1191,9 +1195,9 @@ mod tests {
 
     #[test]
     fn a_retiring_key_is_written_only_before_its_drain_ends() {
-        // max_proof_ttl_seconds 600: r1's drain ends at 1000 + 720.
+        // max_proof_ttl_seconds 600: r1's drain ends at 1000 + 840.
         let keys = key_files().parse(&full(1000)).unwrap().unwrap();
-        let drain = at(1720);
+        let drain = at(1840);
         let versions = |when: SystemTime| -> Vec<(String, Option<SystemTime>)> {
             keys.keys_at(when)
                 .map(|(key, cap)| (key.version().to_owned(), cap))
@@ -1400,7 +1404,7 @@ mod tests {
             keys.current().digest(b"m"),
             ReplayKey::new(String::new(), &bytes(0x22, 64)).digest(b"m")
         );
-        assert_eq!(keys.retiring()[0].drain_until(), at(7 + 3600 + 120));
+        assert_eq!(keys.retiring()[0].drain_until(), at(7 + 3600 + 240));
         assert_eq!(
             ReplayKeys::from_lookup(lookup(&directory)).unwrap_err(),
             ReplayKeysError::Unreadable
