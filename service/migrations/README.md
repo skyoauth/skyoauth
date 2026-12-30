@@ -946,13 +946,15 @@ The database does not enforce these rules; the service must:
   accepted and not claimed safe: T11.7 must still use strict Ed25519
   verification, and T24.3's "fake keys" negative stays the acceptance
   test. Validation is CPU-bound (about 8.8 ms per Ed25519 key in release,
-  about 0.18 s per 20-key set): the wiring PR must run it on bounded
-  blocking workers (`spawn_blocking` with a limit), and T11.7 must build
-  its key cache once per version, not re-parse per request. Provisional
-  lead picks, 2026-11-22: the keys of `parse_stored` are not
-  verifier-ready (no point checks ran), so the T11.7 verifier's key cache
-  is built from a full `validate_keyset(&stored, &KNOWN_ALGORITHMS)` pass
-  per version, never from `parse_stored`, and a row written before the
+  about 0.18 s per 20-key set): the write path runs it on bounded
+  blocking workers (`spawn_blocking` with a limit), and the T11.7 verifier
+  (`skyoauth_service::verifier`) keeps what each version parsed to, not
+  re-parsing per request, and parses inline (no blocking pool before
+  authentication). Provisional lead picks, 2026-11-22: the keys of
+  `parse_stored` are not verifier-ready (no point checks ran), so the
+  verifier's key cache is built from a full parse per version
+  (`parse_jwk_set` with `KNOWN_ALGORITHMS`, the checks of
+  `validate_keyset`), never from `parse_stored`, and a row written before the
   keyset write path, or an imported row, gets that full pass too (a
   separate verifier type, such as `VerifierKeys`, stays an option); and
   the raw registry writer `create_trust_keyset_version` stores any

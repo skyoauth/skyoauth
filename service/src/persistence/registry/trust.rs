@@ -1,5 +1,6 @@
 //! Trust keysets, their versions and trust sources (`0004`). All three are
-//! tenant-owned, so every read and update names the tenant.
+//! tenant-owned, so every read and update names the tenant, but the
+//! selected-source verifier's read of a source by its ID.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -559,6 +560,63 @@ impl FromRow<'_, PgRow> for KeysetVersionText {
             revision: row.try_get("revision")?,
         })
     }
+}
+
+/// The trust source `id`, whatever its tenant, as [`TrustSourceText`];
+/// `None` if there is none. For the selected-source verifier
+/// ([`crate::verifier`]) only: the caller has no tenant yet and takes it
+/// from the row (an ID is unique across tenants). Every other read names a
+/// tenant.
+pub(crate) async fn read_selected_source<'e>(
+    executor: impl PgExecutor<'e>,
+    id: &str,
+) -> Result<Option<TrustSourceText>, RegistryError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        source_text_columns!(),
+        " FROM trust_source WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(executor)
+    .await?)
+}
+
+/// An enabled keyset version as the verifier reads it: [`KeysetVersionText`]
+/// and the stored fingerprint.
+pub(crate) struct SelectedVersion {
+    pub(crate) version: KeysetVersionText,
+    pub(crate) fingerprint: String,
+}
+
+impl FromRow<'_, PgRow> for SelectedVersion {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            version: KeysetVersionText::from_row(row)?,
+            fingerprint: row.try_get("fingerprint")?,
+        })
+    }
+}
+
+/// [`read_enabled_keyset_versions`] with each version's fingerprint, for the
+/// verifier. Takes no lock of its own.
+pub(crate) async fn read_selected_versions<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    keyset_id: &str,
+) -> Result<Vec<SelectedVersion>, RegistryError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT id, public_jwks::text AS public_jwks, ",
+        micros!("effective_at"),
+        ", ",
+        micros!("expires_at"),
+        ", status, revision, fingerprint FROM trust_keyset_version \
+         WHERE tenant_id = $1 AND keyset_id = $2 AND status = 'enabled' \
+         ORDER BY id COLLATE \"C\""
+    ))
+    .bind(tenant_id)
+    .bind(keyset_id)
+    .fetch_all(executor)
+    .await?)
 }
 
 /// The enabled versions of the keyset `keyset_id` of `tenant_id`, by ID,

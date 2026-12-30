@@ -1158,4 +1158,13 @@ fn errors_and_debug_name_no_token_content() {
     let debug = format!("{proof:?}");
     assert!(!debug.contains(MARKER), "{debug}");
     assert!(!debug.contains(ISSUER), "{debug}");
+    // The times are claims too.
+    let times = [
+        Some(proof.issued_at()),
+        proof.not_before(),
+        Some(proof.expires_at()),
+    ];
+    for time in times.into_iter().flatten() {
+        assert!(!debug.contains(&time.to_string()), "{debug}");
+    }
 }

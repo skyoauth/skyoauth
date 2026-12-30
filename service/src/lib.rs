@@ -29,6 +29,7 @@ pub mod public_http;
 pub mod replay_keys;
 pub mod runtime;
 pub mod trust;
+pub mod verifier;
 
 /// Response body of `GET /healthz`.
 #[derive(Debug, Serialize)]
