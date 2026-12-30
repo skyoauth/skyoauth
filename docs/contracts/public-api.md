@@ -597,7 +597,7 @@ codes and their statuses are the admin wire error catalogue's,
   stored column in the database, never a decoded copy); a full replace that
   echoes the `GET`'s `"proof_bounds":null` of a too-deep row is 400
   `invalid_request` (`null` is not an object; the body is checked before
-  the store is read), and the clamped bounds of a row beyond range, echoed,
+  the source is read), and the clamped bounds of a row beyond range, echoed,
   are a widening change like any other bounds. A body
   with any member more (`acknowledge_widening` included) is a
   full-replace body, whose every member is then required, and a short
@@ -627,11 +627,12 @@ codes and their statuses are the admin wire error catalogue's,
   credential, the trust anchor reference below included, in a read
   transaction of its own; then the body. No byte of the body is read for a
   credential that authenticates no one, so a revoked credential with a bad
-  body is 401 `unauthenticated`, and a store that fails that check is 503
-  `auth_unavailable` with `Retry-After: 1`, whatever the failure, as nothing
-  was written. An answer given before the body was read to its end carries
-  `Connection: close`. The write's transaction checks the credential again,
-  as does the approve's read, so a credential revoked meanwhile is 401. A
+  body is 401 `unauthenticated`. Every 503 from that check or from the
+  approve's read carries `Retry-After: 1`, a pool or connection failure
+  included, as nothing was written. An answer given before the body was read
+  to its end carries `Connection: close`. The write's transaction checks the
+  credential again, as does the approve's read, so a credential revoked
+  meanwhile is 401. A
   request without a body has its path and query checked before the store is
   read. A path or method that no admin
   route serves is that 401 without a verified peer and 404 `not_found`

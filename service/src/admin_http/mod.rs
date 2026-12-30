@@ -367,10 +367,11 @@
 //! plan is parsed only once that transaction has ended, so a keyset
 //! create's parse waits for a Stage A worker holding no connection); a
 //! wait past a bound there is the same 503 with `Retry-After: 1`, before
-//! anything is written, and so is every other 503 of the credential check,
-//! whatever its failure. The approve's read authenticates the credential
-//! again in its own transaction, so one revoked since the check is 401, not
-//! the approver's 403. Then, in the write's transaction (after those
+//! anything is written. Every 503 from the credential check or the approve's
+//! read carries `Retry-After: 1`, a pool or connection failure included.
+//! The approve's read authenticates the credential again in its own
+//! transaction, so one revoked since the check is 401, not the approver's
+//! 403. Then, in the write's transaction (after those
 //! bounded pre-reads have ended, and after its own timeouts' statement),
 //! the anchored check (D5; see "401 versus 403") and
 //! [`authenticate_operator`](crate::persistence::registry::authenticate_operator)
@@ -2020,7 +2021,7 @@
 //! | (principal, service identity) | a tenant `{tenant}` that does not exist, or a principal or service identity that does not exist, is of another tenant or (a principal) is human (after the caller's `trust_admin` role, before any other read and before the library call of a write, so before its refusals) | 404 | `not_found` |
 //! | (principal binding) | a tenant `{tenant}` that does not exist, or a binding that does not exist, is of another tenant, or whose trust source or workload principal is not there (after the caller's `trust_admin` role, before any other read and before the library call of a write, so before its refusals) | 404 | `not_found` |
 //! | (service grant) | a tenant `{tenant}` that does not exist, or a grant that does not exist, is of another tenant, or whose actor or target is not there (after the caller's `trust_admin` role, before any other read and before the library call of a write, so before its refusals) | 404 | `not_found` |
-//! | (service grant) | a create's or full replace's `valid_until` outside the registry's range (from the request's bytes, before the credential) | 400 | `invalid_request` |
+//! | (service grant) | a create's or full replace's `valid_until` outside the registry's range (from the body's bytes, after the extractor's credential check and before the write's transaction) | 400 | `invalid_request` |
 //! | (request) | unknown path or method, `HEAD` included | 404 | `not_found` |
 //! | (read, write) | a checked peer whose credential's `trust_anchor_ref` is not, byte for byte, one of the trust anchor references its chain verified under, or that has no credential row (the anchored check, in the request's first transaction, before the credential and the binding are read: a binding that would answer 200 or 403 is never reached; for a write with a body it is before the body is read, so a malformed body is 401 too) | 401 | `unauthenticated` |
 //! | (read, write) | a checked peer whose anchor matched and whose credential's stored `key_algorithm` the signature algorithm policy marks `blocked` (the anchored check, the same statement; slice 4), with a WARN `signature_algorithm.blocked` | 401 | `unauthenticated` |
