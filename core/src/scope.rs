@@ -195,6 +195,14 @@ fn check_token(token: &[u8]) -> (valid: bool)
     true
 }
 
+/// Whether `token` is a scope token, for the crate's other decisions.
+pub(crate) fn is_scope_token(token: &[u8]) -> (valid: bool)
+    ensures
+        valid == is_token(token@),
+{
+    check_token(token)
+}
+
 fn check_ceilings(ceilings: &ScopeCeilings, token: &[u8]) -> (inside: bool)
     ensures
         inside == within(*ceilings, token@),
