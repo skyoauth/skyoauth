@@ -1131,9 +1131,20 @@ async fn a_stalled_http_client_does_not_hold_the_exit() {
     // and the server has stopped reading.
     let requests = b"GET /healthz HTTP/1.1\r\nhost: localhost\r\n\r\n".repeat(1024);
     let filling = Instant::now();
-    while std::io::Write::write_all(&mut client, &requests).is_ok() {
+    let stalled = loop {
+        if let Err(err) = std::io::Write::write_all(&mut client, &requests) {
+            break err;
+        }
         assert!(filling.elapsed() < EXIT_DEADLINE, "the server still reads");
-    }
+    };
+    // A write timeout, not a connection the server already dropped.
+    assert!(
+        matches!(
+            stalled.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+        "{stalled:?}"
+    );
     let asked = Instant::now();
     server.sigterm();
     assert_eq!(
@@ -1144,6 +1155,12 @@ async fn a_stalled_http_client_does_not_hold_the_exit() {
     );
     let waited = asked.elapsed();
     let logs = server.logs();
+    // The write that stalled came after the filling began.
+    let since_filling = filling.elapsed();
+    assert!(
+        since_filling >= Duration::from_secs(10),
+        "{since_filling:?}\n{logs}"
+    );
     assert!(waited < Duration::from_secs(13), "{waited:?}\n{logs}");
     assert!(
         !logs.contains("connections still open after the drain's grace were aborted"),

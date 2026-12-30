@@ -67,7 +67,7 @@ use axum::{
     BoxError, Router,
     body::{Body, Bytes},
     extract::Request,
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, Version, header},
     response::{IntoResponse, Response},
 };
 use hyper::{
@@ -251,8 +251,9 @@ impl ConnectionService {
     /// under the handler bound. `Connection: close` on a probe connection's
     /// answer and on one given before the body was read to its end.
     async fn respond(&self, request: Request<Incoming>) -> Response {
+        let version = request.version();
         if self.admitted == Admitted::Probe && !is_probe(&request) {
-            let mut refused = closing(bare(StatusCode::SERVICE_UNAVAILABLE));
+            let mut refused = closing(bare(StatusCode::SERVICE_UNAVAILABLE), version);
             refused
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
@@ -266,7 +267,7 @@ impl ConnectionService {
             .is_some_and(|length| length > max_body)
         {
             tracing::debug!("a request body over the size bound was refused");
-            return closing(bare(StatusCode::PAYLOAD_TOO_LARGE));
+            return closing(bare(StatusCode::PAYLOAD_TOO_LARGE), version);
         }
         let timed_out = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(request.body().is_end_stream()));
@@ -294,7 +295,7 @@ impl ConnectionService {
             tracing::debug!("a request body was not read within its bound");
         }
         if self.admitted == Admitted::Probe || !finished.load(Ordering::Relaxed) {
-            response = closing(response);
+            response = closing(response, version);
         }
         response
     }
@@ -317,8 +318,11 @@ fn bare(status: StatusCode) -> Response {
 }
 
 /// `response` with `Connection: close`, after which `hyper` closes the
-/// connection.
-fn closing(mut response: Response) -> Response {
+/// connection, in the request's `version`: to an HTTP/1.0 request asking for
+/// keep-alive, `hyper` would add `keep-alive` to an HTTP/1.1 answer's
+/// `Connection` field.
+fn closing(mut response: Response, version: Version) -> Response {
+    *response.version_mut() = version;
     response
         .headers_mut()
         .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -617,6 +621,15 @@ mod tests {
         let answer = until_closed(&mut client).await;
         assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
         assert!(answer.contains("connection: close\r\n"), "{answer}");
+
+        // An HTTP/1.0 request asking for keep-alive is told `close` alone.
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let old = b"POST /echo HTTP/1.0\r\nconnection: keep-alive\r\ncontent-length: 17\r\n\r\n";
+        client.write_all(old).await.unwrap();
+        let answer = until_closed(&mut client).await;
+        assert!(answer.starts_with("HTTP/1.0 413"), "{answer}");
+        assert!(answer.contains("connection: close\r\n"), "{answer}");
+        assert!(!answer.contains("keep-alive"), "{answer}");
     }
 
     /// A chunked body that grows past the size bound fails the handler's
@@ -697,6 +710,7 @@ mod tests {
         };
         let (addr, stop, server) = started(bounds).await;
         let mut client = TcpStream::connect(addr).await.unwrap();
+        let asked = Instant::now();
         client
             .write_all(b"GET /large HTTP/1.1\r\nhost: localhost\r\n\r\n")
             .await
@@ -713,6 +727,10 @@ mod tests {
             .await
             .expect("the stalled write does not hold the exit")
             .unwrap();
+        // Dropped at the bound given, not before it and not at the default.
+        let waited = asked.elapsed();
+        assert!(waited >= SHORT, "{waited:?}");
+        assert!(waited < SHORT + Duration::from_secs(5), "{waited:?}");
         let mut read = status.len();
         let mut buffer = vec![0; 64 * 1024];
         while let Ok(Ok(n @ 1..)) = timeout(DEADLINE, client.read(&mut buffer)).await {
