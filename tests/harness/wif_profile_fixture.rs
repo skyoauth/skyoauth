@@ -73,6 +73,21 @@ fn changed(catalogue: &Value, case: &Value) -> Value {
     token
 }
 
+/// An opaque ID (IR-024): any string that is not empty, whatever its prefix.
+fn opaque(value: &Value) -> bool {
+    value.as_str().is_some_and(|id| !id.is_empty())
+}
+
+/// A space-separated list of RFC 6749 `scope-token`s (IR-060, IR-066).
+fn scope_tokens(scope: &str) -> bool {
+    scope.split(' ').all(|token| {
+        !token.is_empty()
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+    })
+}
+
 /// The rules of a verifier that `token` breaks. A rule about a claim is
 /// judged only where the claim is there, so a missing claim breaks one rule.
 fn broken(verifier: &Value, token: &Value) -> BTreeSet<&'static str> {
@@ -107,10 +122,18 @@ fn broken(verifier: &Value, token: &Value) -> BTreeSet<&'static str> {
     refuse("TP-032", wrong("aud", &|v| *v == verifier["audience"]));
     refuse("TP-034", wrong("scope", &Value::is_string));
     refuse(
-        "TP-035",
-        wrong("skyoauth_policy_revision", &|v| {
-            v.as_str().is_some_and(|id| id.starts_with("polrev_"))
-        }),
+        "IR-066",
+        claims
+            .get("scope")
+            .and_then(Value::as_str)
+            .is_some_and(|scope| !scope_tokens(scope)),
+    );
+    refuse("TP-035", wrong("skyoauth_policy_revision", &opaque));
+    refuse(
+        "IR-024",
+        ["sub", "skyoauth_tenant", "skyoauth_grant"]
+            .iter()
+            .any(|name| wrong(name, &opaque)),
     );
     refuse("TP-021", wrong("skyoauth_profile", &|v| v == "wif"));
     refuse(
@@ -131,10 +154,8 @@ fn broken(verifier: &Value, token: &Value) -> BTreeSet<&'static str> {
         mode == Some("direct") && claims.contains_key("act"),
     );
     if let Some(act) = claims.get("act").filter(|_| mode == Some("delegation")) {
-        refuse(
-            "TP-046",
-            act.get("iss") != Some(&verifier["issuer"]) || !act["sub"].is_string(),
-        );
+        refuse("TP-040", !act.get("sub").is_some_and(opaque));
+        refuse("TP-046", act.get("iss") != Some(&verifier["issuer"]));
     }
     refuse(
         "TP-045",
@@ -172,7 +193,7 @@ fn constraint_rules(
     if !allowlist {
         return;
     }
-    let dimensions: Vec<&str> = verifier["constraint_dimensions"]
+    let dimensions: Vec<&str> = verifier["required_dimensions"]
         .as_array()
         .expect("dimensions")
         .iter()
@@ -191,7 +212,7 @@ fn constraint_rules(
             !constraints
                 .get(*name)
                 .and_then(Value::as_array)
-                .is_some_and(|values| !values.is_empty() && values.iter().all(Value::is_string))
+                .is_some_and(|values| !values.is_empty() && values.iter().all(opaque))
         }),
     );
 }
@@ -209,6 +230,24 @@ fn issuer_broken(token: &Value) -> BTreeSet<&'static str> {
         rules.insert("T20.2");
     }
     rules
+}
+
+#[test]
+fn catalogue_envelope() {
+    let catalogue = catalogue();
+    assert_eq!(catalogue["fixture_version"], 1);
+    assert_eq!(catalogue["kind"], "token_profile_catalogue");
+    assert_eq!(catalogue["catalogue"], "wif");
+    let verifier = &catalogue["verifier"];
+    assert_eq!(verifier["max_lifetime_seconds"], 300);
+    assert_eq!(
+        verifier["algorithms"],
+        serde_json::json!(["ES256", "ES384"])
+    );
+    assert_eq!(
+        verifier["required_dimensions"],
+        serde_json::json!(["environments", "projects"])
+    );
 }
 
 #[test]
