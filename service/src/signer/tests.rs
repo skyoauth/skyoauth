@@ -15,6 +15,8 @@ use super::*;
 use crate::jwk::{KNOWN_ALGORITHMS, PublicJwk, parse_jwk_set};
 use crate::jws::verify_signature;
 
+mod finalized;
+
 /// The signing key directory of the in-memory files.
 const DIR: &str = "/run/skyoauth-signing-keys";
 /// The key file's name, a marker no error or `Debug` may show.

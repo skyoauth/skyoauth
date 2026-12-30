@@ -382,11 +382,12 @@ selected version's window, and `finish_reusable` checks the keyset and
 version rows against them. The single-use path (`finish_consumption`) is
 still to come.
 
-WP6 obligation: the core's `VerifiedEvidence` names its source and no tenant,
-so the adapter that makes it of `SourceEvidence` refuses, before
-`decide_exchange` and so before either path, evidence whose `tenant_id` is not
-the source row's (equivalently the decision's, which the core requires of the
-source and the grant), with a test of that refusal.
+WP6 obligation: the core's `VerifiedEvidence` names its source and no tenant.
+The pull request that adds the adapter from `SourceEvidence` also carries the
+verifying tenant in `VerifiedEvidence`, so that the core refuses, before either
+path, evidence whose tenant is not the source row's (lead decision, rather than
+a check left to the adapter), with a test of that refusal. Until then the
+caller's duty stated in `skyoauth_core::finish` holds.
 
 Follow-up, for the work package that adds the first production caller of the
 service's `match_binding`: tighten `EligibleBindings`
