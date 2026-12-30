@@ -318,6 +318,18 @@ fn core_select(
     })))
 }
 
+/// Every order of every choice of distinct `ids`, none included.
+fn distinct_orders<'a>(ids: &[&'a str]) -> Vec<Vec<&'a str>> {
+    let mut orders = sequences(ids, ids.len());
+    orders.retain(|order| {
+        order
+            .iter()
+            .enumerate()
+            .all(|(at, id)| !order[..at].contains(id))
+    });
+    orders
+}
+
 /// Up to three rows with distinct IDs, in every order, every policy and
 /// every evidence of [`claim_maps`]. Both sides select the same input row,
 /// with its ID and revision, or none.
@@ -327,13 +339,7 @@ fn bindings_agree_over_every_small_grant() {
     // case-insensitive one.
     let ids = ["a", "ab", "B"];
     let maps = claim_maps();
-    let mut orders = sequences(&ids, 3);
-    orders.retain(|order| {
-        order
-            .iter()
-            .enumerate()
-            .all(|(at, id)| !order[..at].contains(id))
-    });
+    let orders = distinct_orders(&ids);
     // None, one, two and three of three.
     assert_eq!(orders.len(), 1 + 3 + 6 + 6);
     let places: Vec<usize> = (0..maps.len()).collect();
@@ -746,7 +752,10 @@ fn the_exchange_selects_the_binding_the_service_does() {
         ..Scopes::default()
     };
     let (mut selected, mut none) = (0, 0);
-    for order in [["b1", "b2", "b3"], ["b3", "b1", "b2"], ["b2", "b3", "b1"]] {
+    let mut orders = distinct_orders(&["b1", "b2", "b3"]);
+    orders.retain(|order| order.len() == 3);
+    assert_eq!(orders.len(), 6);
+    for order in &orders {
         for first in &policies {
             for second in &policies {
                 for third in &policies {
@@ -793,15 +802,16 @@ fn the_exchange_selects_the_binding_the_service_does() {
 
 /// The decision issues the scopes both resolvers answer, and refuses the
 /// scope when they do: every choice of the ceilings, the target service
-/// absent too, and of the requested and default scopes.
+/// absent too, and of the requested and default scopes, over two tokens that
+/// differ only in case.
 #[test]
 fn the_exchange_issues_the_scopes_the_resolvers_answer() {
-    let subsets: [Vec<&str>; 4] = [vec![], vec!["a"], vec!["b"], vec!["a", "b"]];
+    let subsets: [Vec<&str>; 4] = [vec![], vec!["a"], vec!["A"], vec!["a", "A"]];
     let targets: Vec<Option<Vec<&str>>> = std::iter::once(None)
         .chain(subsets.iter().cloned().map(Some))
         .collect();
     let lists: Vec<Option<Vec<&str>>> = std::iter::once(None)
-        .chain(sequences(&["b", "a"], 2).into_iter().map(Some))
+        .chain(sequences(&["a", "A"], 2).into_iter().map(Some))
         .collect();
     let rows = [("b1", vec![("sub", "x")])];
     let mut outcomes = Outcomes::default();
