@@ -720,6 +720,8 @@ pub(crate) use trust::{
     TrustSourcePage, TrustSourceText, list_trust_source_page, lock_trust_source_text_shared,
     read_trust_source_text,
 };
+// Crate-private: the selected-source verifier's reads (`crate::verifier`).
+pub(crate) use trust::{SelectedVersion, read_selected_source, read_selected_versions};
 
 use sqlx::{FromRow, Row, postgres::PgRow};
 

@@ -169,7 +169,8 @@
 //!   `kty` `oct` and `AKP`, the curves `secp256k1`, `Ed448` and `X25519`;
 //!   an RSA modulus of 1024 or 2047 bits (`RsaModulusTooSmall`), 8193 bits,
 //!   even or with a leading zero octet, an exponent of 3 or 65535, even
-//!   (65538), with a leading zero octet or of 33 octets; a 31-octet P-256
+//!   (65538), with a leading zero octet, of 34 bits or of 33 octets; a
+//!   31-octet P-256
 //!   `x`, an `x` not below `p`, a point off the curve; and malformed
 //!   members: no `kty`, `kid` or `y`, a `kty`, `kid` or `y` of the wrong
 //!   JSON type, a `kid` of 0 or 129 bytes or with a space or a quote, an
@@ -181,7 +182,7 @@
 //!   Private members and `x5u`, `x5c`, `jku` are A05's
 //!   (`tests/security/a05.rs`) and not repeated here
 //!   (`a04_neg_upload_checks_refuse_a_bad_key_set_before_any_write`). The
-//!   bounds (20 keys, 64 KiB, 2048 to 8192 bits, 65537, 32 octets, 128
+//!   bounds (20 keys, 64 KiB, 2048 to 8192 bits, 65537, 33 bits, 128
 //!   bytes) are `jwk`'s inferred picks, written out here, in no spec.
 //! - **Negative, allowed set at create.** A set that Stage A accepted with
 //!   the default algorithms, given to `trust::submit_create_version` with a
@@ -3053,7 +3054,7 @@ async fn a04_neg_upload_checks_refuse_a_bad_key_set_before_any_write() {
             key(1, JwkError::UnsupportedCurve),
         ),
         // RSA strength: modulus 2048 to 8192 bits, odd, minimal; exponent
-        // 65537 or more, odd, at most 32 octets, minimal.
+        // 65537 or more, odd, at most 33 bits, minimal.
         (
             "a 1024-bit modulus",
             after_good(rsa_parts("bad", &modulus(1024), &[1, 0, 1])),
@@ -3119,6 +3120,16 @@ async fn a04_neg_upload_checks_refuse_a_bad_key_set_before_any_write() {
             after_good(rsa_parts("bad", &modulus(2048), &[0, 1, 0, 1])),
             default,
             key(1, JwkError::RsaExponentLeadingZero),
+        ),
+        (
+            "a 34-bit exponent",
+            after_good(rsa_parts(
+                "bad",
+                &modulus(2048),
+                &[0x03, 0xff, 0xff, 0xff, 0xff],
+            )),
+            default,
+            key(1, JwkError::RsaExponentTooLong),
         ),
         (
             "a 33-octet exponent",
