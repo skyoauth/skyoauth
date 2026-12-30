@@ -17,7 +17,7 @@ pub(super) struct Checked {
     pub(super) subject: Option<String>,
     pub(super) jti: Option<String>,
     pub(super) issued_at: u64,
-    pub(super) not_before: u64,
+    pub(super) not_before: Option<u64>,
     pub(super) expires_at: u64,
     pub(super) claims: Map<String, Value>,
 }
@@ -96,9 +96,13 @@ pub(super) fn check(value: Value, rules: &ProofRules<'_>, now: u64) -> Result<Ch
     let subject = optional_string(&claims, "sub")?;
     let jti = optional_string(&claims, "jti")?;
     let expires_at = numeric_date(&claims, "exp")?;
-    let not_before = numeric_date(&claims, "nbf")?;
+    // `nbf` is optional (lead ruling on #641): issuers omit it.
+    let not_before = claims
+        .contains_key("nbf")
+        .then(|| numeric_date(&claims, "nbf"))
+        .transpose()?;
     let issued_at = numeric_date(&claims, "iat")?;
-    if issued_at >= expires_at || not_before >= expires_at {
+    if issued_at >= expires_at || not_before.is_some_and(|nbf| nbf >= expires_at) {
         return Err(JwsError::EmptyLifetime);
     }
     if expires_at - issued_at > rules.max_lifetime.seconds() {
@@ -114,7 +118,7 @@ pub(super) fn check(value: Value, rules: &ProofRules<'_>, now: u64) -> Result<Ch
     if now >= expires_at + skew {
         return Err(JwsError::Expired);
     }
-    if not_before > latest_start {
+    if not_before.is_some_and(|nbf| nbf > latest_start) {
         return Err(JwsError::NotYetValid);
     }
     if issued_at > latest_start {

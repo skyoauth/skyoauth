@@ -8,14 +8,14 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::rsa::KeySize;
 use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING,
-    ECDSA_P521_SHA512_FIXED_SIGNING, EcdsaKeyPair, EcdsaSigningAlgorithm, Ed25519KeyPair, KeyPair,
-    RSA_PKCS1_SHA256, RSA_PSS_SHA256, RsaEncoding, RsaKeyPair,
+    ECDSA_P521_SHA512_FIXED_SIGNING, ED25519, EcdsaKeyPair, EcdsaSigningAlgorithm, Ed25519KeyPair,
+    KeyPair, RSA_PKCS1_SHA256, RSA_PSS_SHA256, RsaEncoding, RsaKeyPair, UnparsedPublicKey,
 };
 use serde_json::{Value, json};
 
 use super::*;
 use crate::jwk::point::is_ed25519_small_order_encoding;
-use crate::jwk::{KNOWN_ALGORITHMS, parse_jwk_set};
+use crate::jwk::{KNOWN_ALGORITHMS, PublicKey, parse_jwk_set, parse_stored};
 
 const ISSUER: &str = "https://issuer.example/ci";
 const AUDIENCE: &str = "https://skyoauth.example";
@@ -266,7 +266,7 @@ fn accepts_one_token_per_algorithm() {
         assert_eq!(proof.jti(), Some("8d3c2f0e-1b7a-4c55-9e0d-2a6f3b9c1d47"));
         assert_eq!(
             (proof.issued_at(), proof.not_before(), proof.expires_at()),
-            (NOW - 10, NOW - 310, NOW + 290)
+            (NOW - 10, Some(NOW - 310), NOW + 290)
         );
         assert_eq!(proof.string_claim("repository_owner_id"), Some("123456"));
         assert_eq!(proof.claims(), claims().as_object().unwrap());
@@ -726,6 +726,25 @@ fn an_unknown_kid_refuses_and_changes_no_trust() {
 }
 
 #[test]
+fn one_key_under_two_algorithms_is_a_conflicting_kid() {
+    // The same RSA material, so the same thumbprint, as `RS256` and `PS256`.
+    let rsa = key(Algorithm::Rs256);
+    let PublicKey::Rsa { n, e } = rsa.jwk.key() else {
+        panic!("an RSA key")
+    };
+    let as_ps256 = parse_key(json!({"kty": "RSA", "alg": "PS256",
+        "kid": kid(Algorithm::Rs256), "n": base64url::encode(n), "e": base64url::encode(e)}));
+    assert_eq!(rsa.jwk.thumbprint(), as_ps256.thumbprint());
+    let token = signed(Algorithm::Rs256, &claims().to_string());
+    for keys in [[&rsa.jwk, &as_ps256], [&as_ps256, &rsa.jwk]] {
+        assert_eq!(
+            verify_proof(&token, keys, &rules(), now()),
+            Err(JwsError::ConflictingKid)
+        );
+    }
+}
+
+#[test]
 fn a_conflicting_kid_refuses_whichever_key_signed() {
     let es256 = key(Algorithm::Es256);
     let other = generate(Algorithm::Es256, &kid(Algorithm::Es256));
@@ -828,11 +847,77 @@ fn refuses_an_ed25519_signature_with_a_small_order_r() {
     octets[..32].copy_from_slice(&identity);
     let forged = format!("{input}.{}", base64url::encode(&octets));
     assert_eq!(verify(&forged), Err(JwsError::Signature));
+
+    // A signature `aws-lc-rs` alone accepts, so only the `R` rule refuses
+    // it: made offline with the private scalar `a` of this key, `R` the
+    // identity and `S = SHA-512(R || A || M) a mod L`.
+    let x = "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw";
+    let token = "eyJhbGciOiJFZERTQSIsImtpZCI6IndlYWstciJ9.\
+        eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlL2NpIiwiYXVkIjoiaHR0cHM6Ly9za3lvYXV0aC5leGFtcGxl\
+        IiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAzMDB9.\
+        AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB3yHcyV7Vk5tfby6IjTkNzD5SMelAlRQ4jjdp662EuAg";
+    let jwk = parse_key(json!({"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA",
+        "kid": "weak-r", "x": x}));
+    let (input, signature) = token.rsplit_once('.').unwrap();
+    assert!(provider_accepts(x, input, signature));
+    assert_eq!(
+        verify_proof(token, [&jwk], &rules(), now()),
+        Err(JwsError::Signature)
+    );
+}
+
+/// What `aws-lc-rs` itself says of an Ed25519 signature.
+fn provider_accepts(x: &str, input: &str, signature: &str) -> bool {
+    UnparsedPublicKey::new(&ED25519, base64url::decode(x).unwrap())
+        .verify(input.as_bytes(), &base64url::decode(signature).unwrap())
+        .is_ok()
+}
+
+#[test]
+fn refuses_a_weak_ed25519_key_that_skipped_the_point_checks() {
+    // The identity (y = 1), and the same y written as p + 1.
+    let identity: Vec<u8> = std::iter::once(1).chain([0; 31]).collect();
+    let mut p_plus_one = vec![0xee];
+    p_plus_one.extend([0xff; 30]);
+    p_plus_one.push(0x7f);
+    // Under the identity key `S B = R` for every message: `R = B`, `S = 1`
+    // signs anything.
+    let mut base_point = vec![0x58];
+    base_point.extend([0x66; 31]);
+    let signature: Vec<u8> = base_point
+        .into_iter()
+        .chain(std::iter::once(1))
+        .chain([0; 31])
+        .collect();
+    let signature = base64url::encode(&signature);
+    let input = format!(
+        "{}.{}",
+        base64url::encode(header(Algorithm::EdDsa).as_bytes()),
+        base64url::encode(claims().to_string().as_bytes())
+    );
+    let token = format!("{input}.{signature}");
+    assert!(provider_accepts(
+        &base64url::encode(&identity),
+        &input,
+        &signature
+    ));
+    for x in [identity, p_plus_one] {
+        let set = json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA",
+            "kid": kid(Algorithm::EdDsa), "x": base64url::encode(&x)}]});
+        let stored = parse_stored(set.to_string()).unwrap();
+        assert_eq!(
+            verify_proof(&token, stored.keys(), &rules(), now()),
+            Err(JwsError::Signature)
+        );
+    }
 }
 
 #[test]
 fn refuses_missing_and_mistyped_claims() {
-    for name in ["iss", "aud", "exp", "nbf", "iat"] {
+    // `nbf` alone may be missing.
+    let no_nbf = verify(&signed(Algorithm::Es256, &without("nbf"))).unwrap();
+    assert_eq!(no_nbf.not_before(), None);
+    for name in ["iss", "aud", "exp", "iat"] {
         assert_eq!(
             verify(&signed(Algorithm::Es256, &without(name))),
             Err(JwsError::MissingClaim(name)),

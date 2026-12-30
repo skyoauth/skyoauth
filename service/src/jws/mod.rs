@@ -87,10 +87,11 @@
 //!    source's exact issuer, byte for byte. `aud` a string or a nonempty
 //!    array of distinct strings, every one of them among the source's
 //!    audiences (inferred: all, not one). `sub` and `jti`, when present,
-//!    nonempty strings (inferred). `exp`, `nbf` and `iat` required
-//!    (inferred for `nbf`), each a JSON integer from 0 to
-//!    [`MAX_NUMERIC_DATE`] (inferred: no fraction). `iat < exp` and
-//!    `nbf < exp` (inferred: a positive lifetime); `exp - iat` at most
+//!    nonempty strings (inferred). `exp` and `iat` required, `nbf`
+//!    optional and checked when present (lead ruling on #641: issuers
+//!    omit it), each a JSON integer from 0 to [`MAX_NUMERIC_DATE`]
+//!    (inferred: no fraction). `iat < exp` and `nbf < exp` (inferred: a
+//!    positive lifetime); `exp - iat` at most
 //!    [`ProofRules::max_lifetime`]. With the skew `s`: refused when
 //!    `now >= exp + s`, `nbf > now + s` or `iat > now + s` (RFC 7519
 //!    sections 4.1.4 and 4.1.5, `exp` exclusive and `nbf` inclusive). No
@@ -132,8 +133,11 @@
 //!
 //! The keys passed must come from a full [`crate::jwk::validate_keyset`]
 //! or [`crate::jwk::parse_jwk_set`] pass, whose point checks ran (the
-//! module docs of [`crate::jwk`], "Follow-ups"), never from
-//! [`crate::jwk::parse_stored`]: the types do not tell them apart.
+//! module docs of [`crate::jwk`], "Follow-ups"), not from
+//! [`crate::jwk::parse_stored`]: the types do not tell them apart. So the
+//! verifier does not rely on it for the one point that would let anyone
+//! sign: it refuses a weak Ed25519 public key itself (`aws-lc-rs` checks
+//! an EC point as it verifies).
 
 mod claims;
 mod header;
@@ -438,7 +442,7 @@ pub struct VerifiedProof {
     subject: Option<String>,
     jti: Option<String>,
     issued_at: u64,
-    not_before: u64,
+    not_before: Option<u64>,
     expires_at: u64,
     claims: Map<String, Value>,
 }
@@ -479,8 +483,8 @@ impl VerifiedProof {
         self.issued_at
     }
 
-    /// `nbf`, seconds since the Unix epoch.
-    pub fn not_before(&self) -> u64 {
+    /// `nbf`, when present, seconds since the Unix epoch.
+    pub fn not_before(&self) -> Option<u64> {
         self.not_before
     }
 

@@ -14,9 +14,11 @@
 //!   or above the group order and compares the encoding of the computed
 //!   `R` with the signature's, so a noncanonical `R` never verifies; an `R`
 //!   of order dividing 8 is refused before it is (inferred, the `R` rule of
-//!   strict verification). The key was refused at the parse when of small
-//!   order; a key with a torsion component is not refused, and the
-//!   verification is cofactorless.
+//!   strict verification). A public key that is of small order or not
+//!   canonically encoded is refused here too: the upload's parse checks
+//!   points, but [`crate::jwk::parse_stored`] does not, and under the
+//!   identity key anyone can sign. A key with a torsion component is not
+//!   refused, and the verification is cofactorless.
 
 use aws_lc_rs::signature::{
     self, ECDSA_P256_SHA256_FIXED, ECDSA_P384_SHA384_FIXED, ECDSA_P521_SHA512_FIXED,
@@ -25,7 +27,7 @@ use aws_lc_rs::signature::{
 };
 
 use super::JwsError;
-use crate::jwk::point::is_ed25519_small_order_encoding;
+use crate::jwk::point::{is_ed25519_small_order_encoding, is_weak_ed25519_key};
 use crate::jwk::{Algorithm, EcCurve, OkpCurve, PublicJwk, PublicKey};
 
 /// The length of an Ed25519 signature (RFC 8032 section 5.1.6).
@@ -74,7 +76,8 @@ pub(super) fn verify(key: &PublicJwk, message: &[u8], signature: &[u8]) -> Resul
             },
         ) => {
             let (r, _) = signature.split_at(ED25519_SIGNATURE_LEN / 2);
-            !is_ed25519_small_order_encoding(r)
+            !is_weak_ed25519_key(x)
+                && !is_ed25519_small_order_encoding(r)
                 && UnparsedPublicKey::new(&signature::ED25519, x)
                     .verify(message, signature)
                     .is_ok()

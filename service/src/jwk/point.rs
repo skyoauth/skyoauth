@@ -336,11 +336,24 @@ fn is_small_order_y(y: &Uint) -> bool {
 /// such an `R` never equals the canonical encoding the verification
 /// computes.
 pub(crate) fn is_ed25519_small_order_encoding(encoded: &[u8]) -> bool {
+    canonical_ed25519_y(encoded).is_some_and(|y| is_small_order_y(&y))
+}
+
+/// Whether the verifier must refuse `encoded`, 32 octets, as a public key:
+/// its `y` is not canonical or is that of a small-order point, under either
+/// sign bit (so `-0` too). It costs a few comparisons, for a key that may
+/// come from [`parse_stored`](super::parse_stored), which checks no point.
+pub(crate) fn is_weak_ed25519_key(encoded: &[u8]) -> bool {
+    canonical_ed25519_y(encoded).is_none_or(|y| is_small_order_y(&y))
+}
+
+/// The `y` of an encoding, its sign bit dropped, or `None` at or above `p`.
+fn canonical_ed25519_y(encoded: &[u8]) -> Option<Uint> {
     let mut big_endian: Vec<u8> = encoded.iter().rev().copied().collect();
     if let Some(top) = big_endian.first_mut() {
         *top &= 0x7f;
     }
-    below(&big_endian, &ED25519_P).is_some_and(|y| is_small_order_y(&y))
+    below(&big_endian, &ED25519_P)
 }
 
 #[cfg(test)]
