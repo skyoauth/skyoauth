@@ -34,6 +34,8 @@ Work plan from the lead's readiness consultation at main b60fb1c (M1a declared).
 
 - 12-30 ~00:40 merged: #635 (#583), #636 (minkgw request shapes), #637 (31db0de, follow-ups). Open: #638 (#584 weekly npm audit; merging main), #639 (SECURITY.md; held until the owner enables private vulnerability reporting). #584 action pinning waits for the owner (OWNER_ITEMS F). TEST next: #607 (approved plan: tasks.md recovery-key wording, `check-release-features --tagged`, tag-triggered release workflow that publishes nothing). CODING next: next WPs; #631 before /oauth/token.
 
+- 12-30 ~02:07 merged: #638, #640 (#607: `--tagged` guard, v* tag workflow; 1432d58). Open: #639 (held), #641 (WP2 JWS verifier; review fixes with CODING; ruling: inbound nbf optional), #642 (#631 listener bounds; in review). Follow-ups for the next change to release.yml/tasks.md, before any release publishes: AWS_LC_SYS_USE_SYSTEM "0"; T13.11 stale 'Still open' encoding entry.
+
 ## 1. Coding lane (one PR each, in order; C7 and C14 can move earlier to fill gaps)
 | ID | Work (tasks) | Needs | Closes, with test WP |
 |---|---|---|---|
