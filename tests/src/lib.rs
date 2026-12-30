@@ -17,12 +17,24 @@
 //! Their self-tests are `harness::github_oidc_mock`,
 //! `harness::token_review_mock` and `harness::mock_http_parser` in the
 //! `hermetic` target.
+//!
+//! `log_scan` judges a log for credentials and token or key bytes, with
+//! `secret_scan`'s encodings; its self-test is `harness::log_scan` in the
+//! `hermetic` target.
 
 pub mod fixtures;
 pub mod github_oidc;
 pub mod jwk;
 pub mod jws;
+pub mod log_scan;
 pub mod mock_http;
 pub mod pg;
 pub mod rep;
+// The operator package's secret scan: one copy, shared with its `operator`
+// and `recovery_offline` targets and `harness::secret_scan` of the `pg`
+// target. Its own tests run in those, so here the helpers only they call
+// are unused.
+#[allow(dead_code)]
+#[path = "../../operator/tests/support/secret_scan.rs"]
+pub mod secret_scan;
 pub mod token_review;

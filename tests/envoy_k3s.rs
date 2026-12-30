@@ -9,6 +9,8 @@
 
 #[path = "harness/backend_smoke.rs"]
 mod backend_smoke;
+#[path = "harness/gateway_logs.rs"]
+mod gateway_logs;
 #[path = "harness/gateway_smoke.rs"]
 mod gateway_smoke;
 #[path = "harness/http.rs"]

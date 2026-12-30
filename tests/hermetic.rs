@@ -42,6 +42,8 @@ mod security {
 mod harness {
     #[path = "github_oidc_mock.rs"]
     mod github_oidc_mock;
+    #[path = "log_scan.rs"]
+    mod log_scan;
     #[path = "mock_client.rs"]
     mod mock_client;
     #[path = "mock_http_parser.rs"]
