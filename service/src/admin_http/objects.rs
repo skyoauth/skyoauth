@@ -31,13 +31,14 @@ use std::{collections::BTreeMap, time::SystemTime};
 
 use serde::Serialize;
 
+use crate::jwk::base64url;
 use crate::operation::{Applied, microseconds_since_epoch};
 use crate::persistence::registry::{
     AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding,
-    AudienceTenantAssignment, EgressAllowlistEntry, InstanceSecurityPolicy, JsonObject, Principal,
-    PrincipalBinding, Profile, RegistryError, Rendered, ResourceAction, ResourceServer,
-    ResourceServerChecker, ServiceGrant, ServiceIdentity, Tenant, TrustKeyset, TrustKeysetVersion,
-    TrustKeysetVersionSummary, TrustSource,
+    AudienceTenantAssignment, EgressAllowlistEntry, InstanceSecurityPolicy, IssuerKeyVersion,
+    JsonObject, Principal, PrincipalBinding, Profile, RegistryError, Rendered, ResourceAction,
+    ResourceServer, ResourceServerChecker, ServiceGrant, ServiceIdentity, Tenant, TrustKeyset,
+    TrustKeysetVersion, TrustKeysetVersionSummary, TrustSource,
 };
 use crate::trust::DisabledSource;
 
@@ -417,6 +418,57 @@ impl From<AdminRoleBinding> for RoleBindingObject {
             status: binding.status.as_str(),
             revision: binding.revision,
         }
+    }
+}
+
+/// A public access-token signer's key (API-153): its `id` (the `kid`), the
+/// public key as the enrollment sent it, the name of the file that holds its
+/// private half, its times as whole microseconds since the Unix epoch, its
+/// states and its `revision`.
+#[derive(Debug, Serialize)]
+pub(super) struct IssuerKeyObject {
+    id: String,
+    algorithm: String,
+    public_key_der: String,
+    signing_key_reference: String,
+    published_at: i64,
+    activate_after: i64,
+    valid_until: Option<i64>,
+    signing_state: &'static str,
+    status: &'static str,
+    revision: i64,
+}
+
+impl IssuerKeyObject {
+    /// The key's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl TryFrom<IssuerKeyVersion> for IssuerKeyObject {
+    type Error = RegistryError;
+
+    fn try_from(key: IssuerKeyVersion) -> Result<Self, RegistryError> {
+        const TABLE: &str = "issuer_key_version";
+        let published_at = microseconds(key.published_at, TABLE, "published_at", &key.kid)?;
+        let activate_after = microseconds(key.activate_after, TABLE, "activate_after", &key.kid)?;
+        let valid_until = key
+            .valid_until
+            .map(|end| microseconds(end, TABLE, "valid_until", &key.kid))
+            .transpose()?;
+        Ok(Self {
+            public_key_der: base64url::encode(&key.public_key),
+            id: key.kid,
+            algorithm: key.algorithm,
+            signing_key_reference: key.signing_key_reference,
+            published_at,
+            activate_after,
+            valid_until,
+            signing_state: key.signing_state.as_str(),
+            status: key.status.as_str(),
+            revision: key.revision,
+        })
     }
 }
 

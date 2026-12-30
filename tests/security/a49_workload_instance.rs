@@ -26,7 +26,8 @@
 //! assignments of `ten_a` (`asgn_inst_a`) and `ten_b` (`asgn_inst_b`, the
 //! `PATCH`'s) to `rsrv_inst`, its action `act_inst` and its checkers
 //! `chk_inst_x` (the `PATCH`'s), `chk_inst_y` (`ten_a` added) and
-//! `chk_inst_z` (holding `ten_a`, at revision 2, removed); every other row
+//! `chk_inst_z` (holding `ten_a`, at revision 2, removed), and the standby
+//! issuer key `isk_inst` with a validated audit sink; every other row
 //! at revision 1. A missing ID is the existing one with `_missing`
 //! appended; a missing tenant `ten_zzz`.
 //!
@@ -81,8 +82,8 @@ use serde_json::{Value, json};
 use skyoauth_service::{
     admin_http::{
         ADMIN_WRITE_ROUTES, CHECKER_IDENTITIES, CHECKER_IDENTITY, CHECKER_TENANT, CHECKER_TENANTS,
-        EGRESS_ALLOWLIST, EGRESS_ENTRY, RESOURCE_ACTION, RESOURCE_ACTIONS, RESOURCE_SERVER,
-        RESOURCE_SERVERS, TENANT, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANTS,
+        EGRESS_ALLOWLIST, EGRESS_ENTRY, ISSUER_KEY, ISSUER_KEYS, RESOURCE_ACTION, RESOURCE_ACTIONS,
+        RESOURCE_SERVER, RESOURCE_SERVERS, TENANT, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANTS,
     },
     persistence::registry::{
         self, EgressPurpose, KeyAlgorithm, NewAudienceTenantAssignment, NewEgressAllowlistEntry,
@@ -90,6 +91,7 @@ use skyoauth_service::{
     },
 };
 
+use super::a22_tls_write_refusals::{ISSUER_PUBLIC_KEY, seed_issuer_key};
 use super::a49_wire::{Fixture, SEC, UNENROLLED, base64url, list_uri, short_disable};
 use super::a49_workload_wire::{
     Of, RIGHTFUL, Write, assert_requested, probed_by_a49_wire, stage, tenant, tenant_routes,
@@ -125,6 +127,7 @@ fn applied_status(route: &str) -> StatusCode {
         RESOURCE_ACTIONS,
         CHECKER_IDENTITIES,
         TENANTS,
+        ISSUER_KEYS,
     ];
     if creates.contains(&route) {
         StatusCode::CREATED
@@ -231,6 +234,14 @@ pub(super) fn instance_write(
             let default = if exists { "ten_d" } else { "ten_zzz" };
             (route.replace("{tenant}", named.unwrap_or(default)), short)
         }
+        ("POST", ISSUER_KEYS) => (
+            route.to_owned(),
+            json!({
+                "algorithm": "ES256", "public_key_der": ISSUER_PUBLIC_KEY,
+                "signing_key_reference": format!("{tag}.pem"),
+            }),
+        ),
+        ("PATCH", ISSUER_KEY) => (route.replace("{kid}", &id("isk_inst")), short),
         _ => panic!("no request for the instance write route {method} {route}: probe it here"),
     };
     assert!(!uri.contains('{'), "{method} {uri}: a parameter left");
@@ -273,6 +284,7 @@ impl Fixture {
 async fn instance_stage() -> Fixture {
     let fixture = stage().await;
     let pool = &fixture.pool;
+    seed_issuer_key(pool, "isk_inst").await;
     registry::test_support::create_tenant(
         pool,
         &NewTenant {

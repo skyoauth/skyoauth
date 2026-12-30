@@ -575,7 +575,10 @@ pub(crate) use instance::{create_egress_allowlist_entry, update_egress_allowlist
 // Crate-private: the admin API's tenant object reads the policy's two
 // mirrors with it (S10a-5).
 pub(crate) use instance::get_tenant_policy_mirrors;
-pub use issuer_key::{IssuerKeyVersion, get_issuer_key, list_issuer_keys};
+pub use issuer_key::{
+    IssuerKeyVersion, any_published_issuer_key, get_active_issuer_key, get_issuer_key,
+    list_issuer_keys,
+};
 pub(crate) use issuer_key::{
     NewIssuerKey, create_issuer_key, lock_unretired_issuer_keys, update_issuer_key,
 };

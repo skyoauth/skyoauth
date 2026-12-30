@@ -44,10 +44,11 @@ use skyoauth_service::{
         ACTION_READ_ROUTES, ADMIN_DRY_RUN_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES,
         AdminState, BINDING, BINDING_READ_ROUTES, BINDINGS, CHECKER_READ_ROUTES,
         EGRESS_READ_ROUTES, GRANT, GRANT_AUDIENCE, GRANT_AUDIENCES, GRANT_BINDING, GRANT_BINDINGS,
-        GRANT_READ_ROUTES, GRANTS, KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES, POLICY_READ_ROUTES,
-        PRINCIPAL, PRINCIPAL_READ_ROUTES, PRINCIPALS, RESOURCE_SERVER_READ_ROUTES, SERVICE,
-        SERVICE_AUDIENCE, SERVICE_AUDIENCES, SERVICE_READ_ROUTES, SERVICES, SOURCE_READ_ROUTES,
-        TENANT, TENANT_READ_ROUTES, TENANTS, admin_router,
+        GRANT_READ_ROUTES, GRANTS, ISSUER_KEY, ISSUER_KEYS, KEYSET_READ_ROUTES,
+        OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, PRINCIPAL, PRINCIPAL_READ_ROUTES, PRINCIPALS,
+        RESOURCE_SERVER_READ_ROUTES, SERVICE, SERVICE_AUDIENCE, SERVICE_AUDIENCES,
+        SERVICE_READ_ROUTES, SERVICES, SOURCE_READ_ROUTES, TENANT, TENANT_READ_ROUTES, TENANTS,
+        admin_router,
         test_support::{with_admin_peer, with_admin_peer_anchored},
     },
     ids::test_support::SequentialIds,
@@ -1112,6 +1113,7 @@ fn write_uri(route: &str) -> String {
         .replace("{principal}", "wld_1")
         .replace("{service}", "svc_1")
         .replace("{grant}", "grt_1")
+        .replace("{kid}", "isk_1")
 }
 
 /// A well-formed body of the write `method route` (its approve echoes
@@ -1270,6 +1272,15 @@ fn write_body(method: &Method, route: &str, pending: &PendingOperation) -> Strin
         r#"{"tenant_id":"ten_a","expected_revision":1}"#.to_owned()
     } else if route.ends_with("/checker-identities/{checker}/tenants/{tenant}") {
         r#"{"expected_revision":1}"#.to_owned()
+    } else if route == ISSUER_KEYS {
+        json!({
+            "algorithm": "ES256",
+            "public_key_der": "MCowBQYDK2VwAyEAA6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+            "signing_key_reference": "issuer.pem",
+        })
+        .to_string()
+    } else if route == ISSUER_KEY {
+        r#"{"status":"disabled","expected_revision":1}"#.to_owned()
     } else {
         r#"{"widening_second_approver":true,"expected_revision":1}"#.to_owned()
     }
@@ -1326,11 +1337,13 @@ async fn every_write_route_needs_a_usable_credential() {
                 && (OPERATOR_READ_ROUTES.contains(&route)
                     || POLICY_READ_ROUTES.contains(&route)
                     || EGRESS_READ_ROUTES.contains(&route)
-                    || TENANT_READ_ROUTES.contains(&route))
+                    || TENANT_READ_ROUTES.contains(&route)
+                    || route == ISSUER_KEYS)
             {
                 // The operator lists, the policy's read, the egress
-                // allowlist reads and the tenant's read (of the seeded
-                // `ten_a`) are an instance `security_admin`'s.
+                // allowlist reads, the tenant's read (of the seeded
+                // `ten_a`) and the issuer key list are an instance
+                // `security_admin`'s.
                 StatusCode::OK
             } else if other == Method::GET && RESOURCE_SERVER_READ_ROUTES.contains(&route) {
                 // The resource server reads are an instance

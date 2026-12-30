@@ -4,16 +4,18 @@
 //! life-cycle rule beyond the database's, so only the writes of
 //! [`crate::admin::issuer_key`] call them.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use sqlx::{FromRow, PgExecutor, Row as _, postgres::PgRow};
+use sqlx::{Connection as _, FromRow, PgExecutor, PgPool, Row as _, postgres::PgRow};
 
 use super::{
     Page, RegistryError, Status,
+    mirror::{CloseUnlessKept, SET_TIMEOUTS},
     model::{
         Origin, SigningState, optional_since_epoch, required_timestamp, since_epoch, text,
         timestamp,
     },
+    trust::COUNT_BEGIN,
     updated,
 };
 
@@ -154,6 +156,53 @@ pub async fn list_issuer_keys<'e>(
     .bind(i64::from(page.limit()))
     .fetch_all(executor)
     .await?)
+}
+
+/// The `active` key, enabled or disabled; `None` when none is (at most one
+/// is: `0019`).
+pub async fn get_active_issuer_key<'e>(
+    executor: impl PgExecutor<'e>,
+) -> Result<Option<IssuerKeyVersion>, RegistryError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM issuer_key_version WHERE signing_state = 'active'"
+    ))
+    .fetch_optional(executor)
+    .await?)
+}
+
+/// Whether an enabled key exists, for the start's warning. A retired key
+/// counts: a JWKS may still publish it while tokens it signed are valid, and
+/// no row records when it was retired, so the warning errs towards warning.
+///
+/// Bounded, cancel-safe and read only as
+/// [`security_admin_lockout`](super::security_admin_lockout): one connection
+/// of `pool`, a `READ ONLY` transaction with `lock_timeout` and
+/// `statement_timeout` at `bound`, a connection dropped mid-statement closed
+/// rather than returned.
+///
+/// # Errors
+///
+/// [`RegistryError`] of the read, a timeout among them.
+pub async fn any_published_issuer_key(
+    pool: &PgPool,
+    bound: Duration,
+) -> Result<bool, RegistryError> {
+    let mut guard = CloseUnlessKept::acquire(pool).await?;
+    let mut transaction = guard.connection().begin_with(COUNT_BEGIN).await?;
+    sqlx::query(SET_TIMEOUTS)
+        .bind(format!("{}ms", bound.as_millis().max(1)))
+        .execute(&mut *transaction)
+        .await?;
+    let published: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM issuer_key_version WHERE status = 'enabled')",
+    )
+    .fetch_one(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    guard.keep();
+    Ok(published)
 }
 
 /// Every key that is not retired, by `kid`, locked `FOR NO KEY UPDATE` in

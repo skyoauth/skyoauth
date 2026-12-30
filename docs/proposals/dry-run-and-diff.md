@@ -269,11 +269,14 @@ say where they differ; the contract is public-api API-164.
   among them, until its rollback, so it delays other audited writes as a
   write does, and it leaves no audit event. It takes a credential with the
   write's authority; nothing limits its rate today.
-- **Built:** the runner, the routes (`ADMIN_DRY_RUN_ROUTES`, 43, the
+- **Built:** the runner, the routes (`ADMIN_DRY_RUN_ROUTES`, 45, the
   handler chosen by type, so no runtime flag), the preview of a pending
   operation and the applied answer (public-api API-164), and the operator
   client's `--dry-run`, a switch of every remote write but the decisions
-  ([the remote client's note](operator-cli-remote.md#t133-the-writes-dry-run-as-built)).
+  ([the remote client's note](operator-cli-remote.md#t133-the-writes-dry-run-as-built);
+  the issuer key writes have no client command yet). An issuer key's
+  promotion also retires the key that was active, which its path does not
+  name: the dry run shows that change too, first.
 
 ## Open items
 

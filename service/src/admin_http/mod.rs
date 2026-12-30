@@ -26,7 +26,9 @@
 //! single read (S10a-8), the service grants' create, update, delete, page,
 //! single read and allowed binding and audience add and remove (S10a-9),
 //! the trust keysets' create, update, page and single read (the keyset
-//! parent, T11.9), and the mapping
+//! parent, T11.9), the public access-token signer's keys' enrollment, state
+//! change, page and single read (tasks T20.2; public-api API-153), and the
+//! mapping
 //! of every admin error family to a status and a stable body (tasks
 //! section 13, "M1a lead decisions"; design section 14).
 //!
@@ -64,9 +66,11 @@
 //! ([`PRINCIPAL_READ_ROUTES`]), the service identity reads
 //! ([`SERVICE_READ_ROUTES`]), the principal binding reads
 //! ([`BINDING_READ_ROUTES`]), the service grant reads
-//! ([`GRANT_READ_ROUTES`]) and the writes of S4-1, S4-2, S4-3, S5d, the
+//! ([`GRANT_READ_ROUTES`]), the issuer key reads
+//! ([`ISSUER_KEY_READ_ROUTES`]) and the writes of S4-1, S4-2, S4-3, S5d, the
 //! egress allowlist, S10a-1, S10a-2, S10a-3, S10a-4, S10a-5, S10a-6,
-//! S10a-7, S10a-8, S10a-9 and the keyset parent ([`ADMIN_WRITE_ROUTES`]),
+//! S10a-7, S10a-8, S10a-9, the keyset parent and the issuer keys
+//! ([`ADMIN_WRITE_ROUTES`]),
 //! and the dry runs of the writes ([`ADMIN_DRY_RUN_ROUTES`], see "Dry
 //! runs"):
 //!
@@ -160,6 +164,10 @@
 //! | `DELETE` | `/admin/v1/tenants/{tenant}/grants/{grant}/bindings/{binding}` | the tenant's `trust_admin` | 200 |
 //! | `POST` | `/admin/v1/tenants/{tenant}/grants/{grant}/audiences` | the tenant's `trust_admin` | 200 applied, 202 pending |
 //! | `DELETE` | `/admin/v1/tenants/{tenant}/grants/{grant}/audiences/{rs}` | the tenant's `trust_admin` | 200 |
+//! | `GET` | `/admin/v1/issuer-keys` | instance `security_admin` | 200 |
+//! | `POST` | `/admin/v1/issuer-keys` | instance `security_admin` | 201 |
+//! | `GET` | `/admin/v1/issuer-keys/{kid}` | instance `security_admin` | 200 |
+//! | `PATCH` | `/admin/v1/issuer-keys/{kid}` | instance `security_admin` | 200 |
 //! | the write's | `/admin/v1/dry-run/` and the rest of a write's path, every write above but an operation's approve, cancel and reject | the write's | 200 |
 //!
 //! No other write is exposed: none of the audited workload writes of
@@ -1822,6 +1830,49 @@
 //! rule as the resource server list; the single read answers the bare
 //! object.
 //!
+//! # Issuer keys
+//!
+//! In `issuer_keys`, for an instance `security_admin` only: the keys of the
+//! public access-token signer (tasks T20.2; public-api API-153). The writes
+//! are the [`crate::admin`] issuer key writes, which hold the life cycle's
+//! rules (their module docs); no write is gated by a second approver.
+//!
+//! **The enrollment** (`POST /admin/v1/issuer-keys`) takes `algorithm`
+//! (`ES256` or `ES384`), `public_key_der`, `signing_key_reference` and,
+//! optionally, `valid_until`, and answers 201 with the key, an enabled
+//! standby under a generated `kid`. The private key's file is not read. It
+//! is 409 `conflict` while no audit sink is set and validated, or when this
+//! server's forwarder failed to start, and for a public key a key already
+//! holds.
+//!
+//! **The change** (`PATCH /admin/v1/issuer-keys/{kid}`) takes
+//! `expected_revision` and exactly one of `signing_state` and `status`:
+//! `{"signing_state":"active"}` promotes a standby (and retires the key that
+//! was active), `{"signing_state":"retired"}` retires a standby and
+//! `{"status":"disabled"}` disables a key in any state, for good. It answers
+//! 200 with the key of the path. A promotion and a disable are not refused
+//! for the audit sink: when none is ready, one log line with the alert
+//! `issuer_key.audit_sink_not_ready`, the `kid` and the audit chain head
+//! (`head_sequence`, `head_hash`) follows the `COMMIT`. A ready sink that
+//! is failing is the forwarder's case, not this alert's: it logs the chain
+//! head as `audit_sink.outage_head`.
+//!
+//! Known limit: the alert is lost when the write's outcome is unknown (a
+//! `COMMIT` that failed with no SQLSTATE, answered 503, or a request dropped
+//! past its deadline or at the drain's abort) though the write may have
+//! committed. The next start's warning covers it only if the sink is still
+//! missing.
+//!
+//! **The reads** (`GET /admin/v1/issuer-keys` and `GET
+//! /admin/v1/issuer-keys/{kid}`, [`ISSUER_KEY_READ_ROUTES`]) are the egress
+//! allowlist reads' in their role and order. The page is
+//! `{"issuer_keys":[...],"next":...}` by `kid` byte-wise, retired and
+//! disabled keys included. A key is `{"id","algorithm","public_key_der",
+//! "signing_key_reference","published_at","activate_after","valid_until",
+//! "signing_state","status","revision"}`: `id` is the `kid`, the public key
+//! unpadded base64url, each time whole microseconds since the Unix epoch and
+//! `valid_until` `null` for none.
+//!
 //! # Dry runs
 //!
 //! Every write route but an operation's approve, cancel and reject has a
@@ -1875,7 +1926,10 @@
 //! `generated` as a dotted path. `not_shown` names the request members the
 //! write takes and no object renders: a keyset version create's
 //! `public_jwks`, and `public_key_der` of an operator enroll, a credential
-//! add, a checker create and a checker update that rotates the key. When
+//! add, a checker create and a checker update that rotates the key. An
+//! issuer key's promotion also retires the key that was active: its change
+//! comes first, as its event does, and the answer is 503 `auth_unavailable`
+//! when another write changed which key that is during the run. When
 //! the write applies, the `before` read must be of the row the write
 //! changed: of the revision the request expected (an operator's disable:
 //! of an enabled one; a credential's revocation: of one whose `revoked_at`
@@ -2015,6 +2069,7 @@
 //! | (request) | an approve's `request_digest` that is not canonical unpadded base64url of 32 bytes; a cancel's or reject's body other than `{}` | 400 | `invalid_request` |
 //! | (request) | a keyset version create's time outside the registry's range, or an `expires_at` not after its `effective_at` | 400 | `invalid_request` |
 //! | (request) | an operator key's or a checker key's `public_key_der` that is not canonical unpadded base64url; a `role` that is not a stored role name; a disable's or revocation's `status` other than `"disabled"`; an egress entry create's `purpose` that is not a stored purpose name | 400 | `invalid_request` |
+//! | (request) | an issuer key enrollment's `algorithm` that no algorithm is named, its `public_key_der` that is not canonical unpadded base64url or its `valid_until` outside the registry's range; a change that does not name exactly one of `signing_state` (`"active"`, `"retired"`) and `status` (`"disabled"`) | 400 | `invalid_request` |
 //! | (operator credential) | a credential that is not the path operator's (after the library call authorized the caller; on its `Ok`, and on `StaleRevision` and `LastSecurityAdmin`) | 404 | `not_found` |
 //! | (keyset version) | a version that is not on the path's keyset (after the library call authorized the caller; on its `Ok`, and on the errors only a read of the version can give: `StaleRevision`, `Overlap`, `TooManyEnabledVersions`, `StoredVersion`, `StoredFingerprintMismatch`) | 404 | `not_found` |
 //! | (tenant assignment, resource action, checker) | a resource server `{rs}` that does not exist, or an assignment, action or checker of another resource server (after the caller's role, before any other read and before the library call of a write, so before its refusals) | 404 | `not_found` |
@@ -2061,6 +2116,8 @@
 //! | | `UnknownResourceDimension` (an action that requires a dimension version 1 of its resource server's schema does not define, "Resource actions"), `RequiredDimensionInUse` (a resource server schema that leaves out a dimension an enabled action requires, "Resource servers") | 409 | `conflict` |
 //! | | `PolicyUnavailable` (a missing row is effectively unreachable; an unreadable signature algorithm policy: see below) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `UnsupportedIsolation` | 500 | `server_error` |
+//! | | `InvalidKeyReference` (an issuer key enrollment's `signing_key_reference` that is not a plain file name), `InvalidKeyValidity` (a `valid_until` not after the key's `activate_after`) | 400 | `invalid_request` |
+//! | | `AuditSinkRequired` (an issuer key enrollment while no audit sink is set and validated), `IssuerKeyNotPromotable` (not an enabled standby, or outside its `activate_after` and `valid_until`), `IssuerKeyNotRetirable` (not a standby) | 409 | `conflict` |
 //! | | `PublicKey(_)`, `Id(_)`, `Registry(_)` | as [`IdentityError`](crate::identity::IdentityError), [`IdError`](crate::ids::IdError), [`RegistryError`](crate::persistence::registry::RegistryError) | |
 //! | [`ApprovalError`](crate::operation::ApprovalError) (the approve, cancel, reject and toggle routes; an object body's `UnreadableTimestamp` and the 202's read-back as `Registry(_)`) | `Unauthorized` (a cancel of another operator's operation on the instance path included), `SelfApproval` (a reject by the requester included) | 403 | `forbidden` |
 //! | | `NotFound` (an operation outside the path, and a cancel of another operator's operation on a tenant path) | 404 | `not_found` |
@@ -2188,6 +2245,7 @@ mod egress;
 mod error;
 mod grants;
 mod identity;
+mod issuer_keys;
 mod keyset_parents;
 mod keysets;
 mod listen;
@@ -2528,10 +2586,22 @@ pub const GRANT_AUDIENCE: &str = "/admin/v1/tenants/{tenant}/grants/{grant}/audi
 /// which stays the operation reads'.
 pub const GRANT_READ_ROUTES: [&str; 2] = [GRANTS, GRANT];
 
+/// `GET`: one page of the issuer keys; `POST`: enroll one.
+pub const ISSUER_KEYS: &str = "/admin/v1/issuer-keys";
+/// `PATCH`: promote, retire or disable the issuer key `{kid}`; `GET`: read
+/// it.
+pub const ISSUER_KEY: &str = "/admin/v1/issuer-keys/{kid}";
+
+/// The issuer key reads of [`admin_router`], all `GET` (see the module docs,
+/// "Issuer keys"): the page of keys and one. A table of its own, beside
+/// [`GRANT_READ_ROUTES`]; not in [`ADMIN_ROUTES`], which stays the operation
+/// reads'.
+pub const ISSUER_KEY_READ_ROUTES: [&str; 2] = [ISSUER_KEYS, ISSUER_KEY];
+
 /// Every write route of [`admin_router`], with its one method (see the
 /// module docs, "Writes"). Each later write route is listed here, not in
 /// [`ADMIN_ROUTES`], which stays the operation reads'.
-pub const ADMIN_WRITE_ROUTES: [(Method, &str); 49] = [
+pub const ADMIN_WRITE_ROUTES: [(Method, &str); 51] = [
     (Method::POST, INSTANCE_APPROVE),
     (Method::POST, INSTANCE_CANCEL),
     (Method::POST, INSTANCE_REJECT),
@@ -2581,6 +2651,8 @@ pub const ADMIN_WRITE_ROUTES: [(Method, &str); 49] = [
     (Method::DELETE, GRANT_BINDING),
     (Method::POST, GRANT_AUDIENCES),
     (Method::DELETE, GRANT_AUDIENCE),
+    (Method::POST, ISSUER_KEYS),
+    (Method::PATCH, ISSUER_KEY),
 ];
 
 /// The dry run of [`INSTANCE_SECURITY_POLICY`]'s write.
@@ -2682,12 +2754,17 @@ pub const DRY_RUN_GRANT_AUDIENCES: &str =
 pub const DRY_RUN_GRANT_AUDIENCE: &str =
     "/admin/v1/dry-run/tenants/{tenant}/grants/{grant}/audiences/{rs}";
 
+/// The dry run of [`ISSUER_KEYS`]'s write.
+pub const DRY_RUN_ISSUER_KEYS: &str = "/admin/v1/dry-run/issuer-keys";
+/// The dry run of [`ISSUER_KEY`]'s write.
+pub const DRY_RUN_ISSUER_KEY: &str = "/admin/v1/dry-run/issuer-keys/{kid}";
+
 /// Every dry run route of [`admin_router`] (see the module docs, "Dry
 /// runs"): each write of [`ADMIN_WRITE_ROUTES`] but the approve, cancel and
 /// reject of an operation, at the same method, its path's `/admin/v1/`
 /// prefix `/admin/v1/dry-run/`. A table of its own: [`ADMIN_WRITE_ROUTES`]
 /// stays the writes'.
-pub const ADMIN_DRY_RUN_ROUTES: [(Method, &str); 43] = [
+pub const ADMIN_DRY_RUN_ROUTES: [(Method, &str); 45] = [
     (Method::PATCH, DRY_RUN_INSTANCE_SECURITY_POLICY),
     (Method::POST, DRY_RUN_KEYSETS),
     (Method::PATCH, DRY_RUN_KEYSET),
@@ -2731,6 +2808,8 @@ pub const ADMIN_DRY_RUN_ROUTES: [(Method, &str); 43] = [
     (Method::DELETE, DRY_RUN_GRANT_BINDING),
     (Method::POST, DRY_RUN_GRANT_AUDIENCES),
     (Method::DELETE, DRY_RUN_GRANT_AUDIENCE),
+    (Method::POST, DRY_RUN_ISSUER_KEYS),
+    (Method::PATCH, DRY_RUN_ISSUER_KEY),
 ];
 
 /// What the admin handlers share: the pool, the clock (a list's "open at
@@ -2750,6 +2829,9 @@ pub struct AdminState {
     /// have no store: the write extractor skips its credential check. Read
     /// only under `cfg!(test)`.
     reads_bodies_unchecked: bool,
+    /// Whether the configured sink's forwarder failed to start: the policy
+    /// row's validation is then not trusted by the issuer keys' alert.
+    sink_forwarder_failed: bool,
 }
 
 impl AdminState {
@@ -2768,6 +2850,18 @@ impl AdminState {
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
             statement_timeout: DEFAULT_STATEMENT_TIMEOUT,
             reads_bodies_unchecked: false,
+            sink_forwarder_failed: false,
+        }
+    }
+
+    /// The same state for a server whose configured sink's forwarder failed
+    /// to start: a promotion or a disable alerts, whatever the policy row
+    /// holds (public-api API-153).
+    #[must_use]
+    pub fn with_failed_sink_forwarder(self) -> Self {
+        Self {
+            sink_forwarder_failed: true,
+            ..self
         }
     }
 
@@ -2914,6 +3008,8 @@ fn registered() -> Vec<Route> {
         read(BINDING, bindings::read),
         read(GRANTS, grants::list),
         read(GRANT, grants::read),
+        read(ISSUER_KEYS, issuer_keys::list),
+        read(ISSUER_KEY, issuer_keys::read),
     ];
     routes.extend(runnable::<Commit>());
     // The dry runs: the same writes run by `Dry`, each at its path of
@@ -2932,7 +3028,7 @@ fn registered() -> Vec<Route> {
 /// approve, cancel and reject of an operation), in the order of
 /// [`ADMIN_DRY_RUN_ROUTES`], its handler run by `R`: [`Commit`] on its own
 /// path, [`Dry`] on its dry run's.
-fn runnable<R: Runner>() -> [Route; 43] {
+fn runnable<R: Runner>() -> [Route; 45] {
     [
         write_patch(
             INSTANCE_SECURITY_POLICY,
@@ -3045,6 +3141,8 @@ fn runnable<R: Runner>() -> [Route; 43] {
             RouteClass::Write,
             grants::remove_audience::<R>,
         ),
+        write_post(ISSUER_KEYS, RouteClass::Write, issuer_keys::create::<R>),
+        write_patch(ISSUER_KEY, RouteClass::Write, issuer_keys::update::<R>),
     ]
 }
 
@@ -3227,7 +3325,7 @@ mod tests {
         routes
     }
 
-    /// The router registers exactly the routes of the nineteen tables,
+    /// The router registers exactly the routes of the twenty tables,
     /// each once: every read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`],
     /// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
     /// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`],
@@ -3236,13 +3334,14 @@ mod tests {
     /// [`ASSIGNMENT_READ_ROUTES`], [`ACTION_READ_ROUTES`],
     /// [`CHECKER_READ_ROUTES`], [`TENANT_READ_ROUTES`],
     /// [`PRINCIPAL_READ_ROUTES`], [`SERVICE_READ_ROUTES`],
-    /// [`BINDING_READ_ROUTES`] and [`GRANT_READ_ROUTES`] on `GET` and every
+    /// [`BINDING_READ_ROUTES`], [`GRANT_READ_ROUTES`] and
+    /// [`ISSUER_KEY_READ_ROUTES`] on `GET` and every
     /// write of [`ADMIN_WRITE_ROUTES`] and [`ADMIN_DRY_RUN_ROUTES`] on its
     /// one method, and nothing else. The table-driven tests
     /// (`write::tests`) prove every listed route 401 without a peer; this
     /// one leaves no route outside them.
     #[test]
-    fn the_router_registers_exactly_the_nineteen_tables() {
+    fn the_router_registers_exactly_the_twenty_tables() {
         let listed = sorted(
             ADMIN_ROUTES
                 .into_iter()
@@ -3262,6 +3361,7 @@ mod tests {
                 .chain(SERVICE_READ_ROUTES)
                 .chain(BINDING_READ_ROUTES)
                 .chain(GRANT_READ_ROUTES)
+                .chain(ISSUER_KEY_READ_ROUTES)
                 .map(|path| (Method::GET, path))
                 .chain(ADMIN_WRITE_ROUTES)
                 .chain(ADMIN_DRY_RUN_ROUTES)
@@ -3318,7 +3418,7 @@ mod tests {
             })
             .collect();
         assert_eq!(committed, dry);
-        let classes = |routes: [Route; 43]| routes.map(|(_, _, class, _)| class);
+        let classes = |routes: [Route; 45]| routes.map(|(_, _, class, _)| class);
         assert_eq!(classes(runnable::<Commit>()), classes(runnable::<Dry>()));
     }
 
@@ -3362,7 +3462,7 @@ mod tests {
         paths
     }
 
-    /// Every read route, of the seventeen read tables ([`ADMIN_ROUTES`],
+    /// Every read route, of the eighteen read tables ([`ADMIN_ROUTES`],
     /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`],
     /// [`POLICY_READ_ROUTES`], [`IDENTITY_READ_ROUTES`],
     /// [`OPERATOR_READ_ROUTES`], [`EGRESS_READ_ROUTES`],
@@ -3371,7 +3471,8 @@ mod tests {
     /// [`ACTION_READ_ROUTES`], [`CHECKER_READ_ROUTES`],
     /// [`TENANT_READ_ROUTES`], [`PRINCIPAL_READ_ROUTES`],
     /// [`SERVICE_READ_ROUTES`], [`BINDING_READ_ROUTES`],
-    /// [`GRANT_READ_ROUTES`]), with its parameters filled in ([`filled`]);
+    /// [`GRANT_READ_ROUTES`], [`ISSUER_KEY_READ_ROUTES`]), with its
+    /// parameters filled in ([`filled`]);
     /// for the read tests of `write::tests` too.
     pub(super) fn read_paths() -> Vec<String> {
         ADMIN_ROUTES
@@ -3392,6 +3493,7 @@ mod tests {
             .chain(SERVICE_READ_ROUTES)
             .chain(BINDING_READ_ROUTES)
             .chain(GRANT_READ_ROUTES)
+            .chain(ISSUER_KEY_READ_ROUTES)
             .map(filled)
             .collect()
     }
@@ -3406,9 +3508,9 @@ mod tests {
             .collect()
     }
 
-    /// [`read_paths`], the seventeen read tables, is exactly the router's `GET`
+    /// [`read_paths`], the eighteen read tables, is exactly the router's `GET`
     /// routes, each once: a read route added to the router but to no table
-    /// read here (an eighteenth read table, say) fails this, so the tests driven
+    /// read here (a nineteenth read table, say) fails this, so the tests driven
     /// by [`read_paths`] (the held table lock of `write::tests` among them)
     /// cannot miss it.
     #[test]
@@ -3442,6 +3544,7 @@ mod tests {
             .replace("{principal}", "wld_1")
             .replace("{service}", "svc_1")
             .replace("{grant}", "grt_1")
+            .replace("{kid}", "isk_1")
     }
 
     const METHODS: [Method; 6] = [
@@ -3865,6 +3968,7 @@ mod tests {
             .chain(SERVICE_READ_ROUTES)
             .chain(BINDING_READ_ROUTES)
             .chain(GRANT_READ_ROUTES)
+            .chain(ISSUER_KEY_READ_ROUTES)
             .chain(ADMIN_WRITE_ROUTES.map(|(_, route)| route))
             .map(|route| (Method::HEAD, filled(route)));
         for (method, path) in heads {
@@ -4088,7 +4192,7 @@ mod tests {
                 }
             }
         }
-        // The paths probed are exactly those of the nineteen route tables
+        // The paths probed are exactly those of the twenty route tables
         // (which `registered` is tested against), not a prefix of them.
         let tables: std::collections::BTreeSet<String> = ADMIN_ROUTES
             .iter()
@@ -4108,6 +4212,7 @@ mod tests {
             .chain(&SERVICE_READ_ROUTES)
             .chain(&BINDING_READ_ROUTES)
             .chain(&GRANT_READ_ROUTES)
+            .chain(&ISSUER_KEY_READ_ROUTES)
             .copied()
             .chain(ADMIN_WRITE_ROUTES.iter().map(|(_, route)| *route))
             .chain(ADMIN_DRY_RUN_ROUTES.iter().map(|(_, route)| *route))
@@ -4161,6 +4266,7 @@ mod tests {
             .chain(SERVICE_READ_ROUTES)
             .chain(BINDING_READ_ROUTES)
             .chain(GRANT_READ_ROUTES)
+            .chain(ISSUER_KEY_READ_ROUTES)
             .filter(|route| !route.ends_with('}'))
             .chain([TRUST_SOURCES])
         {

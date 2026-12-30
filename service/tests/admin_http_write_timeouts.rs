@@ -52,6 +52,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use aws_lc_rs::{
+    encoding::AsDer as _,
+    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _},
+};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -1221,8 +1225,28 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
         |(id, _): &(String, Value), action: &str| format!("/admin/v1/operations/{id}/{action}");
     let tenant = |(id, _): &(String, Value), action: &str| operation_uri(id, action);
     let echo = |(_, echo): &(String, Value)| echo.clone();
+    // The issuer key writes: a ready audit sink for the enrollment, and a
+    // standby key to disable.
+    sqlx::query(
+        "UPDATE instance_security_policy SET audit_sink_config_digest = '\\x0102', \
+         audit_sink_validated_at = timestamptz '2026-01-01T00:00:00Z'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO issuer_key_version \
+           (kid, algorithm, public_key, signing_key_reference, published_at, activate_after, \
+            signing_state, status, revision) VALUES \
+           ('isk_t', 'ES256', '\\x01', 'issuer.pem', timestamptz '2026-01-01T00:00:00Z', \
+            timestamptz '2026-01-01T01:00:00Z', 'standby', 'enabled', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let issuer_key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
 
-    let cases: [(Method, &str, &str, String, Value); 49] = [
+    let cases: [(Method, &str, &str, String, Value); 51] = [
         (
             Method::POST,
             admin_http::INSTANCE_APPROVE,
@@ -1609,6 +1633,25 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             KEY_TRUST,
             "/admin/v1/tenants/ten_a/grants/grt_x/audiences/rsrv_v".to_owned(),
             json!({"expected_revision": 1}),
+        ),
+        (
+            Method::POST,
+            admin_http::ISSUER_KEYS,
+            KEY_SEC,
+            "/admin/v1/issuer-keys".to_owned(),
+            json!({
+                "algorithm": "ES256",
+                "public_key_der":
+                    base64url(issuer_key.public_key().as_der().unwrap().as_ref()),
+                "signing_key_reference": "issuer-2.pem",
+            }),
+        ),
+        (
+            Method::PATCH,
+            admin_http::ISSUER_KEY,
+            KEY_SEC,
+            "/admin/v1/issuer-keys/isk_t".to_owned(),
+            json!({"status": "disabled", "expected_revision": 1}),
         ),
     ];
     let routes: Vec<(Method, &str)> = (cases.iter())

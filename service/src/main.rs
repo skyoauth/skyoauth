@@ -475,11 +475,27 @@ async fn serve() -> Result<(), String> {
             }
         }
     }
+    // For the warning below; read here, where the stop signal still ends
+    // the start.
+    let published = tokio::select! {
+        published = tokio::time::timeout(
+            bound.saturating_mul(2),
+            registry::any_published_issuer_key(&pool, bound),
+        ) => Some(published),
+        () = &mut shutdown => None,
+    };
+    let Some(published) = published else {
+        tracing::info!("stop signal received while reading the issuer keys; not serving");
+        drop((local, listener, admin));
+        pool.close().await;
+        return Ok(());
+    };
     let mirrored_digest = if outcome.mirror.created || outcome.mirror.digest_changed {
         MirroredDigest::Changed
     } else {
         MirroredDigest::Unchanged
     };
+    let sink_usable = matches!(sink_config, Ok(Some(_)));
     // One stop for the HTTP listener, the socket and the sink task: each
     // waits until `stop` is dropped, on the stop signal, when the HTTP
     // listener fails or ends without one, or when the socket's task ends
@@ -529,11 +545,34 @@ async fn serve() -> Result<(), String> {
             }
         }
     };
+    // A usable sink whose task did not start: the row may still hold an
+    // earlier start's validation, which the issuer key writes must not
+    // trust.
+    let forwarder_failed = sink_usable && sink_task.is_none();
+    // No health signal carries it, so the start says so (IR-053): issuer
+    // keys are published, and nothing forwards their events.
+    if !sink_usable || forwarder_failed {
+        match published {
+            Ok(Ok(false)) => {}
+            Ok(Ok(true)) => tracing::warn!(
+                alert = "issuer_key.audit_sink_not_ready",
+                "issuer keys are published and their audit events are not forwarded: no usable audit sink is configured, or its task did not start"
+            ),
+            Ok(Err(_)) | Err(_) => tracing::warn!(
+                alert = "issuer_key.check_failed",
+                "audit events are not forwarded, and whether issuer keys are published could not be read"
+            ),
+        }
+    }
     // The socket first, then the admin listener, then HTTP: nothing is
     // served before the checks, the mirror and the sink task's start.
     let mut local_task = tokio::spawn(local.serve(stopped(&stop)));
     let mut admin_task = admin.map(|(admin, timeouts)| {
-        let state = AdminState::new(pool.clone(), Arc::new(SystemClock)).with_timeouts(timeouts);
+        let mut state =
+            AdminState::new(pool.clone(), Arc::new(SystemClock)).with_timeouts(timeouts);
+        if forwarder_failed {
+            state = state.with_failed_sink_forwarder();
+        }
         tokio::spawn(admin.serve(state, stopped(&stop)))
     });
     // The pool stays open while serving; the app takes no state yet.

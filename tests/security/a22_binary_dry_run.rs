@@ -12,7 +12,7 @@
 //! then `"result":"dry_run"`, a created row\'s `created_at` apart; the text output
 //! says whether the write would apply now or be left pending, as the
 //! answer's `mode` does; exit 0 and nothing on standard error. The rows
-//! name every route of `ADMIN_DRY_RUN_ROUTES`. After each the tables and
+//! name every route of `ADMIN_DRY_RUN_ROUTES` but [`WITHOUT_COMMAND`]. After each the tables and
 //! the audit chain's head are as before (`security::ledger`). All of it
 //! with the second approver off, with it on, and under
 //! `single_actor_mode`. A refused dry run is exit 1 with the write's code
@@ -31,11 +31,12 @@ use serde_json::{Value, json};
 use skyoauth_service::admin_http::{
     ADMIN_DRY_RUN_ROUTES, BINDING, BINDINGS, CHECKER_IDENTITIES, CHECKER_IDENTITY, CHECKER_TENANT,
     CHECKER_TENANTS, EGRESS_ALLOWLIST, EGRESS_ENTRY, GRANT, GRANT_AUDIENCE, GRANT_AUDIENCES,
-    GRANT_BINDING, GRANT_BINDINGS, GRANTS, INSTANCE_SECURITY_POLICY, KEYSET, KEYSET_VERSION,
-    KEYSET_VERSIONS, KEYSETS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE,
-    OPERATOR_ROLES, OPERATORS, PRINCIPAL, PRINCIPALS, RESOURCE_ACTION, RESOURCE_ACTIONS,
-    RESOURCE_SERVER, RESOURCE_SERVERS, SERVICE, SERVICE_AUDIENCE, SERVICE_AUDIENCES, SERVICES,
-    TENANT, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS, TENANTS, TRUST_SOURCE, TRUST_SOURCES,
+    GRANT_BINDING, GRANT_BINDINGS, GRANTS, INSTANCE_SECURITY_POLICY, ISSUER_KEY, ISSUER_KEYS,
+    KEYSET, KEYSET_VERSION, KEYSET_VERSIONS, KEYSETS, OPERATOR, OPERATOR_CREDENTIAL,
+    OPERATOR_CREDENTIALS, OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, PRINCIPAL, PRINCIPALS,
+    RESOURCE_ACTION, RESOURCE_ACTIONS, RESOURCE_SERVER, RESOURCE_SERVERS, SERVICE,
+    SERVICE_AUDIENCE, SERVICE_AUDIENCES, SERVICES, TENANT, TENANT_ASSIGNMENT, TENANT_ASSIGNMENTS,
+    TENANTS, TRUST_SOURCE, TRUST_SOURCES,
 };
 use skyoauth_service::persistence::registry::{self, AdminRole, NewAdminRoleBinding, Status};
 
@@ -118,6 +119,10 @@ impl Row {
         arguments
     }
 }
+
+/// The writes the binary has no command for yet.
+const WITHOUT_COMMAND: [(Method, &str); 2] =
+    [(Method::POST, ISSUER_KEYS), (Method::PATCH, ISSUER_KEY)];
 
 /// Every remote write command, on the objects of `stage`. The three enables
 /// come last, each after its object's disable.
@@ -707,7 +712,14 @@ async fn dry_runs(stage: Stage, policy: &[&'static str]) -> Vec<(String, String)
         assert_unchanged(&what, &before, &ledger(&stage.pool).await);
         modes.push((what, mode));
     }
-    assert_eq!(routes.len(), ADMIN_DRY_RUN_ROUTES.len());
+    let without_command: BTreeSet<_> = WITHOUT_COMMAND
+        .map(|(method, route)| dry_route(method, route))
+        .into();
+    assert!(routes.is_disjoint(&without_command), "{routes:?}");
+    assert_eq!(
+        routes.len() + without_command.len(),
+        ADMIN_DRY_RUN_ROUTES.len()
+    );
     stage.finish().await;
     modes
 }

@@ -273,6 +273,7 @@ fn object_path(twin: &Twin, kind: &str, id: &str, admin: Option<&str>) -> String
         "service_identity" => format!("{}/services/{id}", parent("tenants")),
         "principal_binding" => format!("{}/bindings/{id}", parent("tenants")),
         "service_grant" => format!("{}/grants/{id}", parent("tenants")),
+        "issuer_key_version" => format!("/admin/v1/issuer-keys/{id}"),
         other => panic!("a change of an unknown kind: {other}"),
     }
 }

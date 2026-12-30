@@ -849,6 +849,43 @@ async fn without_a_sink_the_server_logs_one_line_and_serves() {
     runtime.drop().await;
 }
 
+/// With no sink and an enabled issuer key, a retired one here (it may still
+/// be published), the start warns that the key's events go nowhere, and
+/// serves.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn without_a_sink_a_published_issuer_key_is_alerted() {
+    let runtime = RuntimeDb::create().await;
+    sqlx::query(
+        "INSERT INTO issuer_key_version (kid, algorithm, public_key, signing_key_reference, \
+         published_at, activate_after, signing_state, status, revision) \
+         VALUES ('ikey_1', 'ES256', '\\x01', 'issuer-1.pem', now(), \
+         now() + interval '450 seconds', 'standby', 'enabled', 1)",
+    )
+    .execute(&runtime.pool)
+    .await
+    .unwrap();
+    // A key starts as a standby.
+    sqlx::query("UPDATE issuer_key_version SET signing_state = 'retired', revision = 2")
+        .execute(&runtime.pool)
+        .await
+        .unwrap();
+    let mut server = Running::spawn(server_command(Some(&runtime.url)));
+    let address = server.address();
+    assert!(get_healthz(&address).starts_with("HTTP/1.1 200 OK"));
+    server.sigterm();
+    let (code, _) = server.exit_within(Duration::from_secs(30));
+    assert_eq!(code, Some(0));
+    let logs = server.logs();
+    let alerts: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("alert=\"issuer_key.audit_sink_not_ready\""))
+        .collect();
+    assert_eq!(alerts.len(), 1, "{logs}");
+    assert!(alerts[0].contains(" WARN "), "{logs}");
+    runtime.drop().await;
+}
+
 /// Another replica's start (here, SQL) writes another sink digest into the
 /// policy row while the server forwards: the forwarder's next cycle finds
 /// the row's digest is not its configuration's, alerts with
