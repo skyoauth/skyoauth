@@ -4,18 +4,19 @@
 //!
 //! **Partial evidence for A03's M2 stage, which stays `planned`.** It drives
 //! the `uploaded_jwks` verifier (`skyoauth_service::verifier`) as a library,
-//! against a real PostgreSQL server. Still open: sources whose keys are
-//! fetched (discovery, JWKS and TokenReview, with no fetch for a source that
-//! was not selected; counted by the mocks once the fetcher exists) and the
-//! token exchange's denial.
+//! against a real PostgreSQL server, and checks what the verifier answers.
+//! Still open: per-source call counts (a read of another source, or a
+//! verifier call, whose result is discarded would not show), sources whose
+//! keys are fetched (discovery, JWKS and TokenReview, with no fetch for a
+//! source that was not selected; counted by the mocks once the fetcher
+//! exists) and the token exchange's denial.
 //!
 //! **The neighbours.** Tenants `ten_a` and `ten_b` each have a source with
 //! its own keyset; `ten_a` has a second one. All three have the same issuer,
 //! audience and key ID, and three different keys, so only the named source
 //! tells them apart. Each tenant also has a source like these whose stored
-//! keys do not parse: a verifier that read it would answer
-//! `VerifyError::StoredData`, as it does when that source is the one named
-//! (the control).
+//! keys do not parse: naming it answers `VerifyError::StoredData` (the
+//! control), which no mismatch at another source may answer.
 //!
 //! What `service/tests/verifier.rs` pins (version windows, conflicting keys,
 //! unusable sources and keysets) is not repeated here.
@@ -27,7 +28,7 @@ use skyoauth_scenarios::{jws::RsaKey, pg::TestDb};
 use skyoauth_service::{
     jws::{ClockSkew, JwsError},
     persistence::{
-        self, PgPool,
+        PgPool,
         registry::{
             self, AssertionProfile, NewTenant, NewTrustKeyset, NewTrustKeysetVersion,
             NewTrustSource, ReplayMode, Status, TrustSourceKind,
@@ -128,7 +129,6 @@ async fn source(pool: &PgPool, tenant: &str, id: &str, jwk: Value) {
 async fn fixture() -> (TestDb, PgPool, [RsaKey; 3]) {
     let db = TestDb::create().await;
     let pool = db.pool().await;
-    persistence::migrate(&pool).await.unwrap();
     for tenant in ["ten_a", "ten_b"] {
         registry::test_support::create_tenant(
             &pool,
@@ -175,7 +175,7 @@ async fn a03_pos_the_selected_source_verifies_its_own_proof() {
 }
 
 #[tokio::test]
-async fn a03_neg_a_mismatch_at_the_selected_source_tries_no_other_source() {
+async fn a03_neg_an_issuer_audience_or_key_mismatch_is_rejected() {
     let (db, pool, keys) = fixture().await;
     let token = proof(&keys[0], ISSUER, AUDIENCE, KID);
     // The control of the neighbours: reading such a source is an error of its
