@@ -48,4 +48,6 @@ mod harness {
     mod mock_http_parser;
     #[path = "token_review_mock.rs"]
     mod token_review_mock;
+    #[path = "wif_profile_fixture.rs"]
+    mod wif_profile_fixture;
 }
