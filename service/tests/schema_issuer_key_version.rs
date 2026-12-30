@@ -1,5 +1,7 @@
 //! The `0013_issuer_key_version` table against a real PostgreSQL server: its
-//! `CHECK`s and its guards. No route writes it yet.
+//! `CHECK`s and its guards, and the life-cycle rules of
+//! `0019_issuer_key_rules`. The service's writes of it are tested in
+//! `admin_issuer_key.rs`.
 //!
 //! These tests need `SKYOAUTH_IT_DATABASE_URL`, a URL for a role that may
 //! create databases; each test creates and drops its own database. They are
@@ -20,7 +22,8 @@ fn insert(kid: &str, column: &str, value: &str) -> String {
     let mut row = [
         ("kid", format!("'{kid}'")),
         ("algorithm", "'EdDSA'".into()),
-        ("public_key", r"'\x0102'".into()),
+        // Each kid's own bytes: no two rows hold one public key (0019).
+        ("public_key", format!("convert_to('{kid}', 'UTF8')")),
         ("signing_key_reference", "'kms/issuer/1'".into()),
         ("published_at", "'2027-01-01T00:00:00Z'".into()),
         ("activate_after", "'2027-01-01T00:05:00Z'".into()),
@@ -156,5 +159,57 @@ async fn only_the_states_change_and_a_row_is_never_removed() {
             .await
             .unwrap();
     assert_eq!(row, ("active".into(), "disabled".into(), 3));
+    db.drop([pool]).await;
+}
+
+/// The rules of 0019, over any writer: one active row, one row per public
+/// key, `retired` and `disabled` final, and no way from `active` back to
+/// `standby`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_life_cycle_rules_hold() {
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    persistence::migrate(&pool).await.unwrap();
+
+    run(&pool, &insert("kid_1", "signing_state", "'active'")).await;
+    // A second active key, enabled or disabled.
+    let second = insert("kid_2", "signing_state", "'active'");
+    let disabled = second.replace("'enabled'", "'disabled'");
+    for sql in [second, disabled] {
+        assert_eq!(
+            refusal(&pool, &sql).await,
+            (
+                "23505".into(),
+                Some("issuer_key_version_one_active_key".into())
+            ),
+            "{sql}"
+        );
+    }
+    // Another kid with kid_1's public key.
+    let same_key = insert("kid_2", "public_key", "convert_to('kid_1', 'UTF8')");
+    assert_eq!(
+        refusal(&pool, &same_key).await,
+        (
+            "23505".into(),
+            Some("issuer_key_version_public_key_key".into())
+        )
+    );
+
+    let update = |set: &str| {
+        format!("UPDATE issuer_key_version SET {set}, revision = revision + 1 WHERE kid = 'kid_1'")
+    };
+    let refused = async |set: &str| {
+        let sql = update(set);
+        assert_eq!(refusal(&pool, &sql).await.0, "SK001", "{sql}");
+    };
+    refused("signing_state = 'standby'").await;
+    run(&pool, &update("status = 'disabled'")).await;
+    refused("status = 'enabled'").await;
+    run(&pool, &update("signing_state = 'retired'")).await;
+    refused("signing_state = 'active'").await;
+    refused("signing_state = 'standby'").await;
+    // A retired or disabled row still takes a write that keeps both.
+    run(&pool, &update("status = 'disabled'")).await;
     db.drop([pool]).await;
 }

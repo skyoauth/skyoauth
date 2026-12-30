@@ -532,7 +532,12 @@ mod tests {
                     "revision",
                 ],
             ),
-            ("issuer_key_version", &[]),
+            // The promotion, retirement and disable of
+            // `crate::admin::issuer_key`.
+            (
+                "issuer_key_version",
+                &["signing_state", "status", "revision"],
+            ),
             // The one-time code consumption of `persistence::human` (0016).
             ("oauth_authorization_code", &["consumed_at"]),
             // The binding, approval and consumption of `persistence::human`

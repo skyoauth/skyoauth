@@ -130,6 +130,15 @@ Lead decisions on the audit issues
   signer library takes no `SigningRules`: WP6, its first caller, reads the
   audiences from the registry. The algorithm registry's issuer signing
   surface is added with issuer keys' `blocked` state (WP17).
+- **WP5 5b, issuer keys (lead decisions, 2026-12-30).** The service
+  generates the `kid`. An enrollment publishes the key and makes it a
+  standby. Every step from standby to active is a promotion, the first key's
+  included, so IR-053's "enrollment, activation and publication MUST be
+  refused while no sink is configured" gates the enrollment (which is the
+  publication), and "emergency disable and standby promotion MUST NOT be
+  refused" covers every activation. A disabled key stays disabled. A key may
+  be promoted no sooner than 420 s after its enrollment: the 300 s JWKS
+  cache and the skew's ceiling of 120 s.
 - **The `Check` channel and references (#590).** mTLS with a pinned client
   identity. Reviewer credentials, CA bundles, signing and digest keys are
   mounted files (U3 to U5).

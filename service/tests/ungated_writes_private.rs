@@ -42,7 +42,9 @@
 //! principal binding create, update and delete (since S3c-1), which
 //! `crate::admin::workload` calls, and its egress allowlist writers
 //! `create_egress_allowlist_entry` and `update_egress_allowlist_entry`,
-//! which only `crate::admin::egress` calls. Its other writers of those
+//! which only `crate::admin::egress` calls, and its issuer key writers
+//! `create_issuer_key` and `update_issuer_key`, which only
+//! `crate::admin::issuer_key` calls. Its other writers of those
 //! tables (the trust keyset writers)
 //! and its operator writers that
 //! only narrow, `disable_admin_identity` and `revoke_admin_credential`
@@ -192,7 +194,7 @@ const REGISTRY_UNGATED: [&str; 4] = [
 /// them), and the trust keyset create and update writers (`pub(crate)`: the
 /// audited, authorized writes of `crate::trust::keyset_parent` and the
 /// approval call them).
-const REGISTRY_PRIVATE: [(&str, &str); 45] = [
+const REGISTRY_PRIVATE: [(&str, &str); 47] = [
     ("operator", "create_admin_identity"),
     ("operator", "create_admin_credential"),
     ("operator", "insert_admin_credential"),
@@ -238,6 +240,8 @@ const REGISTRY_PRIVATE: [(&str, &str); 45] = [
     ("trust", "update_trust_keyset"),
     ("instance", "create_egress_allowlist_entry"),
     ("instance", "update_egress_allowlist_entry"),
+    ("issuer_key", "create_issuer_key"),
+    ("issuer_key", "update_issuer_key"),
 ];
 
 /// The registry writers of [`REGISTRY_PRIVATE`] that nothing in the crate
@@ -396,7 +400,10 @@ const SCOPED: [(&str, &str); 9] = [
 
 /// The registry items of the same tables that stay public: the readers,
 /// and the row and input types the test-support wrappers take and return.
-const REGISTRY_PUBLIC: [&str; 88] = [
+const REGISTRY_PUBLIC: [&str; 91] = [
+    "IssuerKeyVersion",
+    "get_issuer_key",
+    "list_issuer_keys",
     "get_trust_keyset_version",
     "list_trust_keyset_versions",
     "get_trust_source",
@@ -1021,6 +1028,16 @@ admin/egress.rs | pub async fn enable_egress_entry( | request_pending | 1
 admin/egress.rs | use super::operator::request_pending; | request_pending | 1
 admin/egress.rs | pub async fn disable_egress_entry( | write_egress_status | 1
 admin/egress.rs | pub async fn enable_egress_entry( | write_egress_status | 1
+admin/issuer_key.rs | use super::{AdminRequest, AdminWriteError, Audited, append_applied_event}; | append_applied_event | 1
+admin/issuer_key.rs | async fn audited( | append_applied_event | 1
+admin/issuer_key.rs | pub async fn enroll_issuer_key( | create_issuer_key | 1
+admin/issuer_key.rs | pub async fn promote_issuer_key( | update_issuer_key | 2
+admin/issuer_key.rs | pub async fn retire_issuer_key( | update_issuer_key | 1
+admin/issuer_key.rs | pub async fn disable_issuer_key( | update_issuer_key | 1
+persistence/registry/issuer_key.rs | pub(crate) async fn create_issuer_key<'e>( | create_issuer_key | 1
+persistence/registry/issuer_key.rs | pub(crate) async fn update_issuer_key<'e>( | update_issuer_key | 1
+persistence/registry/mod.rs | pub(crate) use issuer_key::{ | create_issuer_key | 1
+persistence/registry/mod.rs | pub(crate) use issuer_key::{ | update_issuer_key | 1
 admin/operator.rs | use super::{ | append_applied_event | 1
 admin/operator.rs | use crate::operation::{ | insert_pending | 1
 admin/operator.rs | pub(super) async fn request_pending( | insert_pending | 1

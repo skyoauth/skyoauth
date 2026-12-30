@@ -115,6 +115,11 @@ pub const AUDIT_ACTIONS: &[&str] = &[
     "instance_security_policy.mirror",
     // IR-059.
     "instance_security_policy.update",
+    // The public signer's keys (`crate::admin::issuer_key`): `update` is a
+    // promotion or a retirement, `disable` the disable.
+    "issuer_key_version.create",
+    "issuer_key_version.disable",
+    "issuer_key_version.update",
     "principal.create",
     "principal.disable",
     "principal.enable",

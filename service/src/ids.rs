@@ -171,6 +171,9 @@ pub enum IdKind {
     ServiceGrant,
     /// `egress_allowlist_entry.id`.
     EgressEntry,
+    /// `issuer_key_version.kid`, the `kid` of the access tokens the key
+    /// signs (server-generated: lead decision, 2026-12-30).
+    IssuerKey,
     /// `audit_event.id`.
     AuditEvent,
     /// `admin_identity.id`.
@@ -190,7 +193,7 @@ pub enum IdKind {
 
 impl IdKind {
     /// Every kind, in declaration order.
-    pub const ALL: [IdKind; 21] = [
+    pub const ALL: [IdKind; 22] = [
         IdKind::Tenant,
         IdKind::HumanPrincipal,
         IdKind::WorkloadPrincipal,
@@ -206,6 +209,7 @@ impl IdKind {
         IdKind::PrincipalBinding,
         IdKind::ServiceGrant,
         IdKind::EgressEntry,
+        IdKind::IssuerKey,
         IdKind::AuditEvent,
         IdKind::AdminIdentity,
         IdKind::AdminCredential,
@@ -236,6 +240,7 @@ impl IdKind {
             IdKind::PrincipalBinding => "bind",
             IdKind::ServiceGrant => "grnt",
             IdKind::EgressEntry => "egr",
+            IdKind::IssuerKey => "ikey",
             IdKind::AuditEvent => "evt",
             IdKind::AdminIdentity => "adm",
             IdKind::AdminCredential => "cred",
@@ -842,11 +847,11 @@ mod tests {
                 }
             }
             assert_eq!(seen.len(), 20 * IdKind::ALL.len());
-            // 52,500 bits (20 of each of the 21 kinds): half are ones, give
-            // or take far fewer than the 2,625 (22 standard deviations) the
+            // 55,000 bits (20 of each of the 22 kinds): half are ones, give
+            // or take far fewer than the 2,750 (23 standard deviations) the
             // bounds allow.
-            assert_eq!(bits, 20 * 21 * 125);
-            assert_eq!(IdKind::ALL.len(), 21);
+            assert_eq!(bits, 20 * 22 * 125);
+            assert_eq!(IdKind::ALL.len(), 22);
             assert!(
                 (bits * 45 / 100..=bits * 55 / 100).contains(&ones),
                 "{ones} of {bits} bits are ones"

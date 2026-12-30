@@ -11,7 +11,9 @@
 //! egress allowlist ([`egress`]; see "Egress allowlist"); and for operators,
 //! their credentials and their role bindings ([`operator`], S5b, whose own
 //! docs give its gate, its pending operations (S5c), its last-admin refusal
-//! and its events). Each write,
+//! and its events). The public access-token signer's keys are written by
+//! [`issuer_key`], whose docs give its life cycle and its audit sink rule.
+//! Each write of the other modules,
 //! in the caller's transaction:
 //!
 //! 1. runs only under `READ COMMITTED`
@@ -901,6 +903,7 @@
 
 mod constraint_schema;
 pub mod egress;
+pub mod issuer_key;
 pub mod operator;
 pub mod workload;
 
@@ -1104,6 +1107,24 @@ pub enum AdminWriteError {
     /// writing nothing. Disabling the action, or changing what it requires,
     /// first lets it apply.
     RequiredDimensionInUse,
+    /// An issuer key enrollment gave a `signing_key_reference` that is not
+    /// a plain file name ([`issuer_key::enroll_issuer_key`]); checked after
+    /// the authorization and before any ID is generated. The text never
+    /// quotes the reference.
+    InvalidKeyReference,
+    /// An issuer key enrollment gave a `valid_until` that is not after the
+    /// key's `activate_after`: a refusal of the request's value.
+    InvalidKeyValidity,
+    /// An issuer key enrollment, which publishes the key, while no audit
+    /// sink is set and validated (identity-registry IR-053): writes nothing.
+    AuditSinkRequired,
+    /// A promotion of an issuer key that is not an enabled standby inside
+    /// its window ([`issuer_key::promote_issuer_key`]): a refusal by the
+    /// stored state and the time.
+    IssuerKeyNotPromotable,
+    /// A retirement of an issuer key that is not a standby: an active key is
+    /// retired by a promotion only.
+    IssuerKeyNotRetirable,
     /// The generator gave no ID, for the new object or for the audit
     /// event: a server error, not retried with another source (see
     /// "Generators" in [`crate::ids`]; lead decision, 2026-11-24).
@@ -1169,6 +1190,19 @@ impl fmt::Display for AdminWriteError {
                 "the resource server's schema would leave out a dimension an enabled \
                  action requires",
             ),
+            Self::InvalidKeyReference => {
+                f.write_str("the signing key reference is not a plain file name")
+            }
+            Self::InvalidKeyValidity => {
+                f.write_str("the issuer key's validity does not end after it may be promoted")
+            }
+            Self::AuditSinkRequired => f.write_str(
+                "an issuer key is published only with a configured and validated audit sink",
+            ),
+            Self::IssuerKeyNotPromotable => f.write_str(
+                "the issuer key is not an enabled standby that may be promoted at this time",
+            ),
+            Self::IssuerKeyNotRetirable => f.write_str("only a standby issuer key is retired"),
             Self::Id(_) => f.write_str("operator write could not generate an ID"),
             Self::Registry(err) => write!(f, "operator write failed: {err}"),
         }
@@ -1197,7 +1231,12 @@ impl std::error::Error for AdminWriteError {
             | Self::ListSetFull
             | Self::InvalidConstraintSchema
             | Self::UnknownResourceDimension
-            | Self::RequiredDimensionInUse => None,
+            | Self::RequiredDimensionInUse
+            | Self::InvalidKeyReference
+            | Self::InvalidKeyValidity
+            | Self::AuditSinkRequired
+            | Self::IssuerKeyNotPromotable
+            | Self::IssuerKeyNotRetirable => None,
         }
     }
 }

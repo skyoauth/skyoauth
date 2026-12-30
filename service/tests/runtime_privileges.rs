@@ -15,8 +15,7 @@
 //! `_sqlx_migrations` `SELECT` only; that `DELETE` goes to exactly six
 //! tables, the four list tables, `service_grant` and `principal_binding`;
 //! that every other table
-//! gets `SELECT` and `INSERT`, except `issuer_key_version` (`SELECT` only,
-//! no writer yet); and that `service_grant_binding`'s `UPDATE`
+//! gets `SELECT` and `INSERT`; and that `service_grant_binding`'s `UPDATE`
 //! is `grant_id` only. The `UPDATE` lists of the other tables are checked
 //! only for naming existing columns and for listing `revision` where the
 //! table has one (the ignored unit test): a list that drops a column a

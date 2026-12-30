@@ -72,7 +72,7 @@ DECLARE
   "recovery_key_history":             {"select": true,  "insert": true,  "delete": false, "update": []},
   "administrative_operation":         {"select": true,  "insert": true,  "delete": false, "update": ["consumed_at", "revoked_at", "revocation_operation_id", "outcome", "revision"]},
   "consumed_assertion":               {"select": false, "insert": true,  "delete": false, "update": []},
-  "issuer_key_version":               {"select": true,  "insert": false, "delete": false, "update": []},
+  "issuer_key_version":               {"select": true,  "insert": true,  "delete": false, "update": ["signing_state", "status", "revision"]},
   "application_origin":               {"select": true,  "insert": true,  "delete": false, "update": ["security_status", "security_reason", "security_revision"]},
   "oauth_client":                     {"select": true,  "insert": true,  "delete": false, "update": ["status", "revision"]},
   "oauth_client_resource_server":     {"select": true,  "insert": true,  "delete": false, "update": []},

@@ -3695,6 +3695,24 @@ advance the revision), and migrates again.
 It adds no constraint: the service's writes refuse other shapes, and
 verification refuses a source that another writer gave one.
 
+## What 0019 adds
+
+`0019_issuer_key_rules.sql` adds to `issuer_key_version` (0013) the parts of
+the public key's life cycle that hold over any writer:
+
+- at most one row has `signing_state = 'active'`, enabled or disabled
+  (`issuer_key_version_one_active_key`);
+- no two rows hold the same `public_key` bytes
+  (`issuer_key_version_public_key_key`, over their SHA-256) (inferred);
+- `retired` is final, `active` never becomes `standby`, and a `disabled` key
+  is never enabled again (`skyoauth_check_issuer_key_transition`, `SK001`;
+  lead decisions, 2026-12-30).
+
+When a key may be promoted (its `activate_after` and `valid_until`), and that
+an active key is retired only by a promotion, are the service's checks
+(`crate::admin::issuer_key`). The migration fails on a database whose rows
+break a rule; before 0019 the service wrote none.
+
 ## Limits
 
 - The guard triggers are a tripwire against application DML, not a

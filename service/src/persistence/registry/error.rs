@@ -378,6 +378,21 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "instance_security_policy_pkey",
     "instance_security_policy_revision_check",
     "instance_security_policy_signature_algorithm_policy_check",
+    // The public signer's keys (`0013`), written by
+    // `crate::admin::issuer_key` (`issuer_key.rs`).
+    "issuer_key_version_activate_after_range_check",
+    "issuer_key_version_activation_check",
+    "issuer_key_version_algorithm_check",
+    "issuer_key_version_kid_check",
+    "issuer_key_version_kid_octet_length_check",
+    "issuer_key_version_pkey",
+    "issuer_key_version_public_key_check",
+    "issuer_key_version_published_at_range_check",
+    "issuer_key_version_signing_key_reference_check",
+    "issuer_key_version_signing_state_check",
+    "issuer_key_version_status_check",
+    "issuer_key_version_valid_until_range_check",
+    "issuer_key_version_validity_check",
     // The native authorization requests and codes of `0016`, written by
     // `crate::persistence::human`.
     // As `human_access_policy_assignment_active` above.
@@ -1144,8 +1159,12 @@ impl StdError for UnreadableTimestamp {}
 /// to [`RegistryError::AlreadyExists`] like a unique constraint's: the two
 /// per-half indexes of `recovery_key_history` (`0005`), which a restore's
 /// history insert meets when a concurrent writer enrolled a half first
-/// (`docs/proposals/recovery-hybrid-key.md`, section 7). Sorted byte-wise.
+/// (`docs/proposals/recovery-hybrid-key.md`, section 7); and the two of
+/// `issuer_key_version` (`0019`), which a second enrollment of one public
+/// key and a second active row meet. Sorted byte-wise.
 const KNOWN_UNIQUE_INDEXES: &[&str] = &[
+    "issuer_key_version_one_active_key",
+    "issuer_key_version_public_key_key",
     "recovery_key_history_mldsa87_half",
     "recovery_key_history_p384_half",
 ];
