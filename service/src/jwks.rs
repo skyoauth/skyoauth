@@ -28,11 +28,19 @@
 //! 503 with `Cache-Control: no-store`, never an older or a partial answer:
 //! when the rows cannot be read in time, when one of them is not a key this
 //! module can write (alert `jwks.key_unreadable`), and, with
-//! `Retry-After: 1`, when [`MAX_READS`] requests are reading already. The
-//! route is unauthenticated and shares the pool with the admin listener, so
-//! that bound keeps it from taking the pool; rate limiting is the gateway's.
+//! `Retry-After: 1`, when as many reads run already as the state allows. The
+//! route is unauthenticated and shares the pool with the admin listener, the
+//! local socket and the audit sink, so it reads at most [`MAX_READS`] at
+//! once, and on a small pool fewer: all connections but [`RESERVED`], one at
+//! least. A read runs in a task of its own that holds its place, so a client
+//! that goes away does not free the place while the database still works on
+//! the read. Rate limiting is the gateway's. A failure is logged at most
+//! once in 10 s, for each of the two kinds.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use axum::{
     Json,
@@ -41,9 +49,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, time::Instant};
 
 use crate::admin::issuer_key::issuer_key_coordinates;
+use crate::http_bounds::Throttled;
 use crate::jwk::{Algorithm, base64url};
 use crate::persistence::{
     PgPool,
@@ -53,8 +62,16 @@ use crate::persistence::{
 /// The route's path.
 pub(crate) const PATH: &str = "/.well-known/jwks.json";
 
-/// The requests that may read the keys at once.
-const MAX_READS: usize = 4;
+/// The most reads of the keys at once.
+const MAX_READS: u32 = 4;
+
+/// The pool's connections the reads leave to the rest of the server.
+const RESERVED: u32 = 3;
+
+/// The reads at once on a pool of `connections`.
+fn reads_for(connections: u32) -> usize {
+    MAX_READS.min(connections.saturating_sub(RESERVED).max(1)) as usize
+}
 
 /// The bound of each statement and lock wait of the read; the whole of it,
 /// the wait for a connection included, has twice this.
@@ -65,15 +82,29 @@ const READ_BOUND: Duration = Duration::from_secs(5);
 pub(crate) struct JwksState {
     pool: PgPool,
     reads: Arc<Semaphore>,
+    failed_reads: Arc<Mutex<Throttled>>,
+    unreadable_keys: Arc<Mutex<Throttled>>,
 }
 
 impl JwksState {
     pub(crate) fn new(pool: PgPool) -> Self {
+        let reads = reads_for(pool.options().get_max_connections());
         Self {
             pool,
-            reads: Arc::new(Semaphore::new(MAX_READS)),
+            reads: Arc::new(Semaphore::new(reads)),
+            failed_reads: Arc::default(),
+            unreadable_keys: Arc::default(),
         }
     }
+}
+
+/// [`Throttled::note`] of an occurrence now: the occurrences without a line,
+/// when this one is to be logged.
+fn note(failures: &Mutex<Throttled>) -> Option<u64> {
+    failures
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .note(Instant::now())
 }
 
 #[derive(Serialize)]
@@ -125,22 +156,36 @@ fn unavailable() -> Response {
 
 /// `GET /.well-known/jwks.json`: see the module docs.
 pub(crate) async fn serve(State(state): State<JwksState>) -> Response {
-    let Ok(_reading) = state.reads.try_acquire() else {
+    let Ok(reading) = Arc::clone(&state.reads).try_acquire_owned() else {
         let mut response = unavailable();
         response
             .headers_mut()
             .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
         return response;
     };
-    let read = registry::list_published_issuer_keys(&state.pool, READ_BOUND);
-    let rows = match tokio::time::timeout(READ_BOUND * 2, read).await {
-        Ok(Ok(rows)) => rows,
-        Ok(Err(err)) => {
-            tracing::warn!("the issuer keys could not be read for the JWKS: {err}");
-            return unavailable();
-        }
-        Err(_) => {
-            tracing::warn!("the issuer keys were not read for the JWKS in time");
+    // A task of its own: the request may be dropped (a client that goes
+    // away), and the place is held until the read has ended.
+    let pool = state.pool.clone();
+    let read = tokio::spawn(async move {
+        let _reading = reading;
+        let read = registry::list_published_issuer_keys(&pool, READ_BOUND);
+        tokio::time::timeout(READ_BOUND * 2, read).await
+    });
+    let failure = match read.await {
+        Ok(Ok(Ok(rows))) => Ok(rows),
+        Ok(Ok(Err(err))) => Err(err.to_string()),
+        Ok(Err(_)) => Err("not read in time".to_owned()),
+        Err(err) => Err(err.to_string()),
+    };
+    let rows = match failure {
+        Ok(rows) => rows,
+        Err(err) => {
+            if let Some(unlogged) = note(&state.failed_reads) {
+                tracing::warn!(
+                    unlogged,
+                    "the issuer keys could not be read for the JWKS: {err}"
+                );
+            }
             return unavailable();
         }
     };
@@ -149,11 +194,15 @@ pub(crate) async fn serve(State(state): State<JwksState>) -> Response {
         let kid = row.kid.clone();
         // A set short of a key would refuse the tokens it signed: none is.
         let Some(key) = jwk(row) else {
-            tracing::error!(
-                alert = "jwks.key_unreadable",
-                kid,
-                "a published issuer key is not an ES256 or ES384 public key; the JWKS is not served"
-            );
+            if let Some(unlogged) = note(&state.unreadable_keys) {
+                tracing::error!(
+                    alert = "jwks.key_unreadable",
+                    kid,
+                    unlogged,
+                    "a published issuer key is not an ES256 or ES384 public key; \
+                     the JWKS is not served"
+                );
+            }
             return unavailable();
         };
         keys.push(key);
@@ -204,12 +253,20 @@ mod tests {
     #[tokio::test]
     async fn a_read_over_the_bound_is_refused_at_once() {
         let state = JwksState::new(unreachable_pool());
-        let held = state.reads.clone().acquire_many_owned(4).await.unwrap();
+        let all = u32::try_from(state.reads.available_permits()).unwrap();
+        let held = state.reads.clone().acquire_many_owned(all).await.unwrap();
         let response = get(state).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()[header::RETRY_AFTER], "1");
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         drop(held);
+    }
+
+    #[test]
+    fn a_small_pool_reads_less_at_once() {
+        for (connections, reads) in [(1, 1), (3, 1), (4, 1), (5, 2), (7, 4), (100, 4)] {
+            assert_eq!(reads_for(connections), reads, "{connections}");
+        }
     }
 
     #[test]

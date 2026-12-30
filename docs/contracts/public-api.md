@@ -255,7 +255,11 @@ and a retired key until 420 s after its retirement (the 300 s access token
 cap and the 120 s skew ceiling, TP-061). A key past `valid_until` leaves
 after the same overlap (lead decision, 2026-12-30). Every request reads the
 committed rows; a set that cannot be read whole is 503 with
-`Cache-Control: no-store`.
+`Cache-Control: no-store`. At most four reads run at once, and on a small
+database pool fewer (all connections but three, one at least). A verifier
+with a key cache duration of its own (Envoy's, for one) MUST keep the set for
+300 s at most: the 420 s wait before a new key signs, and the bound on a
+disabled key's trust, assume it.
 
 `/.well-known/oauth-authorization-server` is not served yet (lead decision,
 2026-12-30): RFC 8414 requires `token_endpoint`, so the document, and the

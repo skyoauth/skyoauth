@@ -52,8 +52,13 @@ The same listener serves `GET /.well-known/jwks.json`, the public keys that
 verify access tokens, read from the database at each request and marked
 `Cache-Control: public, max-age=300`: a cache in front of the service must
 not keep it longer, or a disabled key stays trusted. It is answered 503 when
-the keys cannot be read, or when four requests are reading them already.
-Rate limiting is the gateway's.
+the keys cannot be read, or when too many reads run already: at most four
+at once, and on a pool of under seven connections all but three of them,
+one at least. Rate limiting is the gateway's.
+
+A verifier that keeps the keys for a duration of its own, as Envoy does,
+keeps them for 300 seconds at most: the 420 seconds a new key waits before
+it signs, and the time a disabled key stays trusted, assume it.
 
 `cargo coverage` is an alias (in `.cargo/config.toml`) for `cargo llvm-cov`
 that fails if line coverage is below 85%. It needs `cargo install

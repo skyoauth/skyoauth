@@ -12,6 +12,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use aws_lc_rs::{
     encoding::AsDer as _,
     signature::{
@@ -26,7 +28,10 @@ use axum::{
 use common::TestDb;
 use serde_json::{Value, json};
 use skyoauth_service::persistence::{self, PgPool};
-use sqlx::AssertSqlSafe;
+use sqlx::{
+    AssertSqlSafe,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use tower::ServiceExt;
 
 const PATH: &str = "/.well-known/jwks.json";
@@ -255,6 +260,51 @@ async fn an_unreadable_published_row_refuses_the_set() {
     set(&pool, "junk", "status = 'disabled'").await;
     assert_eq!(kids(&pool).await, ["good"]);
     db.drop([pool]).await;
+}
+
+/// A client that goes away mid-read does not free its place: the database
+/// is still working on the read, so dropped requests open no more sessions.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn dropped_requests_do_not_add_database_sessions() {
+    const NAME: &str = "jwks_dropped_reads";
+    let db = TestDb::create().await;
+    let owner = db.pool().await;
+    persistence::migrate(&owner).await.unwrap();
+    let options: PgConnectOptions = db.database_url().parse().unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(10)
+        .connect_with(options.application_name(NAME))
+        .await
+        .unwrap();
+    let app = skyoauth_service::app(pool.clone());
+
+    // Every read waits for the table until its lock timeout.
+    let mut lock = owner.acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN; LOCK TABLE issuer_key_version IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    for _ in 0..30 {
+        let request = Request::get(PATH).body(Body::empty()).unwrap();
+        // The future dropped, as hyper drops it when the client is gone.
+        let answer = tokio::time::timeout(Duration::from_millis(50), app.clone().oneshot(request));
+        if let Ok(response) = answer.await {
+            assert_eq!(response.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+    let sessions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE application_name = $1",
+    )
+    .bind(NAME)
+    .fetch_one(&owner)
+    .await
+    .unwrap();
+    assert!((1..=5).contains(&sessions), "{sessions}");
+
+    sqlx::raw_sql("ROLLBACK").execute(&mut *lock).await.unwrap();
+    drop(lock);
+    db.drop([owner, pool]).await;
 }
 
 /// `0020`: the database stamps the retirement time from its own clock, and
