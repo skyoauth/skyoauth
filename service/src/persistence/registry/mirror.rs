@@ -36,13 +36,15 @@
 //!    (another replica, or bootstrap); the mirror then locks that row and
 //!    goes on as in step 3. A new row widens nothing, so W1 (below) does
 //!    not apply to it.
-//! 3. A row: read its signature algorithm policy (a text that is not the
-//!    canonical one is [`MirrorError::UnreadableAlgorithmPolicy`]: fail
-//!    closed) and apply W1 (below), which may refuse before any write.
-//!    Then compare the mirrored columns with the configuration. Nothing
-//!    differs: no `UPDATE`, no event. Otherwise one `UPDATE` of the
-//!    mirrored columns: `single_actor_mode`, the digest and the policy
-//!    take the configured values, and a changed digest always goes in
+//! 3. A row: read its signature algorithm policy (a text
+//!    [`AlgorithmPolicy::parse_canonical`] refuses is
+//!    [`MirrorError::UnreadableAlgorithmPolicy`]: fail closed) and apply W1
+//!    (below), which may refuse before any write. Then compare the mirrored
+//!    columns with the configuration, the policy on the keys this release
+//!    knows. Nothing differs: no `UPDATE`, no event. Otherwise one `UPDATE`
+//!    of the mirrored columns: `single_actor_mode`, the digest and the
+//!    policy take the configured values, the policy keeping the row's
+//!    entries for unknown keys, and a changed digest always goes in
 //!    with `audit_sink_validated_at` `NULL` (the validation of the new
 //!    configuration runs in the background after the server listens, and
 //!    `record_validation` writes its time). The revision stays.
@@ -63,11 +65,12 @@
 //! [`MirrorError::WideningNotAcknowledged`], before any write, unless the
 //! configured acknowledgement
 //! (`SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING`) is, byte for
-//! byte, [`acknowledgement`]`(event, from, to)`: `<event>` the ID of the
+//! byte, [`acknowledgement_of_texts`]`(event, from, to)`: `<event>` the ID of the
 //! instance's latest `instance_security_policy.change_algorithms` event
 //! (the highest `sequence`, never a timestamp; `initial` while there is
-//! none), `<from>` the row's canonical text and `<to>` the configured one,
-//! all three read in this transaction under the row lock. Each applied
+//! none), `<from>` the row's text and `<to>` the text the start would write
+//! (the configured policy with the row's unknown entries), the event and the
+//! row read in this transaction under the row lock. Each applied
 //! change appends a new event, so an acknowledgement passes one start and
 //! never again, and `initial` only before the first change. The refusal
 //! carries the acknowledgement that would pass, since no served API reads
@@ -141,7 +144,7 @@ use super::{
     model::since_epoch,
 };
 use crate::{
-    algorithm_policy::{AlgorithmPolicy, PolicyKey, acknowledgement},
+    algorithm_policy::{AlgorithmPolicy, PolicyKey, acknowledgement_of_texts, unknown_keys},
     ids::{IdError, IdGenerator, IdKind},
     persistence::{ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR, SIGNATURE_ALGORITHMS_VAR},
 };
@@ -366,6 +369,9 @@ pub struct SyncOutcome {
     /// An existing row's `signature_algorithm_policy` changed: the policy
     /// it held before (the row now holds the configured one).
     pub algorithms_changed_from: Option<AlgorithmPolicy>,
+    /// The keys an existing row's policy holds that this release does not
+    /// know, so does not enforce; the row keeps them.
+    pub unknown_algorithm_keys: Vec<String>,
     /// What became of the widening acknowledgement.
     pub acknowledgement: Acknowledgement,
 }
@@ -585,6 +591,7 @@ pub(crate) async fn sync_in(
                         validated_at_cleared: false,
                     },
                     algorithms_changed_from: None,
+                    unknown_algorithm_keys: Vec::new(),
                     acknowledgement: unused,
                 });
             }
@@ -599,16 +606,16 @@ pub(crate) async fn sync_in(
         Err(error) => return Err(error.into()),
     };
     // Under the row lock this transaction holds: the locked version.
-    let stored: String = sqlx::query_scalar(SELECT_ALGORITHMS)
+    let stored_text: String = sqlx::query_scalar(SELECT_ALGORITHMS)
         .bind(&locked.instance_id)
         .fetch_one(&mut **transaction)
         .await?;
-    let stored = AlgorithmPolicy::parse_canonical(&stored)
+    let stored = AlgorithmPolicy::parse_canonical(&stored_text)
         .map_err(|_| MirrorError::UnreadableAlgorithmPolicy)?;
     let acknowledgement = check_widening(
         transaction,
         &locked.instance_id,
-        &stored,
+        (&stored, &stored_text),
         algorithms,
         unused,
     )
@@ -626,16 +633,26 @@ pub(crate) async fn sync_in(
             validated_at_cleared: digest_changed && locked.audit_sink_validated_at.is_some(),
         },
         algorithms_changed_from: algorithms_changed.then_some(stored),
+        unknown_algorithm_keys: unknown_keys(&stored_text)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         acknowledgement,
     };
     if !single_actor_mode_changed && !digest_changed && !algorithms_changed {
         return Ok(outcome);
     }
+    // An unchanged policy is written back byte for byte.
+    let written_text = if algorithms_changed {
+        configured.canonical_keeping(&stored_text)
+    } else {
+        stored_text
+    };
     let written: InstanceSecurityPolicy = sqlx::query_as(UPDATE)
         .bind(&locked.instance_id)
         .bind(deployment.single_actor_mode)
         .bind(&digest)
-        .bind(configured.canonical())
+        .bind(written_text)
         .fetch_one(&mut **transaction)
         .await
         .map_err(RegistryError::from)?;
@@ -663,7 +680,7 @@ pub(crate) async fn sync_in(
 async fn check_widening(
     transaction: &mut Transaction<'_, Postgres>,
     instance_id: &str,
-    stored: &AlgorithmPolicy,
+    (stored, stored_text): (&AlgorithmPolicy, &str),
     algorithms: &ConfiguredAlgorithms,
     unused: Acknowledgement,
 ) -> Result<Acknowledgement, MirrorError> {
@@ -676,7 +693,8 @@ async fn check_widening(
         .bind(instance_id)
         .fetch_optional(&mut **transaction)
         .await?;
-    let expected = acknowledgement(latest.as_deref(), stored, &algorithms.policy);
+    let written = algorithms.policy.canonical_keeping(stored_text);
+    let expected = acknowledgement_of_texts(latest.as_deref(), stored_text, &written);
     if algorithms.acknowledge_widening.as_deref() == Some(OsStr::new(&expected)) {
         Ok(Acknowledgement::Applied)
     } else {
@@ -920,6 +938,7 @@ mod tests {
                 validated_at_cleared: false,
             },
             algorithms_changed_from: None,
+            unknown_algorithm_keys: Vec::new(),
             acknowledgement: Acknowledgement::NotSet,
         };
         assert!(outcome.changed_columns().is_empty());

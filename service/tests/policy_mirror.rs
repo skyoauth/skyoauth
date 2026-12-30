@@ -1429,6 +1429,7 @@ async fn a_changed_algorithm_policy_is_mirrored_at_the_same_revision_after_the_o
                 validated_at_cleared: false,
             },
             algorithms_changed_from: Some(AlgorithmPolicy::default()),
+            unknown_algorithm_keys: Vec::new(),
             acknowledgement: Acknowledgement::Ignored,
         }
     );
@@ -1823,6 +1824,59 @@ async fn racing_starts_apply_a_widening_once() {
     assert_eq!(algorithm_events(&pool).await.len(), 2, "applied once");
     assert_eq!(stored_algorithms(&pool).await, DEFAULT_CANONICAL);
     first.close().await.unwrap();
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
+/// A row another release wrote, holding keys this one does not know: the
+/// mirror starts over it, names those keys and keeps their entries through a
+/// write of another column, a narrowing and an acknowledged widening, and
+/// they never count as widened.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_mirror_keeps_the_entries_of_unknown_algorithm_keys() {
+    let (db, pool, runtime) = seeded().await;
+    let with_unknown = |known: &str| format!("a1=blocked,{known},x448=refused");
+    sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+        .bind(with_unknown(DEFAULT_CANONICAL))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // The same known keys: nothing written, though the configuration names
+    // neither unknown one.
+    let before = (xmin(&pool).await, event_count(&pool).await);
+    let same = sync_algorithms(&runtime, "", None, 1, 5).await.unwrap();
+    assert_eq!(same.unknown_algorithm_keys, ["a1", "x448"]);
+    assert_eq!(same.algorithms_changed_from, None);
+    assert_eq!((xmin(&pool).await, event_count(&pool).await), before);
+
+    let narrowed = sync_algorithms(&runtime, "p256=refused", None, 2, 6)
+        .await
+        .unwrap();
+    assert_eq!(narrowed.unknown_algorithm_keys, ["a1", "x448"]);
+    assert_eq!(stored_algorithms(&pool).await, with_unknown(NO_P256));
+
+    // The acknowledgement carries the unknown entries in both texts.
+    let (keys, expected) = not_acknowledged(sync_algorithms(&runtime, "", None, 3, 7).await);
+    assert_eq!(keys, [PolicyKey::P256]);
+    let latest = latest_algorithm_event(&pool).await;
+    assert_eq!(
+        expected,
+        format!(
+            "{latest};{};{}",
+            with_unknown(NO_P256),
+            with_unknown(DEFAULT_CANONICAL)
+        )
+    );
+    let widened = sync_algorithms(&runtime, "", Some(&expected), 4, 8)
+        .await
+        .unwrap();
+    assert_eq!(widened.acknowledgement, Acknowledgement::Applied);
+    assert_eq!(
+        stored_algorithms(&pool).await,
+        with_unknown(DEFAULT_CANONICAL)
+    );
     assert_chain_intact(&runtime).await;
     db.drop([pool, runtime]).await;
 }

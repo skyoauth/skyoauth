@@ -1528,18 +1528,22 @@ async fn a65_neg_without_the_column_grant_the_mirror_writes_nothing() {
 /// The column's `CHECK` (`0002`), by its name.
 const POLICY_CHECK: &str = "instance_security_policy_signature_algorithm_policy_check";
 
-/// Texts that are not a canonical policy: empty, a setting (a key not
-/// named), the keys out of order, an unknown state, another case, a
-/// trailing comma or line feed.
+/// Texts that are not a canonical policy: empty, a repeated key, the keys
+/// out of order, an unknown state, another case, a trailing comma or line
+/// feed.
 const NOT_CANONICAL: [&str; 7] = [
     "",
-    "p256=refused",
+    "ed25519=allowed,p256=refused,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
     "p256=refused,ed25519=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
     "ed25519=allowed,p256=warn,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
     "ed25519=allowed,P256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
     "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed,",
     "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed\n",
 ];
+
+/// A text in canonical form that lacks first-release keys. The column's
+/// `CHECK` names no key, so it admits it; the service reads it as no policy.
+const MISSING_KEYS: &str = "p256=refused";
 
 /// The canonical text with `p256` `blocked` (slice 4).
 const STORED_BLOCKED: &str =
@@ -1597,9 +1601,10 @@ async fn a65_neg_the_column_check_admits_only_a_canonical_text() {
     db.drop([pool, runtime]).await;
 }
 
-/// A stored text that is not canonical, reachable only with the column's
-/// `CHECK` dropped by hand (the database owner's DDL, in the setup only),
-/// is read as no policy, never as the default or as a setting: every start
+/// A stored text that is not canonical, or lacks a first-release key, is
+/// read as no policy (every one but the latter reachable only with the
+/// column's `CHECK` dropped by hand, the database owner's DDL, in the setup
+/// only), never as the default or as a setting: every start
 /// is refused with `UnreadableAlgorithmPolicy`, whether it configures the
 /// default, the setting's own reading of the text, a narrowing or a
 /// widening with an acknowledgement, and writes nothing; the error does
@@ -1614,7 +1619,7 @@ async fn a65_neg_an_unreadable_stored_policy_refuses_the_start_and_writes_nothin
     .await
     .unwrap();
     let mut seed = 2;
-    for text in NOT_CANONICAL {
+    for text in NOT_CANONICAL.into_iter().chain([MISSING_KEYS]) {
         sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
             .bind(text)
             .execute(&pool)
