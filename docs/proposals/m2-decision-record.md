@@ -313,7 +313,7 @@ claims name is V2's and V3's.
 | Theorem | Requirements |
 | --- | --- |
 | An accepted decision names the tenant of the source and grant, both of it, and takes no tenant, subject or mode from the request | IR-033, ADR-015 items 4 and 6 |
-| Tenant, source, grant, actor, selected binding and, for delegation, service are enabled; the binding belongs to the source; the grant's mode matches the request's profile, its activation state is `not_required` and, where it has a `valid_until`, it is before it; an impersonation grant never issues | T12.6, T12.7, IR-045, A25, A38 |
+| Tenant, source, grant, actor, selected binding and, for delegation, service are enabled; the binding belongs to the source; the grant's mode matches the request's profile, its activation state is `not_required` and, where it has a `valid_until`, the second of `now` is before its second, so its last second already refuses; an impersonation grant never issues | T12.6, T12.7, IR-045, A25, A38 |
 | The claims' `sub` is the grant's actor (direct) or its service (delegation), `act.sub` is the actor, and `jti` is `output_jti` | TP-043, T20.3, T21.4 |
 | The selected binding is the least by ID of the grant's allowed bindings of its actor that match the evidence; none matching refuses | ADR-015 items 3 and 4, A50 |
 | On a GitHub source a binding matches only evidence that carries `job_workflow_ref`, and, when that differs from `workflow_ref`, only if the binding pins it; whether the source is GitHub's is an input of the matcher, taken from its exact issuer; the rule applies to each binding before the least ID is chosen | ADR-016 items 3 and 4, T22.2 |
@@ -322,7 +322,7 @@ claims name is V2's and V3's.
 | Issued constraints lie within the grant's and, for delegation, the service's; an unknown dimension, a missing required one or an empty intersection refuses | IR-120 to IR-123, IR-140, IR-141 |
 | `exp` is at most `now + 300`, `now + max_ttl` and the grant's `valid_until`; a proof with an `exp` is unexpired at `now`, and a TokenReview result is at most 10 s old (proposed; WP10 adds it to lifetimes.md) | T20.2, T21.5 |
 | `Reusable` only for a `reusable` source; `single_use` only for an eligible source with a nonempty verified `jti`, never falling back | ADR-016 items 5, 6 and 8, A23, A54 |
-| Precedence: every source, grant, binding, proof and replay-eligibility refusal comes before an audience refusal, and that before a scope refusal | ERR-020, ERR-024 |
+| Precedence: every source, grant, binding, proof and replay-eligibility refusal comes before an audience refusal, that before a scope refusal, and that before a constraints refusal | ERR-020, ERR-024 |
 
 Outside: the precedence of request-shape errors and of proof verification over
 all of these (the adapter's order, under test); that the authority was read
@@ -365,6 +365,12 @@ selected, which `SourceEvidence` does not hold yet, besides the version ID
 `ProofFacts` carries now. A version ID alone cannot show that the version was
 not revised in place between the decision and the finalizer, so V3's check
 of the exact version is made against those values.
+
+Follow-up, for the work package that adds the first production caller of the
+service's `match_binding`: tighten `EligibleBindings`
+(`service/src/policy/matching.rs`). `on_source` accepts whatever issuer and
+bindings its caller pairs, and `DerefMut` lets the bindings be changed while
+the GitHub flag taken from the issuer stays.
 
 ### V5: live check (WP13)
 

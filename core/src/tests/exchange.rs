@@ -839,6 +839,11 @@ fn the_selected_binding_is_the_usable_one_with_the_least_id() {
         &[
             |case| case.authority.bindings = Vec::new(),
             |case| case.evidence.claims = vec![claim("sub", "repo:y")],
+            // Before the audience.
+            |case| {
+                case.authority.bindings = Vec::new();
+                case.request.audience = text("api://other");
+            },
         ],
     );
 }
@@ -891,6 +896,23 @@ fn a_github_binding_needs_job_workflow_ref_and_a_pin_when_it_differs() {
             },
             |case| {
                 case.evidence.claims.remove(2);
+            },
+        ],
+    );
+    // An empty `job_workflow_ref` is none, though `workflow_ref` equals it
+    // or the binding pins it.
+    refused(
+        github,
+        "grant binding",
+        &[
+            |case| {
+                case.evidence.claims[0] = claim("job_workflow_ref", "");
+                case.evidence.claims[2] = claim("workflow_ref", "");
+            },
+            |case| {
+                case.evidence.claims[0] = claim("job_workflow_ref", "");
+                case.authority.bindings[0].binding.policy =
+                    vec![claim("job_workflow_ref", ""), claim("repository", "o/r")];
             },
         ],
     );
@@ -998,6 +1020,11 @@ fn the_scopes_must_resolve_within_every_ceiling() {
             |case| case.request.scope = ScopeRequest::Explicit(texts(&["re ad"])),
             |case| assignment(case).allowed_scopes = texts(&["write"]),
             |case| server(case).scopes = texts(&["write"]),
+            // Outside the grant's ceiling alone.
+            |case| {
+                assignment(case).allowed_scopes = texts(&["admin", "read", "write"]);
+                case.request.scope = ScopeRequest::Explicit(texts(&["admin"]));
+            },
             // Before the constraints.
             |case| {
                 grant(case).default_scopes = None;
