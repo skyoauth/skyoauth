@@ -33,8 +33,11 @@ pub mod rep;
 // The operator package's secret scan: one copy, shared with its `operator`
 // and `recovery_offline` targets and `harness::secret_scan` of the `pg`
 // target. Its own tests run in those, so here the helpers only they call
-// are unused.
+// are unused. Its doc comments were written for test targets, which rustdoc
+// does not document: `<name>` and links to private constants.
 #[allow(dead_code)]
+#[allow(rustdoc::broken_intra_doc_links, rustdoc::invalid_html_tags)]
+#[allow(rustdoc::private_intra_doc_links)]
 #[path = "../../operator/tests/support/secret_scan.rs"]
 pub mod secret_scan;
 pub mod token_review;
