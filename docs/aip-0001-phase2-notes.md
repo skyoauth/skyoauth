@@ -145,3 +145,7 @@ Not blocking: the admin wire-fixture byte match; T13.3 diff/dry-run (C14's impor
 ## Not verified
 
 Nothing was built. Not checked: hosted-runner feasibility of the Envoy/k3s leg, library algorithm support, crate maturity, and the cost figures. ADR-005/015/016 and design sections 5-6 were not read in full.
+
+## M2 plan to the token endpoint (approved 12-30 ~22:40)
+
+1 WP21 binding fit (TEST: a37/a02 diffs) and 2 WP20 signer keys (parallel) -> 3 exchange DB role/pool -> 4 adapters (tenant in VerifiedEvidence) -> 5 issuance record (0021; NEEDS owner items H-N first) -> 6b /oauth/token (stop-rule report due; verus-proof becomes required) -> 7 metadata -> 8 sealing/delivery/pruning (before WP6 gate). 6a request/response shapes any time; CLI for issuer keys is filler. Lead picks: no role variable; SKYOAUTH_DATABASE_EXCHANGE_URL required with the signing key dir; re-exchange limit 10/min per proof digest, per replica; token route on the public listener.
