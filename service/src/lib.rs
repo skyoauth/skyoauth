@@ -29,6 +29,7 @@ pub mod policy;
 pub mod public_http;
 pub mod replay_keys;
 pub mod runtime;
+pub mod signer;
 pub mod trust;
 pub mod verifier;
 

@@ -126,7 +126,10 @@ Lead decisions on the audit issues
   the enabled resource servers that allow `wif`, read from the registry
   independently of the permit. Signing keys are PKCS#8 files in one
   configured directory, and `signing_key_reference` is a plain file name in
-  it. Operator CLI commands for issuer keys are a later pull request.
+  it. Operator CLI commands for issuer keys are a later pull request. The
+  signer library takes no `SigningRules`: WP6, its first caller, reads the
+  audiences from the registry. The algorithm registry's issuer signing
+  surface is added with issuer keys' `blocked` state (WP17).
 - **The `Check` channel and references (#590).** mTLS with a pinned client
   identity. Reviewer credentials, CA bundles, signing and digest keys are
   mounted files (U3 to U5).
@@ -379,11 +382,12 @@ selected version's window, and `finish_reusable` checks the keyset and
 version rows against them. The single-use path (`finish_consumption`) is
 still to come.
 
-WP6 obligation: the core's `VerifiedEvidence` names its source and no tenant,
-so the adapter that makes it of `SourceEvidence` refuses, before
-`decide_exchange` and so before either path, evidence whose `tenant_id` is not
-the source row's (equivalently the decision's, which the core requires of the
-source and the grant), with a test of that refusal.
+WP6 obligation: the core's `VerifiedEvidence` names its source and no tenant.
+The pull request that adds the adapter from `SourceEvidence` also carries the
+verifying tenant in `VerifiedEvidence`, so that the core refuses, before either
+path, evidence whose tenant is not the source row's (lead decision, rather than
+a check left to the adapter), with a test of that refusal. Until then the
+caller's duty stated in `skyoauth_core::finish` holds.
 
 Follow-up, for the work package that adds the first production caller of the
 service's `match_binding`: tighten `EligibleBindings`

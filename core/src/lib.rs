@@ -13,7 +13,9 @@
 //! Every public function is total: none has a precondition, so an unverified
 //! caller cannot call one outside its specification.
 //!
-//! No production caller uses it yet.
+//! No production route takes a decision from it yet. The service's token
+//! signer (`skyoauth_service::signer`), which no route uses yet either,
+//! signs only an [`issuance::Signable`].
 #![forbid(unsafe_code)]
 
 pub mod approval;

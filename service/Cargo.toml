@@ -71,6 +71,13 @@ tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-
 tracing = "0.1.44"
 url = "2.5.8"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# The verified decisions (AIP-0001, "Step 5 decision, 2026-12-27": the M2
+# workload-exchange policy, with production calling it): the token signer
+# (`signer`) takes the core's `Signable` and nothing else (M2 WP5). The
+# tests (`tests/core_differential.rs`, `operation::pilot`) call the other
+# decisions. Already a dependency of this package as a dev-dependency, so
+# the lock file is unchanged.
+skyoauth-core = { path = "../core" }
 
 [features]
 # `test-support`: the `#[doc(hidden)]` modules `trust::test_support`, which
@@ -171,9 +178,6 @@ ed25519-recovery = []
 # switch-off build, above); an ordinary test build has them from the
 # package itself.
 skyoauth-service = { path = ".", default-features = false, features = ["test-support"] }
-# The verified decisions, which only `tests/core_differential.rs` calls: no
-# production code uses them yet (AIP-0001 step 2).
-skyoauth-core = { path = "../core" }
 http-body-util = "0.1.5"
 # `time` for timeouts that turn a hung database test into a failure;
 # `test-util` for the paused clock of the admin serve loop's backoff tests

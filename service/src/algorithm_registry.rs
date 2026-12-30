@@ -14,7 +14,9 @@
 //! key accepts, so that a stored key never moves to another policy key. The
 //! tests compare the table with a snapshot of the released one. No release
 //! is tagged yet, so until the first one the snapshot changes with the
-//! table. The issuer's signing surface is added with the signer (WP5).
+//! table. The issuer's signing surface is added with the `blocked` state of
+//! issuer keys (WP17); until then the signer ([`crate::signer`]) admits
+//! `ES256` and `ES384` itself.
 
 use crate::algorithm_policy::{PolicyKey, RSA2048_MODULUS_BITS};
 use crate::jwk::{Algorithm, EcCurve, OkpCurve, RSA_MAX_MODULUS_BITS};
