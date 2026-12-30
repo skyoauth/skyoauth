@@ -9,16 +9,19 @@
 // lockfile offline, and runs the guard on it. The clean workspace passes;
 // each case that injects the feature into a release resolution, a feature
 // that turns it on, or a release command with a forbidden flag or test
-// targets, must fail with the expected error. Needs smol-toml (npm ci in
-// scripts/ci), as the guard does.
+// targets, must fail with the expected error. Needs smol-toml, as the guard does,
+// and yaml, for the cases that read the real release workflow (npm ci in
+// scripts/ci).
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+
+import { parse as parseYaml } from 'yaml';
 
 import { badReleaseCommands, isBadCommand, isReleaseProfile, logicalLines, parseTree, scannedKind, splitCommands } from './check-release-features.mjs';
 
@@ -636,5 +639,37 @@ describe('--tagged', () => {
     assertErrors(guard(root, '--tagged'), [
       'error: build.sh:1: command: a release build must not use --all-features or --all-targets, name test-support or ed25519-recovery or a feature that turns it on, or build test, bench or example targets: cargo build --release -p svc --features ed25519-recovery',
     ]);
+  });
+});
+
+describe('the release workflow', () => {
+  const workflow = parseYaml(readFileSync(join(dirname(SCRIPT), '..', '..', '.github', 'workflows', 'release.yml'), 'utf8'));
+  const { build } = workflow.jobs;
+  const at = (run) => {
+    const found = build.steps.flatMap((step, index) => (step.run?.trim() === run ? [index] : []));
+    assert.equal(found.length, 1, `one step runs exactly: ${run}`);
+    return found[0];
+  };
+
+  test('runs on a pushed version tag only', () => {
+    assert.deepEqual(workflow.on, { push: { tags: ['v*'] } });
+    assert.deepEqual(Object.keys(workflow.jobs), ['build']);
+    assert.equal(build.if, 'github.event.deleted != true');
+  });
+
+  test('refuses an unprotected tag before anything else', () => {
+    const [first] = build.steps;
+    assert.equal(first.if, 'github.ref_protected != true');
+    assert.match(first.run, /^exit 1$/m);
+  });
+
+  test('runs the guard with --tagged before the build, and stops when it fails', () => {
+    const guardAt = at('node scripts/ci/check-release-features.mjs --tagged');
+    const buildAt = at('cargo build --release --locked -p skyoauth-service -p skyoauth-operator');
+    assert.ok(guardAt < buildAt, 'the guard comes first');
+    // No step after the first is conditional or may fail without failing the job.
+    assert.equal(build['continue-on-error'], undefined);
+    for (const step of build.steps) assert.equal(step['continue-on-error'], undefined);
+    for (const step of build.steps.slice(1)) assert.equal(step.if, undefined);
   });
 });
