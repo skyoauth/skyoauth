@@ -543,7 +543,7 @@ async fn a48_pos_the_workload_chain_reaches_a_grant_with_the_binary_and_each_ste
         "discovery_url": DISCOVERY, "jwks_keyset_id": null, "token_review_endpoint": null,
         "ca_bundle_ref": null, "ca_fingerprint": null, "reviewer_credential_ref": null,
         "review_timeout_ms": null, "audiences": [SOURCE_AUDIENCE], "algorithms": ["RS256"],
-        "proof_bounds": {"max_ttl_s": 600}, "assertion_profile": "on_demand_jwt",
+        "proof_bounds": {"max_lifetime_seconds": 600}, "assertion_profile": "on_demand_jwt",
         "stale_revocation_acknowledged": null, "replay_mode": "single_use",
         "status": "enabled",
     });

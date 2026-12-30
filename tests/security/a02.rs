@@ -42,10 +42,11 @@
 //! differs at least in `ref` as well as in the event, but then the `ref`
 //! predicate alone would deny it and the `event_name` predicate would go
 //! untested.
-//! Every case runs on two bases: exactly the push claim set, and the same
-//! with claims no predicate names ([`UNNAMED_CLAIMS`]), as a real token
-//! has. Each test first matches the unchanged base (the in-test control),
-//! so a no-match can only come from the change.
+//! Every case runs on two bases: the push claim set with the ordinary
+//! job's `job_workflow_ref` ([`bases`]), and the same with claims no
+//! predicate names ([`UNNAMED_CLAIMS`]), as a real token has. Each test
+//! first matches the unchanged base (the in-test control), so a no-match
+//! can only come from the change.
 //!
 //! - **Positive.** The exact push claim set, and the same with unnamed
 //!   claims, match the grant's own binding, as stored (ID, policy and
@@ -192,12 +193,17 @@ fn claims(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The bases every case is applied to: (name, claims).
+/// The bases every case is applied to: (name, claims). Each is an ordinary
+/// job's push token: GitHub sends `job_workflow_ref`, equal to
+/// `workflow_ref`, when no reusable workflow runs, and no push binding names
+/// it (docs/proposals/m2-decision-record.md, "Bindings").
 fn bases() -> [(&'static str, BTreeMap<String, String>); 2] {
-    let mut with_unnamed = claims(&PUSH_CLAIMS);
+    let mut push = claims(&PUSH_CLAIMS);
+    push.insert("job_workflow_ref".into(), push["workflow_ref"].clone());
+    let mut with_unnamed = push.clone();
     with_unnamed.extend(claims(&UNNAMED_CLAIMS));
     [
-        ("exact push claims", claims(&PUSH_CLAIMS)),
+        ("exact push claims", push),
         ("push claims with unnamed claims", with_unnamed),
     ]
 }
@@ -222,7 +228,9 @@ impl Change {
 /// A row of the claim-mutation table: a name and its changes.
 type Case = (&'static str, &'static [Change]);
 
-/// `base` with `changes` applied.
+/// `base` with `changes` applied. The job stays an ordinary one: its
+/// `job_workflow_ref` follows a changed `workflow_ref`, so that a case is
+/// refused for its `workflow_ref` and not for a reusable workflow.
 fn mutated(base: &BTreeMap<String, String>, changes: &[Change]) -> BTreeMap<String, String> {
     let mut claims = base.clone();
     for change in changes {
@@ -234,6 +242,12 @@ fn mutated(base: &BTreeMap<String, String>, changes: &[Change]) -> BTreeMap<Stri
                 claims.remove(claim);
             }
         }
+    }
+    if claims.get("workflow_ref") != base.get("workflow_ref") {
+        match claims.get("workflow_ref").cloned() {
+            Some(value) => claims.insert("job_workflow_ref".into(), value),
+            None => claims.remove("job_workflow_ref"),
+        };
     }
     claims
 }
@@ -343,6 +357,9 @@ async fn assert_every_case_matches_nothing(cases: &[Case]) {
                     .iter()
                     .map(|change| change.claim().to_string())
                     .collect();
+                if named.iter().any(|claim| claim == "workflow_ref") {
+                    named.push("job_workflow_ref".to_owned());
+                }
                 named.sort();
                 named.dedup();
                 assert_eq!(differing(&base, &changed), named, "{label} {name}");
@@ -582,8 +599,9 @@ const JOB_WORKFLOW_REF: &str = "example/release/.github/workflows/reusable.yml@r
 /// `GITHUB_JOB_WORKFLOW_REF`) in addition to the push claim set matches
 /// only a token whose `job_workflow_ref` is exactly the pinned value: a
 /// different, absent, empty, case-variant or only-extended value gives no
-/// binding, in both tenants. The binding is written through the registry
-/// API and matched directly (`policy::match_binding`), without
+/// binding, in both tenants. A token that carries the pinned value but no
+/// `workflow_ref` gives none either. The binding is written through the
+/// registry API and matched directly (`policy::match_binding`), without
 /// `select_grant`, since the shared fixture's grants list only its own
 /// bindings. The control is the pinned value, which matches the binding as
 /// stored.
@@ -637,6 +655,14 @@ async fn a02_neg_reusable_workflow_identity_pinned_by_binding() {
                 match_binding(eligible, &with(Some(JOB_WORKFLOW_REF))),
                 Some(&binding),
                 "{label}: control"
+            );
+            let mut without_workflow_ref = base.clone();
+            without_workflow_ref.insert("job_workflow_ref".into(), JOB_WORKFLOW_REF.into());
+            without_workflow_ref.remove("workflow_ref");
+            assert_eq!(
+                match_binding(eligible, &Evidence::new(without_workflow_ref)),
+                None,
+                "{label} workflow_ref absent"
             );
             let longer = format!("{JOB_WORKFLOW_REF}2");
             let upper = JOB_WORKFLOW_REF.to_uppercase();

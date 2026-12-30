@@ -261,6 +261,8 @@
 mod security {
     #[path = "a02.rs"]
     mod a02;
+    #[path = "a03.rs"]
+    mod a03;
     #[path = "a04.rs"]
     mod a04;
     // Runs the built operator binary, as `a22_binary` does.
