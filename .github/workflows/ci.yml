@@ -159,6 +159,11 @@ jobs:
         if: success() || failure()
         run: node --test scripts/ci/check-postgres-pins.test.mjs
 
+      # The k3s gateway legs print no log that their log check scans.
+      - name: Self-test the gateway legs' log output
+        if: success() || failure()
+        run: node --test scripts/ci/gateway-log-tails.test.mjs
+
       # TLS test fixtures (docs/testing/conformance-layout.md 1.3): the
       # committed _tls set against its documented properties with openssl
       # (preinstalled on the runner), the checker's mutants and a fresh
@@ -1854,7 +1859,6 @@ jobs:
         if: failure()
         run: |
           docker exec skyoauth-k3s kubectl get pods,gateways,httproutes -A -o wide || true
-          docker exec skyoauth-k3s kubectl -n envoy-gateway-system logs deployment/envoy-gateway --tail 100 || true
           docker logs --tail 100 skyoauth-k3s || true
 
       - name: Record the leg
@@ -1936,8 +1940,6 @@ jobs:
         if: failure()
         run: |
           docker exec skyoauth-k3s kubectl get pods,services,gatewayclasses,gateways,httproutes -A -o wide || true
-          docker exec skyoauth-k3s kubectl -n minkgw-system logs deployment/minkgw-controller --all-containers --tail 100 || true
-          docker exec skyoauth-k3s kubectl logs -l gateway.networking.k8s.io/gateway-name=skyoauth --tail 100 || true
           docker exec skyoauth-k3s kubectl get backendtlspolicies -o yaml || true
           docker logs --tail 100 skyoauth-k3s || true
 

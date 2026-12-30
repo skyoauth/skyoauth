@@ -3,13 +3,15 @@
 //! say what the requirements do.
 
 mod approval;
+mod issuance;
 
 use core::any::TypeId;
 
 use crate::binding::{Binding, Claim, select_binding};
 use crate::opaque::{
-    AdminId, BindingId, ClaimName, ClaimValue, Digest, GrantId, GrantName, OperationId,
-    PrincipalId, ResourceServerId, Revision, ScopeToken, TenantId,
+    AdminId, Audience, BindingId, ClaimName, ClaimValue, Digest, DimensionName, DimensionValue,
+    GrantId, GrantName, Issuer, Jti, OperationId, PolicyRevisionId, PrincipalId, ResourceServerId,
+    Revision, ScopeToken, TenantId,
 };
 use crate::predicate::{PolicyError, Problem, Profile, check_required, required_claims};
 use crate::scope::{ScopeCeilings, ScopeRequest, resolve_scopes};
@@ -157,6 +159,12 @@ fn each_identity_is_its_own_type() {
         TypeId::of::<ResourceServerId>(),
         TypeId::of::<ScopeToken>(),
         TypeId::of::<TenantId>(),
+        TypeId::of::<Audience>(),
+        TypeId::of::<DimensionName>(),
+        TypeId::of::<DimensionValue>(),
+        TypeId::of::<Issuer>(),
+        TypeId::of::<Jti>(),
+        TypeId::of::<PolicyRevisionId>(),
     ];
     for (at, kind) in kinds.iter().enumerate() {
         assert!(

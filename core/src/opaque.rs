@@ -115,8 +115,48 @@ pub type ScopeToken = Opaque<ScopeKind>;
 /// A tenant's ID.
 pub type TenantId = Opaque<TenantKind>;
 
+/// The kind of [`Audience`].
+pub struct AudienceKind;
+
+/// The kind of [`DimensionName`].
+pub struct DimensionNameKind;
+
+/// The kind of [`DimensionValue`].
+pub struct DimensionValueKind;
+
+/// The kind of [`Issuer`].
+pub struct IssuerKind;
+
+/// The kind of [`Jti`].
+pub struct JtiKind;
+
+/// The kind of [`PolicyRevisionId`].
+pub struct PolicyRevisionKind;
+
+/// A registered audience.
+pub type Audience = Opaque<AudienceKind>;
+
+/// The name of a constraint dimension.
+pub type DimensionName = Opaque<DimensionNameKind>;
+
+/// One value of a constraint dimension.
+pub type DimensionValue = Opaque<DimensionValueKind>;
+
+/// An issuer's identifier.
+pub type Issuer = Opaque<IssuerKind>;
+
+/// An issued credential's `jti`.
+pub type Jti = Opaque<JtiKind>;
+
+/// A policy revision's ID.
+pub type PolicyRevisionId = Opaque<PolicyRevisionKind>;
+
 /// The revision of a stored object.
 pub struct Revision(pub i64);
+
+/// A time, in whole seconds since the Unix epoch, as a token's claims hold
+/// it.
+pub struct Seconds(pub i64);
 
 /// A time, in whole microseconds since the Unix epoch.
 pub struct Microseconds(pub i64);
