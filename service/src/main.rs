@@ -302,6 +302,10 @@ async fn serve() -> Result<(), String> {
         tracing::warn!("{notice}");
     }
     tracing::info!(schema = %start.schema, "start checks passed");
+    // The JWKS reads on connections of its own: the route is
+    // unauthenticated, and takes none from the listeners, the socket or the
+    // audit sink.
+    let jwks_pool = runtime.side_pool(JWKS_POOL_SIZE);
     let pool = runtime.into_pool();
     // Both listeners are bound before the mirror and served only after it
     // and the sink task's start: a start that cannot bind either writes
@@ -575,8 +579,8 @@ async fn serve() -> Result<(), String> {
         }
         tokio::spawn(admin.serve(state, stopped(&stop)))
     });
-    // The pool stays open while serving.
-    let app = skyoauth_service::app(pool.clone());
+    // Both pools stay open while serving.
+    let app = skyoauth_service::app(jwks_pool.clone());
     let http = listen(listener, app, stopped(&stop));
     let (result, local_joined, admin_joined) =
         until_stopped(http, &mut shutdown, &mut local_task, &mut admin_task, stop).await;
@@ -604,6 +608,7 @@ async fn serve() -> Result<(), String> {
         }
     };
     tokio::join!(local_done, admin_done, sink_done);
+    jwks_pool.close().await;
     pool.close().await;
     result
 }
@@ -764,6 +769,10 @@ async fn replay_keys() -> Result<Option<ReplayKeys>, String> {
 /// sink one connection or none.
 #[cfg(unix)]
 const ADMIN_MIN_POOL_SIZE: u32 = 3;
+
+/// The connections of the JWKS's own pool, beside those
+/// `SKYOAUTH_DATABASE_MAX_CONNECTIONS` allows.
+const JWKS_POOL_SIZE: u32 = 2;
 
 /// What ended serving first.
 #[cfg(unix)]

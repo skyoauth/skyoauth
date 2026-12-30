@@ -105,7 +105,7 @@ fn the_admin_router_is_wired_nowhere() {
     assert!(squeezed(&lib).contains("pubmodadmin_http;"));
     let main = read_stripped("main.rs");
     assert!(
-        squeezed(&main).contains("skyoauth_service::app(pool.clone())"),
+        squeezed(&main).contains("skyoauth_service::app(jwks_pool.clone())"),
         "{main}"
     );
     for word in ["admin_router", "ADMIN_ROUTES", "AdminPeer"] {

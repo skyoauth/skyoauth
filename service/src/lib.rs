@@ -54,13 +54,13 @@ async fn healthz() -> Json<Health> {
 pub(crate) const HEALTH_PATH: &str = "/healthz";
 
 /// Builds the HTTP router for the service: the health probe, which reads
-/// nothing, and the JWKS, which reads the issuer keys of `pool` at each
+/// nothing, and the JWKS, which reads the issuer keys of `jwks_pool` at each
 /// request (the private `jwks` module's docs).
-pub fn app(pool: persistence::PgPool) -> Router {
+pub fn app(jwks_pool: persistence::PgPool) -> Router {
     Router::new()
         .route(HEALTH_PATH, get(healthz))
         .route(jwks::PATH, get(jwks::serve))
-        .with_state(jwks::JwksState::new(pool))
+        .with_state(jwks::JwksState::new(jwks_pool))
 }
 
 #[cfg(test)]

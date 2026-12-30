@@ -255,8 +255,10 @@ and a retired key until 420 s after its retirement (the 300 s access token
 cap and the 120 s skew ceiling, TP-061). A key past `valid_until` leaves
 after the same overlap (lead decision, 2026-12-30). Every request reads the
 committed rows; a set that cannot be read whole is 503 with
-`Cache-Control: no-store`. At most four reads run at once, and on a small
-database pool fewer (all connections but three, one at least). A verifier
+`Cache-Control: no-store`. A set is `Cache-Control: public, max-age=300,
+must-revalidate`, so that no cache serves it stale (API-043). The reads have
+a database pool of their own, of two connections beside the server's, and at
+most eight run or wait at once. A verifier
 with a key cache duration of its own (Envoy's, for one) MUST keep the set for
 300 s at most: the 420 s wait before a new key signs, and the bound on a
 disabled key's trust, assume it.

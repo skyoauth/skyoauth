@@ -22,6 +22,7 @@ use aws_lc_rs::{
     },
 };
 use axum::{
+    Router,
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode, header},
 };
@@ -91,8 +92,9 @@ async fn retired_ago(pool: &PgPool, kid: &str, ago: &str) {
 }
 
 /// The status, `Cache-Control` and body of a request of the JWKS.
-async fn get(pool: &PgPool, method: Method) -> (StatusCode, String, Vec<u8>) {
-    let response = skyoauth_service::app(pool.clone())
+async fn get(app: &Router, method: Method) -> (StatusCode, String, Vec<u8>) {
+    let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method(method)
@@ -113,8 +115,8 @@ async fn get(pool: &PgPool, method: Method) -> (StatusCode, String, Vec<u8>) {
 }
 
 /// The `kid`s of a 200 answer.
-async fn kids(pool: &PgPool) -> Vec<String> {
-    let (status, _, body) = get(pool, Method::GET).await;
+async fn kids(app: &Router) -> Vec<String> {
+    let (status, _, body) = get(app, Method::GET).await;
     assert_eq!(status, StatusCode::OK);
     let set: Value = serde_json::from_slice(&body).unwrap();
     set["keys"]
@@ -131,10 +133,12 @@ async fn the_set_holds_each_published_key_with_its_members_only() {
     let db = TestDb::create().await;
     let pool = db.pool().await;
     persistence::migrate(&pool).await.unwrap();
+    // One router for every read, so that nothing it holds goes unseen.
+    let app = skyoauth_service::app(pool.clone());
 
-    let (status, cache, body) = get(&pool, Method::GET).await;
+    let (status, cache, body) = get(&app, Method::GET).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(cache, "public, max-age=300");
+    assert_eq!(cache, "public, max-age=300, must-revalidate");
     assert_eq!(body, br#"{"keys":[]}"#);
 
     let p256 = public_key(&ECDSA_P256_SHA256_FIXED_SIGNING);
@@ -143,7 +147,7 @@ async fn the_set_holds_each_published_key_with_its_members_only() {
     insert(&pool, "kid_a", "ES256", &p256, "NULL").await;
     set(&pool, "kid_a", "signing_state = 'active'").await;
 
-    let (status, _, body) = get(&pool, Method::GET).await;
+    let (status, _, body) = get(&app, Method::GET).await;
     assert_eq!(status, StatusCode::OK);
     let answer: Value = serde_json::from_slice(&body).unwrap();
     // The coordinates are the last bytes of the `SubjectPublicKeyInfo`.
@@ -163,11 +167,11 @@ async fn the_set_holds_each_published_key_with_its_members_only() {
         ]})
     );
 
-    let (status, cache, body) = get(&pool, Method::HEAD).await;
+    let (status, cache, body) = get(&app, Method::HEAD).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(cache, "public, max-age=300");
+    assert_eq!(cache, "public, max-age=300, must-revalidate");
     assert!(body.is_empty());
-    let (status, _, _) = get(&pool, Method::POST).await;
+    let (status, _, _) = get(&app, Method::POST).await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     db.drop([pool]).await;
 }
@@ -196,6 +200,8 @@ async fn disabled_retired_and_expired_keys_leave_the_set() {
     let db = TestDb::create().await;
     let pool = db.pool().await;
     persistence::migrate(&pool).await.unwrap();
+    // One router for every read, so that nothing it holds goes unseen.
+    let app = skyoauth_service::app(pool.clone());
     for (kid, valid_until) in [
         ("disabled", "NULL"),
         ("retired", "NULL"),
@@ -213,7 +219,7 @@ async fn disabled_retired_and_expired_keys_leave_the_set() {
         .await;
     }
     assert_eq!(
-        kids(&pool).await,
+        kids(&app).await,
         ["disabled", "expiring", "kept", "retired"]
     );
 
@@ -221,15 +227,15 @@ async fn disabled_retired_and_expired_keys_leave_the_set() {
     set(&pool, "disabled", "status = 'disabled'").await;
     // A retired key stays for the overlap.
     set(&pool, "retired", "signing_state = 'retired'").await;
-    assert_eq!(kids(&pool).await, ["expiring", "kept", "retired"]);
+    assert_eq!(kids(&app).await, ["expiring", "kept", "retired"]);
     retired_ago(&pool, "retired", "6 minutes").await;
-    assert_eq!(kids(&pool).await, ["expiring", "kept", "retired"]);
+    assert_eq!(kids(&app).await, ["expiring", "kept", "retired"]);
     retired_ago(&pool, "retired", "420 seconds").await;
-    assert_eq!(kids(&pool).await, ["expiring", "kept"]);
+    assert_eq!(kids(&app).await, ["expiring", "kept"]);
 
     // Disabled and then retired: still never published.
     set(&pool, "disabled", "signing_state = 'retired'").await;
-    assert_eq!(kids(&pool).await, ["expiring", "kept"]);
+    assert_eq!(kids(&app).await, ["expiring", "kept"]);
     db.drop([pool]).await;
 }
 
@@ -250,15 +256,16 @@ async fn an_unreadable_published_row_refuses_the_set() {
     )
     .await;
     insert(&pool, "junk", "ES256", b"junk", "NULL").await;
+    let app = skyoauth_service::app(pool.clone());
 
-    let (status, cache, body) = get(&pool, Method::GET).await;
+    let (status, cache, body) = get(&app, Method::GET).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(cache, "no-store");
     assert!(body.is_empty());
 
     // Disabling it brings the set back.
     set(&pool, "junk", "status = 'disabled'").await;
-    assert_eq!(kids(&pool).await, ["good"]);
+    assert_eq!(kids(&app).await, ["good"]);
     db.drop([pool]).await;
 }
 
@@ -273,7 +280,7 @@ async fn dropped_requests_do_not_add_database_sessions() {
     persistence::migrate(&owner).await.unwrap();
     let options: PgConnectOptions = db.database_url().parse().unwrap();
     let pool = PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(2)
         .connect_with(options.application_name(NAME))
         .await
         .unwrap();
@@ -293,6 +300,18 @@ async fn dropped_requests_do_not_add_database_sessions() {
             assert_eq!(response.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
         }
     }
+    // Past the places, a request is refused at once, and a query on another
+    // pool still completes.
+    let response = tokio::time::timeout(
+        Duration::from_secs(1),
+        app.clone()
+            .oneshot(Request::get(PATH).body(Body::empty()).unwrap()),
+    )
+    .await
+    .expect("refused at once")
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "1");
     let sessions: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE application_name = $1",
     )
@@ -300,11 +319,44 @@ async fn dropped_requests_do_not_add_database_sessions() {
     .fetch_one(&owner)
     .await
     .unwrap();
-    assert!((1..=5).contains(&sessions), "{sessions}");
+    assert!((1..=3).contains(&sessions), "{sessions}");
 
     sqlx::raw_sql("ROLLBACK").execute(&mut *lock).await.unwrap();
     drop(lock);
     db.drop([owner, pool]).await;
+}
+
+/// The upgrade to `0020` stamps a key retired before it, once, so that it
+/// stays published for the overlap from then.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_upgrade_stamps_a_key_already_retired() {
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    persistence::MIGRATOR.run_to(19, &pool).await.unwrap();
+    insert(
+        &pool,
+        "old",
+        "ES256",
+        &public_key(&ECDSA_P256_SHA256_FIXED_SIGNING),
+        "NULL",
+    )
+    .await;
+    set(&pool, "old", "signing_state = 'retired'").await;
+
+    persistence::migrate(&pool).await.unwrap();
+    let (stamped, revision): (bool, i64) = sqlx::query_as(
+        "SELECT retired_at BETWEEN now() - interval '1 minute' AND now(), revision \
+         FROM issuer_key_version",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(stamped);
+    assert_eq!(revision, 3);
+    let app = skyoauth_service::app(pool.clone());
+    assert_eq!(kids(&app).await, ["old"]);
+    db.drop([pool]).await;
 }
 
 /// `0020`: the database stamps the retirement time from its own clock, and

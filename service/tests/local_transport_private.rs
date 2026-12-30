@@ -61,7 +61,7 @@ fn the_local_transport_is_served_by_main_only() {
     let main = read_stripped("main.rs");
     let main_squeezed = squeezed(&main);
     assert!(
-        main_squeezed.contains("skyoauth_service::app(pool.clone())"),
+        main_squeezed.contains("skyoauth_service::app(jwks_pool.clone())"),
         "{main}"
     );
     assert_eq!(

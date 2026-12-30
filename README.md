@@ -50,11 +50,14 @@ load, not against a client that deliberately holds them too.
 
 The same listener serves `GET /.well-known/jwks.json`, the public keys that
 verify access tokens, read from the database at each request and marked
-`Cache-Control: public, max-age=300`: a cache in front of the service must
-not keep it longer, or a disabled key stays trusted. It is answered 503 when
-the keys cannot be read, or when too many reads run already: at most four
-at once, and on a pool of under seven connections all but three of them,
-one at least. Rate limiting is the gateway's.
+`Cache-Control: public, max-age=300, must-revalidate`: a cache in front of
+the service must not keep it longer, or serve it stale, or a disabled key
+stays trusted. It is answered 503 when the keys cannot be read, or when eight
+reads run already. Rate limiting is the gateway's.
+
+The reads have a pool of their own, of two connections, so each replica may
+open `SKYOAUTH_DATABASE_MAX_CONNECTIONS` plus two: size PostgreSQL's
+`max_connections`, and a pooler's limits, for that.
 
 A verifier that keeps the keys for a duration of its own, as Envoy does,
 keeps them for 300 seconds at most: the 420 seconds a new key waits before
