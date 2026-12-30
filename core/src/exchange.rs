@@ -1669,6 +1669,21 @@ fn select_row(
     }
 }
 
+/// Whether the row is of the grant's tenant and actor, on the source and
+/// enabled.
+pub(crate) fn check_eligible(row: &BindingRow, grant: &GrantRow, source: &SourceRow) -> (holds:
+    bool)
+    ensures
+        holds == eligible(*row, *grant, *source),
+{
+    equal(row.tenant.bytes.as_slice(), grant.tenant.bytes.as_slice()) && equal(
+        row.source.bytes.as_slice(),
+        source.id.bytes.as_slice(),
+    ) && equal(row.workload.bytes.as_slice(), grant.actor.bytes.as_slice()) && enabled(
+        &row.status,
+    )
+}
+
 /// Rule 11, for one row.
 fn check_usable(
     grant: &GrantRow,
@@ -1682,12 +1697,8 @@ fn check_usable(
     ensures
         holds == usable(*row, *grant, *source, evidence@),
 {
-    equal(row.tenant.bytes.as_slice(), grant.tenant.bytes.as_slice()) && equal(
-        row.source.bytes.as_slice(),
-        source.id.bytes.as_slice(),
-    ) && equal(row.workload.bytes.as_slice(), grant.actor.bytes.as_slice()) && enabled(
-        &row.status,
-    ) && check_match(&row.binding, evidence) && (!github || check_github_rule(
+    check_eligible(row, grant, source) && check_match(&row.binding, evidence) && (!github
+        || check_github_rule(
         row.binding.policy.as_slice(),
         evidence,
     ))

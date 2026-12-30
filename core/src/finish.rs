@@ -56,6 +56,11 @@
 //!
 //! What the finalizer leaves to its callers:
 //!
+//! - that the evidence was verified for the decision's tenant: the core's
+//!   [`crate::exchange::VerifiedEvidence`] names its source and no tenant,
+//!   so the caller refuses, before the decision and on either path,
+//!   evidence whose verifying tenant (the service's
+//!   `SourceEvidence::tenant_id`) is not the source row's;
 //! - that a row at an unchanged revision has unchanged contents;
 //! - the issuer comes from the configuration and the algorithm from the
 //!   active signing key, never from the request; the signer signs with the
@@ -115,8 +120,8 @@ use crate::bytes::equal;
 use crate::exchange::{
     Authority, BindingRow, Candidate, Dependencies, ExchangeRequest, GrantRefusal, GrantRow,
     KeyVersion, KeyVersionRow, KeysetRow, ProofFacts, Proposed, ReplayMode, SourceRow, SourceType,
-    check_actor, check_grant_row, check_service, check_target, check_tenant, check_unexpired,
-    enabled,
+    check_actor, check_eligible, check_grant_row, check_service, check_target, check_tenant,
+    check_unexpired, enabled,
 };
 use crate::issuance::{
     Actor, Allowlist, Dimension, ExchangeMode, IssuancePermit, SigningAlgorithm, WifClaims,
@@ -927,20 +932,6 @@ fn check_key(
         None => true,
     };
     keyset_holds && version_holds && in_window
-}
-
-/// Whether the row is of the grant's tenant and actor, on the source and
-/// enabled.
-fn check_eligible(row: &BindingRow, grant: &GrantRow, source: &SourceRow) -> (holds: bool)
-    ensures
-        holds == crate::exchange::eligible(*row, *grant, *source),
-{
-    equal(row.tenant.bytes.as_slice(), grant.tenant.bytes.as_slice()) && equal(
-        row.source.bytes.as_slice(),
-        source.id.bytes.as_slice(),
-    ) && equal(row.workload.bytes.as_slice(), grant.actor.bytes.as_slice()) && enabled(
-        &row.status,
-    )
 }
 
 /// Rule 7.

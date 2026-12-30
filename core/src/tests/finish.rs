@@ -289,6 +289,35 @@ fn an_uploaded_key_finishes_in_its_window() {
         "key",
         &[|f| f.now = Microseconds(1_000_000_000)],
     );
+    // A version that was read with no end: unchanged it finishes past the
+    // other version's end; given one since, even a later one, it does not.
+    fn open_ended() -> Case {
+        let mut case = uploaded();
+        if let Proof::Token(token) = &mut case.evidence.proof
+            && let Some(version) = token.key_version.as_mut()
+        {
+            version.expires_at = None;
+        }
+        if let Some(version) = case.authority.key_version.as_mut() {
+            version.expires_at = None;
+        }
+        case
+    }
+    fn unended() -> Finish {
+        let mut finish = finish(open_ended);
+        finish.current = open_ended().authority;
+        finish
+    }
+    finishes(unended, &[|f| f.now = Microseconds(1_100_000_000)]);
+    refused(
+        unended,
+        "key",
+        &[|f| {
+            if let Some(version) = f.current.key_version.as_mut() {
+                version.expires_at = Some(Microseconds(2_000_000_000));
+            }
+        }],
+    );
 }
 
 #[test]

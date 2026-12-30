@@ -423,17 +423,20 @@ async fn a_key_in_two_versions_is_reported_in_one_order() {
     let (db, pool) = seeded().await;
     let (later, tied) = (Signer::new("later"), Signer::new("tied"));
     keyset(&pool, "ks", "ten_a").await;
-    let from = NOW - 10;
+    // Each version has its own start, so another row's window shows.
     // The later expiry wins over the lower ID.
-    version(&pool, "v1", "ks", &[&later], (from, Some(NOW + 100))).await;
-    version(&pool, "v2", "ks", &[&later], (from, Some(NOW + 200))).await;
+    version(&pool, "v1", "ks", &[&later], (NOW - 40, Some(NOW + 100))).await;
+    version(&pool, "v2", "ks", &[&later], (NOW - 30, Some(NOW + 200))).await;
     // Of equal expiries the lower ID, inserted second.
-    version(&pool, "v4", "ks", &[&tied], (from, Some(NOW + 300))).await;
-    version(&pool, "v3", "ks", &[&tied], (from, Some(NOW + 300))).await;
+    version(&pool, "v4", "ks", &[&tied], (NOW - 20, Some(NOW + 300))).await;
+    version(&pool, "v3", "ks", &[&tied], (NOW - 10, Some(NOW + 300))).await;
     source(&pool, uploaded("src", "ks")).await;
     let verifier = SourceVerifier::new();
 
-    for (key, version_id, until) in [(&later, "v2", NOW + 200), (&tied, "v3", NOW + 300)] {
+    for (key, version_id, from, until) in [
+        (&later, "v2", NOW - 30, NOW + 200),
+        (&tied, "v3", NOW - 10, NOW + 300),
+    ] {
         let evidence = verify(&verifier, &pool, "src", &key.proof(600), NOW)
             .await
             .unwrap();
