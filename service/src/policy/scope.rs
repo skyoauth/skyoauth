@@ -29,11 +29,10 @@
 //!   `scope-token` grammar `1*( %x21 / %x23-5B / %x5D-7E )`, the rule of
 //!   the `skyoauth_scope_list` domain of `0003`: not empty, printable
 //!   ASCII, no space, `"` or `\`. Anything else is an error.
-//! - **Repeated tokens** are tolerated, following the lead lean on OQ-IR-11
-//!   (identity-registry: "keep duplicate scope tokens tolerated outside
-//!   comparison v1 unless a source says otherwise"; not decided). The
+//! - **Repeated tokens** in one WIF `scope` value are removed (IR-060;
+//!   OQ-IR-11, decided for WIF, still open for a refresh request). The
 //!   result is the scopes deduplicated and sorted byte-wise, the canonical
-//!   order of IR-060 (inferred for this surface).
+//!   order of IR-060.
 //!
 //! # Errors
 //!
