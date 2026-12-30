@@ -1,0 +1,39 @@
+name: Check job_workflow_ref
+# Throwaway: never merged. Does an ordinary job's token carry
+# job_workflow_ref, byte-equal to workflow_ref? Prints booleans and the
+# event name only.
+on:
+  push:
+    branches: [claude/check-job-workflow-ref]
+  pull_request:
+    branches: [main]
+    paths: [.github/workflows/check-job-workflow-ref.yml]
+
+permissions:
+  id-token: write
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Compare the two claims
+        run: |
+          python3 -I - <<'PY'
+          import base64, json, os, sys, urllib.request
+          try:
+              request = urllib.request.Request(
+                  os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=skyoauth-claim-check",
+                  headers={"Authorization": "bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  payload = json.load(response)["value"].split(".")[1]
+              claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+          except Exception as error:
+              sys.exit("token request failed: " + type(error).__name__)
+          job, workflow = claims.get("job_workflow_ref"), claims.get("workflow_ref")
+          both = isinstance(job, str) and isinstance(workflow, str)
+          print("event_name:", os.environ["GITHUB_EVENT_NAME"])
+          print("has job_workflow_ref:", isinstance(job, str))
+          print("has workflow_ref:", isinstance(workflow, str))
+          print("byte-equal:", both and job.encode() == workflow.encode())
+          PY
