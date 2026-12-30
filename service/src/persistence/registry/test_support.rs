@@ -170,7 +170,8 @@ pub async fn update_trust_source<'e>(
     expected_revision: i64,
     changes: &TrustSourceChanges,
 ) -> Result<TrustSource, RegistryError> {
-    trust::update_trust_source(executor, tenant_id, id, expected_revision, changes).await
+    let bounds = trust::StoredBounds::Replace;
+    trust::update_trust_source(executor, tenant_id, id, expected_revision, changes, bounds).await
 }
 
 /// The registry's `create_admin_identity` (`pub(crate)`): an operator

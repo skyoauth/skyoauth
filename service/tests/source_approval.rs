@@ -3556,6 +3556,55 @@ async fn the_preparation_authorizes_before_it_parses_the_plan() {
     db.drop([pool]).await;
 }
 
+/// A queued plan whose `proof_bounds` has another shape than IR-153's, as
+/// one queued before the writes checked it can, is refused at the approve
+/// (409 `not_approvable` on the wire), a create's and an update's alike;
+/// nothing is written.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_approval_refuses_a_plan_whose_proof_bounds_have_another_shape() {
+    let (db, pool) = seeded().await;
+    let source = direct_create(&pool, &oidc("src_0", DISCOVERY)).await;
+    set_policy(&pool, true, false).await;
+    let bad = object(json!({"max_ttl_s": 600}));
+    let mut new = uploaded("src_1");
+    new.proof_bounds = bad.clone();
+    let mut changes = with_status(&source, Status::Enabled);
+    changes.proof_bounds = bad;
+    for (id, kind, revision, plan) in [
+        ("op_c", CREATE, 0, create_plan(&new)),
+        (
+            "op_u",
+            UPDATE,
+            1,
+            update_plan("src_0", &changes, &["proof_bounds"]),
+        ),
+    ] {
+        let echo = insert_raw(&pool, &raw(id, kind, revision, plan, None)).await;
+        let prepared = prepare(&pool, "key_sec1", id).await.unwrap();
+        let before = snapshot(&pool).await;
+        let clock = TestClock::new(at(10));
+        let result = approve(&pool, "key_sec1", &prepared, &echo, &*clock).await;
+        let err = result.expect_err(id);
+        assert!(
+            matches!(
+                &err,
+                ApprovalError::Source(SourceWriteError::Registry(
+                    RegistryError::Invariant {
+                        constraint: Some(constraint),
+                        ..
+                    }
+                )) if *constraint == "trust_source_proof_bounds_check"
+            ),
+            "{id}: {err:?}"
+        );
+        assert_eq!(wire(&from_approval(&err)), (409, "not_approvable"), "{id}");
+        assert_eq!(snapshot(&pool).await, before, "{id}");
+        assert_eq!(operation(&pool, id).await.outcome, "pending", "{id}");
+    }
+    db.drop([pool]).await;
+}
+
 /// The approval compares the stored digest with the one the preparation
 /// read, not only with the echo: a digest changed past the `0005`
 /// immutability trigger while the operation was prepared, then put back,

@@ -3673,8 +3673,9 @@ its finalize transaction (`docs/proposals/m2-decision-record.md`).
 row. It checks once that every stored `trust_source.proof_bounds` has the
 shape of identity-registry IR-153 (`{}`, or, but for a
 `kubernetes_token_review` source, the one member `max_lifetime_seconds`, an
-integer from 1 to 86400) and fails the migration otherwise. An operator
-then mends the named shape with a privileged `UPDATE` and migrates again.
+integer from 1 to 86400) and fails the migration otherwise, its error's
+detail naming the first ten such sources by ID. An operator mends each with
+a privileged `UPDATE` that sets one of those shapes, and migrates again.
 It adds no constraint: the service's writes refuse other shapes, and
 verification refuses a source that another writer gave one.
 

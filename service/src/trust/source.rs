@@ -183,8 +183,9 @@
 //!   (see "The short disable", on the reads and the full replace). A disabled
 //!   source written with its stored members is disable-only too (inferred:
 //!   it widens nothing).
-//!   A disable-only update is not widening: it is applied at once with
-//!   outcome `success`, without the acknowledgement, whatever the policy,
+//!   A disable-only update keeps the stored `proof_bounds` as they are,
+//!   whatever spelling of them it carries. It is not widening: it is applied
+//!   at once with outcome `success`, without the acknowledgement, whatever the policy,
 //!   and never goes pending. The short disable ([`submit_disable_source`])
 //!   is not classified at all: it is status-only and disable-only by
 //!   construction (see "The short disable");
@@ -662,8 +663,8 @@ use crate::operation::{
 };
 use crate::persistence::registry::{
     AssertionProfile, AuditActor, EgressPurpose, InvariantKind, JsonObject, NewTrustSource,
-    RegistryError, ReplayMode, Status, TrustSource, TrustSourceChanges, TrustSourceKind,
-    TrustSourceText, append_audit_event, create_trust_source, update_trust_source,
+    RegistryError, ReplayMode, Status, StoredBounds, TrustSource, TrustSourceChanges,
+    TrustSourceKind, TrustSourceText, append_audit_event, create_trust_source, update_trust_source,
 };
 use crate::verifier::proof_bounds_hold;
 
@@ -1585,8 +1586,10 @@ fn check_create_request(new: &NewTrustSource) -> Result<(), SourceWriteError> {
 /// ([`first_refusal`]), as the insert would refuse them: run where the
 /// insert would, after the egress entries, before a pending create is
 /// queued, so that a create no approve could insert is never queued and is
-/// refused the same with the gate on or off. An applied create leaves them
-/// to its insert, which refuses the same. A destination is left to the
+/// refused the same with the gate on or off. An applied create, and the
+/// approve of a pending one, run them too, before the insert: the shape of
+/// `proof_bounds` (IR-153) is checked here alone, not by the database. A
+/// destination is left to the
 /// syntax rules, which refuse an empty one and one with a space or a
 /// control character (inferred), and to its egress entry, which no
 /// destination over 2048 bytes matches (the bound of
@@ -1620,9 +1623,11 @@ fn check_update_request(changes: &TrustSourceChanges) -> Result<(), SourceWriteE
 /// as its compare-and-set would refuse them: run where that would, after
 /// the egress entries, before a pending update is queued, so that an
 /// update no approve could apply is never queued and is refused the same
-/// with the gate on or off. An applied update leaves them to its
-/// compare-and-set, which refuses the same, and a disable-only one is
-/// never queued (it writes the stored members, which hold every check).
+/// with the gate on or off. An applied widening update, and the approve of
+/// a pending one, run them too, before the compare-and-set: the shape of
+/// `proof_bounds` (IR-153) is checked here alone, not by the database. A
+/// disable-only one runs none (it writes the stored members and keeps the
+/// stored `proof_bounds`).
 fn check_update_values(
     stored: &TrustSource,
     changes: &TrustSourceChanges,
@@ -2104,18 +2109,23 @@ pub(crate) async fn apply_locked_update(
     (changes, policy): (&TrustSourceChanges, Option<&AlgorithmPolicy>),
 ) -> Result<SourceApplied, SourceWriteError> {
     let flagged = check_update(transaction, stored, changes, policy).await?;
-    // As a create's, but a disable-only update writes back the stored
-    // members, `proof_bounds` of any shape included, and always applies.
+    // As a create's, but a disable-only update keeps the stored
+    // `proof_bounds`, of any shape, and always applies.
     let equal = proof_bounds_equal(transaction, stored, &changes.proof_bounds).await?;
-    if classify_source_update(stored, changes, equal) == UpdateClass::Widening {
-        check_update_values(stored, changes)?;
-    }
+    let bounds = match classify_source_update(stored, changes, equal) {
+        UpdateClass::DisableOnly => StoredBounds::Keep,
+        UpdateClass::Widening => {
+            check_update_values(stored, changes)?;
+            StoredBounds::Replace
+        }
+    };
     let source = update_trust_source(
         &mut **transaction,
         &stored.tenant_id,
         &stored.id,
         stored.revision,
         changes,
+        bounds,
     )
     .await?;
     let event = unstamped(requester, UPDATE_ACTION, Some(stored.revision), &source);

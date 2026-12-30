@@ -1051,11 +1051,10 @@ async fn a_proof_bounds_of_another_shape_is_refused_but_on_a_disable() {
 /// mutable members and `expected_revision` echoed with `"disabled"` are a
 /// disable-only update, applied at once (200, outcome `success`) without
 /// the acknowledgement, also with the `proof_bounds` number spelled
-/// otherwise (`600.0`, which it stores); a re-enable, a disable that also
-/// renames, an echo of an enabled source and a rename are widening: 422
+/// otherwise (`600.0`, the stored `600` kept); a re-enable, a disable that
+/// also renames, an echo of an enabled source and a rename are widening: 422
 /// without the acknowledgement, pending with it (the source unchanged),
-/// applied by the approve, and a re-enable echoing the stored `600.0` is 400
-/// (IR-153). With the gate off a widening update applies (200,
+/// applied by the approve. With the gate off a widening update applies (200,
 /// `success_widening`); under `single_actor_mode` the one actor's applies
 /// (200, `success_single_actor`).
 #[tokio::test]
@@ -1095,15 +1094,19 @@ async fn the_update_classes_on_the_route() {
 
     // Disable-only: applied at once, without the acknowledgement, with
     // `600` spelled `600.0`: a spelling no create or widening write takes,
-    // and a disable is never refused for.
+    // and a disable is never refused for. The stored `600` stays.
     let disable = with(
         with(echo(&object), "status", json!("disabled")),
         "proof_bounds",
         json!({"max_lifetime_seconds": 600.0}),
     );
     let answer = patch(&router, KEY_TRUST, &uri, &disable).await;
-    // The members as sent: the stored `proof_bounds` is the request's.
-    let disabled = assert_source(&answer, StatusCode::OK, ("ten_a", &disable, 2));
+    let kept = with(
+        disable.clone(),
+        "proof_bounds",
+        object["proof_bounds"].clone(),
+    );
+    let disabled = assert_source(&answer, StatusCode::OK, ("ten_a", &kept, 2));
     assert_eq!(disabled["id"], id.as_str());
     let (event_id, _, action, object_id, outcome) = last_event(&pool).await;
     assert_eq!(
@@ -1120,25 +1123,8 @@ async fn the_update_classes_on_the_route() {
     assert_eq!(outcome, "success");
 
     // A re-enable is widening: 422, then pending with the acknowledgement.
-    // Its echo of the stored `600.0` would be refused (400), as any widening
-    // write of that spelling; `600`, equal to it, changes no member.
-    let echoed = with(echo(&disabled), "status", json!("enabled"));
-    assert_eq!(
-        echoed["proof_bounds"],
-        json!({"max_lifetime_seconds": 600.0})
-    );
-    assert_error(
-        &patch(
-            &router,
-            KEY_TRUST,
-            &uri,
-            &with(echoed.clone(), "acknowledge_widening", json!(true)),
-        )
-        .await,
-        StatusCode::BAD_REQUEST,
-        "invalid_request",
-    );
-    let enable = with(echoed, "proof_bounds", json!({"max_lifetime_seconds": 600}));
+    let enable = with(echo(&disabled), "status", json!("enabled"));
+    assert_eq!(enable["proof_bounds"], json!({"max_lifetime_seconds": 600}));
     assert_error(
         &patch(&router, KEY_TRUST, &uri, &enable).await,
         StatusCode::UNPROCESSABLE_ENTITY,
