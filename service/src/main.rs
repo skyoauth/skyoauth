@@ -2,7 +2,11 @@
 // deployment-local socket), so the steps it would run are unused there.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
-use std::{net::SocketAddr, process::ExitCode, time::SystemTime};
+use std::{
+    net::SocketAddr,
+    process::ExitCode,
+    time::{Duration, SystemTime},
+};
 
 #[cfg(unix)]
 use std::{os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
@@ -480,6 +484,11 @@ async fn serve() -> Result<(), String> {
     } else {
         MirroredDigest::Unchanged
     };
+    // No health signal carries it, so the start says so (IR-053): issuer
+    // keys are published, and nothing forwards their events.
+    if !matches!(sink_config, Ok(Some(_))) {
+        warn_unforwarded_issuer_keys(&pool, bound).await;
+    }
     // One stop for the HTTP listener, the socket and the sink task: each
     // waits until `stop` is dropped, on the stop signal, when the HTTP
     // listener fails or ends without one, or when the socket's task ends
@@ -566,6 +575,29 @@ async fn serve() -> Result<(), String> {
     tokio::join!(local_done, admin_done, sink_done);
     pool.close().await;
     result
+}
+
+/// A WARN when an enabled issuer key that is not retired exists, for a start
+/// with no usable sink configuration. Never a refusal: a read that fails or
+/// runs out of twice `bound` is a WARN too.
+#[cfg(unix)]
+async fn warn_unforwarded_issuer_keys(pool: &PgPool, bound: Duration) {
+    let published = tokio::time::timeout(
+        bound.saturating_mul(2),
+        registry::any_published_issuer_key(pool),
+    )
+    .await;
+    match published {
+        Ok(Ok(false)) => {}
+        Ok(Ok(true)) => tracing::warn!(
+            alert = "issuer_key.audit_sink_not_ready",
+            "issuer keys are published and no usable audit sink is configured"
+        ),
+        Ok(Err(_)) | Err(_) => tracing::warn!(
+            alert = "issuer_key.check_failed",
+            "no usable audit sink is configured, and whether issuer keys are published could not be read"
+        ),
+    }
 }
 
 /// A future that resolves once `stop` is dropped.

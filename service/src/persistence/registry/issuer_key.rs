@@ -156,6 +156,33 @@ pub async fn list_issuer_keys<'e>(
     .await?)
 }
 
+/// The `active` key, enabled or disabled; `None` when none is (at most one
+/// is: `0019`).
+pub async fn get_active_issuer_key<'e>(
+    executor: impl PgExecutor<'e>,
+) -> Result<Option<IssuerKeyVersion>, RegistryError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM issuer_key_version WHERE signing_state = 'active'"
+    ))
+    .fetch_optional(executor)
+    .await?)
+}
+
+/// Whether an enabled key that is not retired exists: a key a JWKS is to
+/// publish.
+pub async fn any_published_issuer_key<'e>(
+    executor: impl PgExecutor<'e>,
+) -> Result<bool, RegistryError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM issuer_key_version \
+         WHERE signing_state <> 'retired' AND status = 'enabled')",
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 /// Every key that is not retired, by `kid`, locked `FOR NO KEY UPDATE` in
 /// that order: what a write that changes which key is active takes, so that
 /// two of them run one after the other. The lock conflicts with the

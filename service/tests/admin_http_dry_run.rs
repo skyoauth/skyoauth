@@ -2,7 +2,7 @@
 //! real database, driven with `tower::ServiceExt::oneshot` through the
 //! tests' fake acceptor (`admin_http::test_support::with_admin_peer`).
 //!
-//! Each of the 43 writes of `ADMIN_DRY_RUN_ROUTES` runs, some more than
+//! Each of the 45 writes of `ADMIN_DRY_RUN_ROUTES` runs, some more than
 //! once (enables, disable-only updates, a trust source's full replace, the
 //! revocation of a disabled credential, the toggle both ways): first its
 //! dry run, which must answer an applied preview and leave every row of
@@ -35,8 +35,16 @@ mod common;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use aws_lc_rs::{
+    encoding::AsDer as _,
+    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _},
 };
 
 use axum::{
@@ -156,19 +164,35 @@ const STAMPED: [(&str, &str); 3] = [
     ("admin_identity", "created_at"),
 ];
 
-/// The server's clock: one hour after `T0`.
-struct FixedClock;
+/// The server's clock: one hour after `T0`, and the microseconds a test
+/// adds.
+#[derive(Default)]
+struct FixedClock(Arc<AtomicU64>);
 
 impl Clock for FixedClock {
     fn now(&self) -> SystemTime {
-        UNIX_EPOCH + Duration::from_micros(T0 + HOUR)
+        UNIX_EPOCH + Duration::from_micros(T0 + HOUR + self.0.load(Ordering::SeqCst))
     }
 }
 
 fn router(pool: &PgPool) -> Router {
-    let state = AdminState::new(pool.clone(), Arc::new(FixedClock))
-        .with_ids(Arc::new(SequentialIds::new()));
+    router_at(pool, FixedClock::default())
+}
+
+fn router_at(pool: &PgPool, clock: FixedClock) -> Router {
+    let state =
+        AdminState::new(pool.clone(), Arc::new(clock)).with_ids(Arc::new(SequentialIds::new()));
     admin_router(state)
+}
+
+/// The member of the object of `table` that shows its `column`: an issuer
+/// key's ID and public key are named differently.
+fn member<'a>(table: &str, column: &'a str) -> &'a str {
+    match (table, column) {
+        ("issuer_key_version", "kid") => "id",
+        ("issuer_key_version", "public_key") => "public_key_der",
+        _ => column,
+    }
 }
 
 /// `path`, a write's, as its dry run's.
@@ -553,13 +577,17 @@ impl Preview<'_> {
                 _ => shown == value,
             };
         }
-        self.shows(index, side, column, value)
+        self.shows(index, side, member(table, column), value)
     }
 }
 
-/// The ID of a row: its `id`, the policy row's `instance_id`.
+/// The ID of a row: its `id`, the policy row's `instance_id`, an issuer
+/// key's `kid`.
 fn row_id(row: &Map<String, Value>) -> &Value {
-    row.get("id").or_else(|| row.get("instance_id")).unwrap()
+    row.get("id")
+        .or_else(|| row.get("instance_id"))
+        .or_else(|| row.get("kid"))
+        .unwrap()
 }
 
 /// Checks the preview `preview` of a write of `body` against the rows the
@@ -616,11 +644,12 @@ fn check(
     }
     assert!(!preview_of.changes.is_empty(), "{what}: no change");
     // `not_shown` names exactly the members of NOT_SHOWN the body gives a
-    // value.
+    // value. An issuer key's object shows its public key.
+    let issuer_key = preview_of.changes[0]["kind"] == "issuer_key_version";
     let taken: BTreeSet<String> = NOT_SHOWN
         .iter()
         .map(|(member, ..)| *member)
-        .filter(|member| !body[*member].is_null())
+        .filter(|member| !body[*member].is_null() && !issuer_key)
         .map(str::to_owned)
         .collect();
     assert_eq!(preview_of.not_shown, taken, "{what}");
@@ -726,7 +755,7 @@ fn check(
                         before[column],
                         preview_of.changes[index]
                     );
-                    seen[index].insert(column.clone());
+                    seen[index].insert(member(table, column).to_owned());
                 }
             }
         }
@@ -758,6 +787,13 @@ fn check(
             "admin_identity" if object.get("operator").is_some() => &object["operator"],
             "admin_credential" if object.get("credential").is_some() => &object["credential"],
             "principal" if preview_of.changes.len() == 2 => continue,
+            // The key a promotion retires.
+            "issuer_key_version"
+                if change["before"]["signing_state"] == "active"
+                    && change["after"]["signing_state"] == "retired" =>
+            {
+                continue;
+            }
             _ => object,
         };
         let (side, members) = if change["after"].is_null() {
@@ -846,7 +882,7 @@ impl Writes {
     }
 }
 
-/// Each of the 43 writes that have a dry run, in an order that gives each
+/// Each of the 45 writes that have a dry run, in an order that gives each
 /// what it needs: the dry run changes nothing, and the preview accounts for
 /// every row the write changes. Every route of `ADMIN_DRY_RUN_ROUTES` is
 /// exercised.
@@ -855,9 +891,11 @@ impl Writes {
 async fn each_dry_run_previews_its_writes_rows() {
     use admin_http as routes;
     let (db, pool) = seeded().await;
+    // Moved on for the issuer keys' publication wait.
+    let elapsed = Arc::new(AtomicU64::new(0));
     let mut writes = Writes {
         pool: pool.clone(),
-        router: router(&pool),
+        router: router_at(&pool, FixedClock(elapsed.clone())),
         exercised: BTreeSet::new(),
         modes: BTreeSet::new(),
     };
@@ -1431,6 +1469,52 @@ async fn each_dry_run_previews_its_writes_rows() {
             routes::BINDING,
             &binding_path,
             json!({"expected_revision": revision(&binding), "acknowledge_widening": true}),
+        )
+        .await;
+
+    // Issuer keys: two enrollments under a ready sink, then, past the
+    // publication wait, a promotion, a second that retires the first, and a
+    // disable.
+    sqlx::query(
+        "UPDATE instance_security_policy SET audit_sink_config_digest = '\\x0102', \
+         audit_sink_validated_at = timestamptz '2026-01-01T00:00:00Z'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut keys = Vec::new();
+    for reference in ["issuer-1.pem", "issuer-2.pem"] {
+        let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+        keys.push(
+            writes
+                .write(
+                    post.clone(),
+                    routes::ISSUER_KEYS,
+                    routes::ISSUER_KEYS,
+                    json!({"algorithm": "ES256",
+                           "public_key_der": base64url(pair.public_key().as_der().unwrap().as_ref()),
+                           "signing_key_reference": reference}),
+                )
+                .await,
+        );
+    }
+    elapsed.store(HOUR, Ordering::SeqCst);
+    for key in &keys {
+        writes
+            .write(
+                patch.clone(),
+                routes::ISSUER_KEY,
+                &fill(routes::ISSUER_KEY, &[&id(key)]),
+                json!({"signing_state": "active", "expected_revision": revision(key)}),
+            )
+            .await;
+    }
+    writes
+        .write(
+            patch.clone(),
+            routes::ISSUER_KEY,
+            &fill(routes::ISSUER_KEY, &[&id(&keys[1])]),
+            json!({"status": "disabled", "expected_revision": revision(&keys[1]) + 1}),
         )
         .await;
 

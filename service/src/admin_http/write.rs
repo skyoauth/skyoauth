@@ -371,6 +371,10 @@ pub(super) trait Runner: Send + Sync + 'static {
         O: Serialize + Send,
         P: Serialize + Send;
 
+    /// Whether what [`Runner::run`] answers was committed: what a handler
+    /// does after a write (an alert), a dry run does not do.
+    const COMMITS: bool;
+
     /// What the body extractor does to a parsed body before the handler
     /// sees it.
     fn prepare<T: AcknowledgeWidening>(body: &mut T);
@@ -407,6 +411,8 @@ impl Runner for Commit {
     where
         O: Serialize + Send,
         P: Serialize + Send;
+
+    const COMMITS: bool = true;
 
     fn prepare<T: AcknowledgeWidening>(_: &mut T) {}
 
@@ -982,9 +988,10 @@ mod tests {
     use crate::admin_http::{
         ACTION_READ_ROUTES, ADMIN_ROUTES, ADMIN_WRITE_ROUTES, ASSIGNMENT_READ_ROUTES,
         BINDING_READ_ROUTES, CHECKER_READ_ROUTES, EGRESS_READ_ROUTES, ErrorCode, GRANT_READ_ROUTES,
-        IDENTITY_READ_ROUTES, INSTANCE_OPERATIONS, KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES,
-        POLICY_READ_ROUTES, PRINCIPAL_READ_ROUTES, RESOURCE_SERVER_READ_ROUTES,
-        SERVICE_READ_ROUTES, SOURCE_READ_ROUTES, TENANT_READ_ROUTES, admin_router, finish, routes,
+        IDENTITY_READ_ROUTES, INSTANCE_OPERATIONS, ISSUER_KEY_READ_ROUTES, KEYSET_READ_ROUTES,
+        OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, PRINCIPAL_READ_ROUTES,
+        RESOURCE_SERVER_READ_ROUTES, SERVICE_READ_ROUTES, SOURCE_READ_ROUTES, TENANT_READ_ROUTES,
+        admin_router, finish, routes,
     };
     use crate::operation::SystemClock;
 
@@ -1835,7 +1842,8 @@ mod tests {
     /// [`ASSIGNMENT_READ_ROUTES`], [`ACTION_READ_ROUTES`],
     /// [`CHECKER_READ_ROUTES`], [`TENANT_READ_ROUTES`],
     /// [`PRINCIPAL_READ_ROUTES`], [`SERVICE_READ_ROUTES`],
-    /// [`BINDING_READ_ROUTES`] or [`GRANT_READ_ROUTES`] (`Some(false)`),
+    /// [`BINDING_READ_ROUTES`], [`GRANT_READ_ROUTES`] or
+    /// [`ISSUER_KEY_READ_ROUTES`] (`Some(false)`),
     /// the fallback (404) for any
     /// other method (`None`). Built from the tables, so a path that is a
     /// read and a write (an operator list and its create, the keyset
@@ -1862,7 +1870,8 @@ mod tests {
             || PRINCIPAL_READ_ROUTES.contains(&route)
             || SERVICE_READ_ROUTES.contains(&route)
             || BINDING_READ_ROUTES.contains(&route)
-            || GRANT_READ_ROUTES.contains(&route);
+            || GRANT_READ_ROUTES.contains(&route)
+            || ISSUER_KEY_READ_ROUTES.contains(&route);
         if writes
             .iter()
             .any(|(write, path)| *path == route && write == method)
@@ -1969,6 +1978,10 @@ mod tests {
             r#"{"binding_id":"rb_1","expected_revision":1}"#
         } else if route == crate::admin_http::GRANT_AUDIENCES {
             r#"{"resource_server_id":"rsrv_1","expected_revision":1}"#
+        } else if route == crate::admin_http::ISSUER_KEYS {
+            r#"{"algorithm":"ES256","public_key_der":"AAAA","signing_key_reference":"key.pem"}"#
+        } else if route == crate::admin_http::ISSUER_KEY {
+            r#"{"status":"disabled","expected_revision":1}"#
         } else if route == crate::admin_http::BINDINGS {
             r#"{"name":"b","trust_source_id":"tsrc_1","profile":"generic_production","claim_match_policy":{"sub":"x"},"workload_principal_id":"wld_1","status":"enabled"}"#
         } else if route.ends_with("/approve") {
@@ -2074,6 +2087,7 @@ mod tests {
                 ("xprincipal", "xprin%00cipal"),
                 ("xservice", "xser%00vice"),
                 ("xgrant", "xgr%00ant"),
+                ("xkid", "xk%00id"),
             ] {
                 if path.contains(segment) {
                     refused.push(path.replacen(segment, with_nul, 1));
@@ -3164,8 +3178,8 @@ mod tests {
         /// Every `GET` reads in a bounded transaction: a session that holds
         /// a lock the read's credential lookup waits for (an `ACCESS
         /// EXCLUSIVE` lock of `admin_credential`, as a migration's) delays
-        /// every path of the seventeen read tables
-        /// (`crate::admin_http::tests::read_paths`, the thirty-nine read
+        /// every path of the eighteen read tables
+        /// (`crate::admin_http::tests::read_paths`, the forty-one read
         /// routes, checked to be exactly the router's `GET` routes) by the
         /// `lock_timeout`, or by the `statement_timeout` when that is the
         /// shorter, within [200 ms, 2 s) (the S7 note, 2(c)), 503
@@ -3194,7 +3208,7 @@ mod tests {
             let mut routed = crate::admin_http::tests::registered_read_paths();
             routed.sort();
             assert_eq!(covered, routed, "a GET route this test does not read");
-            assert_eq!(paths.len(), 39, "a read route added: {paths:?}");
+            assert_eq!(paths.len(), 41, "a read route added: {paths:?}");
             let pool = untimed_pool(&db, 2).await;
             let state_with = |lock, statement| {
                 AdminState::new(pool.clone(), Arc::new(Fixed))
@@ -4864,7 +4878,7 @@ mod tests {
             let ceiling = Duration::from_secs(2);
             let long = Duration::from_secs(30);
             let paths = crate::admin_http::tests::read_paths();
-            assert_eq!(paths.len(), 39, "a read route added: {paths:?}");
+            assert_eq!(paths.len(), 41, "a read route added: {paths:?}");
             let pool = untimed_pool(&db, 2).await;
             let mut holder = db.pool().begin().await.unwrap();
             sqlx::raw_sql("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")

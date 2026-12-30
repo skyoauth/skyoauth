@@ -23,19 +23,21 @@ use serde_json::{Map, Value};
 use sqlx::{PgConnection, Postgres, Transaction};
 use tracing::Instrument;
 
-use super::operations::{OperationBody, PendingPreview, authorized, without_ids};
+use super::operations::{OperationBody, PendingPreview, authorized, store, without_ids};
 use super::page_body::unwritable;
 use super::write::{
     AcknowledgeWidening, CallFuture, Runner, WriteCall, Written, failed, open_write,
 };
 use super::{
     AdminHttpError, AdminPeer, AdminState, ErrorCode, actions, assignments, bindings, checkers,
-    egress, grants, keyset_parents, keysets, operators, policy, principals, resource_servers,
-    services, sources, tenants,
+    egress, grants, issuer_keys, keyset_parents, keysets, operators, policy, principals,
+    resource_servers, services, sources, tenants,
 };
 use crate::ids::{IdError, IdGenerator, IdKind};
 use crate::operation::{OUTCOME_SUCCESS_SINGLE_ACTOR, OUTCOME_SUCCESS_WIDENING};
-use crate::persistence::registry::{AdminRole, OperatorScope, RegistryError};
+use crate::persistence::registry::{
+    AdminRole, OperatorScope, RegistryError, get_active_issuer_key,
+};
 
 use uncommitted::Uncommitted;
 
@@ -109,6 +111,8 @@ impl Runner for Dry {
         O: Serialize + Send,
         P: Serialize + Send;
 
+    const COMMITS: bool = false;
+
     fn prepare<T: AcknowledgeWidening>(body: &mut T) {
         body.acknowledge_widening();
     }
@@ -180,6 +184,9 @@ pub(super) struct Preview<O> {
     /// exactly when it sets `false`). Otherwise the write needs it exactly
     /// when it is widening: when its mode is not `success`.
     acknowledgement_required: Option<bool>,
+    /// Whether the write also retires the issuer key that is active, a row
+    /// its path does not name (a promotion).
+    retires_active_key: bool,
 }
 
 enum Rows<O> {
@@ -253,6 +260,16 @@ impl<O> Preview<O> {
             rows: Rows::Created(Box::new(created)),
             not_shown: &[],
             acknowledgement_required: None,
+            retires_active_key: false,
+        }
+    }
+
+    /// With the issuer key that is active, which the write retires: its
+    /// change comes before the path's object, as the write's events do.
+    pub(super) fn retiring_active_issuer_key(self) -> Self {
+        Self {
+            retires_active_key: true,
+            ..self
         }
     }
 
@@ -282,6 +299,7 @@ impl<O> Preview<O> {
             },
             not_shown: &[],
             acknowledgement_required: None,
+            retires_active_key: false,
         }
     }
 }
@@ -352,6 +370,9 @@ pub(super) enum Target {
         tenant: String,
         grant: String,
     },
+    IssuerKey {
+        kid: String,
+    },
 }
 
 impl Target {
@@ -375,6 +396,7 @@ impl Target {
             Self::Service { .. } => "service_identity",
             Self::Binding { .. } => "principal_binding",
             Self::Grant { .. } => "service_grant",
+            Self::IssuerKey { .. } => "issuer_key_version",
         }
     }
 
@@ -390,7 +412,8 @@ impl Target {
             | Self::ResourceServer { .. }
             | Self::Assignment { .. }
             | Self::Action { .. }
-            | Self::Checker { .. } => operators::security_admin().to_vec(),
+            | Self::Checker { .. }
+            | Self::IssuerKey { .. } => operators::security_admin().to_vec(),
             Self::Keyset { tenant, .. }
             | Self::KeysetVersion { tenant, .. }
             | Self::Source { tenant, .. }
@@ -469,6 +492,7 @@ impl Target {
             Self::Grant { tenant, grant } => {
                 to_value(grants::object(connection, tenant, grant).await?)
             }
+            Self::IssuerKey { kid } => to_value(issuer_keys::object(connection, kid).await?),
         };
         value.map_err(unwritable)
     }
@@ -516,7 +540,7 @@ pub(super) struct AppliedPreview {
 /// order: every event from the first whose ID the run generated, since the
 /// write holds the audit chain head until it rolls back. An event of the
 /// signature algorithm policy may take an ID the run did not generate.
-const EVENTS: &str = "SELECT action, outcome FROM audit_event \
+const EVENTS: &str = "SELECT action, outcome, object_id FROM audit_event \
      WHERE sequence >= (SELECT min(sequence) FROM audit_event WHERE id = ANY($1)) \
      ORDER BY sequence";
 
@@ -595,6 +619,7 @@ where
         rows,
         not_shown,
         acknowledgement_required,
+        retires_active_key,
     } = preview;
     // A write goes pending only through the gate, which a widening write
     // passes acknowledged.
@@ -611,6 +636,12 @@ where
             {
                 return Err(err);
             }
+            // Read only for a caller who may read the path's key.
+            let retiring = if retires_active_key && before.is_ok() {
+                active_issuer_key(transaction).await?
+            } else {
+                None
+            };
             let written = written(transaction, input, call).await?;
             // The write found the object, so a `before` that did not was
             // read before the object's create committed.
@@ -635,7 +666,16 @@ where
                 let after = target.read(transaction).await?;
                 Some(carried(target.mirrored(), &before, after))
             };
-            vec![change(target.kind(), Some(before), after)]
+            let mut changes = vec![change(target.kind(), Some(before), after)];
+            if let Some((active, was)) = retiring {
+                let is = active.read(transaction).await?;
+                if revision(&is) != revision(&was).map(|was| was + 1) {
+                    // Another write changed it before the write's lock.
+                    return Err(AdminHttpError::retry(ErrorCode::AuthUnavailable));
+                }
+                changes.insert(0, change(active.kind(), Some(was), Some(is)));
+            }
+            changes
         }
         Rows::Created(created) => {
             let object = match written(transaction, input, call).await? {
@@ -651,14 +691,25 @@ where
         }
     };
     let ids = recorded.ids();
-    let events: Vec<(String, String)> = sqlx::query_as(EVENTS)
+    let events: Vec<(String, String, String)> = sqlx::query_as(EVENTS)
         .bind(ids.as_slice())
         .fetch_all(&mut **transaction)
         .await
         .map_err(|err| failed::<RegistryError>(&RegistryError::from(err)))?;
+    // A promotion's events name the keys it wrote, one each: the changes
+    // must be those, or another promotion committed before this one's lock
+    // and the key read as active is not the one it retired.
+    if retires_active_key
+        && !changes
+            .iter()
+            .map(|change| change["id"].as_str())
+            .eq(events.iter().map(|(_, _, object)| Some(object.as_str())))
+    {
+        return Err(AdminHttpError::retry(ErrorCode::AuthUnavailable));
+    }
     let mode = events
         .iter()
-        .find_map(|(_, outcome)| {
+        .find_map(|(_, outcome, _)| {
             [OUTCOME_SUCCESS_SINGLE_ACTOR, OUTCOME_SUCCESS_WIDENING]
                 .into_iter()
                 .find(|mode| mode == outcome)
@@ -672,11 +723,31 @@ where
         dry_run: true,
         mode,
         acknowledgement_required: acknowledgement_required.unwrap_or(mode != "success"),
-        events: events.into_iter().map(|(action, _)| action).collect(),
+        events: events.into_iter().map(|(action, ..)| action).collect(),
         changes,
         not_shown,
         generated,
     }))
+}
+
+/// The active issuer key, as its `GET` route answers it; the caller has been
+/// authorized for another key's.
+async fn active_issuer_key(
+    transaction: &mut Transaction<'static, Postgres>,
+) -> Result<Option<(Target, Value)>, AdminHttpError> {
+    let Some(key) = get_active_issuer_key(&mut **transaction)
+        .await
+        .map_err(store)?
+    else {
+        return Ok(None);
+    };
+    let target = Target::IssuerKey { kid: key.kid };
+    let was = target.read(transaction).await?;
+    Ok(Some((target, was)))
+}
+
+fn revision(object: &Value) -> Option<i64> {
+    object.get("revision").and_then(Value::as_i64)
 }
 
 /// The write and its deferred constraints: what it returned when it

@@ -924,6 +924,10 @@ pub use egress::{
     EgressEntryCreate, MAX_DESTINATION_BYTES, create_egress_entry, disable_egress_entry,
     enable_egress_entry, is_valid_destination,
 };
+pub use issuer_key::{
+    DisabledIssuerKey, IssuerKeyEnrollment, PUBLICATION_WAIT, PromotedIssuerKey,
+    disable_issuer_key, enroll_issuer_key, promote_issuer_key, retire_issuer_key,
+};
 pub use operator::{
     Enrolled, OperatorKey, RoleBindingCreate, add_operator_credential, create_role_binding,
     disable_operator, disable_role_binding, enable_role_binding, enroll_operator,
