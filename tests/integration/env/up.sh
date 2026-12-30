@@ -4,7 +4,9 @@
 # (pins.env here and in gateways/<name>/); the images are pulled by the host's
 # Docker and imported, so the cluster pulls no pinned image. Prints
 # `SKYOAUTH_IT_GATEWAY=<address>:<port>` and `SKYOAUTH_IT_CAPTURE=...` (the
-# backend's captured streams) last, and appends them to $GITHUB_ENV where set.
+# backend's captured streams), then `SKYOAUTH_K3S_NAME` and `SKYOAUTH_GATEWAY`
+# as used, for tests that read the cluster, last, and appends all of them to
+# $GITHUB_ENV where set.
 # Needs docker, curl, jq and npm. It only starts the environment; tests assert.
 #
 # The gateway is the one seam: gateways/$SKYOAUTH_GATEWAY/install.sh, sourced
@@ -145,7 +147,8 @@ retry 60 serves "http://$gateway/skyoauth.test.v1.EchoService/Echo" \
   -H 'Content-Type: application/json' -d '{}'
 retry 60 serves "http://$capture/streams"
 
-addresses=("SKYOAUTH_IT_GATEWAY=$gateway" "SKYOAUTH_IT_CAPTURE=$capture")
+addresses=("SKYOAUTH_IT_GATEWAY=$gateway" "SKYOAUTH_IT_CAPTURE=$capture"
+  "SKYOAUTH_K3S_NAME=$name" "SKYOAUTH_GATEWAY=${SKYOAUTH_GATEWAY:-envoy}")
 # A gateway's check.sh deploys what its external-auth tests need, once the
 # backend's image is loaded, and adds that to the addresses.
 if [ -f "$gateway_dir/check.sh" ]; then
