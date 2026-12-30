@@ -1049,8 +1049,9 @@ open (each a **pick** unless marked as the lead's):
   that fails after its drain (the reset) drains again in the next: at
   least once. No previous set: nothing is drained. A previous set whose
   digest is not the cursor's: nothing is drained, and the handover line is
-  a WARN with `drain="other_digest"`. It is a WARN too whenever events are
-  skipped and no drain confirmed them (`skipped`, their count; #583).
+  a WARN with `drain="other_digest"`, always. It is otherwise a WARN when
+  events are skipped (`skipped`, their count; #583) and no drain completed
+  through the anchor, even if the previous sink confirmed all of them.
   `skipped` counts every event the new sink does not get, those a partial
   drain delivered included; the drain-failure line's `through` is the last
   the previous sink confirmed.

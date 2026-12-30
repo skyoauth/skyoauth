@@ -4783,8 +4783,9 @@ mod tests {
             )
             .await;
             assert_eq!(
-                read.err(),
-                Some(AdminHttpError::AUTH_UNAVAILABLE.retryable_if_unavailable())
+                read.map(drop)
+                    .map_err(|err| (err.code(), err.retry_after())),
+                Err((ErrorCode::AuthUnavailable, Some(1)))
             );
             db.drop().await;
         }

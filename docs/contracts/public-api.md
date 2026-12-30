@@ -627,12 +627,12 @@ codes and their statuses are the admin wire error catalogue's,
   credential, the trust anchor reference below included, in a read
   transaction of its own; then the body. No byte of the body is read for a
   credential that authenticates no one, so a revoked credential with a bad
-  body is 401 `unauthenticated`, and a store that fails that check is 503
-  `auth_unavailable` with `Retry-After: 1`, whatever the failure, as nothing
-  was written. An answer given before the body was read to its end carries
-  `Connection: close`. The write's transaction checks the credential again,
-  as does the approve's read, so a credential revoked meanwhile is 401 (and
-  a store that fails that read is the same 503). A
+  body is 401 `unauthenticated`. Every 503 from that check or from the
+  approve's read carries `Retry-After: 1`, a pool or connection failure
+  included, as nothing was written. An answer given before the body was read
+  to its end carries `Connection: close`. The write's transaction checks the
+  credential again, as does the approve's read, so a credential revoked
+  meanwhile is 401. A
   request without a body has its path and query checked before the store is
   read. A path or method that no admin
   route serves is that 401 without a verified peer and 404 `not_found`

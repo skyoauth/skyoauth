@@ -24,7 +24,8 @@
 //! previous sink's digest is not the cursor's (nothing is drained then).
 //! It writes no audit event: the anchor is the record of the change. A
 //! handover that leaves events the new sink does not get, and no drain
-//! that confirmed them, is logged at `warn` with their count (`skipped`).
+//! completed through the anchor, is logged at `warn` with their count
+//! (`skipped`).
 //!
 //! None of this happens for a cursor of the forwarder's own sink identity
 //! (the same endpoint and server name, other TLS material): it is re-keyed

@@ -367,10 +367,11 @@
 //! plan is parsed only once that transaction has ended, so a keyset
 //! create's parse waits for a Stage A worker holding no connection); a
 //! wait past a bound there is the same 503 with `Retry-After: 1`, before
-//! anything is written, and so is every other 503 of the credential check,
-//! whatever its failure. The approve's read authenticates the credential
-//! again in its own transaction, so one revoked since the check is 401, not
-//! the approver's 403. Then, in the write's transaction (after those
+//! anything is written. Every 503 from the credential check or the approve's
+//! read carries `Retry-After: 1`, a pool or connection failure included.
+//! The approve's read authenticates the credential again in its own
+//! transaction, so one revoked since the check is 401, not the approver's
+//! 403. Then, in the write's transaction (after those
 //! bounded pre-reads have ended, and after its own timeouts' statement),
 //! the anchored check (D5; see "401 versus 403") and
 //! [`authenticate_operator`](crate::persistence::registry::authenticate_operator)
