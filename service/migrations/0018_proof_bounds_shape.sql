@@ -11,7 +11,7 @@ DO $$
 DECLARE
     offending text;
 BEGIN
-    SELECT string_agg(id, ', ' ORDER BY id COLLATE "C")
+    SELECT jsonb_agg(id ORDER BY id COLLATE "C")::text
     INTO offending
     FROM (
         SELECT id
@@ -28,10 +28,12 @@ BEGIN
         LIMIT 10
     ) AS first_ones;
     IF offending IS NOT NULL THEN
-        RAISE EXCEPTION 'a trust source holds proof_bounds of an unsupported shape'
-            USING DETAIL = 'The first such sources by ID: ' || offending,
-                  HINT = 'Set each to {} or {"max_lifetime_seconds": 1 to 86400} '
-                         '({} for kubernetes_token_review), then migrate again.';
+        -- The IDs go in the message itself: `skyoauth-service migrate`
+        -- prints neither a DETAIL nor a HINT.
+        RAISE EXCEPTION 'a trust source holds proof_bounds of an unsupported shape; the first such sources by ID: %', offending
+            USING HINT = 'Set each to {} or {"max_lifetime_seconds": 1 to 86400} '
+                         '({} for kubernetes_token_review) with revision = revision + 1, '
+                         'then migrate again.';
     END IF;
 END
 $$;
