@@ -1067,7 +1067,7 @@ impl Member {
             review_timeout_ms: None,
             audiences: strings(&["https://skyoauth.example"]),
             algorithms: None,
-            proof_bounds: object(json!({"max_ttl_s": 600})),
+            proof_bounds: object(json!({"max_lifetime_seconds": 600})),
             assertion_profile: AssertionProfile::OnDemandJwt,
             stale_revocation_acknowledged: None,
             replay_mode: ReplayMode::SingleUse,
@@ -1088,7 +1088,7 @@ impl Member {
                 ca_fingerprint: Some("sha256:cluster-a-ca".into()),
                 reviewer_credential_ref: Some("cluster-a-reviewer".into()),
                 review_timeout_ms: Some(5000),
-                proof_bounds: object(json!({"max_ttl_s": 3600})),
+                proof_bounds: object(json!({})),
                 assertion_profile: AssertionProfile::ProjectedServiceAccount,
                 replay_mode: ReplayMode::Reusable,
                 ..base
