@@ -2092,7 +2092,7 @@ fn oidc(id: &str, discovery_url: &str) -> NewTrustSource {
         review_timeout_ms: None,
         audiences: vec!["https://identity.example.com".into()],
         algorithms: Some(vec!["RS256".into()]),
-        proof_bounds: object(json!({"max_ttl_s": 600})),
+        proof_bounds: object(json!({"max_lifetime_seconds": 600})),
         assertion_profile: AssertionProfile::OnDemandJwt,
         stale_revocation_acknowledged: None,
         replay_mode: ReplayMode::SingleUse,
@@ -2114,6 +2114,7 @@ fn k8s(id: &str, endpoint: &str) -> NewTrustSource {
         reviewer_credential_ref: Some("reviewer_k3s".into()),
         review_timeout_ms: Some(5000),
         algorithms: None,
+        proof_bounds: object(json!({})),
         assertion_profile: AssertionProfile::ProjectedServiceAccount,
         replay_mode: ReplayMode::Reusable,
         ..oidc(id, DISCOVERY)

@@ -56,7 +56,7 @@ use crate::{
     persistence::{
         PgPool,
         registry::{
-            self, AssertionProfile, RegistryError, ReplayMode, SelectedVersion, Status,
+            self, AssertionProfile, JsonObject, RegistryError, ReplayMode, SelectedVersion, Status,
             TrustKeyset, TrustSourceKind, TrustSourceText,
         },
     },
@@ -438,20 +438,35 @@ fn holds(row: &SelectedVersion, now: SystemTime) -> bool {
     row.version.effective_at <= now && row.version.expires_at.is_none_or(|end| now < end)
 }
 
-/// The proof lifetime bound of a source's stored `proof_bounds` (IR-153):
-/// an object, empty or holding [`MAX_LIFETIME_MEMBER`] alone, an integer
-/// from 1 to [`MaxProofLifetime::CEILING_SECONDS`].
-fn max_lifetime(proof_bounds: &str) -> Result<MaxProofLifetime, VerifyError> {
-    let Ok(Value::Object(members)) = serde_json::from_str(proof_bounds) else {
-        return Err(VerifyError::ProofBounds);
-    };
+/// The proof lifetime bound a source's `proof_bounds` sets (IR-153): empty,
+/// or holding [`MAX_LIFETIME_MEMBER`] alone, an integer from 1 to
+/// [`MaxProofLifetime::CEILING_SECONDS`]; `None` for any other object.
+fn lifetime_bound(members: &JsonObject) -> Option<MaxProofLifetime> {
     let seconds = match members.get(MAX_LIFETIME_MEMBER) {
         None if members.is_empty() => Some(DEFAULT_MAX_LIFETIME_SECONDS),
         Some(value) if members.len() == 1 => value.as_u64(),
         _ => None,
     };
-    seconds
-        .and_then(|seconds| MaxProofLifetime::from_seconds(seconds).ok())
+    seconds.and_then(|seconds| MaxProofLifetime::from_seconds(seconds).ok())
+}
+
+/// Whether a source of `kind` may store `proof_bounds` (IR-153). A
+/// TokenReview result carries no times to bound, so such a source holds the
+/// empty object.
+pub(crate) fn proof_bounds_hold(kind: TrustSourceKind, proof_bounds: &JsonObject) -> bool {
+    match kind {
+        TrustSourceKind::KubernetesTokenReview => proof_bounds.is_empty(),
+        TrustSourceKind::OidcDiscovery | TrustSourceKind::UploadedJwks => {
+            lifetime_bound(proof_bounds).is_some()
+        }
+    }
+}
+
+/// [`lifetime_bound`] of a source's stored `proof_bounds`.
+fn max_lifetime(proof_bounds: &str) -> Result<MaxProofLifetime, VerifyError> {
+    serde_json::from_str(proof_bounds)
+        .ok()
+        .and_then(|members| lifetime_bound(&members))
         .ok_or(VerifyError::ProofBounds)
 }
 

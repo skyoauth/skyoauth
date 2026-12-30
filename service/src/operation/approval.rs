@@ -1214,8 +1214,10 @@ fn flagged_use<K>(
 /// changes differ from must be the plan's `changed` (inferred: at the same
 /// revision the row is the one the request read, so another list is a
 /// data-integrity error, [`ApprovalError::PlanIntegrity`]); then the
-/// update's steps (D26). The class is not computed again: the revision
-/// binds the row the request classified.
+/// update's steps (D26). Those classify the update on that row again, so a
+/// widening one is held to the create's checks of its values, the shape of
+/// `proof_bounds` (identity-registry IR-153) included; the tenant step
+/// before the row takes the plan's own class.
 ///
 /// Before the source row, after the policy row: the operation's tenant row
 /// `FOR SHARE` unless the plan is disable-only (lead ruling, 2026-12-11), a
