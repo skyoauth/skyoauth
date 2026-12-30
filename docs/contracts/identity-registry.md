@@ -1395,16 +1395,18 @@ follow-up. All other items are not resolved by this contract.
   constraints carry no dimensions, while actions may list
   `required_resource_dimensions`. Whether required dimensions apply to human
   profiles (checked by backend RBAC) or only to `wif` allowlists is not stated.
-- **OQ-IR-11 — Duplicate scope tokens outside comparison v1.** **Decided**
-  (docs/proposals/m2-decision-record.md, M2 WP4): a token repeated within one
+- **OQ-IR-11 — Duplicate scope tokens outside comparison v1.** **Decided for
+  WIF** (docs/proposals/m2-decision-record.md, M2 WP4): a token repeated within one
   WIF `scope` value is removed, as the verified core's sorted unique answer
   already does (IR-060). A duplicated request parameter is still rejected
   (design §5.7, §5.2.2), and duplicate tokens are still rejected for
   comparison v1 (design §5.2.1). Design §5.2.1 rejects duplicate and invalid
   scope tokens only when computing comparison v1; design §5.7 and §5.2.2 deny
-  duplicate request parameters and excessive scopes at `/oauth/token`. The
-  decision covers the WIF exchange; a refresh `scope` parameter is not
-  decided by it.
+  duplicate request parameters and excessive scopes at `/oauth/token`.
+
+  A refresh `scope` parameter is still open. Lead lean (not decided): keep
+  duplicate scope tokens tolerated there unless a source says otherwise.
+  (triage: spec-amendments PR)
 
 - **OQ-IR-12 — Degraded trust sources after an egress entry is disabled.**
   **Decided** (lead decision, 2026-11-20): degraded is a derived health

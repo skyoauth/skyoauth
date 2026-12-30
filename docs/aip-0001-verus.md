@@ -140,7 +140,8 @@ dependency must never pull the service or SQL into the operator.
   result byte-wise and remove duplicates. Otherwise return the single scope error.
   For example, a default of `[read, write]` fails after a ceiling shrinks to
   `[read]`. The current [resolver][resolver] tolerates repeats within a list.
-  OQ-IR-11 remains open for the wire contract.
+  OQ-IR-11 is decided for a WIF `scope` value: a repeated token is removed
+  (identity-registry IR-060); it stays open for refresh.
 
 - **Binding selection (T12.3, A25, A50).** Pass the grant’s `allowed_binding_ids`
   and eligible rows together. Before matching, the core rejects duplicate IDs in
