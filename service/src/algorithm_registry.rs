@@ -117,40 +117,49 @@ pub const ALGORITHM_REGISTRY: [AlgorithmRow; 6] = [
 mod tests {
     use super::*;
     use crate::algorithm_policy::{POLICY_KEYS, PolicyTextError};
-    use crate::jwk::{DEFAULT_ALLOWED_ALGORITHMS, PublicKey, RSA_MIN_MODULUS_BITS};
+    use crate::jwk::{KNOWN_ALGORITHMS, PublicKey, RSA_MIN_MODULUS_BITS};
     use crate::persistence::registry::KeyAlgorithm;
 
-    /// The released rows: name, JWS algorithms, surfaces and form. Append
-    /// only, from the first release on.
+    /// The released rows: name, JWS names, surfaces and form. Append only,
+    /// from the first release on. Every value is written out here, so that
+    /// a change to a constant of the table cannot change the snapshot too.
     const RELEASED: &[Released] = &[
         (
             "ed25519",
-            &[Algorithm::EdDsa],
-            IDENTITY_AND_KEYSET,
+            &["EdDSA"],
+            &[
+                Surface::OperatorCredential,
+                Surface::Checker,
+                Surface::Keyset,
+            ],
             KeyForm::Okp(OkpCurve::Ed25519),
         ),
         (
             "p256",
-            &[Algorithm::Es256],
-            IDENTITY_AND_KEYSET,
+            &["ES256"],
+            &[
+                Surface::OperatorCredential,
+                Surface::Checker,
+                Surface::Keyset,
+            ],
             KeyForm::Ec(EcCurve::P256),
         ),
         (
             "p384",
-            &[Algorithm::Es384],
-            KEYSET,
+            &["ES384"],
+            &[Surface::Keyset],
             KeyForm::Ec(EcCurve::P384),
         ),
         (
             "p521",
-            &[Algorithm::Es512],
-            KEYSET,
+            &["ES512"],
+            &[Surface::Keyset],
             KeyForm::Ec(EcCurve::P521),
         ),
         (
             "rsa",
-            RSA_JWS,
-            KEYSET,
+            &["RS256", "PS256"],
+            &[Surface::Keyset],
             KeyForm::Rsa {
                 min_bits: 2049,
                 max_bits: 8192,
@@ -158,8 +167,8 @@ mod tests {
         ),
         (
             "rsa2048",
-            RSA_JWS,
-            KEYSET,
+            &["RS256", "PS256"],
+            &[Surface::Keyset],
             KeyForm::Rsa {
                 min_bits: 2048,
                 max_bits: 2048,
@@ -169,7 +178,7 @@ mod tests {
 
     type Released = (
         &'static str,
-        &'static [Algorithm],
+        &'static [&'static str],
         &'static [Surface],
         KeyForm,
     );
@@ -194,7 +203,7 @@ mod tests {
         for &(name, jws, surfaces, form) in released {
             let kept = current.iter().any(|row| {
                 row.name == name
-                    && row.jws == jws
+                    && row.jws.iter().map(|jws| jws.name()).eq(jws.iter().copied())
                     && row.form == form
                     && surfaces
                         .iter()
@@ -234,6 +243,7 @@ mod tests {
             ["p521"]
         );
         assert_eq!(with(|rows| rows[1].surfaces = KEYSET), ["p256"]);
+        assert_eq!(with(|rows| rows[2].surfaces = &[]), ["p384"]);
         assert_eq!(with(|rows| rows[2].jws = RSA_JWS), ["p384"]);
         // A released form narrowed, and the rest named again.
         assert_eq!(
@@ -283,17 +293,25 @@ mod tests {
         for pair in ALGORITHM_REGISTRY.windows(2) {
             assert!(pair[0].name < pair[1].name, "{}", pair[1].name);
         }
-        let unknown = PolicyTextError::UnknownKey.to_string();
         for row in ALGORITHM_REGISTRY {
             assert_eq!(row.key.name(), row.name);
             assert_eq!(PolicyKey::from_name(row.name), Some(row.key));
-            assert!(unknown.contains(row.name), "{unknown}");
         }
+        // The diagnostic lists exactly these names.
+        let names = ALGORITHM_REGISTRY.map(|row| row.name);
+        let (last, rest) = names.split_last().expect("the table has rows");
+        assert_eq!(
+            PolicyTextError::UnknownKey.to_string(),
+            format!(
+                "names an unknown key; the keys are {} and {last}",
+                rest.join(", ")
+            )
+        );
     }
 
     #[test]
     fn the_jws_names_are_the_parsers() {
-        for algorithm in DEFAULT_ALLOWED_ALGORITHMS {
+        for algorithm in &KNOWN_ALGORITHMS {
             let rows: Vec<_> = ALGORITHM_REGISTRY
                 .into_iter()
                 .filter(|row| row.jws.contains(algorithm))
@@ -303,11 +321,7 @@ mod tests {
         }
         for row in ALGORITHM_REGISTRY {
             for algorithm in row.jws {
-                assert!(
-                    DEFAULT_ALLOWED_ALGORITHMS.contains(algorithm),
-                    "{}",
-                    row.name
-                );
+                assert!(KNOWN_ALGORITHMS.contains(algorithm), "{}", row.name);
             }
         }
     }
