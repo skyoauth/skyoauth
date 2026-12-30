@@ -964,7 +964,7 @@ The database does not enforce these rules; the service must:
   version writes" under "Rust registry surface"). Exceptions: the raw request body is not bounded (only the
   parsed value is). The wiring PR must enforce a raw request-body size
   limit before parsing (64 KiB is consistent: a valid set is at most
-  34,290 bytes). The keyset write path stores the projection and its
+  33,570 bytes). The keyset write path stores the projection and its
   fingerprint in the `fingerprint` column, serializes the writes of one
   keyset on the parent keyset row, and meets the overlap input gap by
   parsing the compared stored versions again in full (about 0.18 s per

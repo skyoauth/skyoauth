@@ -102,9 +102,9 @@
 //! [`ClockSkew`] is 1 to [`ClockSkew::CEILING_SECONDS`] (120) seconds,
 //! [`ClockSkew::DEFAULT`] 60 (TP-060; positive, lifetimes LT-006); a
 //! [`MaxProofLifetime`] is 1 to [`MaxProofLifetime::CEILING_SECONDS`]
-//! (86,400) seconds (inferred: the range of the replay keys' maximum proof
-//! TTL). There is no default lifetime: what an empty `proof_bounds`
-//! means is the caller's (WP3).
+//! (86,400) seconds (inferred: the ceiling of the replay keys' maximum proof
+//! TTL, whose floor of 60 seconds is not applied here). There is no default
+//! lifetime: what an empty `proof_bounds` means is the caller's (WP3).
 //!
 //! # Result
 //!
@@ -579,18 +579,20 @@ pub fn verify_proof<'k>(
     else {
         return Err(JwsError::Malformed);
     };
+    // All three encodings before anything is read from them: a token that
+    // is badly encoded is never reported as an unknown key.
     let header_octets = decode_part(header_text, Part::Header, MAX_HEADER_BYTES)?;
-    let header = header::check(parse_part(&header_octets, Part::Header)?, rules.algorithms)?;
-    let key = select_key(&header.kid, keys)?;
-    if header.alg != key.algorithm() {
-        return Err(JwsError::AlgorithmKeyMismatch(header.alg));
-    }
     let payload_octets = decode_part(payload_text, Part::Payload, MAX_PAYLOAD_BYTES)?;
     let signature_octets =
         base64url::decode(signature_text).map_err(|reason| JwsError::Encoding {
             part: Part::Signature,
             reason,
         })?;
+    let header = header::check(parse_part(&header_octets, Part::Header)?, rules.algorithms)?;
+    let key = select_key(&header.kid, keys)?;
+    if header.alg != key.algorithm() {
+        return Err(JwsError::AlgorithmKeyMismatch(header.alg));
+    }
     // The signing input: the encoded header, `.`, the encoded payload.
     let signing_input = &token[..header_text.len() + 1 + payload_text.len()];
     signature::verify(key, signing_input.as_bytes(), &signature_octets)?;

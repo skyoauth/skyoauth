@@ -334,16 +334,40 @@ fn refuses_a_token_too_large_before_anything_else() {
 
 #[test]
 fn refuses_parts_over_their_bounds() {
-    // A header over 1 KiB decoded, under the encoded bound.
-    let header = format!(
-        r#"{{"alg":"ES256","kid":"{}"{}}}"#,
-        kid(Algorithm::Es256),
-        " ".repeat(MAX_HEADER_BYTES)
-    );
+    // Valid JSON padded to exactly a bound and to one octet over it. One
+    // octet over is still within the encoded bound, so only the decoded
+    // size refuses it.
+    let pad = |json: &str, len: usize| format!("{json}{}", " ".repeat(len - json.len()));
+    let header = header(Algorithm::Es256);
+    let payload = claims().to_string();
+    let es256 = key(Algorithm::Es256);
+    let at = |header_len, payload_len| {
+        verify(&signed_by(
+            es256,
+            &pad(&header, header_len),
+            &pad(&payload, payload_len),
+        ))
+    };
+    assert!(at(MAX_HEADER_BYTES, MAX_PAYLOAD_BYTES).is_ok());
     assert_eq!(
-        verify(&with_header(&header)),
+        at(MAX_HEADER_BYTES + 1, MAX_PAYLOAD_BYTES),
         Err(JwsError::TooLarge(Part::Header))
     );
+    assert_eq!(
+        at(MAX_HEADER_BYTES, MAX_PAYLOAD_BYTES + 1),
+        Err(JwsError::TooLarge(Part::Payload))
+    );
+    // A badly encoded payload is refused as such, not as an unknown key.
+    let unknown = signed_by(es256, r#"{"alg":"ES256","kid":"nobody"}"#, &payload);
+    assert_eq!(verify(&unknown), Err(JwsError::UnknownKid));
+    let parts: Vec<&str> = unknown.split('.').collect();
+    assert!(matches!(
+        verify(&format!("{}.!.{}", parts[0], parts[2])),
+        Err(JwsError::Encoding {
+            part: Part::Payload,
+            ..
+        })
+    ));
     // An encoded header longer than any 1 KiB decodes to.
     let long = "A".repeat(encoded_bound(MAX_HEADER_BYTES) + 4);
     assert_eq!(
@@ -621,12 +645,16 @@ fn refuses_none_symmetric_and_unknown_algorithms() {
             "{alg}"
         );
     }
-    // `alg: none` with an empty signature, the classic forgery.
+    // `alg: none` with an empty signature, the classic forgery, is refused
+    // at the shape check, before its header is read.
     let header = base64url::encode(json!({"alg": "none", "kid": kid}).to_string().as_bytes());
     let payload = base64url::encode(claims().to_string().as_bytes());
     assert_eq!(
         verify(&format!("{header}.{payload}.")),
-        Err(JwsError::AlgorithmNone)
+        Err(JwsError::Encoding {
+            part: Part::Signature,
+            reason: Base64urlError::Empty,
+        })
     );
 }
 

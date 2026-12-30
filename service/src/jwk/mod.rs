@@ -58,7 +58,7 @@
 //! - is at most [`MAX_SET_BYTES`] (64 KiB) in compact JSON and holds at
 //!   most [`MAX_KEYS`] (20) keys (both inferred). The size is measured on
 //!   the parsed value only, as an early cut-off: a set within the other
-//!   rules is at most 34,290 bytes (20 RSA keys of 8192 bits with a 32-octet
+//!   rules is at most 33,570 bytes (20 RSA keys of 8192 bits with a 33-bit
 //!   `e`, a 128-byte `kid` and every allowlisted member; a test builds it),
 //!   so a raw limit of 64 KiB on the set alone is consistent. Bounding
 //!   the raw body before parsing is the caller's: the admin API's create
@@ -109,9 +109,9 @@
 //! - `RSA`: `n` and `e` without leading zero octets (RFC 7518 section
 //!   6.3.1), a modulus of [`RSA_MIN_MODULUS_BITS`] (2048, inferred) to
 //!   [`RSA_MAX_MODULUS_BITS`] (8192, inferred) bits, odd (inferred); `e`
-//!   odd, at least [`RSA_MIN_EXPONENT`] (65537) and at most
-//!   [`RSA_MAX_EXPONENT_OCTETS`] (32) octets, the FIPS 186-4 appendix B.3.1
-//!   bounds (inferred);
+//!   odd, at least [`RSA_MIN_EXPONENT`] (65537, the FIPS 186-4 appendix
+//!   B.3.1 floor, inferred) and at most [`RSA_MAX_EXPONENT_BITS`] (33)
+//!   bits, the most the verifier takes;
 //! - `EC`: `crv` `P-256`, `P-384` or `P-521` with `x` and `y` exactly 32,
 //!   48 or 66 octets (RFC 7518 section 6.2.1); `secp256k1` and every other
 //!   curve are refused (inferred). The point is then checked: `x` and `y`
@@ -345,7 +345,7 @@ pub use base64url::Base64urlError;
 pub use key::{
     Algorithm, COMMON_MEMBERS, DEFAULT_ALLOWED_ALGORITHMS, EC_MEMBERS, EcCurve, JwkError,
     KEY_REFERENCE_MEMBERS, KID_MAX_BYTES, KNOWN_ALGORITHMS, Kid, OKP_MEMBERS, OkpCurve,
-    PRIVATE_MEMBERS, PublicJwk, PublicKey, RSA_MAX_EXPONENT_OCTETS, RSA_MAX_MODULUS_BITS,
+    PRIVATE_MEMBERS, PublicJwk, PublicKey, RSA_MAX_EXPONENT_BITS, RSA_MAX_MODULUS_BITS,
     RSA_MEMBERS, RSA_MIN_EXPONENT, RSA_MIN_MODULUS_BITS,
 };
 pub use overlap::{

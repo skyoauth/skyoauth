@@ -8,10 +8,10 @@
 //! second name. Two names that differ only in their escapes (`"a"` and
 //! `"\u0061"`) are one name: the visitor sees them decoded.
 
-use std::{cell::Cell, collections::BTreeSet, fmt};
+use std::{cell::Cell, fmt};
 
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Number, Value, map::Entry};
 
 /// The deepest nesting of arrays and objects, the outermost object
 /// counting as one (inferred: a bound on claim complexity, design section
@@ -136,15 +136,16 @@ impl<'de> Visitor<'de> for Strict<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let inner = self.inner()?;
-        let mut names = BTreeSet::new();
         let mut members = Map::new();
         while let Some(name) = map.next_key::<String>()? {
             self.text::<A::Error>(&name)?;
-            if !names.insert(name.clone()) {
-                return Err(self.refuse(JsonRefusal::DuplicateMember));
+            // Refused before the second value is read.
+            match members.entry(name) {
+                Entry::Vacant(slot) => {
+                    slot.insert(map.next_value_seed(inner)?);
+                }
+                Entry::Occupied(_) => return Err(self.refuse(JsonRefusal::DuplicateMember)),
             }
-            let value = map.next_value_seed(inner)?;
-            members.insert(name, value);
         }
         Ok(Value::Object(members))
     }
