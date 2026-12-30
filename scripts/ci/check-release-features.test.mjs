@@ -9,16 +9,19 @@
 // lockfile offline, and runs the guard on it. The clean workspace passes;
 // each case that injects the feature into a release resolution, a feature
 // that turns it on, or a release command with a forbidden flag or test
-// targets, must fail with the expected error. Needs smol-toml (npm ci in
-// scripts/ci), as the guard does.
+// targets, must fail with the expected error. Needs smol-toml, as the guard does,
+// and yaml, for the cases that read the real release workflow (npm ci in
+// scripts/ci).
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+
+import { parse as parseYaml } from 'yaml';
 
 import { badReleaseCommands, isBadCommand, isReleaseProfile, logicalLines, parseTree, scannedKind, splitCommands } from './check-release-features.mjs';
 
@@ -86,8 +89,8 @@ function workspace({ svc = SVC(), scen = SCEN(), extra = {}, files = {}, rootExt
   return root;
 }
 
-function guard(root) {
-  const result = spawnSync(process.execPath, [SCRIPT, '--root', root], { env: ENV, encoding: 'utf8' });
+function guard(root, ...args) {
+  const result = spawnSync(process.execPath, [SCRIPT, '--root', root, ...args], { env: ENV, encoding: 'utf8' });
   return { status: result.status, out: result.stdout + result.stderr };
 }
 
@@ -590,5 +593,83 @@ describe('the parts', () => {
     assert.equal(scannedKind('scripts/ci/check-release-features.mjs'), null);
     assert.equal(scannedKind('scripts/ci/check-release-features.test.mjs'), null);
     assert.equal(scannedKind('docs/notes.md'), null);
+  });
+});
+
+describe('--tagged', () => {
+  const OFF = 'ed25519-recovery = []\n';
+  const ON = `default = ["ed25519-recovery"]\n${OFF}`;
+  const tagged = (parts) => guard(workspace(parts), '--tagged');
+  const defaultError = 'error: features: feature `default` of svc turns on `ed25519-recovery`, so `--features default` or --all-features would build it into a release';
+
+  test('passes when the Ed25519 feature is declared and off', () => {
+    const result = tagged({ svc: SVC(OFF) });
+    assertErrors(result, []);
+    assert.match(result.out, /declaring `ed25519-recovery`: svc/);
+  });
+
+  test('refuses the default-on Ed25519 feature, which the plain check accepts', () => {
+    const root = workspace({ svc: SVC(ON) });
+    assertErrors(guard(root), []);
+    assertErrors(guard(root, '--tagged'), [
+      defaultError,
+      'error: resolve: `cargo build --release -p svc` would build svc with `ed25519-recovery`',
+      'error: resolve: `cargo build --release --workspace` would build svc with `ed25519-recovery`',
+    ]);
+  });
+
+  test('refuses a normal dependency that turns it on', () => {
+    assertErrors(tagged({ svc: SVC(OFF), scen: SCEN(', features = ["ed25519-recovery"]') }), [
+      'error: resolve: `cargo build --release --workspace` would build svc with `ed25519-recovery`',
+    ]);
+  });
+
+  test('fails when no package declares it', () => {
+    assertErrors(tagged(), ['error: control: no workspace package declares `ed25519-recovery`, so the guard checks a feature that no longer exists']);
+  });
+
+  test('still refuses test-support', () => {
+    const result = tagged({ svc: SVC(OFF), scen: SCEN(', features = ["test-support"]') });
+    assertErrors(result, ['error: resolve: `cargo build --release --workspace` would build svc with `test-support`']);
+  });
+
+  test('refuses a release command that names it, which the plain check accepts', () => {
+    const root = workspace({ svc: SVC(OFF), files: { 'build.sh': 'cargo build --release -p svc --features ed25519-recovery\n' } });
+    assertErrors(guard(root), []);
+    assertErrors(guard(root, '--tagged'), [
+      'error: build.sh:1: command: a release build must not use --all-features or --all-targets, name test-support or ed25519-recovery or a feature that turns it on, or build test, bench or example targets: cargo build --release -p svc --features ed25519-recovery',
+    ]);
+  });
+});
+
+describe('the release workflow', () => {
+  const workflow = parseYaml(readFileSync(join(dirname(SCRIPT), '..', '..', '.github', 'workflows', 'release.yml'), 'utf8'));
+  const { build } = workflow.jobs;
+  const at = (run) => {
+    const found = build.steps.flatMap((step, index) => (step.run?.trim() === run ? [index] : []));
+    assert.equal(found.length, 1, `one step runs exactly: ${run}`);
+    return found[0];
+  };
+
+  test('runs on a pushed version tag only', () => {
+    assert.deepEqual(workflow.on, { push: { tags: ['v*'] } });
+    assert.deepEqual(Object.keys(workflow.jobs), ['build']);
+    assert.equal(build.if, 'github.event.deleted != true');
+  });
+
+  test('refuses an unprotected tag before anything else', () => {
+    const [first] = build.steps;
+    assert.equal(first.if, 'github.ref_protected != true');
+    assert.match(first.run, /^exit 1$/m);
+  });
+
+  test('runs the guard with --tagged before the build, and stops when it fails', () => {
+    const guardAt = at('node scripts/ci/check-release-features.mjs --tagged');
+    const buildAt = at('cargo build --release --locked -p skyoauth-service -p skyoauth-operator');
+    assert.ok(guardAt < buildAt, 'the guard comes first');
+    // No step after the first is conditional or may fail without failing the job.
+    assert.equal(build['continue-on-error'], undefined);
+    for (const step of build.steps) assert.equal(step['continue-on-error'], undefined);
+    for (const step of build.steps.slice(1)) assert.equal(step.if, undefined);
   });
 });
