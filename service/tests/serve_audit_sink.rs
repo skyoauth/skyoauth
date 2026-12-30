@@ -860,11 +860,16 @@ async fn without_a_sink_a_published_issuer_key_is_alerted() {
         "INSERT INTO issuer_key_version (kid, algorithm, public_key, signing_key_reference, \
          published_at, activate_after, signing_state, status, revision) \
          VALUES ('ikey_1', 'ES256', '\\x01', 'issuer-1.pem', now(), \
-         now() + interval '450 seconds', 'retired', 'enabled', 1)",
+         now() + interval '450 seconds', 'standby', 'enabled', 1)",
     )
     .execute(&runtime.pool)
     .await
     .unwrap();
+    // A key starts as a standby.
+    sqlx::query("UPDATE issuer_key_version SET signing_state = 'retired', revision = 2")
+        .execute(&runtime.pool)
+        .await
+        .unwrap();
     let mut server = Running::spawn(server_command(Some(&runtime.url)));
     let address = server.address();
     assert!(get_healthz(&address).starts_with("HTTP/1.1 200 OK"));
