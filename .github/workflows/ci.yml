@@ -167,6 +167,11 @@ jobs:
         if: success() || failure()
         run: node --test scripts/ci/check-tls-fixtures.test.mjs
 
+      # supply-chain.yml's weekly npm audit names every lock file.
+      - name: Self-test the npm audit list
+        if: success() || failure()
+        run: node --test scripts/ci/npm-audit.test.mjs
+
   # Demo walk-through transcripts (docs/proposals/demo-walkthroughs.md §2
   # and §5, scripts/demo/README.md): the pure self-tests of scripts/demo
   # (every *.test.mjs but *.e2e.test.mjs: no browser, no ffmpeg) and the
