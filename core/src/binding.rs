@@ -76,9 +76,7 @@ pub open spec fn well_formed(
 
 /// Whether the evidence has `claim` with exactly its value.
 pub open spec fn has_claim(evidence: Seq<Claim>, claim: Claim) -> bool {
-    exists|j: int|
-        0 <= j < evidence.len() && (#[trigger] evidence[j]).name.bytes@ == claim.name.bytes@
-            && evidence[j].value.bytes@ == claim.value.bytes@
+    has_value(evidence, claim.name.bytes@, claim.value.bytes@)
 }
 
 /// Whether the row matches: a nonempty policy, each predicate met.
@@ -267,30 +265,6 @@ pub(crate) fn distinct_names(claims: &[Claim]) -> (distinct: bool)
     true
 }
 
-fn check_claim(evidence: &[Claim], claim: &Claim) -> (found: bool)
-    ensures
-        found == has_claim(evidence@, *claim),
-{
-    let mut at: usize = 0;
-    while at < evidence.len()
-        invariant
-            at <= evidence@.len(),
-            forall|j: int|
-                0 <= j < at ==> !((#[trigger] evidence@[j]).name.bytes@ == claim.name.bytes@
-                    && evidence@[j].value.bytes@ == claim.value.bytes@),
-        decreases evidence@.len() - at,
-    {
-        if equal(evidence[at].name.bytes.as_slice(), claim.name.bytes.as_slice()) && equal(
-            evidence[at].value.bytes.as_slice(),
-            claim.value.bytes.as_slice(),
-        ) {
-            return true;
-        }
-        at += 1;
-    }
-    false
-}
-
 pub(crate) fn check_match(row: &Binding, evidence: &[Claim]) -> (matched: bool)
     ensures
         matched == matches(*row, evidence@),
@@ -305,7 +279,8 @@ pub(crate) fn check_match(row: &Binding, evidence: &[Claim]) -> (matched: bool)
             forall|i: int| 0 <= i < at ==> has_claim(evidence@, #[trigger] row.policy@[i]),
         decreases row.policy@.len() - at,
     {
-        if !check_claim(evidence, &row.policy.as_slice()[at]) {
+        let claim = &row.policy.as_slice()[at];
+        if !find_value(evidence, claim.name.bytes.as_slice(), claim.value.bytes.as_slice()) {
             assert(!has_claim(evidence@, row.policy@[at as int]));
             return false;
         }

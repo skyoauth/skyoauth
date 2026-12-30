@@ -129,11 +129,10 @@
 //! decision over evidence supplied to it, not a claim about verified
 //! tokens. Not covered here: the whole-token shape, since each case changes
 //! only the claims it names, while a realistic `pull_request` token also
-//! differs in `ref`, `event_name` and other claims; and a token whose
-//! `job_workflow_ref` differs from its `workflow_ref` matched against a
-//! binding that does not pin it (matching should require a pin then;
-//! `predicate.rs` `GITHUB_JOB_WORKFLOW_REF`; A37 records the current
-//! acceptance), which is T22.2's reusable-workflow context.
+//! differs in `ref`, `event_name` and other claims; and a binding that does
+//! not pin `job_workflow_ref`, on a token whose `job_workflow_ref` differs
+//! from its `workflow_ref` (a reusable workflow, T22.2's context): the
+//! matcher refuses it, which A37 asserts.
 //!
 //! Tracked in M2: signed-token verification and the claim shapes it
 //! produces (T22.2), from whose output these maps must then be rebuilt,
