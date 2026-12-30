@@ -3716,6 +3716,24 @@ an active key is retired only by a promotion, are the service's checks
 (`crate::admin::issuer_key`). The migration fails on a database whose rows
 break a rule; before 0019 the service wrote none.
 
+## What 0020 adds
+
+`0020_issuer_key_retirement.sql` adds `issuer_key_version.retired_at`, which
+the JWKS counts a retired key's overlap from (TP-061):
+
+- it is set exactly when `signing_state = 'retired'`
+  (`issuer_key_version_retired_at_check`);
+- the database alone sets it, to its own `clock_timestamp()`, on the write
+  that retires the row, and it never changes after
+  (`skyoauth_stamp_issuer_key_retirement`, `SK001`); a value a writer gives
+  with that write is replaced;
+- the runtime role needs no `UPDATE` privilege on it, and has none.
+
+A row that was already retired is stamped by the migration, with its revision
+advanced: its real time is unknown, and a later one only keeps it published
+longer. A restore of a `pg_dump` loads the stamps before it creates the
+triggers, so it keeps them.
+
 ## Limits
 
 - The guard triggers are a tripwire against application DML, not a

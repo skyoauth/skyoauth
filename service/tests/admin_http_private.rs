@@ -105,7 +105,7 @@ fn the_admin_router_is_wired_nowhere() {
     assert!(squeezed(&lib).contains("pubmodadmin_http;"));
     let main = read_stripped("main.rs");
     assert!(
-        squeezed(&main).contains("skyoauth_service::app()"),
+        squeezed(&main).contains("skyoauth_service::app(jwks_pool.clone())"),
         "{main}"
     );
     for word in ["admin_router", "ADMIN_ROUTES", "AdminPeer"] {
@@ -120,9 +120,9 @@ fn the_admin_router_is_wired_nowhere() {
         "{main}"
     );
 
-    // `app()` routes `/healthz` only: no merge, nest or fallback service
-    // could pull another router in.
-    let start = lib.find("pub fn app()").expect("lib.rs defines `app()`");
+    // `app()` routes `/healthz` and the JWKS only: no merge, nest or
+    // fallback service could pull another router in.
+    let start = lib.find("pub fn app(").expect("lib.rs defines `app()`");
     let body = &lib[start..start + lib[start..].find("\n}").unwrap()];
     for word in [
         "merge",
@@ -139,7 +139,12 @@ fn the_admin_router_is_wired_nowhere() {
             "`app()` calls `{word}`: {body}"
         );
     }
-    assert_eq!(identifier_count(body, "route"), 1, "{body}");
+    assert_eq!(identifier_count(body, "route"), 2, "{body}");
+    assert!(
+        squeezed(body)
+            .contains(".route(HEALTH_PATH,get(healthz)).route(jwks::PATH,get(jwks::serve))"),
+        "{body}"
+    );
 }
 
 /// The name of the function whose body holds `code`'s end: the identifier

@@ -886,6 +886,42 @@ async fn without_a_sink_a_published_issuer_key_is_alerted() {
     runtime.drop().await;
 }
 
+/// Keys the JWKS no longer publishes, one retired and one past
+/// `valid_until` for longer than the overlap, raise no alert at the start.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn without_a_sink_keys_past_the_overlap_are_not_alerted() {
+    let runtime = RuntimeDb::create().await;
+    let owner = runtime.db.pool().await;
+    sqlx::raw_sql(
+        "INSERT INTO issuer_key_version (kid, algorithm, public_key, signing_key_reference, \
+         published_at, activate_after, signing_state, valid_until, status, revision) \
+         VALUES ('retired', 'ES256', '\\x01', 'a.pem', now() - interval '2 days', \
+         now() - interval '1 day', 'standby', NULL, 'enabled', 1), \
+         ('expired', 'ES256', '\\x02', 'b.pem', now() - interval '2 days', \
+         now() - interval '1 day', 'standby', now() - interval '421 seconds', 'enabled', 1); \
+         UPDATE issuer_key_version SET signing_state = 'retired', revision = 2 \
+         WHERE kid = 'retired'; \
+         ALTER TABLE issuer_key_version DISABLE TRIGGER issuer_key_version_retirement; \
+         UPDATE issuer_key_version SET retired_at = now() - interval '421 seconds', \
+         revision = 3 WHERE kid = 'retired'; \
+         ALTER TABLE issuer_key_version ENABLE ALWAYS TRIGGER issuer_key_version_retirement",
+    )
+    .execute(&owner)
+    .await
+    .unwrap();
+    owner.close().await;
+    let mut server = Running::spawn(server_command(Some(&runtime.url)));
+    let address = server.address();
+    assert!(get_healthz(&address).starts_with("HTTP/1.1 200 OK"));
+    server.sigterm();
+    let (code, _) = server.exit_within(Duration::from_secs(30));
+    assert_eq!(code, Some(0));
+    let logs = server.logs();
+    assert!(!logs.contains("issuer_key."), "{logs}");
+    runtime.drop().await;
+}
+
 /// Another replica's start (here, SQL) writes another sink digest into the
 /// policy row while the server forwards: the forwarder's next cycle finds
 /// the row's digest is not its configuration's, alerts with

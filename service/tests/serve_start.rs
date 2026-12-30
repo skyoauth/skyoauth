@@ -54,12 +54,20 @@ fn listening_addr(lines: &str) -> String {
 
 /// `GET /healthz` over a plain HTTP/1.1 connection; returns the response.
 fn get_healthz(addr: &str) -> String {
+    get(addr, "/healthz")
+}
+
+/// `GET path` likewise.
+fn get(addr: &str, path: &str) -> String {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     stream
-        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
@@ -83,7 +91,10 @@ fn sigterm(pid: u32) {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_server_starts_as_a_runtime_login_on_a_migrated_schema() {
     let runtime = RuntimeDb::create().await;
-    let (mut child, lines) = spawn_until_listening(server_command(Some(&runtime.url)));
+    // A pool of one, so that the sessions tell the JWKS's pool apart.
+    let mut command = server_command(Some(&runtime.url));
+    command.env("SKYOAUTH_DATABASE_MAX_CONNECTIONS", "1");
+    let (mut child, lines) = spawn_until_listening(command);
     let passed = lines
         .lines()
         .find(|line| line.contains("start checks passed"))
@@ -97,15 +108,22 @@ async fn the_server_starts_as_a_runtime_login_on_a_migrated_schema() {
     let response = get_healthz(&listening_addr(&lines));
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
     // The runtime pool stays open while the server serves.
-    let sessions: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_catalog.pg_stat_activity \
-         WHERE usename = $1 AND datname = current_database()",
-    )
-    .bind(&runtime.login)
-    .fetch_one(&runtime.pool)
-    .await
-    .unwrap();
-    assert!(sessions >= 1, "{sessions}");
+    let sessions = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM pg_catalog.pg_stat_activity \
+             WHERE usename = $1 AND datname = current_database()",
+        )
+        .bind(&runtime.login)
+        .fetch_one(&runtime.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(sessions().await, 1);
+    // The JWKS's own pool connects as the same login when first asked.
+    let response = get(&listening_addr(&lines), "/.well-known/jwks.json");
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert!(response.ends_with(r#"{"keys":[]}"#), "{response}");
+    assert_eq!(sessions().await, 2);
 
     sigterm(child.id());
     let status = child.wait().unwrap();

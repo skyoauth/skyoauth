@@ -30,9 +30,9 @@
 //!
 //! # Not here
 //!
-//! The JWKS (part 5c, which is to serve it from committed rows with no cache
-//! in the server, as [`PUBLICATION_WAIT`] counts on), the loading of the
-//! private key and the check of the
+//! The JWKS (the private `jwks` module, which serves it from committed rows
+//! with no cache in the server, as [`PUBLICATION_WAIT`] counts on), the
+//! loading of the private key and the check of the
 //! configured signing algorithm ([`crate::signer`], whose first caller is
 //! WP6), and the `refused`, `flagged` and `blocked` states of the signature
 //! algorithm policy on these keys (WP17).
@@ -49,7 +49,7 @@ use super::workload::security_admin;
 use super::{AdminRequest, AdminWriteError, Audited, append_applied_event};
 use crate::identity::IdentityError;
 use crate::ids::IdKind;
-use crate::jwk::Algorithm;
+use crate::jwk::{Algorithm, EcCurve};
 use crate::operation::{Clock, OUTCOME_SUCCESS, Requester, UnstampedEvent};
 use crate::persistence::registry::{
     self, AuditActor, IssuerKeyVersion, NewIssuerKey, RegistryError, SigningState, Status,
@@ -122,25 +122,33 @@ pub struct DisabledIssuerKey {
     pub sink_ready: bool,
 }
 
-/// Whether `der` is the one accepted `SubjectPublicKeyInfo` of a public key
-/// on `algorithm`: ECDSA on P-256 (`ES256`) or P-384 (`ES384`), the named
-/// curve, the point uncompressed and on the curve.
+/// Whether `der` is a key [`issuer_key_coordinates`] reads.
 fn is_issuer_public_key(algorithm: Algorithm, der: &[u8]) -> bool {
+    issuer_key_coordinates(algorithm, der).is_some()
+}
+
+/// The curve and the coordinates, `x` then `y`, of `der` when it is the one
+/// accepted `SubjectPublicKeyInfo` of a public key on `algorithm`: ECDSA on
+/// P-256 (`ES256`) or P-384 (`ES384`), the named curve, the point
+/// uncompressed and on the curve; `None` for anything else. The enrollment's
+/// check and the JWKS's reading of a stored key.
+pub(crate) fn issuer_key_coordinates(algorithm: Algorithm, der: &[u8]) -> Option<(EcCurve, &[u8])> {
     // SubjectPublicKeyInfo { AlgorithmIdentifier { id-ecPublicKey, curve },
     // BIT STRING }, up to and including the point's 0x04.
     const P256: &[u8] = b"\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\
         \x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00\x04";
     const P384: &[u8] = b"\x30\x76\x30\x10\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\
         \x06\x05\x2b\x81\x04\x00\x22\x03\x62\x00\x04";
-    let (prefix, coordinates, verification) = match algorithm {
-        Algorithm::Es256 => (P256, 64, &ECDSA_P256_SHA256_FIXED),
-        Algorithm::Es384 => (P384, 96, &ECDSA_P384_SHA384_FIXED),
-        _ => return false,
+    let (curve, prefix, verification) = match algorithm {
+        Algorithm::Es256 => (EcCurve::P256, P256, &ECDSA_P256_SHA256_FIXED),
+        Algorithm::Es384 => (EcCurve::P384, P384, &ECDSA_P384_SHA384_FIXED),
+        _ => return None,
     };
+    let rest = der.strip_prefix(prefix)?;
     // The point is the prefix's last byte and the coordinates.
-    der.strip_prefix(prefix)
-        .is_some_and(|rest| rest.len() == coordinates)
-        && ParsedPublicKey::new(verification, &der[prefix.len() - 1..]).is_ok()
+    (rest.len() == 2 * curve.coordinate_len()
+        && ParsedPublicKey::new(verification, &der[prefix.len() - 1..]).is_ok())
+    .then_some((curve, rest))
 }
 
 /// Whether the policy row holds a sink that is set and validated (IR-053).

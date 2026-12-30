@@ -250,6 +250,30 @@ Issuer JWKS (design §6; ADR-002; tasks A19):
   cached copy stop accepting it when that copy expires, within the API-042
   bound. (ADR-002; lead decision, 2026-11-19, OQ-API-3)
 
+`/.well-known/jwks.json` publishes the enabled `standby` and `active` keys,
+and a retired key until 420 s after its retirement (the 300 s access token
+cap and the 120 s skew ceiling, TP-061). A key past `valid_until` leaves
+after the same overlap (lead decision, 2026-12-30). Every request reads the
+committed rows; a set that cannot be read whole is 503 with
+`Cache-Control: no-store`. A set is `Cache-Control: public, max-age=300,
+must-revalidate`, so that no cache serves it stale (API-043). The reads have
+a database pool of their own, of two connections beside the server's, and at
+most eight run or wait at once.
+
+The 300 s count from the origin, caches on the way included: the 420 s wait
+before a new key signs, and the bound on a disabled key's trust, assume it. A
+verifier MUST keep the set only for the remaining freshness lifetime of the
+answer (`max-age` less `Age`). A verifier with a key cache duration of its
+own (Envoy's, for one) MUST fetch with no intermediary cache and keep the set
+for 300 s at most.
+
+`/.well-known/oauth-authorization-server` is not served yet (lead decision,
+2026-12-30): RFC 8414 requires `token_endpoint`, so the document, and the
+issuer identifier's deployment variable, come with the token endpoint's work
+package. That package is also to publish the private token-profile
+information of T20.1, proposed as `skyoauth_token_profiles_supported`
+(`["wif"]`) and `skyoauth_profile_versions_supported` (`[1]`).
+
 ## 3. Application-origin endpoints
 
 All paths are served on each registered `ApplicationOrigin` (for example

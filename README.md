@@ -48,6 +48,24 @@ keeps its connections to one instance, summed over the gateway's replicas,
 at 512 or fewer. The 16 extra connections keep a probe answered under
 load, not against a client that deliberately holds them too.
 
+The same listener serves `GET /.well-known/jwks.json`, the public keys that
+verify access tokens, read from the database at each request and marked
+`Cache-Control: public, max-age=300, must-revalidate`: a cache in front of
+the service must not keep it longer, or serve it stale, or a disabled key
+stays trusted. It is answered 503 when the keys cannot be read, or when eight
+reads run already. Rate limiting is the gateway's.
+
+The reads have a pool of their own, of two connections, so each replica may
+open `SKYOAUTH_DATABASE_MAX_CONNECTIONS` plus two: size PostgreSQL's
+`max_connections`, and a pooler's limits, for that.
+
+The 300 seconds count from this service, caches on the way included: the
+420 seconds a new key waits before it signs, and the time a disabled key
+stays trusted, assume it. A verifier keeps the keys only for what is left of
+the answer's freshness (`max-age` less `Age`). One that keeps them for a
+duration of its own, as Envoy does, fetches them with no cache in between
+and keeps them for 300 seconds at most.
+
 `cargo coverage` is an alias (in `.cargo/config.toml`) for `cargo llvm-cov`
 that fails if line coverage is below 85%. It needs `cargo install
 cargo-llvm-cov` and `rustup component add llvm-tools-preview`. Plain

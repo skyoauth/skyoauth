@@ -3586,7 +3586,11 @@ mod tests {
         for path in admin_paths() {
             for method in &METHODS {
                 for peer in [false, true] {
-                    let response = crate::app()
+                    // No admin path reaches the pool, which never connects.
+                    let pool = sqlx::postgres::PgPoolOptions::new()
+                        .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+                        .unwrap();
+                    let response = crate::app(pool)
                         .oneshot(request(method, &path, peer))
                         .await
                         .unwrap();

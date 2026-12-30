@@ -1530,22 +1530,14 @@ pub struct RuntimePool {
 /// pool's first connection is opened here, and its session pinned.
 pub async fn open_runtime(config: &DatabaseConfig) -> Result<RuntimePool, StartError> {
     let pinned = PinnedSession::default();
-    let hook = Arc::clone(&pinned);
-    let pool = PgPoolOptions::new()
-        .max_connections(config.max_connections())
-        .acquire_timeout(config.acquire_timeout())
-        .after_connect(move |conn, _| {
-            let pinned = Arc::clone(&hook);
-            Box::pin(async move {
-                let found = read_session(conn).await?;
-                pin_session(&pinned, found)
-                    .map(|_| ())
-                    .map_err(|err| sqlx::Error::Configuration(err.into()))
-            })
-        })
-        .connect_with(config.connect_options().clone())
-        .await
-        .map_err(StartError::Connect)?;
+    let pool = pinned_options(
+        config.max_connections(),
+        config.acquire_timeout(),
+        Arc::clone(&pinned),
+    )
+    .connect_with(config.connect_options().clone())
+    .await
+    .map_err(StartError::Connect)?;
     Ok(RuntimePool {
         pool,
         pinned,
@@ -1553,10 +1545,36 @@ pub async fn open_runtime(config: &DatabaseConfig) -> Result<RuntimePool, StartE
     })
 }
 
+/// The options of a pool of `connections` whose connections must have the
+/// session `pinned` ([`pin_session`], in an after-connect hook).
+fn pinned_options(connections: u32, acquire: Duration, pinned: PinnedSession) -> PgPoolOptions {
+    PgPoolOptions::new()
+        .max_connections(connections)
+        .acquire_timeout(acquire)
+        .after_connect(move |conn, _| {
+            let pinned = Arc::clone(&pinned);
+            Box::pin(async move {
+                let found = read_session(conn).await?;
+                pin_session(&pinned, found)
+                    .map(|_| ())
+                    .map_err(|err| sqlx::Error::Configuration(err.into()))
+            })
+        })
+}
+
 impl RuntimePool {
     /// The pool, checked or not.
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// Another pool of at most `connections`, to the same database as the
+    /// same login, none of them opened before a query asks for one. Each is
+    /// held to this pool's pinned session, as this pool's own later
+    /// connections are, so what the start checks found holds for it.
+    pub fn side_pool(&self, connections: u32) -> PgPool {
+        pinned_options(connections, self.deadline, Arc::clone(&self.pinned))
+            .connect_lazy_with((*self.pool.connect_options()).clone())
     }
 
     /// The pool, for a caller that ran [`RuntimePool::check`].
