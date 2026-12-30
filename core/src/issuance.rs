@@ -255,14 +255,16 @@ pub open spec fn dimension_names(dimensions: Seq<Dimension>) -> Seq<Seq<u8>> {
     dimensions.map_values(|dimension: Dimension| dimension.name.bytes@)
 }
 
+/// Dimensions that each hold, with names of their own.
+pub open spec fn dimensions_hold(dimensions: Seq<Dimension>) -> bool {
+    &&& forall|i: int| 0 <= i < dimensions.len() ==> dimension_holds(#[trigger] dimensions[i])
+    &&& dimension_names(dimensions).no_duplicates()
+}
+
 /// Rule 6.
 pub open spec fn constraints_hold(constraints: Allowlist) -> bool {
     &&& constraints.version == 1
-    &&& forall|i: int|
-        0 <= i < constraints.dimensions@.len() ==> dimension_holds(
-            #[trigger] constraints.dimensions@[i],
-        )
-    &&& dimension_names(constraints.dimensions@).no_duplicates()
+    &&& dimensions_hold(constraints.dimensions@)
 }
 
 /// Rule 7.
@@ -445,17 +447,19 @@ fn check_constraints(constraints: &Allowlist) -> (holds: bool)
     ensures
         holds == constraints_hold(*constraints),
 {
-    if constraints.version != 1 {
-        return false;
-    }
-    let dimensions = constraints.dimensions.as_slice();
+    constraints.version == 1 && check_dimensions(constraints.dimensions.as_slice())
+}
+
+/// Whether `dimensions` hold, for the crate's other decisions.
+pub(crate) fn check_dimensions(dimensions: &[Dimension]) -> (holds: bool)
+    ensures
+        holds == dimensions_hold(dimensions@),
+{
     let ghost names = dimension_names(dimensions@);
     let mut at: usize = 0;
     while at < dimensions.len()
         invariant
             at <= dimensions@.len(),
-            constraints.version == 1,
-            dimensions@ == constraints.dimensions@,
             names == dimension_names(dimensions@),
             forall|i: int| 0 <= i < at ==> dimension_holds(#[trigger] dimensions@[i]),
             forall|i: int, j: int|
@@ -471,7 +475,6 @@ fn check_constraints(constraints: &Allowlist) -> (holds: bool)
             invariant
                 at < dimensions@.len(),
                 at < other <= dimensions@.len(),
-                dimensions@ == constraints.dimensions@,
                 names == dimension_names(dimensions@),
                 forall|j: int| at < j < other ==> names[at as int] != #[trigger] names[j],
             decreases dimensions@.len() - other,

@@ -10,7 +10,7 @@
 mod matching;
 mod scope;
 
-pub use matching::{EligibleBinding, Evidence, match_binding};
+pub use matching::{EligibleBinding, EligibleBindings, Evidence, is_github_issuer, match_binding};
 pub use scope::{ScopeCeilings, ScopeError, ScopeRequest, resolve_scopes};
 // Crate-private: a grant write checks its scopes with it before the gate
 // (S10a-9).

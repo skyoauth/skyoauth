@@ -30,9 +30,11 @@
 //!   binding that omits the optional `repository` and `job_workflow_ref`
 //!   is selected for its grant (`registry::select_grant`) and matched
 //!   (`policy::match_binding`) by evidence carrying either of two different
-//!   `repository` values, or none; `job_workflow_ref` is absent or equal to
-//!   `workflow_ref` (no reusable workflow), and a required predicate still
-//!   constrains (`a37_pos_optional_predicate_omitted_is_unconstrained`).
+//!   `repository` values, or none, from an ordinary job (`job_workflow_ref`
+//!   equal to `workflow_ref`), while a required predicate still constrains.
+//!   The same evidence with `job_workflow_ref` absent, empty or different
+//!   matches nothing (docs/proposals/m2-decision-record.md, "Bindings")
+//!   (`a37_pos_optional_predicate_omitted_is_unconstrained`).
 //!   An acknowledged removal of the optional `repository` at the stored
 //!   revision applies at once with the gate off, with one
 //!   `principal_binding.update` event of outcome `success_widening` and no
@@ -132,11 +134,8 @@
 //!   (ADR-016 item 4) is not built. The spec does not settle whether that
 //!   check would reject `generic_production` on a GitHub `oidc_discovery`
 //!   source.
-//! - A token whose `job_workflow_ref` differs from its `workflow_ref`
-//!   matches a binding that does not pin it (ADR-016 item 3; predicate.rs
-//!   `GITHUB_JOB_WORKFLOW_REF`; T22.2).
 //!
-//! No test here pins either acceptance as correct.
+//! No test here pins that acceptance as correct.
 //!
 //! Not covered here either: the defensive matrices of
 //! `service/tests/registry_predicates.rs` (whitespace-only values,
@@ -581,22 +580,14 @@ async fn a37_pos_optional_predicate_omitted_is_unconstrained() {
         }
         Evidence::new(claims)
     };
-    // Only `repository` varies. `job_workflow_ref` is absent or equal to
-    // `workflow_ref`, so no reusable workflow runs: a token whose
-    // `job_workflow_ref` differs is the known gap of the module docs, and
-    // no case here has one.
+    // Only `repository` varies: the job is an ordinary one, whose
+    // `job_workflow_ref` equals `workflow_ref`.
     let workflow_ref = GITHUB.complete()["workflow_ref"].clone();
+    let ordinary = (JOB_WORKFLOW_REF, workflow_ref.as_str());
     for optional in [
-        &[
-            (REPOSITORY, "acme/platform"),
-            (JOB_WORKFLOW_REF, workflow_ref.as_str()),
-        ][..],
-        &[
-            (REPOSITORY, "acme/renamed"),
-            (JOB_WORKFLOW_REF, workflow_ref.as_str()),
-        ],
-        &[(REPOSITORY, "acme/renamed")],
-        &[],
+        &[(REPOSITORY, "acme/platform"), ordinary][..],
+        &[(REPOSITORY, "acme/renamed"), ordinary],
+        &[ordinary],
     ] {
         let matched = match_binding(&selection.eligible_bindings, &evidence(optional));
         assert_eq!(
@@ -605,9 +596,24 @@ async fn a37_pos_optional_predicate_omitted_is_unconstrained() {
             "{optional:?}"
         );
     }
+    // On a GitHub source the claim must be there, and a value that differs
+    // from `workflow_ref` (a reusable workflow) needs a binding that pins it.
+    let reusable = "acme/shared/.github/workflows/build.yml@refs/heads/main";
+    for job_workflow_ref in [
+        &[][..],
+        &[(JOB_WORKFLOW_REF, "")],
+        &[(JOB_WORKFLOW_REF, reusable)],
+    ] {
+        assert_eq!(
+            match_binding(&selection.eligible_bindings, &evidence(job_workflow_ref)),
+            None,
+            "{job_workflow_ref:?}"
+        );
+    }
     // A required predicate still constrains: another ref matches nothing.
     let mut other_ref = GITHUB.complete();
     other_ref.insert("ref".into(), "refs/heads/feature".into());
+    other_ref.insert(JOB_WORKFLOW_REF.into(), workflow_ref.clone());
     assert_eq!(
         match_binding(&selection.eligible_bindings, &Evidence::new(other_ref)),
         None

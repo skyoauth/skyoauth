@@ -155,7 +155,8 @@ Existing contract questions that touch this ADR:
 - **OQ-IR-7** — grants with several audiences. Decided (lead decision,
   2026-11-19): each request selects one through `audience` (IR-083).
 - **OQ-IR-11** — whether a `scope` parameter repeating a token is rejected
-  outside comparison v1 (open; lead lean recorded).
+  outside comparison v1. Decided for the WIF exchange: the repeat is removed
+  (identity-registry IR-060); open for refresh, lead lean recorded.
 
 New questions raised by this ADR:
 

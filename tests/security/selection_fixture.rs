@@ -172,8 +172,9 @@ impl Source {
 
 /// Verified claims of a push to `main` of `example/release` in the
 /// `production` environment: every predicate of
-/// [`github_policy`](super::grant_fixture::github_policy), plus `sub` and
-/// `actor`, which no binding names.
+/// [`github_policy`](super::grant_fixture::github_policy), plus `sub`,
+/// `actor` and `job_workflow_ref`, which no binding names. The last is equal
+/// to `workflow_ref`, as an ordinary job's is, for the GitHub rule.
 pub(super) fn github_evidence() -> Evidence {
     let mut claims = github_policy();
     claims.insert(
@@ -181,6 +182,7 @@ pub(super) fn github_evidence() -> Evidence {
         "repo:example/release:environment:production".into(),
     );
     claims.insert("actor".into(), "octocat".into());
+    claims.insert("job_workflow_ref".into(), claims["workflow_ref"].clone());
     Evidence::new(claims)
 }
 

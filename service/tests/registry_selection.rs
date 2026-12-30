@@ -28,7 +28,7 @@ use skyoauth_service::persistence::{
         SelectionError, Status, select_grant,
     },
 };
-use skyoauth_service::policy::{EligibleBinding, Evidence, match_binding};
+use skyoauth_service::policy::{EligibleBinding, EligibleBindings, Evidence, match_binding};
 use sqlx::postgres::PgPoolOptions;
 
 /// The `sub` every binding of the seed names.
@@ -174,14 +174,27 @@ fn claims(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 
 /// Evidence of a push to the production environment of the repository:
 /// every predicate of the seed's bindings, plus claims none of them names.
+/// The `workflow_ref` and `job_workflow_ref` of an ordinary job: the
+/// GitHub rule of `match_binding` (`src_gh` and `src_x` have GitHub's
+/// issuer) needs `job_workflow_ref`.
+const WORKFLOW_REF: &str = "acme/platform/.github/workflows/deploy.yml@refs/heads/main";
+
+/// `pairs`, with an ordinary job's `workflow_ref` and `job_workflow_ref`.
+fn ordinary_job(pairs: &[(&str, &str)]) -> Evidence {
+    let mut claims = claims(pairs);
+    claims.insert("workflow_ref".into(), WORKFLOW_REF.into());
+    claims.insert("job_workflow_ref".into(), WORKFLOW_REF.into());
+    Evidence::new(claims)
+}
+
 fn production_push() -> Evidence {
-    Evidence::new(claims(&[
+    ordinary_job(&[
         ("sub", SUB),
         ("repository_id", "456789"),
         ("environment", "production"),
         ("event_name", "push"),
         ("ref", "refs/heads/main"),
-    ]))
+    ])
 }
 
 fn ids(selection: &Selection) -> Vec<&str> {
@@ -394,7 +407,7 @@ async fn the_grant_actors_binding_matches_despite_another_actors_overlap() {
 
     // Without the environment only the repo-wide binding of wld_a matches;
     // wld_b's grant has no match and does not fall back to wld_a's.
-    let no_environment = Evidence::new(claims(&[("sub", SUB), ("repository_id", "456789")]));
+    let no_environment = ordinary_job(&[("sub", SUB), ("repository_id", "456789")]);
     assert_eq!(
         match_binding(&of_a.eligible_bindings, &no_environment).map(|b| b.id.as_str()),
         Some("bnd_a_repo")
@@ -406,17 +419,54 @@ async fn the_grant_actors_binding_matches_despite_another_actors_overlap() {
     // Another repository matches nothing. The sub alone matches nothing
     // either: the bindings that name only the sub are disabled, on another
     // source or not listed.
-    let other_repository = Evidence::new(claims(&[
+    let other_repository = ordinary_job(&[
         ("sub", SUB),
         ("repository_id", "999999"),
         ("environment", "production"),
-    ]));
+    ]);
     assert_eq!(
         match_binding(&of_a.eligible_bindings, &other_repository),
         None
     );
-    let sub_only = Evidence::new(claims(&[("sub", SUB)]));
+    let sub_only = ordinary_job(&[("sub", SUB)]);
     assert_eq!(match_binding(&of_a.eligible_bindings, &sub_only), None);
+
+    // On the GitHub source, evidence without an ordinary job's
+    // `job_workflow_ref` matches nothing.
+    let without = Evidence::new(claims(&[
+        ("sub", SUB),
+        ("repository_id", "456789"),
+        ("environment", "production"),
+    ]));
+    assert!(of_a.eligible_bindings.on_github_source());
+    assert_eq!(match_binding(&of_a.eligible_bindings, &without), None);
+    let mut reusable_job = claims(&[
+        ("sub", SUB),
+        ("repository_id", "456789"),
+        ("environment", "production"),
+        ("workflow_ref", WORKFLOW_REF),
+    ]);
+    reusable_job.insert(
+        "job_workflow_ref".into(),
+        "acme/shared/.github/workflows/release.yml@v1".into(),
+    );
+    assert_eq!(
+        match_binding(&of_a.eligible_bindings, &Evidence::new(reusable_job)),
+        None
+    );
+    // Another source is not a GitHub source: no `job_workflow_ref` needed.
+    let alt = select(&pool, "ten_a", "grt_a_alt", "src_alt", GrantMode::Direct)
+        .await
+        .unwrap();
+    assert!(!alt.eligible_bindings.on_github_source());
+    assert_eq!(
+        match_binding(
+            &alt.eligible_bindings,
+            &Evidence::new(claims(&[("sub", SUB)]))
+        )
+        .map(|b| b.id.as_str()),
+        Some("bnd_a_alt")
+    );
 
     // The selected binding's revision is the current one.
     registry::test_support::update_principal_binding(
@@ -804,6 +854,11 @@ fn binding(id: &str, policy: &[(&str, &str)]) -> EligibleBinding {
     }
 }
 
+/// `bindings`, eligible on a source that is not a GitHub source.
+fn on_other_source(bindings: &[EligibleBinding]) -> EligibleBindings {
+    EligibleBindings::on_source("https://issuer.example", bindings.to_vec())
+}
+
 /// Predicates are ANDed exact strings: every one must be in the evidence
 /// with the same value. Extra claims of the evidence do not matter; a
 /// missing claim, another value, or a value differing only in case or
@@ -811,7 +866,7 @@ fn binding(id: &str, policy: &[(&str, &str)]) -> EligibleBinding {
 #[test]
 fn a_binding_matches_only_when_every_predicate_is_present_and_equal() {
     let deploy = binding("bnd_1", &[("sub", SUB), ("environment", "production")]);
-    let eligible = [deploy.clone()];
+    let eligible = on_other_source(std::slice::from_ref(&deploy));
     let evidence = |pairs: &[(&str, &str)]| Evidence::new(claims(pairs));
     let matched = |pairs: &[(&str, &str)]| match_binding(&eligible, &evidence(pairs)).is_some();
     assert!(matched(&[("sub", SUB), ("environment", "production")]));
@@ -878,7 +933,7 @@ fn the_lowest_matching_id_is_selected_whatever_the_input_order() {
         [0, 3, 1, 2],
     ];
     for order in orders {
-        let eligible: Vec<EligibleBinding> = order.iter().map(|&i| all[i].clone()).collect();
+        let eligible = on_other_source(&order.map(|i| all[i].clone()));
         let selected = match_binding(&eligible, &evidence).unwrap();
         assert_eq!(selected, &all[2], "{order:?}");
         assert!(std::ptr::eq(
@@ -889,7 +944,7 @@ fn the_lowest_matching_id_is_selected_whatever_the_input_order() {
     // Without the ref, bnd_a is the lowest that matches.
     let no_ref = Evidence::new(claims(&[("sub", SUB), ("environment", "production")]));
     for order in orders {
-        let eligible: Vec<EligibleBinding> = order.iter().map(|&i| all[i].clone()).collect();
+        let eligible = on_other_source(&order.map(|i| all[i].clone()));
         assert_eq!(
             match_binding(&eligible, &no_ref).map(|b| b.id.as_str()),
             Some("bnd_a"),
@@ -902,21 +957,27 @@ fn the_lowest_matching_id_is_selected_whatever_the_input_order() {
 /// matches nothing, and no binding matches nothing.
 #[test]
 fn no_match_selects_nothing() {
-    let eligible = [
+    let eligible = on_other_source(&[
         binding("bnd_a", &[("sub", SUB)]),
         binding("bnd_b", &[("sub", SUB), ("environment", "production")]),
-    ];
+    ]);
     let other = Evidence::new(claims(&[
         ("sub", "repo:acme/other"),
         ("environment", "production"),
     ]));
     assert_eq!(match_binding(&eligible, &other), None);
     assert_eq!(
-        match_binding(&[], &Evidence::new(claims(&[("sub", SUB)]))),
+        match_binding(
+            &on_other_source(&[]),
+            &Evidence::new(claims(&[("sub", SUB)]))
+        ),
         None
     );
     let empty_policy = binding("bnd_empty", &[]);
     assert!(!empty_policy.matches(&Evidence::new(claims(&[("sub", SUB)]))));
     assert!(!empty_policy.matches(&Evidence::default()));
-    assert_eq!(match_binding(&[empty_policy], &Evidence::default()), None);
+    assert_eq!(
+        match_binding(&on_other_source(&[empty_policy]), &Evidence::default()),
+        None
+    );
 }

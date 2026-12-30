@@ -230,7 +230,7 @@ Existing contract questions that touch this ADR:
 - **OQ-LT-7** — no instance-level refresh limit field exists in the logical
   model (open).
 - **OQ-IR-11** — duplicate scope tokens in a refresh `scope` parameter (open;
-  lead lean recorded).
+  lead lean recorded; decided for the WIF exchange only).
 - **OQ-TM-4** — mix-up defense at the shared issuer callback. Decided (lead
   decision, 2026-11-19): RFC 9207 `iss` check where advertised, otherwise
   per-provider callback paths; carried into item 2.

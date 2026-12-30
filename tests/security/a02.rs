@@ -154,7 +154,7 @@ use skyoauth_service::{
             RegistryError, Selection, Status, select_grant,
         },
     },
-    policy::{EligibleBinding, Evidence, match_binding},
+    policy::{EligibleBinding, EligibleBindings, Evidence, match_binding},
 };
 
 use super::selection_fixture::{A, B, GRANTS, Grant, Side, Source, two_tenants};
@@ -185,6 +185,15 @@ const UNNAMED_CLAIMS: [(&str, &str); 3] = [
 /// The GitHub-issuer sources, each with one eligible `github_production`
 /// binding per grant.
 const GITHUB_SOURCES: [Source; 2] = [Source::Github, Source::Alt];
+
+/// `bindings`, built by hand, as a selection on a GitHub-issuer source
+/// carries them.
+fn on_github(bindings: &[EligibleBinding]) -> EligibleBindings {
+    EligibleBindings::on_source(
+        "https://token.actions.githubusercontent.com",
+        bindings.to_vec(),
+    )
+}
 
 fn claims(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
@@ -640,7 +649,7 @@ async fn a02_neg_reusable_workflow_identity_pinned_by_binding() {
             claim_match_policy: stored.claim_match_policy,
             revision: stored.revision,
         };
-        let eligible = std::slice::from_ref(&binding);
+        let eligible = &on_github(std::slice::from_ref(&binding));
         for (base_name, base) in bases() {
             let label = format!("{} {base_name}", side.tenant);
             let with = |change: Option<&str>| {
@@ -852,7 +861,7 @@ async fn a02_neg_empty_policy_binding_matches_nothing() {
             let label = format!("{} {name}", target.label);
             let evidence = Evidence::new(claims.clone());
             assert_eq!(
-                match_binding(std::slice::from_ref(&empty), &evidence),
+                match_binding(&on_github(std::slice::from_ref(&empty)), &evidence),
                 None,
                 "{label}"
             );
@@ -861,11 +870,11 @@ async fn a02_neg_empty_policy_binding_matches_nothing() {
             // base, and nothing matches no claims.
             let expected = (!claims.is_empty()).then_some(&target.binding);
             assert_eq!(
-                match_binding(std::slice::from_ref(&target.binding), &evidence),
+                match_binding(&on_github(std::slice::from_ref(&target.binding)), &evidence),
                 expected,
                 "{label}: control"
             );
-            let both = [empty_first.clone(), target.binding.clone()];
+            let both = on_github(&[empty_first.clone(), target.binding.clone()]);
             assert_eq!(
                 match_binding(&both, &evidence),
                 expected.map(|_| &both[1]),

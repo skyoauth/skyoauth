@@ -88,7 +88,7 @@ holds the question is updated by the work package that implements the answer.
 | OQ-ERR-7, store or verifier unavailable at `/oauth/token` | A store, a JWKS endpoint or TokenReview that cannot answer gives 503 with a bounded `Retry-After` and `no-store`, never `invalid_grant`, and a body that names no source or grant (ERR-020). The body's `error`, `temporarily_unavailable`, is an extension: RFC 6749 does not define it for the token endpoint. ERR-024 is the wire rule. A verifier's 503, unlike a store's, is reached only once the selected source and grant are found, enabled and belong together, so a verifier outage reveals that much (accepted). A suppressed key refetch (rate limit or negative cache) is `invalid_grant`, not 503 (ERR-020, ERR-024). | WP6, WP7, WP9, WP10 |
 | OQ-ERR-9, bearer stream end | The backend ends the stream at `exp`, a gRPC stream with `UNAUTHENTICATED` (proposed), and the client gets a new token and reconnects (T26.6); Envoy `max_stream_duration` is the backstop. | WP11 |
 | OQ-LT-11, cache values | Unknown-`kid` refetch at most once a minute per source; negative cache 60 s; discovery refresh at most 1 h; hard staleness at most 24 h. | WP7 |
-| OQ-IR-11, repeated scope tokens | Deduplicated, as the core's sorted unique output already does. | WP4 |
+| OQ-IR-11, repeated scope tokens | Deduplicated within one WIF `scope` value, as the core's sorted unique output already does; a duplicated request parameter and comparison v1 duplicates are still rejected (IR-060). | WP4 |
 | OQ-TP-7, versions | `skyoauth_profile_version` and the constraints `version` are independent; both are 1. | WP5 |
 | OQ-IR-6, export names | Export v1 uses the storage names of tasks §3. | WP14 |
 | Standby key at a live check | A token verifying under a `standby` key is denied and alerted (TP-082). | WP13 |
@@ -146,6 +146,9 @@ Lead decisions on the audit issues
   claim and for its byte equality with `workflow_ref`, without logging the
   token. The rule also changes protected tests before WP4: `a37` expects a
   token without the claim to match, and `a02`'s push fixture omits it.
+  WP4 precondition (a) passed: real `push` and `pull_request` tokens of an
+  ordinary job carry `job_workflow_ref` byte-equal to `workflow_ref` (runs
+  52685161194 and 52685165741).
 - **Operations (#591; WP22).** Readiness and the metrics that IR-152 and the
   signer alarms of T20.2 need; A19 extended to the JWKS cache and removal
   rules and the signer's limits; a map from requirement IDs to tests.
@@ -310,7 +313,7 @@ claims name is V2's and V3's.
 | Theorem | Requirements |
 | --- | --- |
 | An accepted decision names the tenant of the source and grant, both of it, and takes no tenant, subject or mode from the request | IR-033, ADR-015 items 4 and 6 |
-| Tenant, source, grant, actor, selected binding and, for delegation, service are enabled; the binding belongs to the source; the grant's mode matches the request's profile, its activation state is `not_required` and, where it has a `valid_until`, it is before it; an impersonation grant never issues | T12.6, T12.7, IR-045, A25, A38 |
+| Tenant, source, grant, actor, selected binding and, for delegation, service are enabled; the binding belongs to the source; the grant's mode matches the request's profile, its activation state is `not_required` and, where it has a `valid_until`, the second of `now` is before its second, so its last second already refuses; an impersonation grant never issues | T12.6, T12.7, IR-045, A25, A38 |
 | The claims' `sub` is the grant's actor (direct) or its service (delegation), `act.sub` is the actor, and `jti` is `output_jti` | TP-043, T20.3, T21.4 |
 | The selected binding is the least by ID of the grant's allowed bindings of its actor that match the evidence; none matching refuses | ADR-015 items 3 and 4, A50 |
 | On a GitHub source a binding matches only evidence that carries `job_workflow_ref`, and, when that differs from `workflow_ref`, only if the binding pins it; whether the source is GitHub's is an input of the matcher, taken from its exact issuer; the rule applies to each binding before the least ID is chosen | ADR-016 items 3 and 4, T22.2 |
@@ -319,7 +322,7 @@ claims name is V2's and V3's.
 | Issued constraints lie within the grant's and, for delegation, the service's; an unknown dimension, a missing required one or an empty intersection refuses | IR-120 to IR-123, IR-140, IR-141 |
 | `exp` is at most `now + 300`, `now + max_ttl` and the grant's `valid_until`; a proof with an `exp` is unexpired at `now`, and a TokenReview result is at most 10 s old (proposed; WP10 adds it to lifetimes.md) | T20.2, T21.5 |
 | `Reusable` only for a `reusable` source; `single_use` only for an eligible source with a nonempty verified `jti`, never falling back | ADR-016 items 5, 6 and 8, A23, A54 |
-| Precedence: every source, grant, binding, proof and replay-eligibility refusal comes before an audience refusal, and that before a scope refusal | ERR-020, ERR-024 |
+| Precedence: every source, grant, binding, proof and replay-eligibility refusal comes before an audience refusal, that before a scope refusal, and that before a constraints refusal | ERR-020, ERR-024 |
 
 Outside: the precedence of request-shape errors and of proof verification over
 all of these (the adapter's order, under test); that the authority was read
@@ -352,6 +355,22 @@ survive restore.
 
 Outside: the locks, their order and writer progress (two-connection tests), the
 time sample, and that the permit is used once inside the transaction.
+
+WP8 obligation: before finalization, on the reusable and the single-use path
+alike, V2's `ProofFacts` must carry what the verifier read for an uploaded
+key (`service/src/verifier.rs`): the keyset ID and its revision and the key
+version's revision and fingerprint, which `SourceEvidence` holds, and the
+validity interval (`effective_at`, `expires_at`) of the version row it
+selected, which `SourceEvidence` does not hold yet, besides the version ID
+`ProofFacts` carries now. A version ID alone cannot show that the version was
+not revised in place between the decision and the finalizer, so V3's check
+of the exact version is made against those values.
+
+Follow-up, for the work package that adds the first production caller of the
+service's `match_binding`: tighten `EligibleBindings`
+(`service/src/policy/matching.rs`). `on_source` accepts whatever issuer and
+bindings its caller pairs, and `DerefMut` lets the bindings be changed while
+the GitHub flag taken from the issuer stays.
 
 ### V5: live check (WP13)
 
@@ -419,6 +438,7 @@ pub enum Refusal {
     Grant(GrantRefusal), // one `invalid_grant` on the wire
     Target,              // `invalid_target`
     Scope,               // `invalid_scope`
+    Constraints,         // not issuable for the audience; WP6 assigns its wire error
     Malformed,           // input the decision is not defined on
 }
 

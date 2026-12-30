@@ -5,9 +5,9 @@
 //!
 //! An omitted scope takes exactly the grant's explicit defaults, and an
 //! explicit one exactly the requested list: there is no fallback to a
-//! ceiling, and nothing is trimmed. Repeated tokens are tolerated (OQ-IR-11
-//! is open), and the answer is sorted byte-wise without them. Every failure
-//! is the one [`InvalidScope`], which says nothing about which rule failed.
+//! ceiling, and nothing is trimmed. Repeated tokens are removed (OQ-IR-11,
+//! decided): the answer is sorted byte-wise without them. Every failure is
+//! the one [`InvalidScope`], which says nothing about which rule failed.
 
 use vstd::prelude::*;
 
@@ -217,7 +217,7 @@ fn check_ceilings(ceilings: &ScopeCeilings, token: &[u8]) -> (inside: bool)
 }
 
 /// `list` with `token` in its place, unless it is there already.
-fn insert_unique(list: Vec<ScopeToken>, token: &[u8]) -> (out: Vec<ScopeToken>)
+pub(crate) fn insert_unique(list: Vec<ScopeToken>, token: &[u8]) -> (out: Vec<ScopeToken>)
     requires
         strictly_sorted(views(list@)),
     ensures

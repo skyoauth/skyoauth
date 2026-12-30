@@ -10,6 +10,15 @@
 //! and every claim it names is in the evidence with exactly its value. The
 //! matching row with the byte-wise lowest ID is selected, whatever the order
 //! of the rows, and permissions are never combined.
+//!
+//! On a GitHub source (`github_issuer`, by the source's exact issuer;
+//! [`is_github_issuer`]) a binding matches only under the GitHub rule
+//! (`github_rule`): the
+//! evidence carries a nonempty `job_workflow_ref`, equal to its
+//! `workflow_ref` or pinned by the binding (docs/proposals/
+//! m2-decision-record.md, "Bindings"). [`select_binding`] knows no source;
+//! the exchange's decision applies the rule to each row before it selects
+//! (`exchange`, rule 11).
 
 use vstd::prelude::*;
 
@@ -282,7 +291,7 @@ fn check_claim(evidence: &[Claim], claim: &Claim) -> (found: bool)
     false
 }
 
-fn check_match(row: &Binding, evidence: &[Claim]) -> (matched: bool)
+pub(crate) fn check_match(row: &Binding, evidence: &[Claim]) -> (matched: bool)
     ensures
         matched == matches(*row, evidence@),
 {
@@ -303,6 +312,192 @@ fn check_match(row: &Binding, evidence: &[Claim]) -> (matched: bool)
         at += 1;
     }
     true
+}
+
+/// Whether `part` is in `text` at `start`.
+pub open spec fn occurs_at(text: Seq<u8>, start: int, part: Seq<u8>) -> bool {
+    &&& 0 <= start
+    &&& start + part.len() <= text.len()
+    &&& text.subrange(start, start + part.len()) == part
+}
+
+/// Whether `text` ends in `suffix`.
+pub open spec fn ends_with(text: Seq<u8>, suffix: Seq<u8>) -> bool {
+    suffix.len() <= text.len() && occurs_at(text, text.len() - suffix.len(), suffix)
+}
+
+/// Where the host of an issuer that starts with `https://` ends: at the
+/// first `/` from `at` on, or at the end.
+pub open spec fn host_end(issuer: Seq<u8>, at: int) -> int
+    decreases issuer.len() - at,
+{
+    if at < 0 || at >= issuer.len() {
+        issuer.len() as int
+    } else if issuer[at] == 0x2f {
+        at
+    } else {
+        host_end(issuer, at + 1)
+    }
+}
+
+/// A GHE.com issuer: `https://token.actions.<subdomain>.ghe.com`, with or
+/// without a path. The subdomain is one or more bytes, none of them `/`.
+pub open spec fn ghe_issuer(issuer: Seq<u8>) -> bool {
+    &&& occurs_at(issuer, 0, b"https://token.actions."@)
+    &&& host_end(issuer, 22) >= 31
+    &&& occurs_at(issuer, host_end(issuer, 22) - 8, b".ghe.com"@)
+}
+
+/// Whether a source with this exact issuer is a GitHub source
+/// (docs/proposals/m2-decision-record.md, "Bindings"): GitHub's issuer on
+/// github.com, with or without a path (an enterprise slug); a GHE.com
+/// issuer; or an issuer ending in `/_services/token` (GitHub Enterprise
+/// Server, on a host the deployment chooses). Bytes compare exactly.
+pub open spec fn github_issuer(issuer: Seq<u8>) -> bool {
+    ||| issuer == b"https://token.actions.githubusercontent.com"@
+    ||| occurs_at(issuer, 0, b"https://token.actions.githubusercontent.com/"@)
+    ||| ghe_issuer(issuer)
+    ||| ends_with(issuer, b"/_services/token"@)
+}
+
+/// Whether the evidence has claim `name` with exactly `value`.
+pub open spec fn has_value(evidence: Seq<Claim>, name: Seq<u8>, value: Seq<u8>) -> bool {
+    exists|j: int|
+        0 <= j < evidence.len() && (#[trigger] evidence[j]).name.bytes@ == name
+            && evidence[j].value.bytes@ == value
+}
+
+/// The GitHub rule for a binding with this policy: the evidence carries a
+/// nonempty `job_workflow_ref`, and it equals the evidence's `workflow_ref`
+/// (an ordinary job) or the policy pins `job_workflow_ref` (a reusable
+/// workflow). Matching still requires every predicate, so a pinned value
+/// must be the evidence's.
+pub open spec fn github_rule(policy: Seq<Claim>, evidence: Seq<Claim>) -> bool {
+    exists|j: int|
+        {
+            &&& 0 <= j < evidence.len()
+            &&& (#[trigger] evidence[j]).name.bytes@ == b"job_workflow_ref"@
+            &&& evidence[j].value.bytes@.len() > 0
+            &&& (has_value(evidence, b"workflow_ref"@, evidence[j].value.bytes@)
+                || crate::predicate::named(policy, b"job_workflow_ref"@))
+        }
+}
+
+/// Whether a source with exact issuer `issuer` is a GitHub source.
+pub fn is_github_issuer(issuer: &[u8]) -> (github: bool)
+    ensures
+        github == github_issuer(issuer@),
+{
+    let base: &[u8] = b"https://token.actions.githubusercontent.com";
+    let services: &[u8] = b"/_services/token";
+    if equal(issuer, base) || part_at(issuer, 0, b"https://token.actions.githubusercontent.com/")
+        || is_ghe_issuer(issuer) {
+        return true;
+    }
+    services.len() <= issuer.len() && part_at(issuer, issuer.len() - services.len(), services)
+}
+
+/// Whether `part` is in `text` at `start`.
+fn part_at(text: &[u8], start: usize, part: &[u8]) -> (found: bool)
+    ensures
+        found == occurs_at(text@, start as int, part@),
+{
+    let length = text.len();
+    if part.len() > length || start > length - part.len() {
+        return false;
+    }
+    let mut at: usize = 0;
+    while at < part.len()
+        invariant
+            at <= part@.len(),
+            length == text@.len(),
+            start + part@.len() <= text@.len(),
+            forall|i: int| 0 <= i < at ==> text@[start + i] == part@[i],
+        decreases part@.len() - at,
+    {
+        if text[start + at] != part[at] {
+            assert(text@.subrange(start as int, start + part@.len())[at as int]
+                != part@[at as int]);
+            return false;
+        }
+        at += 1;
+    }
+    assert(text@.subrange(start as int, start + part@.len()) =~= part@);
+    true
+}
+
+fn is_ghe_issuer(issuer: &[u8]) -> (ghe: bool)
+    ensures
+        ghe == ghe_issuer(issuer@),
+{
+    if !part_at(issuer, 0, b"https://token.actions.") {
+        return false;
+    }
+    let mut end: usize = 22;
+    while end < issuer.len() && issuer[end] != 0x2f
+        invariant
+            22 <= end <= issuer@.len(),
+            host_end(issuer@, 22) == host_end(issuer@, end as int),
+        decreases issuer@.len() - end,
+    {
+        end += 1;
+    }
+    end >= 31 && part_at(issuer, end - 8, b".ghe.com")
+}
+
+/// Whether the evidence has claim `name` with exactly `value`.
+fn find_value(evidence: &[Claim], name: &[u8], value: &[u8]) -> (found: bool)
+    ensures
+        found == has_value(evidence@, name@, value@),
+{
+    let mut at: usize = 0;
+    while at < evidence.len()
+        invariant
+            at <= evidence@.len(),
+            forall|j: int|
+                0 <= j < at ==> !((#[trigger] evidence@[j]).name.bytes@ == name@
+                    && evidence@[j].value.bytes@ == value@),
+        decreases evidence@.len() - at,
+    {
+        if equal(evidence[at].name.bytes.as_slice(), name) && equal(
+            evidence[at].value.bytes.as_slice(),
+            value,
+        ) {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// Whether a binding with `policy` meets the GitHub rule for `evidence`.
+pub(crate) fn check_github_rule(policy: &[Claim], evidence: &[Claim]) -> (holds: bool)
+    ensures
+        holds == github_rule(policy@, evidence@),
+{
+    let pinned = crate::predicate::find(policy, b"job_workflow_ref").is_some();
+    let mut at: usize = 0;
+    while at < evidence.len()
+        invariant
+            at <= evidence@.len(),
+            pinned == crate::predicate::named(policy@, b"job_workflow_ref"@),
+            forall|j: int|
+                0 <= j < at ==> !{
+                    &&& (#[trigger] evidence@[j]).name.bytes@ == b"job_workflow_ref"@
+                    &&& evidence@[j].value.bytes@.len() > 0
+                    &&& (has_value(evidence@, b"workflow_ref"@, evidence@[j].value.bytes@)
+                        || crate::predicate::named(policy@, b"job_workflow_ref"@))
+                },
+        decreases evidence@.len() - at,
+    {
+        let claim = &evidence[at];
+        if equal(claim.name.bytes.as_slice(), b"job_workflow_ref") && !claim.value.bytes.is_empty()
+            && (pinned || find_value(evidence, b"workflow_ref", claim.value.bytes.as_slice())) {
+            return true;
+        }
+        at += 1;
+    }
+    false
 }
 
 } // verus!
