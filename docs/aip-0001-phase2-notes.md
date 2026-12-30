@@ -36,6 +36,8 @@ Work plan from the lead's readiness consultation at main b60fb1c (M1a declared).
 
 - 12-30 ~02:07 merged: #638, #640 (#607: `--tagged` guard, v* tag workflow; 1432d58). Open: #639 (held), #641 (WP2 JWS verifier; review fixes with CODING; ruling: inbound nbf optional), #642 (#631 listener bounds; in review). Follow-ups for the next change to release.yml/tasks.md, before any release publishes: AWS_LC_SYS_USE_SYSTEM "0"; T13.11 stale 'Still open' encoding entry.
 
+- 12-30 ~03:10 merged: #641 (WP2 JWS verifier, 0e3ed0a), #642 (#631 public listener bounds, 94db229). Open: #644 (wif profile fixture; review fixes), #643 (log secret scan; review fixes), #639 (held). Next: WP3 (CODING); it carries the #641 and #642 P3s (A04 comments + 34-bit parity case; VerifiedProof Debug prints timestamps; slot test panic-path leak).
+
 ## 1. Coding lane (one PR each, in order; C7 and C14 can move earlier to fill gaps)
 | ID | Work (tasks) | Needs | Closes, with test WP |
 |---|---|---|---|
