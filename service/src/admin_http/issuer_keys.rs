@@ -176,10 +176,16 @@ pub(super) async fn create<R: Runner>(
             kid: key.id().to_owned(),
         }]
     });
+    let forwarding = !state.sink_forwarder_failed;
     R::run(&state, &peer, NO_IDS, preview, |transaction, call| {
         Box::pin(async move {
             let request = admin_request(&call);
             let audited = enroll_issuer_key(transaction, &request, &new, call.clock).await?;
+            if !forwarding {
+                // The row's validation is an earlier start's: the refusal
+                // rolls the enrollment back.
+                return Err(AdminWriteError::AuditSinkRequired);
+            }
             Ok::<_, AdminWriteError>(Written::Created(IssuerKeyObject::try_from(audited.row)?))
         })
     })

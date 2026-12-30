@@ -611,18 +611,18 @@ async fn a_promotion_without_a_sink_alerts() {
 }
 
 /// A sink the row holds as validated, by a server whose forwarder failed to
-/// start: a promotion and a disable alert, their dry runs do not.
+/// start: an enrollment and its dry run are refused, a promotion and a
+/// disable alert, their dry runs do not.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
-async fn a_failed_forwarder_alerts_whatever_the_row_holds() {
+async fn a_failed_forwarder_refuses_enrollment_and_alerts() {
     let Instance {
         db, pool, clock, ..
     } = seeded().await;
-    let router = admin_router(
-        AdminState::new(pool.clone(), clock.clone())
-            .with_ids(Arc::new(SequentialIds::new()))
-            .with_failed_sink_forwarder(),
-    );
+    let state =
+        AdminState::new(pool.clone(), clock.clone()).with_ids(Arc::new(SequentialIds::new()));
+    let healthy = admin_router(state.clone());
+    let router = admin_router(state.with_failed_sink_forwarder());
     let logs = Captured::default();
     let _guard = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
@@ -633,7 +633,13 @@ async fn a_failed_forwarder_alerts_whatever_the_row_holds() {
     );
     set_sink(&pool, true).await;
     let body = enrollment(&public_key());
-    let enrolled = write(&router, Method::POST, KEYS, &body, StatusCode::CREATED).await;
+    let before = snapshot(&pool).await;
+    for uri in [DRY_KEYS, KEYS] {
+        let refused = write(&router, Method::POST, uri, &body, StatusCode::CONFLICT).await;
+        assert_eq!(refused, json!({"error": "conflict"}), "{uri}");
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    let enrolled = write(&healthy, Method::POST, KEYS, &body, StatusCode::CREATED).await;
     clock.set(PUBLICATION_WAIT.as_secs());
     let (uri, dry_uri) = uris(&enrolled);
     for (revision, change) in [(1, promotion(1)), (2, disable(2))] {
@@ -645,6 +651,123 @@ async fn a_failed_forwarder_alerts_whatever_the_row_holds() {
         let head = head_fields(&pool).await;
         assert!(alerts[0].contains(&head), "{head}: {}", alerts[0]);
     }
+    db.drop([pool]).await;
+}
+
+/// `change` sent to `uri` while another transaction holds the uncommitted
+/// `statement`, which commits once the request waits on it: the answer.
+async fn racing(
+    instance: &Instance,
+    statement: &'static str,
+    kid: &str,
+    uri: String,
+    change: Value,
+) -> (StatusCode, Value) {
+    let blocker_pool = instance.db.pool().await;
+    let mut blocker = blocker_pool.begin().await.unwrap();
+    sqlx::query(statement)
+        .bind(kid)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let router = instance.router.clone();
+    let run = tokio::spawn(async move {
+        send(&router, KEY_SEC, Method::PATCH, &uri, &change.to_string()).await
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE datname = current_database() AND wait_event_type = 'Lock'",
+    )
+    .fetch_one(&instance.pool)
+    .await
+    .unwrap()
+        == 0
+    {
+        assert!(
+            !run.is_finished() && std::time::Instant::now() < deadline,
+            "the request never waited on the row lock"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    blocker.commit().await.unwrap();
+    let answer = run.await.unwrap();
+    blocker_pool.close().await;
+    answer
+}
+
+/// A promotion that waits on a disable of its standby answers
+/// `stale_revision` and retires nothing; a promotion's dry run whose read of
+/// the active key is stale answers the retryable 503.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_promotion_racing_another_write_changes_nothing_it_did_not_show() {
+    let instance = seeded().await;
+    set_sink(&instance.pool, true).await;
+    let mut kids = Vec::new();
+    for _ in 0..3 {
+        let body = enrollment(&public_key());
+        let key = write(
+            &instance.router,
+            Method::POST,
+            KEYS,
+            &body,
+            StatusCode::CREATED,
+        )
+        .await;
+        kids.push(key["id"].as_str().unwrap().to_owned());
+    }
+    instance.clock.set(PUBLICATION_WAIT.as_secs());
+    let [first, second, third] = [&kids[0], &kids[1], &kids[2]];
+    let uri = format!("{KEYS}/{first}");
+    write(
+        &instance.router,
+        Method::PATCH,
+        &uri,
+        &promotion(1),
+        StatusCode::OK,
+    )
+    .await;
+
+    let answer = racing(
+        &instance,
+        "UPDATE issuer_key_version SET status = 'disabled', revision = revision + 1 \
+         WHERE kid = $1",
+        second,
+        format!("{KEYS}/{second}"),
+        promotion(1),
+    )
+    .await;
+    assert_eq!(
+        answer,
+        (StatusCode::CONFLICT, json!({"error": "stale_revision"}))
+    );
+
+    let answer = racing(
+        &instance,
+        "UPDATE issuer_key_version SET revision = revision + 1 WHERE kid = $1",
+        first,
+        format!("{DRY_KEYS}/{third}"),
+        promotion(1),
+    )
+    .await;
+    assert_eq!(
+        answer,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "auth_unavailable"})
+        )
+    );
+
+    let states: Vec<String> = sqlx::query_scalar(
+        "SELECT signing_state FROM issuer_key_version WHERE kid = ANY($1) ORDER BY kid",
+    )
+    .bind(&kids)
+    .fetch_all(&instance.pool)
+    .await
+    .unwrap();
+    assert_eq!(states, ["active", "standby", "standby"]);
+    let Instance { db, pool, .. } = instance;
     db.drop([pool]).await;
 }
 

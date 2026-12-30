@@ -849,8 +849,9 @@ async fn without_a_sink_the_server_logs_one_line_and_serves() {
     runtime.drop().await;
 }
 
-/// With no sink and an enabled issuer key that is not retired, the start
-/// warns that the key's events go nowhere, and serves.
+/// With no sink and an enabled issuer key, a retired one here (it may still
+/// be published), the start warns that the key's events go nowhere, and
+/// serves.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn without_a_sink_a_published_issuer_key_is_alerted() {
@@ -859,7 +860,7 @@ async fn without_a_sink_a_published_issuer_key_is_alerted() {
         "INSERT INTO issuer_key_version (kid, algorithm, public_key, signing_key_reference, \
          published_at, activate_after, signing_state, status, revision) \
          VALUES ('ikey_1', 'ES256', '\\x01', 'issuer-1.pem', now(), \
-         now() + interval '450 seconds', 'standby', 'enabled', 1)",
+         now() + interval '450 seconds', 'retired', 'enabled', 1)",
     )
     .execute(&runtime.pool)
     .await

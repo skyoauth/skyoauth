@@ -556,11 +556,11 @@ async fn serve() -> Result<(), String> {
             Ok(Ok(false)) => {}
             Ok(Ok(true)) => tracing::warn!(
                 alert = "issuer_key.audit_sink_not_ready",
-                "issuer keys are published and no usable audit sink is configured"
+                "issuer keys are published and their audit events are not forwarded: no usable audit sink is configured, or its task did not start"
             ),
             Ok(Err(_)) | Err(_) => tracing::warn!(
                 alert = "issuer_key.check_failed",
-                "no usable audit sink is configured, and whether issuer keys are published could not be read"
+                "audit events are not forwarded, and whether issuer keys are published could not be read"
             ),
         }
     }

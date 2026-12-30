@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 use sqlx::{PgConnection, Postgres, Transaction};
 use tracing::Instrument;
 
+use super::objects::IssuerKeyObject;
 use super::operations::{OperationBody, PendingPreview, authorized, store, without_ids};
 use super::page_body::unwritable;
 use super::write::{
@@ -741,8 +742,11 @@ async fn active_issuer_key(
     else {
         return Ok(None);
     };
-    let target = Target::IssuerKey { kid: key.kid };
-    let was = target.read(transaction).await?;
+    let target = Target::IssuerKey {
+        kid: key.kid.clone(),
+    };
+    let was = IssuerKeyObject::try_from(key).map_err(store)?;
+    let was = serde_json::to_value(was).map_err(unwritable)?;
     Ok(Some((target, was)))
 }
 

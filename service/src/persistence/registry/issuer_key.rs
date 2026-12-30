@@ -172,8 +172,9 @@ pub async fn get_active_issuer_key<'e>(
     .await?)
 }
 
-/// Whether an enabled key that is not retired exists: a key a JWKS is to
-/// publish. For the start's warning.
+/// Whether an enabled key exists, for the start's warning. A retired key
+/// counts: a JWKS may still publish it while tokens it signed are valid, and
+/// no row records when it was retired, so the warning errs towards warning.
 ///
 /// Bounded, cancel-safe and read only as
 /// [`security_admin_lockout`](super::security_admin_lockout): one connection
@@ -195,8 +196,7 @@ pub async fn any_published_issuer_key(
         .execute(&mut *transaction)
         .await?;
     let published: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM issuer_key_version \
-         WHERE signing_state <> 'retired' AND status = 'enabled')",
+        "SELECT EXISTS (SELECT FROM issuer_key_version WHERE status = 'enabled')",
     )
     .fetch_one(&mut *transaction)
     .await?;

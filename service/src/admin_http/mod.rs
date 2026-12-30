@@ -1841,8 +1841,9 @@
 //! (`ES256` or `ES384`), `public_key_der`, `signing_key_reference` and,
 //! optionally, `valid_until`, and answers 201 with the key, an enabled
 //! standby under a generated `kid`. The private key's file is not read. It
-//! is 409 `conflict` while no audit sink is set and validated, and for a
-//! public key a key already holds.
+//! is 409 `conflict` while no audit sink is set and validated, or when this
+//! server's forwarder failed to start, and for a public key a key already
+//! holds.
 //!
 //! **The change** (`PATCH /admin/v1/issuer-keys/{kid}`) takes
 //! `expected_revision` and exactly one of `signing_state` and `status`:
@@ -1852,7 +1853,9 @@
 //! 200 with the key of the path. A promotion and a disable are not refused
 //! for the audit sink: when none is ready, one log line with the alert
 //! `issuer_key.audit_sink_not_ready`, the `kid` and the audit chain head
-//! (`head_sequence`, `head_hash`) follows the `COMMIT`.
+//! (`head_sequence`, `head_hash`) follows the `COMMIT`. A ready sink that
+//! is failing is the forwarder's case, not this alert's: it logs the chain
+//! head as `audit_sink.outage_head`.
 //!
 //! **The reads** (`GET /admin/v1/issuer-keys` and `GET
 //! /admin/v1/issuer-keys/{kid}`, [`ISSUER_KEY_READ_ROUTES`]) are the egress
