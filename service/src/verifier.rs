@@ -14,7 +14,9 @@
 //!   enabled version's window `[effective_at, expires_at)` holds `now`. A
 //!   window has no clock skew: it is the operator's, not the issuer's.
 //! - **Proof.** The keys of those versions, each version parsed in full
-//!   ([`parse_jwk_set`], every point check), then [`jws::verify_proof`]
+//!   ([`parse_jwk_set`], every point check) and merged by [`live_keys`]:
+//!   one `kid` with two keys or algorithms, or one key under two `kid`s,
+//!   anywhere among them refuses every proof. Then [`jws::verify_proof`]
 //!   with the source's `exact_issuer`, `audiences` and `algorithms`, the
 //!   instance's skew and the source's proof lifetime bound (IR-153).
 //! - **Evidence.** [`SourceEvidence`] names what was verified under: the
@@ -27,8 +29,10 @@
 //! (WP17). The refusal reasons are for logs and audit: the token endpoint
 //! (WP6) answers them alike, and only [`VerifyError::Store`] as unavailable.
 //!
-//! Parsing a version costs point arithmetic per key, so each version is
-//! parsed once per process and kept while its stored text is unchanged.
+//! Parsing a version costs point arithmetic per key, so a verifier keeps
+//! what a version's stored text parsed to, a refusal included, while the
+//! text is unchanged and the cache holds it. Calls that miss together
+//! share one parse, which runs on the task of one of them.
 
 use std::{
     collections::HashMap,
@@ -38,9 +42,13 @@ use std::{
 };
 
 use serde_json::Value;
+use tokio::sync::OnceCell;
 
 use crate::{
-    jwk::{Algorithm, JwkSet, KNOWN_ALGORITHMS, PublicJwk, parse_jwk_set},
+    jwk::{
+        Algorithm, JwkSet, KNOWN_ALGORITHMS, KeysetVersion, PublicJwk, VersionStatus, live_keys,
+        parse_jwk_set, parse_stored,
+    },
     jws::{
         self, ClockSkew, JwsError, MAX_TOKEN_BYTES, MaxProofLifetime, Part, ProofRules,
         VerifiedProof,
@@ -86,6 +94,8 @@ pub enum VerifyError {
     KeysetDisabled,
     /// No enabled version's window holds `now`.
     NoActiveVersion,
+    /// The active versions conflict ([`live_keys`]).
+    ConflictingKeys,
     /// The proof breaks a rule of [`jws::verify_proof`].
     Proof(JwsError),
     /// The store could not be read.
@@ -104,6 +114,7 @@ impl fmt::Display for VerifyError {
             Self::ProofBounds => f.write_str("the trust source's proof_bounds is not valid"),
             Self::KeysetDisabled => f.write_str("the trust source's keyset is disabled"),
             Self::NoActiveVersion => f.write_str("the keyset has no active version"),
+            Self::ConflictingKeys => f.write_str("the keyset's active versions conflict"),
             Self::Proof(err) => write!(f, "the proof was refused: {err}"),
             Self::Store(err) => write!(f, "the trust source could not be read: {err}"),
             Self::StoredData => f.write_str("the stored keyset could not be read"),
@@ -197,17 +208,69 @@ struct Selected {
     versions: Vec<SelectedVersion>,
 }
 
-/// A version's stored text and the keys it parsed to.
+/// A version's stored text and, once parsed, its keys; `None` for text that
+/// does not parse.
 struct Cached {
     stored: String,
-    keys: Arc<JwkSet>,
+    keys: OnceCell<Option<Arc<JwkSet>>>,
+}
+
+/// The parsed key versions, by version ID.
+#[derive(Default)]
+struct KeyCache {
+    versions: Mutex<HashMap<String, Arc<Cached>>>,
+}
+
+impl KeyCache {
+    /// What `parse` makes of `stored`, the text of the version `id`: the
+    /// kept result, or one call of `parse` that every caller missing now
+    /// waits for.
+    async fn keys(
+        &self,
+        id: &str,
+        stored: &str,
+        parse: impl FnOnce(&str) -> Option<JwkSet>,
+    ) -> Option<Arc<JwkSet>> {
+        let cached = {
+            let mut versions = self.versions.lock().unwrap_or_else(PoisonError::into_inner);
+            match versions.get(id) {
+                Some(cached) if cached.stored == stored => Arc::clone(cached),
+                _ => {
+                    if versions.len() >= CACHED_VERSIONS && !versions.contains_key(id) {
+                        versions.clear();
+                    }
+                    let cached = Arc::new(Cached {
+                        stored: stored.to_owned(),
+                        keys: OnceCell::new(),
+                    });
+                    versions.insert(id.to_owned(), Arc::clone(&cached));
+                    cached
+                }
+            }
+        };
+        // Parsed on the caller's task: no blocking pool that an
+        // unauthenticated caller could fill. Waiting callers yield.
+        cached
+            .keys
+            .get_or_init(|| async { parse(&cached.stored).map(Arc::new) })
+            .await
+            .clone()
+    }
+}
+
+/// A stored set parsed in full: [`parse_stored`] first, which refuses an
+/// oversized text unparsed, then every point check.
+fn parse_in_full(stored: &str) -> Option<JwkSet> {
+    parse_stored(stored).ok()?;
+    let value: Value = serde_json::from_str(stored).ok()?;
+    parse_jwk_set(&value, &KNOWN_ALGORITHMS).ok()
 }
 
 /// Verifies proofs against selected `uploaded_jwks` sources; holds the
 /// parsed key versions.
 #[derive(Default)]
 pub struct SourceVerifier {
-    cache: Mutex<HashMap<String, Cached>>,
+    cache: KeyCache,
 }
 
 impl SourceVerifier {
@@ -257,7 +320,11 @@ impl SourceVerifier {
         let mut active = Vec::new();
         for row in versions {
             if holds(&row, now) {
-                let keys = self.keys(&row)?;
+                let keys = self
+                    .cache
+                    .keys(&row.version.id, &row.version.public_jwks, parse_in_full)
+                    .await
+                    .ok_or(VerifyError::StoredData)?;
                 active.push((row, keys));
             }
         }
@@ -278,18 +345,31 @@ impl SourceVerifier {
             skew,
             max_lifetime,
         };
-        let proof = jws::verify_proof(
-            token,
-            active.iter().flat_map(|(_, keys)| keys.keys()),
-            &rules,
-            now,
-        )
-        .map_err(VerifyError::Proof)?;
+        let versions: Vec<KeysetVersion<'_>> = active
+            .iter()
+            .map(|(row, keys)| KeysetVersion {
+                id: &row.version.id,
+                effective_at: row.version.effective_at,
+                expires_at: row.version.expires_at,
+                status: VersionStatus::Enabled,
+                keys,
+            })
+            .collect();
+        // Its error names a `kid`, so it is not kept.
+        let live = live_keys(&versions, now).map_err(|_| VerifyError::ConflictingKeys)?;
+        let proof = jws::verify_proof(token, live.iter().map(|live| live.key), &rules, now)
+            .map_err(VerifyError::Proof)?;
         let matched =
             |key: &PublicJwk| key.kid() == proof.kid() && key.thumbprint() == proof.thumbprint();
+        // The versions that hold the key that verified.
+        let holders: Vec<String> = live
+            .iter()
+            .find(|live| matched(live.key))
+            .map(|live| live.version_ids.iter().map(|id| (*id).to_owned()).collect())
+            .ok_or(VerifyError::StoredData)?;
         let (row, _) = active
             .into_iter()
-            .filter(|(_, keys)| keys.keys().iter().any(matched))
+            .filter(|(row, _)| holders.contains(&row.version.id))
             .min_by(|(a, _), (b, _)| {
                 let (a, b) = (&a.version, &b.version);
                 // Latest expiry first, none before any; then the ID.
@@ -312,33 +392,6 @@ impl SourceVerifier {
             assertion_profile: source.assertion_profile,
             proof,
         })
-    }
-
-    /// The keys of `row`, parsed in full now or before.
-    fn keys(&self, row: &SelectedVersion) -> Result<Arc<JwkSet>, VerifyError> {
-        let id = &row.version.id;
-        let stored = &row.version.public_jwks;
-        let cache = || self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(cached) = cache().get(id)
-            && cached.stored == *stored
-        {
-            return Ok(Arc::clone(&cached.keys));
-        }
-        // Parsed outside the lock, on the caller's task: no blocking pool
-        // that an unauthenticated caller could fill.
-        let value: Value = serde_json::from_str(stored).map_err(|_| VerifyError::StoredData)?;
-        let keys = parse_jwk_set(&value, &KNOWN_ALGORITHMS).map_err(|_| VerifyError::StoredData)?;
-        let keys = Arc::new(keys);
-        let mut cache = cache();
-        if cache.len() >= CACHED_VERSIONS && !cache.contains_key(id) {
-            cache.clear();
-        }
-        let cached = Cached {
-            stored: stored.clone(),
-            keys: Arc::clone(&keys),
-        };
-        cache.insert(id.clone(), cached);
-        Ok(keys)
     }
 }
 
@@ -395,7 +448,37 @@ fn max_lifetime(proof_bounds: &str) -> Result<MaxProofLifetime, VerifyError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    /// Calls that miss together share one parse, a refusal is kept, and a
+    /// changed text is parsed again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_misses_share_one_parse() {
+        static PARSES: AtomicUsize = AtomicUsize::new(0);
+        fn slow(_: &str) -> Option<JwkSet> {
+            PARSES.fetch_add(1, Ordering::SeqCst);
+            // Long enough for the other calls to arrive.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            None
+        }
+        let cache = Arc::new(KeyCache::default());
+        let calls: Vec<_> = (0..8)
+            .map(|_| {
+                let cache = Arc::clone(&cache);
+                tokio::spawn(async move { cache.keys("v", "a", slow).await.is_none() })
+            })
+            .collect();
+        for call in calls {
+            assert!(call.await.unwrap());
+        }
+        assert_eq!(PARSES.load(Ordering::SeqCst), 1);
+        assert!(cache.keys("v", "a", slow).await.is_none());
+        assert_eq!(PARSES.load(Ordering::SeqCst), 1);
+        assert!(cache.keys("v", "b", slow).await.is_none());
+        assert_eq!(PARSES.load(Ordering::SeqCst), 2);
+    }
 
     #[test]
     fn proof_bounds_is_empty_or_the_lifetime_bound_alone() {

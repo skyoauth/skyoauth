@@ -133,6 +133,18 @@ async fn version(
     id: &str,
     keyset_id: &str,
     keys: &[&Signer],
+    window: (u64, Option<u64>),
+) {
+    version_of_tenant(pool, "ten_a", id, keyset_id, keys, window).await;
+}
+
+/// [`version`] of `tenant_id`.
+async fn version_of_tenant(
+    pool: &PgPool,
+    tenant_id: &str,
+    id: &str,
+    keyset_id: &str,
+    keys: &[&Signer],
     (from, until): (u64, Option<u64>),
 ) {
     let keys: Vec<Value> = keys.iter().map(|key| key.jwk()).collect();
@@ -140,7 +152,7 @@ async fn version(
         pool,
         &NewTrustKeysetVersion {
             id: id.into(),
-            tenant_id: "ten_a".into(),
+            tenant_id: tenant_id.into(),
             keyset_id: keyset_id.into(),
             public_jwks: json!({ "keys": keys }).as_object().unwrap().clone(),
             fingerprint: format!("fp-{id}"),
@@ -306,6 +318,76 @@ async fn a_rotation_overlaps_within_the_versions_windows() {
         "{disabled:?}"
     );
     assert_eq!(version_of(&kept, NOW).await.unwrap(), "v1");
+
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_tenants_source_never_verifies_with_anothers_key_of_the_same_kid() {
+    let (db, pool) = seeded().await;
+    let (a, b) = (Signer::new("k"), Signer::new("k"));
+    for (tenant, ks, key) in [("ten_a", "ks_a", &a), ("ten_b", "ks_b", &b)] {
+        keyset(&pool, ks, tenant).await;
+        let version = format!("v_{ks}");
+        version_of_tenant(&pool, tenant, &version, ks, &[key], (NOW - 10, None)).await;
+    }
+    source(&pool, uploaded("src_a", "ks_a")).await;
+    source(
+        &pool,
+        NewTrustSource {
+            tenant_id: "ten_b".into(),
+            ..uploaded("src_b", "ks_b")
+        },
+    )
+    .await;
+    let verifier = SourceVerifier::new();
+
+    // Both cached first, then crossed.
+    for (source_id, key, tenant) in [("src_a", &a, "ten_a"), ("src_b", &b, "ten_b")] {
+        let evidence = verify(&verifier, &pool, source_id, &key.proof(600), NOW)
+            .await
+            .unwrap();
+        assert_eq!(evidence.tenant_id(), tenant);
+    }
+    for (source_id, key) in [("src_a", &b), ("src_b", &a)] {
+        let crossed = verify(&verifier, &pool, source_id, &key.proof(600), NOW).await;
+        assert!(
+            matches!(crossed, Err(VerifyError::Proof(JwsError::Signature))),
+            "{crossed:?}"
+        );
+    }
+
+    db.drop([pool]).await;
+}
+
+/// One conflict among the active versions refuses every proof, also one
+/// whose `kid` is not in it, until the conflicting version's window ends.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn conflicting_active_versions_refuse_every_proof() {
+    let (db, pool) = seeded().await;
+    let (old, other, apart) = (Signer::new("old"), Signer::new("old"), Signer::new("apart"));
+    keyset(&pool, "ks", "ten_a").await;
+    version(&pool, "v1", "ks", &[&old, &apart], (NOW - 100, None)).await;
+    // No write path leaves two live keys under one `kid`.
+    version(&pool, "v2", "ks", &[&other], (NOW - 10, Some(NOW + 50))).await;
+    source(&pool, uploaded("src", "ks")).await;
+    let verifier = SourceVerifier::new();
+
+    for key in [&old, &other, &apart] {
+        let refused = verify(&verifier, &pool, "src", &key.proof(600), NOW).await;
+        assert!(
+            matches!(refused, Err(VerifyError::ConflictingKeys)),
+            "{refused:?}"
+        );
+    }
+    for key in [&old, &apart] {
+        let evidence = verify(&verifier, &pool, "src", &key.proof(600), NOW + 50)
+            .await
+            .unwrap();
+        assert_eq!(evidence.version_id(), "v1");
+    }
 
     db.drop([pool]).await;
 }
