@@ -170,7 +170,7 @@ pub fn required_claims(profile: &Profile) -> (claims: Vec<&'static [u8]>)
 }
 
 /// The index of the predicate naming `claim`.
-fn find(policy: &[Claim], claim: &[u8]) -> (found: Option<usize>)
+pub(crate) fn find(policy: &[Claim], claim: &[u8]) -> (found: Option<usize>)
     ensures
         match found {
             Some(at) => at < policy@.len() && policy@[at as int].name.bytes@ == claim@,

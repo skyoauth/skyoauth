@@ -3,6 +3,7 @@
 //! say what the requirements do.
 
 mod approval;
+mod exchange;
 mod issuance;
 
 use core::any::TypeId;

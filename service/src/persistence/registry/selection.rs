@@ -106,7 +106,7 @@ use std::{collections::BTreeMap, fmt};
 
 use sqlx::{FromRow, PgExecutor, Row, types::Json};
 
-use crate::policy::EligibleBinding;
+use crate::policy::{EligibleBinding, EligibleBindings};
 
 use super::{
     GrantMode, RegistryError, ServiceGrant, TrustSource,
@@ -190,8 +190,10 @@ pub struct Selection {
     /// The source, of the grant's tenant, enabled when selected.
     pub source: TrustSource,
     /// The grant's eligible bindings for the source, sorted by ID
-    /// byte-wise; never empty.
-    pub eligible_bindings: Vec<EligibleBinding>,
+    /// byte-wise; never empty. They carry whether the source is a GitHub
+    /// source, by its exact issuer, for the GitHub rule of
+    /// [`match_binding`](crate::policy::match_binding).
+    pub eligible_bindings: EligibleBindings,
 }
 
 /// Why [`select_grant`] selected nothing.
@@ -283,9 +285,9 @@ pub async fn select_grant<'e>(
     // ever goes.
     match (grant, source) {
         (Some(grant), Some(source)) if !eligible_bindings.is_empty() => Ok(Selection {
+            eligible_bindings: EligibleBindings::on_source(&source.exact_issuer, eligible_bindings),
             grant,
             source,
-            eligible_bindings,
         }),
         _ => Err(SelectionError::NotSelectable),
     }

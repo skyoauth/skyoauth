@@ -11,7 +11,9 @@
 
 use std::collections::BTreeMap;
 
-use skyoauth_core::binding::{Binding, Claim, select_binding};
+use skyoauth_core::binding::{
+    Binding, Claim, is_github_issuer as core_is_github_issuer, select_binding,
+};
 use skyoauth_core::opaque::{BindingId, Opaque, Revision, ScopeToken};
 use skyoauth_core::predicate as core_predicate;
 use skyoauth_core::scope as core_scope;
@@ -19,7 +21,8 @@ use skyoauth_service::persistence::registry::{
     BindingProfile, PredicateProblem, RegistryError, required_claims, validate_claim_match_policy,
 };
 use skyoauth_service::policy::{
-    EligibleBinding, Evidence, ScopeCeilings, ScopeRequest, match_binding, resolve_scopes,
+    EligibleBinding, EligibleBindings, Evidence, ScopeCeilings, ScopeRequest, is_github_issuer,
+    match_binding, resolve_scopes,
 };
 
 /// Every sequence of up to `length` of `alphabet`, repeats included.
@@ -265,6 +268,8 @@ fn old_select(rows: &[(&str, Claims)], evidence: &[(&str, &str)]) -> Selected {
         })
         .collect();
     let evidence = Evidence::new(map(evidence));
+    // The core's `select_binding` knows no source, so neither does this.
+    let eligible = EligibleBindings::on_source("https://issuer.example", eligible);
     Selected(match_binding(&eligible, &evidence).map(|selected| {
         let at = eligible
             .iter()
@@ -486,4 +491,63 @@ fn the_core_alone_refuses_a_repeated_claim_name() {
         core_predicate::check_required(&PROFILES[2].1, &claim_list(&[("sub", ""), ("sub", "v")])),
         Err(core_predicate::PolicyError::Malformed)
     ));
+}
+
+// GitHub sources.
+
+/// The service and the core classify the same issuers as GitHub sources:
+/// the record's issuers, near misses of each, and every issuer of up to
+/// four parts from pieces of them.
+#[test]
+fn github_issuers_agree() {
+    let named = [
+        "",
+        "https://token.actions.githubusercontent.com",
+        "https://token.actions.githubusercontent.com/",
+        "https://token.actions.githubusercontent.com/octo-enterprise",
+        "https://token.actions.githubusercontent.co",
+        "https://token.actions.githubusercontent.comx",
+        "https://token.actions.githubusercontent.com.example",
+        "HTTPS://token.actions.githubusercontent.com",
+        "http://token.actions.githubusercontent.com",
+        "https://token.actions.octo.ghe.com",
+        "https://token.actions.octo.ghe.com/",
+        "https://token.actions.octo.ghe.com/slug",
+        "https://token.actions..ghe.com",
+        "https://token.actions.ghe.com",
+        "https://token.actions.a.b.ghe.com",
+        "https://token.actions.octo.ghe.com.example",
+        "https://token.actions.octo.ghe.co",
+        "https://example.com/token.actions.octo.ghe.com",
+        "https://ghes.example/_services/token",
+        "https://ghes.example/_services/token/",
+        "https://ghes.example/_services/tokens",
+        "/_services/token",
+        "_services/token",
+        "https://issuer.example",
+    ];
+    for issuer in named {
+        assert_eq!(
+            is_github_issuer(issuer),
+            core_is_github_issuer(issuer.as_bytes()),
+            "{issuer:?}"
+        );
+    }
+    let pieces = [
+        "https://token.actions.",
+        "githubusercontent.com",
+        "octo",
+        ".ghe.com",
+        "/",
+        "/_services/token",
+        "x",
+    ];
+    for parts in sequences(&pieces, 4) {
+        let issuer = parts.concat();
+        assert_eq!(
+            is_github_issuer(&issuer),
+            core_is_github_issuer(issuer.as_bytes()),
+            "{issuer:?}"
+        );
+    }
 }

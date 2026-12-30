@@ -146,6 +146,9 @@ Lead decisions on the audit issues
   claim and for its byte equality with `workflow_ref`, without logging the
   token. The rule also changes protected tests before WP4: `a37` expects a
   token without the claim to match, and `a02`'s push fixture omits it.
+  WP4 precondition (a) passed: real `push` and `pull_request` tokens of an
+  ordinary job carry `job_workflow_ref` byte-equal to `workflow_ref` (runs
+  52685161194 and 52685165741).
 - **Operations (#591; WP22).** Readiness and the metrics that IR-152 and the
   signer alarms of T20.2 need; A19 extended to the JWKS cache and removal
   rules and the signer's limits; a map from requirement IDs to tests.
@@ -419,6 +422,7 @@ pub enum Refusal {
     Grant(GrantRefusal), // one `invalid_grant` on the wire
     Target,              // `invalid_target`
     Scope,               // `invalid_scope`
+    Constraints,         // not issuable for the audience; WP6 assigns its wire error
     Malformed,           // input the decision is not defined on
 }
 

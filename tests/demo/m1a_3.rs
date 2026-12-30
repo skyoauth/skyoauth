@@ -100,7 +100,7 @@ use skyoauth_service::persistence::{
         TrustSource, TrustSourceKind, bootstrap_instance, select_grant,
     },
 };
-use skyoauth_service::policy::{EligibleBinding, Evidence, match_binding};
+use skyoauth_service::policy::{EligibleBinding, EligibleBindings, Evidence, match_binding};
 use skyoauth_service::trust::submit_create_source;
 
 use super::helpers::{
@@ -982,7 +982,10 @@ async fn journey(pool: &PgPool) -> Transcript {
     t.command(
         "policy::match_binding(tenant A's two bindings, with no grant, the deployment evidence)",
     );
-    let unscoped = [as_eligible(&audit_binding), as_eligible(&release_binding)];
+    let unscoped = EligibleBindings::on_source(
+        CI_ISSUER,
+        vec![as_eligible(&audit_binding), as_eligible(&release_binding)],
+    );
     let evidence = deployment_evidence();
     let fits: Vec<String> = unscoped
         .iter()

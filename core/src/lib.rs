@@ -3,7 +3,8 @@
 //! resolution, binding selection and required predicates. Each module keeps
 //! its specification beside the executable code. [`approval`] holds the
 //! decisions of the pilot's grant approval ("Grant approval on the existing
-//! service"), and [`issuance`] the last guard before a token is signed.
+//! service"), [`exchange`] the workload exchange's decision, and
+//! [`issuance`] the last guard before a token is signed.
 //!
 //! The crate is pure: it reads nothing and writes nothing. IDs, claim names,
 //! claim values and scope tokens are byte strings, each its own type
@@ -17,6 +18,7 @@
 pub mod approval;
 pub mod binding;
 pub mod bytes;
+pub mod exchange;
 pub mod issuance;
 pub mod opaque;
 pub mod predicate;

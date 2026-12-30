@@ -151,6 +151,24 @@ pub type Jti = Opaque<JtiKind>;
 /// A policy revision's ID.
 pub type PolicyRevisionId = Opaque<PolicyRevisionKind>;
 
+/// The kind of [`AssignmentId`].
+pub struct AssignmentKind;
+
+/// The kind of [`KeyVersionId`].
+pub struct KeyVersionKind;
+
+/// The kind of [`SourceId`].
+pub struct SourceKind;
+
+/// An audience tenant assignment's ID.
+pub type AssignmentId = Opaque<AssignmentKind>;
+
+/// An uploaded trust keyset version's ID.
+pub type KeyVersionId = Opaque<KeyVersionKind>;
+
+/// A trust source's ID.
+pub type SourceId = Opaque<SourceKind>;
+
 /// The revision of a stored object.
 pub struct Revision(pub i64);
 
@@ -185,6 +203,45 @@ pub(crate) fn contains<Kind>(list: &[Opaque<Kind>], item: &[u8]) -> (found: bool
         at += 1;
     }
     false
+}
+
+/// A copy of `item`.
+pub(crate) fn copy<Kind>(item: &Opaque<Kind>) -> (copied: Opaque<Kind>)
+    ensures
+        copied.bytes@ == item.bytes@,
+{
+    Opaque::new(vstd::slice::slice_to_vec(item.bytes.as_slice()))
+}
+
+/// A copy of each string of `list`, in its order.
+pub(crate) fn copy_all<Kind>(list: &[Opaque<Kind>]) -> (copied: Vec<Opaque<Kind>>)
+    ensures
+        views(copied@) == views(list@),
+{
+    let mut copied: Vec<Opaque<Kind>> = Vec::new();
+    let mut at: usize = 0;
+    while at < list.len()
+        invariant
+            at <= list@.len(),
+            copied@.len() == at,
+            views(copied@) == views(list@).take(at as int),
+        decreases list@.len() - at,
+    {
+        let item = copy(&list[at]);
+        let ghost before = copied@;
+        copied.push(item);
+        assert forall|i: int|
+            0 <= i <= at implies #[trigger] views(copied@)[i] == views(list@)[i] by {
+            if i < at {
+                assert(copied@[i] == before[i]);
+                assert(views(before)[i] == views(list@).take(at as int)[i]);
+            }
+        }
+        assert(views(copied@) =~= views(list@).take(at + 1));
+        at += 1;
+    }
+    assert(views(list@).take(list@.len() as int) =~= views(list@));
+    copied
 }
 
 /// Whether no string is twice in `list`.
