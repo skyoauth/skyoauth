@@ -3251,9 +3251,9 @@ proposal's picks are listed there under "D6b as implemented".
 ## What 0013 adds
 
 `issuer_key_version`, the public access-token signer's public-key metadata
-(tasks section 3, `IssuerKeyVersion`; ADR-002 item 3). M1a has the table
-only: the signer, the JWKS and the `/admin/v1/issuer-keys` routes that
-write it are later work, and the runtime role holds `SELECT` alone. The row
+(tasks section 3, `IssuerKeyVersion`; ADR-002 item 3). M1a added the table
+only. Its writes are `crate::admin::issuer_key` (M2 WP5), with `0019` below;
+the JWKS and the `/admin/v1/issuer-keys` routes are later work. The row
 holds public material and a reference to the signing key, never private key
 bytes.
 
@@ -3270,11 +3270,9 @@ bytes.
   `public_key` is 1 to 8192 bytes; `kid` is at most 255 bytes, as the
   other key columns are bounded.
 - **Left to the writing service:** which algorithm names are accepted, the
-  encoding of `public_key`, the minimum delay between `published_at` and
-  `activate_after`, how many keys may be `active`, the allowed transitions
-  of `signing_state` and `status`, and the audit events. The table does not
-  constrain those transitions yet (a `retired` row can be set `active`
-  again): decide them with the writer (M2).
+  encoding of `public_key` and the audit events. The publication wait, the
+  one `active` key and the allowed transitions of `signing_state` and
+  `status` are `0019`'s ("What 0019 adds").
 
 ## What 0014 adds
 
@@ -3704,9 +3702,14 @@ the public key's life cycle that hold over any writer:
   (`issuer_key_version_one_active_key`);
 - no two rows hold the same `public_key` bytes
   (`issuer_key_version_public_key_key`, over their SHA-256) (inferred);
-- `retired` is final, `active` never becomes `standby`, and a `disabled` key
-  is never enabled again (`skyoauth_check_issuer_key_transition`, `SK001`;
-  lead decisions, 2026-12-30).
+- `activate_after` is at least 420 seconds after `published_at`
+  (`issuer_key_version_publication_wait_check`);
+- a row starts as an enabled `standby`, only an `enabled` key becomes
+  `active`, `retired` is final, `active` never becomes `standby`, and a
+  `disabled` key is never enabled again
+  (`skyoauth_check_issuer_key_transition`, `SK001`; lead decisions,
+  2026-12-30). A restore of a `pg_dump` loads the rows before it creates
+  the triggers, so it takes rows in any state.
 
 When a key may be promoted (its `activate_after` and `valid_until`), and that
 an active key is retired only by a promotion, are the service's checks

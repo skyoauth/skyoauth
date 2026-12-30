@@ -35,7 +35,10 @@
 //! WP6), and the `refused`, `flagged` and `blocked` states of the signature
 //! algorithm policy on these keys (WP17).
 
-use std::time::{Duration, SystemTime};
+use std::{
+    fmt,
+    time::{Duration, SystemTime},
+};
 
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, ECDSA_P384_SHA384_FIXED, ParsedPublicKey};
 use sqlx::{Postgres, Transaction};
@@ -61,8 +64,9 @@ const CREATE: &str = "issuer_key_version.create";
 const UPDATE: &str = "issuer_key_version.update";
 const DISABLE: &str = "issuer_key_version.disable";
 
-/// The input of [`enroll_issuer_key`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The input of [`enroll_issuer_key`]. `Debug` leaves out the file's name,
+/// as that of the row does.
+#[derive(Clone, PartialEq, Eq)]
 pub struct IssuerKeyEnrollment {
     /// `ES256` or `ES384` (U2).
     pub algorithm: Algorithm,
@@ -76,6 +80,15 @@ pub struct IssuerKeyEnrollment {
     /// The end of the key's validity, after its `activate_after`; `None`
     /// for none.
     pub valid_until: Option<SystemTime>,
+}
+
+impl fmt::Debug for IssuerKeyEnrollment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuerKeyEnrollment")
+            .field("algorithm", &self.algorithm)
+            .field("valid_until", &self.valid_until)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A promotion's writes.
@@ -125,15 +138,17 @@ fn is_sink_ready(policy: &registry::InstanceSecurityPolicy) -> bool {
 }
 
 /// [`is_sink_ready`] of the stored row, read without a lock, for a write the
-/// sink never refuses; no row is not ready.
-async fn sink_ready_now(
-    transaction: &mut Transaction<'_, Postgres>,
-) -> Result<bool, AdminWriteError> {
-    match registry::get_instance_security_policy(&mut **transaction).await {
-        Ok(policy) => Ok(is_sink_ready(&policy)),
-        Err(RegistryError::NotFound) => Ok(false),
-        Err(err) => Err(err.into()),
-    }
+/// sink never refuses. No row, and a read that fails for any reason, are not
+/// ready: the read runs in a savepoint, so that its failure leaves the
+/// write's transaction usable.
+async fn sink_ready_now(transaction: &mut Transaction<'_, Postgres>) -> bool {
+    let policy = in_savepoint(transaction, async |transaction| {
+        registry::get_instance_security_policy(&mut **transaction)
+            .await
+            .map_err(AdminWriteError::from)
+    })
+    .await;
+    policy.is_ok_and(|policy| is_sink_ready(&policy))
 }
 
 /// `row`'s event, appended: an instance event with the requester as actor
@@ -294,7 +309,7 @@ pub async fn promote_issuer_key(
         .await?;
         let previous = Some(expected_revision);
         let promoted = audited(transaction, request, &requester, UPDATE, previous, row).await?;
-        let sink_ready = sink_ready_now(transaction).await?;
+        let sink_ready = sink_ready_now(transaction).await;
         Ok(PromotedIssuerKey {
             promoted,
             retired,
@@ -356,7 +371,7 @@ pub async fn disable_issuer_key(
         .await?;
         let previous = Some(expected_revision);
         let disabled = audited(transaction, request, &requester, DISABLE, previous, row).await?;
-        let sink_ready = sink_ready_now(transaction).await?;
+        let sink_ready = sink_ready_now(transaction).await;
         Ok(DisabledIssuerKey {
             disabled,
             sink_ready,

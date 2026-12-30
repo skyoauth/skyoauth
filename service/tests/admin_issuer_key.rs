@@ -609,6 +609,87 @@ async fn only_an_instance_security_admin_writes_a_key() {
     db.drop([pool]).await;
 }
 
+/// Until a session of this database waits for a lock.
+async fn until_blocked(pool: &PgPool) {
+    loop {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if blocked {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// An enrollment waits for a removal of the sink that has not committed, and
+/// is then refused: it reads the policy row under a lock.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_enrollment_waits_for_a_removal_of_the_sink() {
+    let (db, pool) = seeded().await;
+    set_sink(&pool, true, true).await;
+    let ids = SequentialIds::default();
+    let new = enrollment(Algorithm::Es256);
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE instance_security_policy SET audit_sink_config_digest = NULL, \
+         audit_sink_validated_at = NULL",
+    )
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let waiting = async { write!(pool, &ids, KEY_SEC, 0, enroll_issuer_key(&new)) };
+    let release = async {
+        until_blocked(&pool).await;
+        held.commit().await.unwrap();
+    };
+    let (refused, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(waiting, release)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(refused, Err(AdminWriteError::AuditSinkRequired)),
+        "{refused:?}"
+    );
+    assert_eq!(keys(&pool).await, []);
+    db.drop([pool]).await;
+}
+
+/// A sink state that cannot be read counts as not ready, and fails neither a
+/// promotion nor a disable.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_unreadable_sink_state_stops_no_promotion_and_no_disable() {
+    let (db, pool) = seeded().await;
+    set_sink(&pool, true, true).await;
+    let ids = SequentialIds::default();
+    let wait = PUBLICATION_WAIT.as_secs();
+    let new = enrollment(Algorithm::Es256);
+    let kid = write!(pool, &ids, KEY_SEC, 0, enroll_issuer_key(&new))
+        .unwrap()
+        .row
+        .kid;
+    sqlx::query("ALTER TABLE instance_security_policy DROP COLUMN audit_sink_validated_at CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let promoted = write!(pool, &ids, KEY_SEC, wait, promote_issuer_key(&kid, 1)).unwrap();
+    assert!(!promoted.sink_ready);
+    let disabled = write!(pool, &ids, KEY_SEC, wait, disable_issuer_key(&kid, 2)).unwrap();
+    assert!(!disabled.sink_ready);
+    // Both committed.
+    let stored = keys(&pool).await;
+    assert_eq!(stored, [disabled.disabled.row]);
+    assert_eq!(key_events(&pool).await.len(), 3);
+    db.drop([pool]).await;
+}
+
 /// Two promotions at once run one after the other: the second waits for the
 /// first's lock, then retires the key the first promoted.
 #[tokio::test]
@@ -640,20 +721,8 @@ async fn two_promotions_at_once_leave_one_active_key() {
         result.unwrap()
     };
     let release = async {
-        // Until the second promotion waits for a lock.
-        loop {
-            let blocked: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT FROM pg_stat_activity \
-                 WHERE datname = current_database() AND wait_event_type = 'Lock')",
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            if blocked {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        // Until the second promotion waits.
+        until_blocked(&pool).await;
         held.commit().await.unwrap();
     };
     let (second, ()) = tokio::time::timeout(Duration::from_secs(60), async {

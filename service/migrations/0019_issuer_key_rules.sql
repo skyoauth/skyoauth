@@ -15,13 +15,34 @@ CREATE UNIQUE INDEX issuer_key_version_one_active_key
 CREATE UNIQUE INDEX issuer_key_version_public_key_key
     ON issuer_key_version (sha256(public_key));
 
+-- A key is published for the JWKS cache time (300 s) and the clock skew's
+-- ceiling (120 s) before it may sign (lead decision, 2026-12-30).
+ALTER TABLE issuer_key_version
+    ADD CONSTRAINT issuer_key_version_publication_wait_check
+    CHECK (activate_after - published_at >= interval '420 seconds');
+
+-- A row starts as an enabled standby, only an enabled key becomes active,
 -- retired is final, an active key never becomes standby again, and a
--- disabled key is never enabled again (lead decisions, 2026-12-30).
+-- disabled key is never enabled again (lead decisions, 2026-12-30). A value
+-- no CHECK accepts is left to the CHECK. A restore of a dump loads the rows
+-- before it creates the triggers.
 CREATE FUNCTION skyoauth_check_issuer_key_transition() RETURNS trigger
     LANGUAGE plpgsql
     SET search_path = pg_catalog, pg_temp
     AS $$
 BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.signing_state IN ('active', 'retired') OR NEW.status = 'disabled' THEN
+            RAISE EXCEPTION 'issuer_key_version: a key starts as an enabled standby'
+                USING ERRCODE = 'SK001';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF NEW.signing_state = 'active' AND OLD.signing_state <> 'active'
+        AND NEW.status <> 'enabled' THEN
+        RAISE EXCEPTION 'issuer_key_version.signing_state: only an enabled key becomes active'
+            USING ERRCODE = 'SK001';
+    END IF;
     IF OLD.signing_state = 'retired' AND NEW.signing_state <> 'retired' THEN
         RAISE EXCEPTION 'issuer_key_version.signing_state: a retired key stays retired'
             USING ERRCODE = 'SK001';
@@ -39,6 +60,6 @@ END;
 $$;
 
 CREATE TRIGGER issuer_key_version_transition
-    BEFORE UPDATE ON issuer_key_version
+    BEFORE INSERT OR UPDATE ON issuer_key_version
     FOR EACH ROW EXECUTE FUNCTION skyoauth_check_issuer_key_transition();
 ALTER TABLE issuer_key_version ENABLE ALWAYS TRIGGER issuer_key_version_transition;

@@ -1429,6 +1429,31 @@ mod tests {
                 "the resource server's schema would leave out a dimension an enabled action \
                  requires",
             ),
+            (
+                AdminWriteError::InvalidKeyReference,
+                "InvalidKeyReference",
+                "the signing key reference is not a plain file name",
+            ),
+            (
+                AdminWriteError::InvalidKeyValidity,
+                "InvalidKeyValidity",
+                "the issuer key's validity does not end after it may be promoted",
+            ),
+            (
+                AdminWriteError::AuditSinkRequired,
+                "AuditSinkRequired",
+                "an issuer key is published only with a configured and validated audit sink",
+            ),
+            (
+                AdminWriteError::IssuerKeyNotPromotable,
+                "IssuerKeyNotPromotable",
+                "the issuer key is not an enabled standby that may be promoted at this time",
+            ),
+            (
+                AdminWriteError::IssuerKeyNotRetirable,
+                "IssuerKeyNotRetirable",
+                "only a standby issuer key is retired",
+            ),
         ];
         for (err, debug, display) in cases {
             assert_eq!(format!("{err:?}"), debug);
