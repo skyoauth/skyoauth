@@ -117,7 +117,15 @@ Lead decisions on the audit issues
 - **Issuance log (#585; WP19).** The audit sink does not fit: one chain head
   would serialize every issuance and its envelope has no member for `kid`,
   `jti`, audience or subject. A short proposal settles the stream, tamper
-  detection and what issuance does when logging fails, before WP5.
+  detection and what issuance does when logging fails, before WP5:
+  [the issuance log proposal](issuance-log.md).
+- **WP5 (lead decisions, 2026-12-30).** The WP19 proposal and WP16 come
+  first, and WP8's `finish_reusable` lands before the signer, being the first
+  thing that makes an `IssuancePermit`. The audiences of `SigningRules` are
+  the enabled resource servers that allow `wif`, read from the registry
+  independently of the permit. Signing keys are PKCS#8 files in one
+  configured directory, and `signing_key_reference` is a plain file name in
+  it. Operator CLI commands for issuer keys are a later pull request.
 - **The `Check` channel and references (#590).** mTLS with a pinned client
   identity. Reviewer credentials, CA bundles, signing and digest keys are
   mounted files (U3 to U5).
