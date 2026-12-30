@@ -1277,7 +1277,7 @@ fn a_token_that_does_not_sign_within_the_total_wait_ends_the_decision_with_nothi
     // The two handshakes of a decision, each signed by the token. The
     // token's open counts against the total wait too, so the write needs
     // more of it than the least the command takes (whose margin over the
-    // write's idle wait is 1 s).
+    // write class's request deadline is 1 s).
     let mut store = Store::new();
     store.import("client_p256", OBJECT, true);
     let cert = store.cert("client_p256");
