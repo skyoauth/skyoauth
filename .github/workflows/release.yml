@@ -1,0 +1,43 @@
+name: Release
+
+# Builds the release binaries of a version tag, after the tagged-release
+# guard: no tagged release has `test-support` or the Ed25519 recovery path
+# (scripts/ci/check-release-features.mjs --tagged; docs/proposals/
+# recovery-hybrid-key.md section 6). Nothing is published or signed here.
+# Until the release-time change (docs/skyoauth-tasks.md T13.11) turns
+# `ed25519-recovery` off by default, the guard fails on every tag, which is
+# intended. A failed run does not remove the tag.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Guard and build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install check dependencies
+        working-directory: scripts/ci
+        run: npm ci --ignore-scripts
+
+      - name: Check the tagged release feature resolution
+        run: node scripts/ci/check-release-features.mjs --tagged
+
+      - name: Build the release binaries
+        run: cargo build --release --locked -p skyoauth-service -p skyoauth-operator

@@ -86,8 +86,8 @@ function workspace({ svc = SVC(), scen = SCEN(), extra = {}, files = {}, rootExt
   return root;
 }
 
-function guard(root) {
-  const result = spawnSync(process.execPath, [SCRIPT, '--root', root], { env: ENV, encoding: 'utf8' });
+function guard(root, ...args) {
+  const result = spawnSync(process.execPath, [SCRIPT, '--root', root, ...args], { env: ENV, encoding: 'utf8' });
   return { status: result.status, out: result.stdout + result.stderr };
 }
 
@@ -590,5 +590,51 @@ describe('the parts', () => {
     assert.equal(scannedKind('scripts/ci/check-release-features.mjs'), null);
     assert.equal(scannedKind('scripts/ci/check-release-features.test.mjs'), null);
     assert.equal(scannedKind('docs/notes.md'), null);
+  });
+});
+
+describe('--tagged', () => {
+  const OFF = 'ed25519-recovery = []\n';
+  const ON = `default = ["ed25519-recovery"]\n${OFF}`;
+  const tagged = (parts) => guard(workspace(parts), '--tagged');
+  const defaultError = 'error: features: feature `default` of svc turns on `ed25519-recovery`, so `--features default` or --all-features would build it into a release';
+
+  test('passes when the Ed25519 feature is declared and off', () => {
+    const result = tagged({ svc: SVC(OFF) });
+    assertErrors(result, []);
+    assert.match(result.out, /declaring `ed25519-recovery`: svc/);
+  });
+
+  test('refuses the default-on Ed25519 feature, which the plain check accepts', () => {
+    const root = workspace({ svc: SVC(ON) });
+    assertErrors(guard(root), []);
+    assertErrors(guard(root, '--tagged'), [
+      defaultError,
+      'error: resolve: `cargo build --release -p svc` would build svc with `ed25519-recovery`',
+      'error: resolve: `cargo build --release --workspace` would build svc with `ed25519-recovery`',
+    ]);
+  });
+
+  test('refuses a normal dependency that turns it on', () => {
+    assertErrors(tagged({ svc: SVC(OFF), scen: SCEN(', features = ["ed25519-recovery"]') }), [
+      'error: resolve: `cargo build --release --workspace` would build svc with `ed25519-recovery`',
+    ]);
+  });
+
+  test('fails when no package declares it', () => {
+    assertErrors(tagged(), ['error: control: no workspace package declares `ed25519-recovery`, so the guard checks a feature that no longer exists']);
+  });
+
+  test('still refuses test-support', () => {
+    const result = tagged({ svc: SVC(OFF), scen: SCEN(', features = ["test-support"]') });
+    assertErrors(result, ['error: resolve: `cargo build --release --workspace` would build svc with `test-support`']);
+  });
+
+  test('refuses a release command that names it, which the plain check accepts', () => {
+    const root = workspace({ svc: SVC(OFF), files: { 'build.sh': 'cargo build --release -p svc --features ed25519-recovery\n' } });
+    assertErrors(guard(root), []);
+    assertErrors(guard(root, '--tagged'), [
+      'error: build.sh:1: command: a release build must not use --all-features or --all-targets, name test-support or ed25519-recovery or a feature that turns it on, or build test, bench or example targets: cargo build --release -p svc --features ed25519-recovery',
+    ]);
   });
 });
