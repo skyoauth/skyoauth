@@ -102,6 +102,7 @@ pub fn server_command(url: Option<&str>) -> Command {
         .env_remove("SKYOAUTH_SINGLE_ACTOR_MODE")
         .env_remove("SKYOAUTH_SIGNATURE_ALGORITHMS")
         .env_remove("SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING")
+        .env_remove("SKYOAUTH_SIGNING_KEY_DIR")
         .env_remove("SKYOAUTH_ADMIN_ADDR")
         .env_remove("SKYOAUTH_ADMIN_TLS_CERT_FILE")
         .env_remove("SKYOAUTH_ADMIN_TLS_KEY_FILE")
