@@ -57,12 +57,18 @@
 //!    `signing_input_sha256`);
 //! 2. [`SigningInput::sign`] consumes that and gives the compact JWS, a
 //!    [`SignedToken`], signed by the key that encoded it (the input borrows
-//!    the key).
+//!    the key), only if the recorded digest it is given is its own.
+//!
+//! The record is inserted before the finalizer runs, and so before there is
+//! a [`Signable`]: [`SigningKey::preview_sha256`] gives the digest from the
+//! decision's proposed claims, the configured issuer and the policy
+//! snapshot's ID, encoded as [`SigningKey::encode`] encodes the permit's.
 //!
 //! Nothing else here signs: no function takes bytes to sign, and only
 //! [`SigningKey::encode`] makes a [`SigningInput`].
 //!
-//! [`SigningKey::encode`] refuses ([`EncodeError`]) what [`check_signable`]
+//! [`SigningKey::encode`] (and the preview, which has no `alg` of its own
+//! to check) refuses ([`EncodeError`]) what [`check_signable`]
 //! leaves to the signer (the module docs of
 //! [`skyoauth_core::issuance`]):
 //!
@@ -126,7 +132,9 @@ use aws_lc_rs::{
     },
 };
 use sha2::{Digest as _, Sha256};
-use skyoauth_core::issuance::{ExchangeMode, Signable, WifClaims};
+use skyoauth_core::exchange::Proposed;
+use skyoauth_core::issuance::{Allowlist, ExchangeMode, Signable, WifClaims};
+use skyoauth_core::opaque::{Issuer, PolicyRevisionId, ScopeToken, Seconds};
 use tokio_rustls::rustls::pki_types::PrivateKeyDer;
 
 use crate::audit_sink::pem_private_key;
@@ -307,13 +315,21 @@ impl fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
-/// `aws-lc-rs` made no signature.
+/// Why a [`SigningInput`] is not signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SignError;
+pub enum SignError {
+    /// The recorded digest is not the signing input's.
+    Digest,
+    /// `aws-lc-rs` made no signature.
+    Signature,
+}
 
 impl fmt::Display for SignError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the signature could not be made")
+        f.write_str(match self {
+            Self::Digest => "the signing input is not the recorded one",
+            Self::Signature => "the signature could not be made",
+        })
     }
 }
 
@@ -416,16 +432,120 @@ impl SigningKey {
         self.input(signable.claims())
     }
 
+    /// The SHA-256 of the signing input that [`SigningKey::encode`] gives
+    /// for the permit the finalizer makes of `proposed`, with `issuer` as
+    /// `iss` and `snapshot` as the policy revision: the issuance record's
+    /// digest, before there is a permit (see the module docs, "Signing").
+    /// Nothing can be signed from it.
+    ///
+    /// # Errors
+    ///
+    /// The [`EncodeError`] of an empty `iss` or `aud`, or of a member that
+    /// is not UTF-8.
+    pub fn preview_sha256(
+        &self,
+        proposed: &Proposed,
+        issuer: &Issuer,
+        snapshot: &PolicyRevisionId,
+    ) -> Result<[u8; 32], EncodeError> {
+        let claims = Claims::of_proposed(proposed, issuer, snapshot);
+        let text = signing_input(&claims, &self.kid, self.curve.algorithm())?;
+        Ok(sha256_of(&text))
+    }
+
     /// The signing input of `claims` under this key.
     fn input(&self, claims: &WifClaims) -> Result<SigningInput<'_>, EncodeError> {
-        let text = signing_input(claims, &self.kid, self.curve.algorithm())?;
-        let mut sha256 = [0; 32];
-        sha256.copy_from_slice(&Sha256::digest(text.as_bytes()));
+        let algorithm = self.curve.algorithm();
+        if claims.alg.as_slice() != algorithm.name().as_bytes() {
+            return Err(EncodeError::Algorithm);
+        }
+        let text = signing_input(&Claims::of(claims), &self.kid, algorithm)?;
+        let sha256 = sha256_of(&text);
         Ok(SigningInput {
             key: self,
             text,
             sha256,
         })
+    }
+}
+
+fn sha256_of(text: &str) -> [u8; 32] {
+    let mut sha256 = [0; 32];
+    sha256.copy_from_slice(&Sha256::digest(text.as_bytes()));
+    sha256
+}
+
+/// The claims as the encoding reads them, borrowed from a permit's
+/// [`WifClaims`] or from a decision's proposed claims.
+struct Claims<'a> {
+    iss: &'a [u8],
+    sub: &'a [u8],
+    /// `act`'s `iss` and `sub`.
+    act: Option<(&'a [u8], &'a [u8])>,
+    aud: &'a [u8],
+    scope: &'a [ScopeToken],
+    tenant: &'a [u8],
+    mode: &'a ExchangeMode,
+    grant: &'a [u8],
+    policy_revision: &'a [u8],
+    constraints: &'a Allowlist,
+    iat: &'a Seconds,
+    nbf: &'a Seconds,
+    exp: &'a Seconds,
+    jti: &'a [u8],
+}
+
+impl<'a> Claims<'a> {
+    fn of(claims: &'a WifClaims) -> Self {
+        Self {
+            iss: &claims.iss.bytes,
+            sub: &claims.sub.bytes,
+            act: claims
+                .act
+                .as_ref()
+                .map(|act| (act.iss.bytes.as_slice(), act.sub.bytes.as_slice())),
+            aud: &claims.aud.bytes,
+            scope: &claims.scope,
+            tenant: &claims.tenant.bytes,
+            mode: &claims.mode,
+            grant: &claims.grant.bytes,
+            policy_revision: &claims.policy_revision.bytes,
+            constraints: &claims.constraints,
+            iat: &claims.iat,
+            nbf: &claims.nbf,
+            exp: &claims.exp,
+            jti: &claims.jti.bytes,
+        }
+    }
+
+    /// As the core's finalizer makes a permit's claims of `proposed`: in a
+    /// delegation, `act` is the issuer and the workload.
+    fn of_proposed(
+        proposed: &'a Proposed,
+        issuer: &'a Issuer,
+        snapshot: &'a PolicyRevisionId,
+    ) -> Self {
+        Self {
+            iss: &issuer.bytes,
+            sub: &proposed.sub.bytes,
+            act: match proposed.mode {
+                ExchangeMode::Direct => None,
+                ExchangeMode::Delegation => {
+                    Some((issuer.bytes.as_slice(), proposed.workload.bytes.as_slice()))
+                }
+            },
+            aud: &proposed.aud.bytes,
+            scope: &proposed.scope,
+            tenant: &proposed.tenant.bytes,
+            mode: &proposed.mode,
+            grant: &proposed.grant.bytes,
+            policy_revision: &snapshot.bytes,
+            constraints: &proposed.constraints,
+            iat: &proposed.iat,
+            nbf: &proposed.nbf,
+            exp: &proposed.exp,
+            jti: &proposed.jti.bytes,
+        }
     }
 }
 
@@ -461,19 +581,25 @@ impl SigningInput<'_> {
     }
 
     /// The compact JWS: the signing input, `.`, and the key's signature over
-    /// it in unpadded base64url. Consumes the input.
+    /// it in unpadded base64url. `recorded` is the digest the issuance
+    /// record holds. Consumes the input.
     ///
     /// # Errors
     ///
-    /// [`SignError`] when `aws-lc-rs` makes no signature.
-    pub fn sign(self) -> Result<SignedToken, SignError> {
+    /// [`SignError::Digest`], with nothing signed, when `recorded` is not
+    /// [`SigningInput::sha256`]; [`SignError::Signature`] when `aws-lc-rs`
+    /// makes no signature.
+    pub fn sign(self, recorded: &[u8; 32]) -> Result<SignedToken, SignError> {
+        if *recorded != self.sha256 {
+            return Err(SignError::Digest);
+        }
         // `EcdsaKeyPair::sign` ignores its random source argument: AWS-LC
         // draws the nonce itself.
         let signature = self
             .key
             .pair
             .sign(&SystemRandom::new(), self.text.as_bytes())
-            .map_err(|_| SignError)?;
+            .map_err(|_| SignError::Signature)?;
         let mut token = self.text;
         token.push('.');
         token.push_str(&base64url::encode(signature.as_ref()));
@@ -570,18 +696,18 @@ fn header(kid: &str, algorithm: Algorithm) -> String {
 }
 
 /// The claims set (see the module docs, "Signing").
-fn payload(claims: &WifClaims) -> Result<String, EncodeError> {
+fn payload(claims: &Claims<'_>) -> Result<String, EncodeError> {
     let mut out = String::from("{");
-    string_member(&mut out, "iss", &claims.iss.bytes, "iss")?;
-    string_member(&mut out, "sub", &claims.sub.bytes, "sub")?;
-    if let Some(act) = &claims.act {
+    string_member(&mut out, "iss", claims.iss, "iss")?;
+    string_member(&mut out, "sub", claims.sub, "sub")?;
+    if let Some((iss, sub)) = claims.act {
         member(&mut out, "act");
         out.push('{');
-        string_member(&mut out, "iss", &act.iss.bytes, "act")?;
-        string_member(&mut out, "sub", &act.sub.bytes, "act")?;
+        string_member(&mut out, "iss", iss, "act")?;
+        string_member(&mut out, "sub", sub, "act")?;
         out.push('}');
     }
-    string_member(&mut out, "aud", &claims.aud.bytes, "aud")?;
+    string_member(&mut out, "aud", claims.aud, "aud")?;
     let mut scope = String::new();
     for (index, token) in claims.scope.iter().enumerate() {
         if index > 0 {
@@ -594,7 +720,7 @@ fn payload(claims: &WifClaims) -> Result<String, EncodeError> {
     string_member(
         &mut out,
         "skyoauth_tenant",
-        &claims.tenant.bytes,
+        claims.tenant,
         "skyoauth_tenant",
     )?;
     member(&mut out, "skyoauth_profile");
@@ -609,16 +735,11 @@ fn payload(claims: &WifClaims) -> Result<String, EncodeError> {
             ExchangeMode::Delegation => "delegation",
         },
     );
-    string_member(
-        &mut out,
-        "skyoauth_grant",
-        &claims.grant.bytes,
-        "skyoauth_grant",
-    )?;
+    string_member(&mut out, "skyoauth_grant", claims.grant, "skyoauth_grant")?;
     string_member(
         &mut out,
         "skyoauth_policy_revision",
-        &claims.policy_revision.bytes,
+        claims.policy_revision,
         "skyoauth_policy_revision",
     )?;
     member(&mut out, CONSTRAINTS);
@@ -640,14 +761,14 @@ fn payload(claims: &WifClaims) -> Result<String, EncodeError> {
     }
     out.push('}');
     for (name, seconds) in [
-        ("iat", &claims.iat),
-        ("nbf", &claims.nbf),
-        ("exp", &claims.exp),
+        ("iat", claims.iat),
+        ("nbf", claims.nbf),
+        ("exp", claims.exp),
     ] {
         member(&mut out, name);
         out.push_str(&seconds.0.to_string());
     }
-    string_member(&mut out, "jti", &claims.jti.bytes, "jti")?;
+    string_member(&mut out, "jti", claims.jti, "jti")?;
     out.push('}');
     Ok(out)
 }
@@ -655,17 +776,14 @@ fn payload(claims: &WifClaims) -> Result<String, EncodeError> {
 /// The JWS signing input of `claims` under the key `kid` of `algorithm`
 /// (see the module docs, "Signing").
 fn signing_input(
-    claims: &WifClaims,
+    claims: &Claims<'_>,
     kid: &str,
     algorithm: Algorithm,
 ) -> Result<String, EncodeError> {
-    if claims.alg.as_slice() != algorithm.name().as_bytes() {
-        return Err(EncodeError::Algorithm);
-    }
-    if claims.iss.bytes.is_empty() {
+    if claims.iss.is_empty() {
         return Err(EncodeError::EmptyIssuer);
     }
-    if claims.aud.bytes.is_empty() {
+    if claims.aud.is_empty() {
         return Err(EncodeError::EmptyAudience);
     }
     let payload = payload(claims)?;

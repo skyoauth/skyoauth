@@ -2,8 +2,8 @@
 //! approval of a pending `service_grant_create`, run through the verified
 //! decisions of `skyoauth_core::approval` against PostgreSQL, and compared
 //! with the service's [`approve_operation`]. Test builds only: no
-//! production code calls the core, and nothing here widens what a normal
-//! build exposes.
+//! production code takes a decision from the core yet, and nothing here
+//! widens what a normal build exposes.
 //!
 //! # The adapter
 //!

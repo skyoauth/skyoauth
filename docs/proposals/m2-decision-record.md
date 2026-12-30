@@ -126,7 +126,10 @@ Lead decisions on the audit issues
   the enabled resource servers that allow `wif`, read from the registry
   independently of the permit. Signing keys are PKCS#8 files in one
   configured directory, and `signing_key_reference` is a plain file name in
-  it. Operator CLI commands for issuer keys are a later pull request.
+  it. Operator CLI commands for issuer keys are a later pull request. The
+  signer library takes no `SigningRules`: WP6, its first caller, reads the
+  audiences from the registry. The algorithm registry's issuer signing
+  surface is added with issuer keys' `blocked` state (WP17).
 - **The `Check` channel and references (#590).** mTLS with a pinned client
   identity. Reviewer credentials, CA bundles, signing and digest keys are
   mounted files (U3 to U5).

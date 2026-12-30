@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use aws_lc_rs::signature::{ECDSA_P521_SHA512_FIXED_SIGNING, Ed25519KeyPair};
 use serde_json::{Value, json};
+use skyoauth_core::exchange::Proposed;
 use skyoauth_core::issuance::{Actor, Allowlist, Dimension};
 use skyoauth_core::opaque::{Opaque, Seconds};
 
@@ -233,7 +234,8 @@ fn a_signed_token_verifies_with_the_services_own_check() {
             let digest = Sha256::digest(input.text.as_bytes());
             assert_eq!(input.sha256().as_slice(), digest.as_slice());
             let signing_input = input.text.clone();
-            let token = input.sign().unwrap().into_string();
+            let recorded = *input.sha256();
+            let token = input.sign(&recorded).unwrap().into_string();
             let (header, payload, signature) = parts(&token);
             assert_eq!(
                 header,
@@ -257,7 +259,7 @@ fn another_keys_check_refuses_the_signature() {
     let test = generate(Curve::P256);
     let other = generate(Curve::P256);
     let key = load(&test, "ES256").unwrap();
-    let token = key.input(&direct("ES256")).unwrap().sign().unwrap();
+    let token = signed(&key, &direct("ES256"));
     let (signing_input, signature) = token.as_str().rsplit_once('.').unwrap();
     let signature = base64url::decode(signature).unwrap();
     verify_signature(&test.jwk, signing_input.as_bytes(), &signature).unwrap();
@@ -286,12 +288,30 @@ fn the_encoding_is_the_profile_fixtures() {
         ("direct_es256", &p256, "ES256", direct("ES256")),
         ("delegation_es256", &p256, "ES256", delegation("ES256")),
         ("delegation_es384", &p384, "ES384", delegation("ES384")),
+        (
+            "direct_opaque_policy_revision",
+            &p256,
+            "ES256",
+            WifClaims {
+                policy_revision: text("8526ec2d468e4adc94c9343608ee873f"),
+                ..direct("ES256")
+            },
+        ),
+        (
+            "delegation_nbf_after_iat",
+            &p256,
+            "ES256",
+            WifClaims {
+                nbf: Seconds(1_794_780_001),
+                ..delegation("ES256")
+            },
+        ),
     ] {
         let mut case = accepted(name);
         // The fixture's `kid`; the signer writes the registered one.
         case["header"]["kid"] = json!(KID);
         let key = load(test, alg).unwrap();
-        let token = key.input(&claims).unwrap().sign().unwrap();
+        let token = signed(&key, &claims);
         let (header, payload, _) = parts(token.as_str());
         let header: Value = serde_json::from_str(&header).unwrap();
         let payload: Value = serde_json::from_str(&payload).unwrap();
@@ -318,7 +338,7 @@ fn strings_are_escaped_and_orders_kept() {
             values: vec![text("x")],
         },
     ];
-    let token = key.input(&claims).unwrap().sign().unwrap();
+    let token = signed(&key, &claims);
     let (_, payload, _) = parts(token.as_str());
     assert!(
         payload.contains(r#""sub":"a\"b\\c\nd\u0001e é","#),
@@ -344,11 +364,98 @@ fn the_digest_is_of_the_signing_input() {
     assert_eq!(first.sha256(), again.sha256());
     assert_ne!(first.sha256(), other.sha256());
     // ECDSA signs with a fresh nonce: two signatures, one signing input.
-    let one = first.sign().unwrap().into_string();
-    let two = again.sign().unwrap().into_string();
+    let recorded = *first.sha256();
+    let one = first.sign(&recorded).unwrap().into_string();
+    let two = again.sign(&recorded).unwrap().into_string();
     assert_eq!(
         one.rsplit_once('.').unwrap().0,
         two.rsplit_once('.').unwrap().0
+    );
+    // Mutant: the recorded digest not compared.
+    let mut off = recorded;
+    off[31] ^= 1;
+    for wrong in [off, *other.sha256(), [0; 32]] {
+        let input = key.input(&direct("ES384")).unwrap();
+        assert_eq!(input.sign(&wrong).unwrap_err(), SignError::Digest);
+    }
+}
+
+/// The token of `claims`, signed against its own digest.
+fn signed(key: &SigningKey, claims: &WifClaims) -> SignedToken {
+    let input = key.input(claims).unwrap();
+    let recorded = *input.sha256();
+    input.sign(&recorded).unwrap()
+}
+
+/// The decision's proposal that a finalizer makes `claims` of.
+fn proposed(claims: WifClaims) -> Proposed {
+    let text_of = |bytes: &[u8]| Opaque::new(bytes.to_vec());
+    let (workload, service) = match &claims.act {
+        Some(act) => (
+            text_of(&act.sub.bytes),
+            Some(Opaque::new(claims.sub.bytes.clone())),
+        ),
+        None => (text_of(&claims.sub.bytes), None),
+    };
+    Proposed {
+        tenant: claims.tenant,
+        grant: claims.grant,
+        mode: claims.mode,
+        workload,
+        service,
+        sub: claims.sub,
+        aud: claims.aud,
+        iat: claims.iat,
+        nbf: claims.nbf,
+        exp: claims.exp,
+        jti: claims.jti,
+        scope: claims.scope,
+        constraints: claims.constraints,
+    }
+}
+
+// The digest previewed from the proposal is the one encoded from the claims
+// a finalizer makes of it, in both modes; another policy revision or issuer
+// gives another, which does not sign.
+#[test]
+fn the_preview_is_the_digest_of_the_permits_signing_input() {
+    let key = load(&generate(Curve::P256), "ES256").unwrap();
+    for claims in [direct as fn(&str) -> WifClaims, delegation] {
+        let input = claims("ES256");
+        let (issuer, snapshot) = (
+            text(ISSUER),
+            text("polrev_8526ec2d468e4adc94c9343608ee873f"),
+        );
+        let preview = key
+            .preview_sha256(&proposed(claims("ES256")), &issuer, &snapshot)
+            .unwrap();
+        assert_eq!(key.input(&input).unwrap().sha256(), &preview);
+        key.input(&input).unwrap().sign(&preview).unwrap();
+        for (issuer, snapshot) in [
+            (issuer, text("polrev_other")),
+            (text("https://other.example.com"), snapshot),
+        ] {
+            let other = key
+                .preview_sha256(&proposed(claims("ES256")), &issuer, &snapshot)
+                .unwrap();
+            assert_eq!(
+                key.input(&input).unwrap().sign(&other).unwrap_err(),
+                SignError::Digest
+            );
+        }
+    }
+    let snapshot = text("polrev_1");
+    assert_eq!(
+        key.preview_sha256(&proposed(direct("ES256")), &text(""), &snapshot)
+            .unwrap_err(),
+        EncodeError::EmptyIssuer
+    );
+    let mut claims = direct("ES256");
+    claims.aud = text("");
+    assert_eq!(
+        key.preview_sha256(&proposed(claims), &text(ISSUER), &snapshot)
+            .unwrap_err(),
+        EncodeError::EmptyAudience
     );
 }
 
@@ -729,7 +836,8 @@ fn nothing_secret_is_shown() {
         format!("{input:?}"),
         r#"SigningInput { kid: "issuer-1", .. }"#
     );
-    let token = input.sign().unwrap();
+    let recorded = *input.sha256();
+    let token = input.sign(&recorded).unwrap();
     assert_eq!(format!("{token:?}"), "SignedToken(..)");
     let key_errors = [
         SigningKeyError::Kid,
@@ -758,7 +866,9 @@ fn nothing_secret_is_shown() {
             .iter()
             .flat_map(|error| [error.to_string(), format!("{error:?}")]),
     );
-    shown.extend([SignError.to_string(), format!("{SignError:?}")]);
+    for error in [SignError::Digest, SignError::Signature] {
+        shown.extend([error.to_string(), format!("{error:?}")]);
+    }
     for text in shown {
         for secret in ["secret-marker", "issuer-1", DIR, "wld_", "svc_"] {
             assert!(!text.contains(secret), "{text} shows {secret}");
