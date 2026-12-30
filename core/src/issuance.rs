@@ -16,15 +16,24 @@
 //! 5. `sub`, `act.sub`, `jti`, the tenant, the grant and the policy revision
 //!    are nonempty.
 //! 6. The constraints are a version 1 allowlist: each dimension has a name
-//!    of its own, neither `version` nor `authorization`, and a nonempty set
-//!    of nonempty values.
+//!    of its own, 1 to 255 bytes (identity-registry IR-141) and neither
+//!    `version` nor `authorization`, and a nonempty set of nonempty values.
 //! 7. `iat <= nbf < exp`, and the token lives at most 300 seconds.
 //! 8. The scopes are scope tokens, at least one, sorted byte-wise without
 //!    repeats.
 //!
-//! The claims are exactly [`WifClaims`]' members: the signer adds the two
-//! constants `skyoauth_profile` `wif` and `skyoauth_profile_version` 1, and
-//! there is no refresh credential.
+//! The claims are exactly [`WifClaims`]' members: the signer adds the three
+//! constants `skyoauth_profile` `wif`, `skyoauth_profile_version` 1 and
+//! `skyoauth_constraints.authorization` `allowlist`, and there is no refresh
+//! credential.
+//!
+//! What this check leaves to the signer and its configuration (M2 WP5):
+//!
+//! - the signer signs with the checked `alg` of the claims;
+//! - it refuses a member that is not UTF-8 and never replaces bytes;
+//! - [`SigningRules`]' audiences come from the configuration, never from
+//!   what a permit holds;
+//! - an empty configured issuer or audience is refused.
 //!
 //! Nothing outside the crate can make a permit or change what one holds:
 //!
@@ -232,7 +241,7 @@ pub open spec fn identified(claims: WifClaims) -> bool {
 /// A dimension with a name of its own and a nonempty set of nonempty
 /// values.
 pub open spec fn dimension_holds(dimension: Dimension) -> bool {
-    &&& dimension.name.bytes@.len() > 0
+    &&& 0 < dimension.name.bytes@.len() <= 255
     &&& dimension.name.bytes@ != b"version"@
     &&& dimension.name.bytes@ != b"authorization"@
     &&& dimension.values@.len() > 0
@@ -410,8 +419,10 @@ fn check_dimension(dimension: &Dimension) -> (holds: bool)
         holds == dimension_holds(*dimension),
 {
     let name = dimension.name.bytes.as_slice();
-    if name.is_empty() || equal(name, b"version") || equal(name, b"authorization")
-        || dimension.values.is_empty() {
+    if name.is_empty() || name.len() > 255 || equal(name, b"version") || equal(
+        name,
+        b"authorization",
+    ) || dimension.values.is_empty() {
         return false;
     }
     let mut at: usize = 0;

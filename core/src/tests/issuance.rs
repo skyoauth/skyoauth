@@ -83,12 +83,64 @@ fn refused(
     }
 }
 
+/// Every member of the claims, to compare two of them. The patterns name
+/// each field, so a new one does not compile until it is added here.
+fn members(claims: &WifClaims) -> Vec<String> {
+    let WifClaims {
+        typ,
+        alg,
+        iss,
+        sub,
+        aud,
+        act,
+        iat,
+        nbf,
+        exp,
+        jti,
+        scope,
+        tenant,
+        grant,
+        mode,
+        policy_revision,
+        constraints: Allowlist {
+            version,
+            dimensions,
+        },
+    } = claims;
+    let act = act
+        .as_ref()
+        .map(|Actor { iss, sub }| (&iss.bytes, &sub.bytes));
+    let scope: Vec<_> = scope.iter().map(|token| &token.bytes).collect();
+    let dimensions: Vec<_> = dimensions
+        .iter()
+        .map(|Dimension { name, values }| {
+            let values: Vec<_> = values.iter().map(|value| &value.bytes).collect();
+            (&name.bytes, values)
+        })
+        .collect();
+    let mode = match mode {
+        ExchangeMode::Direct => "direct",
+        ExchangeMode::Delegation => "delegation",
+    };
+    vec![
+        format!("{typ:?} {alg:?} {:?} {:?}", iss.bytes, sub.bytes),
+        format!("{:?} {act:?}", aud.bytes),
+        format!("{} {} {}", iat.0, nbf.0, exp.0),
+        format!("{:?} {scope:?}", jti.bytes),
+        format!("{:?} {:?}", tenant.bytes, grant.bytes),
+        format!("{mode} {:?}", policy_revision.bytes),
+        format!("{version} {dimensions:?}"),
+    ]
+}
+
 #[test]
 fn a_permit_that_holds_every_rule_is_signable_unchanged() {
-    for permit in [direct(), delegation()] {
-        let sub = permit.claims.sub.bytes.clone();
-        let signable: Option<Signable> = check_signable(permit, &rules()).ok();
-        assert_eq!(signable.map(|s| s.claims().sub.bytes.clone()), Some(sub));
+    for from in [direct, delegation] {
+        let signable: Option<Signable> = check_signable(from(), &rules()).ok();
+        assert_eq!(
+            signable.map(|s| members(s.claims())),
+            Some(members(&from().claims))
+        );
     }
     let mut es384 = direct();
     es384.claims.alg = b"ES384".to_vec();
@@ -97,7 +149,11 @@ fn a_permit_that_holds_every_rule_is_signable_unchanged() {
         ..rules()
     };
     assert!(check_signable(es384, &rules).is_ok());
-    // A lifetime of one second, `nbf` within it, and no dimension.
+    // `iat < nbf < exp`.
+    let mut later = direct();
+    later.claims.nbf = Seconds(1_001);
+    assert!(refusal(later).is_none());
+    // A lifetime of one second, and no dimension.
     let mut short = direct();
     short.claims.iat = Seconds(1_299);
     short.claims.nbf = Seconds(1_299);
@@ -192,8 +248,31 @@ fn each_broken_rule_is_refused() {
                     .dimensions
                     .push(dimension("projects", &["c"]))
             },
+            // A second dimension is checked as the first.
+            |p| {
+                p.claims
+                    .constraints
+                    .dimensions
+                    .push(dimension("regions", &[]))
+            },
+            // A name repeated past another.
+            |p| {
+                let dimensions = &mut p.claims.constraints.dimensions;
+                dimensions.push(dimension("regions", &["c"]));
+                dimensions.push(dimension("projects", &["d"]));
+            },
         ],
     );
+    // The bound counts bytes: 255 pass and 256 do not, in ASCII or not.
+    let two_bytes = "é".repeat(127);
+    for name in ["a".repeat(255), format!("{two_bytes}a")] {
+        let mut longest = direct();
+        longest.claims.constraints.dimensions = vec![dimension(&name, &["a"])];
+        assert!(refusal(longest).is_none());
+        let mut over = direct();
+        over.claims.constraints.dimensions = vec![dimension(&format!("{name}a"), &["a"])];
+        assert!(matches!(refusal(over), Some(Unsignable::Constraints)));
+    }
     refused(
         direct,
         |r| matches!(r, Unsignable::Lifetime),
@@ -218,18 +297,61 @@ fn each_broken_rule_is_refused() {
             |p| p.claims.scope = vec![text("read write")],
             |p| p.claims.scope = vec![text("")],
             |p| p.claims.scope = vec![text("a"), text("c"), text("b")],
+            |p| p.claims.scope = vec![text("read"), text("wri te")],
         ],
     );
 }
 
+/// A break of one rule and the refusal it gets.
+type Break = (fn(&mut IssuancePermit), fn(&Unsignable) -> bool);
+
 #[test]
 fn the_first_broken_rule_is_the_refusal() {
-    let mut permit = direct();
-    permit.claims.scope = Vec::new();
-    permit.claims.exp = Seconds(2_000);
-    assert!(matches!(refusal(permit), Some(Unsignable::Lifetime)));
-    let mut permit = direct();
-    permit.claims.alg = Vec::new();
-    permit.claims.iss = text("");
-    assert!(matches!(refusal(permit), Some(Unsignable::Header)));
+    // One per rule, in the order of the refusals; no two change one member.
+    let breaks: [Break; 8] = [
+        (
+            |p| p.claims.alg = Vec::new(),
+            |r| matches!(r, Unsignable::Header),
+        ),
+        (
+            |p| p.claims.iss = text(""),
+            |r| matches!(r, Unsignable::Issuer),
+        ),
+        (
+            |p| p.claims.aud = text(""),
+            |r| matches!(r, Unsignable::Audience),
+        ),
+        (
+            |p| p.claims.sub = text("wl_2"),
+            |r| matches!(r, Unsignable::Principals),
+        ),
+        (
+            |p| p.claims.jti = text(""),
+            |r| matches!(r, Unsignable::Identifier),
+        ),
+        (
+            |p| p.claims.constraints.version = 2,
+            |r| matches!(r, Unsignable::Constraints),
+        ),
+        (
+            |p| p.claims.exp = Seconds(2_000),
+            |r| matches!(r, Unsignable::Lifetime),
+        ),
+        (
+            |p| p.claims.scope = Vec::new(),
+            |r| matches!(r, Unsignable::Scope),
+        ),
+    ];
+    for (first, (break_first, expected)) in breaks.iter().enumerate() {
+        for (later, (break_later, _)) in breaks.iter().enumerate().skip(first + 1) {
+            let mut permit = direct();
+            break_later(&mut permit);
+            break_first(&mut permit);
+            let refusal = refusal(permit);
+            assert!(
+                refusal.as_ref().is_some_and(expected),
+                "rules {first} and {later}"
+            );
+        }
+    }
 }
