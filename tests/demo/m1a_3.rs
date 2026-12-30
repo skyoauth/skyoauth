@@ -195,7 +195,7 @@ fn partner_source(tenant: &str, id: String) -> NewTrustSource {
         review_timeout_ms: None,
         audiences: strings(&[PROOF_AUDIENCE]),
         algorithms: Some(strings(&["RS256"])),
-        proof_bounds: match json!({"max_ttl_s": 600}) {
+        proof_bounds: match json!({"max_lifetime_seconds": 600}) {
             serde_json::Value::Object(map) => map,
             _ => unreachable!(),
         },

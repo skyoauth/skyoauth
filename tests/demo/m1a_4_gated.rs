@@ -378,7 +378,7 @@ pub(super) fn source_body(name: &str, issuer: &str, discovery: &str) -> Value {
         "discovery_url": discovery, "jwks_keyset_id": null, "token_review_endpoint": null,
         "ca_bundle_ref": null, "ca_fingerprint": null, "reviewer_credential_ref": null,
         "review_timeout_ms": null, "audiences": [PROOF_AUDIENCE], "algorithms": ["RS256"],
-        "proof_bounds": {"max_ttl_s": 600}, "assertion_profile": "reusable_jwt",
+        "proof_bounds": {"max_lifetime_seconds": 600}, "assertion_profile": "reusable_jwt",
         "stale_revocation_acknowledged": null, "replay_mode": "reusable",
         "status": "enabled",
     })
