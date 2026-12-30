@@ -1112,9 +1112,11 @@ async fn partial_request_at_sigterm_is_answered(first: &[u8], rest: &[u8]) {
     runtime.drop().await;
 }
 
-/// An HTTP client that pipelines requests and reads no answer holds the
-/// exit on SIGTERM for the drain's 10 s grace, and no longer: the server
-/// cannot finish writing to it, so only the abort ends the connection.
+/// An HTTP client that pipelines requests and reads no answer does not hold
+/// the exit on SIGTERM: the server cannot finish writing to it, and the
+/// response write bound (10 s from the write that stalled, which came at
+/// least the client's 1 s write timeout before the signal) drops the
+/// connection before the drain's 10 s grace would abort it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_stalled_http_client_does_not_hold_the_exit() {
@@ -1141,10 +1143,11 @@ async fn a_stalled_http_client_does_not_hold_the_exit() {
         server.logs()
     );
     let waited = asked.elapsed();
+    let logs = server.logs();
+    assert!(waited < Duration::from_secs(13), "{waited:?}\n{logs}");
     assert!(
-        waited >= Duration::from_secs(9) && waited < Duration::from_secs(13),
-        "{waited:?}\n{}",
-        server.logs()
+        !logs.contains("connections still open after the drain's grace were aborted"),
+        "{waited:?}\n{logs}"
     );
     drop(client);
     runtime.drop().await;
