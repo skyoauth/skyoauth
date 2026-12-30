@@ -41,7 +41,7 @@ digits means a compatibility invariant in these documents.
 | WP22 | Readiness, metrics, and the JWKS and signer conformance checks |
 | WP23 | minkgw gateway contract and end-to-end test (with WP11) |
 
-The next free migration is `0017`.
+The next free migration is `0019`.
 
 ## Owner decisions
 
@@ -114,10 +114,11 @@ Lead decisions on the audit issues
   cannot become `active` again. A valid signature from a standby key is denied
   and alerted at a live check (TP-082). U2 settles OQ-TP-3 for access tokens;
   the algorithms of the internal keys stay open.
-- **Issuance log (#585; WP19).** The audit sink does not fit: one chain head
-  would serialize every issuance and its envelope has no member for `kid`,
-  `jti`, audience or subject. A short proposal settles the stream, tamper
-  detection and what issuance does when logging fails, before WP5:
+- **Issuance log (#585; WP19).** One audit event per issuance does not fit:
+  one chain head would serialize every issuance and its envelope has no
+  member for `kid`, `jti`, audience or subject. A short proposal settles the
+  record, its delivery, tamper detection and what issuance does when logging
+  fails, before WP5:
   [the issuance log proposal](issuance-log.md).
 - **WP5 (lead decisions, 2026-12-30).** The WP19 proposal and WP16 come
   first, and WP8's `finish_reusable` lands before the signer, being the first
