@@ -43,7 +43,10 @@ within 10 seconds of its first read; a handler that does not answer within
 seconds (a client that does not read) drops its connection. It serves at
 most 512 connections at once; past them, 16 more serve one request each,
 answering only `/healthz` (any other request is 503 with `Retry-After:
-1`), and a connection past those is closed at once.
+1`), and a connection past those is closed at once. A gateway therefore
+keeps its connections to one instance, summed over the gateway's replicas,
+at 512 or fewer. The 16 extra connections keep a probe answered under
+load, not against a client that deliberately holds them too.
 
 `cargo coverage` is an alias (in `.cargo/config.toml`) for `cargo llvm-cov`
 that fails if line coverage is below 85%. It needs `cargo install

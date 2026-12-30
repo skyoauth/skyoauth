@@ -1170,6 +1170,49 @@ async fn a_stalled_http_client_does_not_hold_the_exit() {
     runtime.drop().await;
 }
 
+/// A request head partly sent to the public listener at SIGTERM, never
+/// completed, holds the exit for the drain's 10 s grace and no longer: the
+/// connection is then aborted (its head bound is 60 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_partly_sent_public_head_is_aborted_at_the_drain_grace() {
+    let runtime = RuntimeDb::create().await;
+    let mut server = Running::spawn(server_command(Some(&runtime.url)));
+    let addr = server.addr_of("listening", EXIT_DEADLINE);
+    let mut client = std::net::TcpStream::connect(addr).unwrap();
+    std::io::Write::write_all(&mut client, b"GET /healthz HTTP/1.1\r\n").unwrap();
+    // A later connection answered: the first one has been accepted.
+    let mut other = std::net::TcpStream::connect(addr).unwrap();
+    other.set_read_timeout(Some(EXIT_DEADLINE)).unwrap();
+    std::io::Write::write_all(
+        &mut other,
+        b"GET /healthz HTTP/1.1\r\nhost: localhost\r\n\r\n",
+    )
+    .unwrap();
+    let mut answer = [0; 12];
+    std::io::Read::read_exact(&mut other, &mut answer).unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 200");
+
+    let asked = Instant::now();
+    server.sigterm();
+    assert_eq!(
+        server.exit_within(EXIT_DEADLINE),
+        Some(0),
+        "{}",
+        server.logs()
+    );
+    let waited = asked.elapsed();
+    let logs = server.logs();
+    assert!(waited >= Duration::from_secs(9), "{waited:?}\n{logs}");
+    assert!(waited < Duration::from_secs(13), "{waited:?}\n{logs}");
+    assert!(
+        logs.contains("connections still open after the drain's grace were aborted"),
+        "{waited:?}\n{logs}"
+    );
+    drop(client);
+    runtime.drop().await;
+}
+
 /// A request head partly sent at SIGTERM and completed 1 s later is
 /// answered as while serving, and the exit is 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -60,7 +60,10 @@ carries `Connection: close`. At most 512 connections are served at once;
 past them, 16 probe connections serve one request each (head within 5 s,
 `Connection: close`), answering a `GET` or `HEAD` of `/healthz` and
 refusing any other request with 503 and `Retry-After: 1`; a connection
-past both is closed unanswered.
+past both is closed unanswered. A gateway keeps its connections to one
+instance, summed over its replicas, at 512 or fewer. The probe connections
+keep a probe answered under load; they do not protect it from a client
+that deliberately holds them as well.
 
 - **API-001** Private gateway, policy, trust, control and operator listeners
   MUST NOT be exposed as public gateway routes. External clients MUST NOT be

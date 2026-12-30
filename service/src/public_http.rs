@@ -27,9 +27,12 @@
 //!   flush of its last byte (the router's bodies are in one piece), or the
 //!   close, must end within 10 s, or the connection is dropped. A total
 //!   deadline per response, not a no-progress one: a client that reads a
-//!   byte now and then cannot stretch it, and one that reads nothing holds
-//!   its connection 10 s at most, during the drain too. The write and the
-//!   body's time are bounded as on the admin listener, by the same code.
+//!   byte now and then cannot stretch it, and a write it stalls by reading
+//!   nothing is cut after 10 s, during the drain too. A response that fits
+//!   the socket buffers is written whether or not the client reads it, and
+//!   the connection then waits for its next head, under the head bound.
+//!   The write and the body's time are bounded as on the admin listener, by
+//!   the same code.
 //! - **Connections.** At most 512 connections are served at once. Past
 //!   them, at most 16 more are taken as probe connections: a probe
 //!   connection serves one request, whose head must come within 5 s, and
@@ -38,8 +41,12 @@
 //!   other request 503 with `Retry-After: 1`, the router never called. A
 //!   connection past both is closed at once, unanswered. So a probe is
 //!   still answered while the listener holds its 512 connections, and fails
-//!   as any request does only when the 16 probe connections are taken too
-//!   (by clients that each hold one for at most its head bound).
+//!   as any request does once the 16 probe connections are taken too. That
+//!   covers load, not a hostile client: one that keeps reopening
+//!   connections can hold all 528, so liveness is protected from it only by
+//!   the network in front. A gateway keeps its connections to one instance,
+//!   summed over the gateway's replicas, at 512 or fewer: past that its
+//!   requests are refused.
 //! - **Drain.** Once the shutdown future resolves, the listener closes,
 //!   idle connections close at once, and a request in flight has 10 s to be
 //!   answered; a connection still open then is aborted.
@@ -113,7 +120,8 @@ struct Bounds {
 
 /// The bounds [`serve`] applies. 512 connections, with the probe
 /// connections, the admin listener's and the database pool's, stay below
-/// a soft descriptor limit of 1024.
+/// a soft descriptor limit of 1024 at the default admin connection limit
+/// and pool size; raised ones can need a higher limit.
 const BOUNDS: Bounds = Bounds {
     header_read_timeout: Duration::from_secs(60),
     drain_grace: Duration::from_secs(10),
@@ -478,6 +486,102 @@ mod tests {
             )
             .route("/stall", get(std::future::pending::<&'static str>))
             .route("/large", get(|| async { vec![b'x'; LARGE] }))
+            .route("/panic", get(panicking))
+    }
+
+    async fn panicking() -> &'static str {
+        panic!("the test handler panics")
+    }
+
+    /// Connects until a connection is served as a full one, keep-alive: the
+    /// slot of the one before is free. A slot not freed fails the deadline.
+    async fn full_connection(addr: SocketAddr) -> TcpStream {
+        let asked = Instant::now();
+        loop {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let _ = client.write_all(REQUEST).await;
+            let mut answer = [0; 256];
+            if let Ok(Ok(n @ 1..)) = timeout(DEADLINE, client.read(&mut answer)).await {
+                let answer = String::from_utf8_lossy(&answer[..n]);
+                if answer.starts_with("HTTP/1.1 200") && !answer.contains("connection: close") {
+                    return client;
+                }
+            }
+            assert!(asked.elapsed() < DEADLINE, "the slot was not freed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The bounds [`serve`] applies are the documented ones.
+    #[test]
+    fn the_bounds_are_the_documented_ones() {
+        let Bounds {
+            header_read_timeout,
+            drain_grace,
+            max_body,
+            body_read_timeout,
+            handler_timeout,
+            response_write_timeout,
+            max_connections,
+            probe_connections,
+            probe_header_read_timeout,
+        } = BOUNDS;
+        assert_eq!(header_read_timeout, Duration::from_secs(60));
+        assert_eq!(drain_grace, Duration::from_secs(10));
+        assert_eq!(max_body, 64 * 1024);
+        assert_eq!(body_read_timeout, Duration::from_secs(10));
+        assert_eq!(handler_timeout, Duration::from_secs(30));
+        assert_eq!(response_write_timeout, Duration::from_secs(10));
+        assert_eq!(max_connections, 512);
+        assert_eq!(probe_connections, 16);
+        assert_eq!(probe_header_read_timeout, Duration::from_secs(5));
+    }
+
+    /// A connection's slot is freed however it ends: closed by the client,
+    /// by the server at a bound, or by a handler's panic. Probe slots too.
+    #[tokio::test]
+    async fn a_connections_slot_is_freed_however_it_ends() {
+        let bounds = Bounds {
+            max_connections: 1,
+            probe_connections: 1,
+            header_read_timeout: SHORT,
+            ..LOOSE
+        };
+        let (addr, _stop, _server) = started(bounds).await;
+        // Closed by the client.
+        drop(full_connection(addr).await);
+        // By the server, at the head bound.
+        let mut client = full_connection(addr).await;
+        client.write_all(HALF_A_HEAD).await.unwrap();
+        closed(&mut client).await;
+        // By a panic.
+        let mut client = full_connection(addr).await;
+        client
+            .write_all(b"GET /panic HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(until_closed(&mut client).await, "");
+
+        // The one probe slot, past a held connection: one probe after another.
+        let bounds = Bounds {
+            max_connections: 1,
+            probe_connections: 1,
+            ..LOOSE
+        };
+        let (addr, _stop, _server) = started(bounds).await;
+        let _full = full_connection(addr).await;
+        for request in [PROBE, REQUEST, PROBE] {
+            let asked = Instant::now();
+            loop {
+                let mut probe = TcpStream::connect(addr).await.unwrap();
+                let _ = probe.write_all(request).await;
+                if !until_closed(&mut probe).await.is_empty() {
+                    break;
+                }
+                assert!(asked.elapsed() < DEADLINE, "the probe slot was not freed");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
     }
 
     async fn started(bounds: Bounds) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<()>) {
