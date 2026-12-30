@@ -1851,6 +1851,25 @@ async fn the_mirror_keeps_the_entries_of_unknown_algorithm_keys() {
     assert_eq!(same.algorithms_changed_from, None);
     assert_eq!((xmin(&pool).await, event_count(&pool).await), before);
 
+    // A write of another column leaves the policy byte for byte.
+    let toggled = mirror::sync_with_algorithms(
+        &runtime,
+        &deployment(true, None),
+        &configured("", None),
+        &SequentialIds::with_seed(9),
+        at(5),
+        BOUND,
+    )
+    .await
+    .unwrap();
+    assert_eq!(toggled.unknown_algorithm_keys, ["a1", "x448"]);
+    assert_eq!(toggled.algorithms_changed_from, None);
+    assert_ne!(xmin(&pool).await, before.0);
+    assert_eq!(
+        stored_algorithms(&pool).await,
+        with_unknown(DEFAULT_CANONICAL)
+    );
+
     let narrowed = sync_algorithms(&runtime, "p256=refused", None, 2, 6)
         .await
         .unwrap();
@@ -1878,6 +1897,29 @@ async fn the_mirror_keeps_the_entries_of_unknown_algorithm_keys() {
         with_unknown(DEFAULT_CANONICAL)
     );
     assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
+/// With `PUBLIC`'s default `EXECUTE` on the `CHECK`'s function revoked, the
+/// runtime role still writes the policy: the grants step grants it.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_runtime_role_writes_the_policy_without_publics_execute() {
+    let mut db = TestDb::create().await;
+    let pool = db.pool().await;
+    persistence::migrate(&pool).await.unwrap();
+    sqlx::raw_sql(
+        "REVOKE EXECUTE ON FUNCTION skyoauth_is_signature_algorithm_policy(text) FROM PUBLIC",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let runtime = db.runtime_pool().await;
+
+    sync_algorithms(&runtime, "p256=refused", None, 1, 5)
+        .await
+        .unwrap();
+    assert_eq!(stored_algorithms(&pool).await, NO_P256);
     db.drop([pool, runtime]).await;
 }
 

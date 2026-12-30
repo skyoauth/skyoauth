@@ -184,7 +184,8 @@ const INSERT: &str = concat!(
 
 /// The mirrored columns' update: `$1` the `instance_id`, `$2`
 /// `single_actor_mode`, `$3` the digest, `$4` the signature algorithm
-/// policy's canonical text. A changed digest clears the validation time. No
+/// policy's canonical text, with the row's entries for keys this release
+/// does not know. A changed digest clears the validation time. No
 /// operator-owned column and no `revision`.
 const UPDATE: &str = concat!(
     "UPDATE instance_security_policy SET single_actor_mode = $2, \
@@ -403,9 +404,10 @@ pub enum MirrorError {
     InstanceId(InstanceIdError),
     /// No audit event ID could be generated.
     Id(IdError),
-    /// The row's `signature_algorithm_policy` is not a canonical text (its
-    /// `CHECK` dropped by hand, say): the row is read as no policy, never
-    /// as every key `allowed`, and the start refuses.
+    /// [`AlgorithmPolicy::parse_canonical`] refuses the row's
+    /// `signature_algorithm_policy` (a first-release key missing, or a text
+    /// its dropped `CHECK` would not admit): the row is read as no policy,
+    /// never as every key `allowed`, and the start refuses.
     UnreadableAlgorithmPolicy,
     /// The configured signature algorithm policy widens `keys` against the
     /// row and the configured acknowledgement is not exactly

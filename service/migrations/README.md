@@ -199,7 +199,10 @@ requires revision 1 on insert and exactly +1 on every update. The
   the two entries around this one, so that a release that adds a key needs
   no migration. Which keys a row must hold is the service's rule: the six
   first-release keys; a later key missing reads `allowed`, and a key the
-  running release does not know is not enforced and is kept as it is. The
+  running release does not know is not enforced and is kept as it is. A
+  role that writes the row needs `EXECUTE` on the function: `migrate`'s
+  grants step grants it to the runtime role, so revoking `PUBLIC`'s default
+  does not stop the service (`42501`). The
   amendment changes the checksum of `0002` again: **a pre-beta database
   created from the earlier text must be recreated**, not migrated.
 
@@ -218,9 +221,7 @@ requires revision 1 on insert and exactly +1 on every update. The
   (`AlgorithmState::from_name` in `service/src/algorithm_policy.rs`), and
   the admin request's anchored check reads `admin_credential.key_algorithm`
   with this column in one statement, refusing a credential whose key is
-  `blocked`. The comment in `0002` that says no service text parses it
-  predates slice 4 and is left as it is, since editing it would change the
-  checksum again.
+  `blocked`.
 
 - **Instance event index** (amended in place on 2026-12-10 under the
   pre-beta exception, "Conventions"; W1 of
