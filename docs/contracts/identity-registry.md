@@ -1263,10 +1263,16 @@ Other allowlists in the registry, each with the rule its source states:
   (`exp` minus `iat`) of a proof the source accepts, an integer from 1 to
   86400, 3600 when the member is absent. Verification against a source
   whose `proof_bounds` is anything else MUST be refused, with a reason of
-  its own. Writes do not yet check the shape. Two follow-ups: the writes
-  validate it before `/oauth/token` is served (M2 WP6), and for a
-  `single_use` source `max_lifetime_seconds` is at most the replay keys'
-  `max_proof_ttl_seconds` (WP9). (lead decision, 2026-12-30)
+  its own. A `kubernetes_token_review` source's `proof_bounds` MUST be
+  empty: a TokenReview proof has no lifetime for the service to bound. A
+  write that creates a source, or changes one but by a disable-only update,
+  MUST refuse any other value, at the request and again at the approval
+  that applies it; a disable-only update is never refused for it. Migration
+  `0018` checks once that the stored sources hold the shape; the database
+  has no constraint, so verification keeps refusing another writer's value.
+  One follow-up: for a `single_use` source `max_lifetime_seconds` is at
+  most the replay keys' `max_proof_ttl_seconds` (WP9). (lead decision,
+  2026-12-30)
 
 ## 11. Claim and parameter namespace
 

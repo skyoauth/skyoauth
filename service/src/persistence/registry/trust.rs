@@ -581,6 +581,15 @@ pub(crate) async fn read_selected_source<'e>(
     .await?)
 }
 
+/// What [`update_trust_source`] does with the stored `proof_bounds`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoredBounds {
+    /// The changes' bounds replace them.
+    Replace,
+    /// The column stays as it is.
+    Keep,
+}
+
 /// An enabled keyset version as the verifier reads it: [`KeysetVersionText`]
 /// and the stored fingerprint.
 pub(crate) struct SelectedVersion {
@@ -1188,18 +1197,27 @@ pub(crate) async fn list_trust_source_page(
 /// reach it through the registry's `test_support` module (PR 9). The write
 /// path is the gated
 /// [`trust::source::submit_update_source`](crate::trust::source::submit_update_source).
+///
+/// `proof_bounds` says whether the changes' bounds are written
+/// ([`StoredBounds`]).
+///
+/// [`StoredBounds::Keep`] is for a disable-only update, whose bounds equal
+/// the stored ones as `jsonb`: it leaves the column as it is, so another
+/// spelling of an equal number (`600.0` for `600`) never replaces it.
 pub(crate) async fn update_trust_source<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     id: &str,
     expected_revision: i64,
     changes: &TrustSourceChanges,
+    proof_bounds: StoredBounds,
 ) -> Result<TrustSource, RegistryError> {
     let row = sqlx::query(tenant_compare_and_set!(
         "trust_source",
         "name = $4, exact_issuer = $5, discovery_url = $6, token_review_endpoint = $7, \
          ca_bundle_ref = $8, ca_fingerprint = $9, reviewer_credential_ref = $10, \
-         review_timeout_ms = $11, audiences = $12, algorithms = $13, proof_bounds = $14, \
+         review_timeout_ms = $11, audiences = $12, algorithms = $13, \
+         proof_bounds = COALESCE($14, proof_bounds), \
          assertion_profile = $15, stale_revocation_acknowledged = $16, replay_mode = $17, \
          status = $18",
         source_columns!()
@@ -1217,7 +1235,7 @@ pub(crate) async fn update_trust_source<'e>(
     .bind(changes.review_timeout_ms)
     .bind(Json(&changes.audiences))
     .bind(changes.algorithms.as_ref().map(Json))
-    .bind(Json(&changes.proof_bounds))
+    .bind((proof_bounds == StoredBounds::Replace).then_some(Json(&changes.proof_bounds)))
     .bind(changes.assertion_profile.as_str())
     .bind(changes.stale_revocation_acknowledged)
     .bind(changes.replay_mode.as_str())

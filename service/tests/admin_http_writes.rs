@@ -280,7 +280,7 @@ async fn pending_source(pool: &PgPool, op: &str, id: &str) -> PendingOperation {
         review_timeout_ms: None,
         audiences: vec!["https://identity.example.com".into()],
         algorithms: Some(vec!["RS256".into()]),
-        proof_bounds: object(json!({"max_ttl_s": 600})),
+        proof_bounds: object(json!({"max_lifetime_seconds": 600})),
         assertion_profile: AssertionProfile::OnDemandJwt,
         stale_revocation_acknowledged: None,
         replay_mode: ReplayMode::SingleUse,
