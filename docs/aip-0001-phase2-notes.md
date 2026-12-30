@@ -40,6 +40,7 @@ Work plan from the lead's readiness consultation at main b60fb1c (M1a declared).
 - 12-30 ~13:30 merged: #655 (claim lookup, floor 186), #656 (WP19 issuance log design; owner items H-N open), #657 (WP16 PR 1 algorithm registry). Next: CODING WP16 PR 2 (a65.rs signed 9e9bc00e), then finish_reusable, then WP5 5a-5d (plan first). WP5 decisions: audiences from the registry; key directory + PKCS#8 file name; issuer-key CLI later.
 - 12-30 ~15:30 merged: #658 (WP16 done), #659 (finish_reusable, floor 217; WP6 adapter must carry tenant in VerifiedEvidence), #660 (WP5 5a signer). Next: CODING plans WP5 5b (issuer keys). WP22 carry: independent-library signature check.
 - 12-30 ~17:45 merged: #661 (WP5 5b-1 issuer keys, 0019). Picks: server kid; every standby->active ungated by sink; disabled final; wait 450 s (DB 420, commit margin not enforced); 5c serves JWKS from committed rows, no server cache. Next: 5b-2 routes (TEST does a22/a49/a22_wire).
+- 12-30 ~20:00 merged: #662 (WP5 5b-2 issuer key admin API). Next: CODING plans 5c (JWKS + metadata; needs a retirement time for the overlap, no server cache). CLI PR carry: 409 causes, WITHOUT_COMMAND.
 
 ## 1. Coding lane (one PR each, in order; C7 and C14 can move earlier to fill gaps)
 | ID | Work (tasks) | Needs | Closes, with test WP |
