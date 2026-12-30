@@ -355,7 +355,7 @@ survive restore.
 | Theorem | Requirements |
 | --- | --- |
 | A permit requires the candidate's identities and revision vector to equal the current authority's | A21, T12.6 |
-| Every eligibility and audience rule of V2 holds again at `final_now`, and no proof, grant or proposed token is expired then | A21 |
+| Every eligibility and audience rule of V2 that reads a row or the time holds again at `final_now` (the binding match against the evidence and the scope and constraint rules rest on unchanged revisions), and no proof, grant or proposed token is expired then | A21 |
 | The source is at the revision the evidence was verified under; an uploaded key's parent and exact version are enabled and in their validity interval at `final_now`; a TokenReview result is at most 10 s old then (proposed, as in V2) | T12.6, T24.2, A04, A21 |
 | The permit's `sub`, `act.sub` and `jti` are the candidate's, on both paths | TP-043, T21.4 |
 | The snapshot matches the decision's tenant, profile, resource server, dependencies, binding, grant, scopes and constraints and is not invalidated; its ID is the signed `skyoauth_policy_revision` | TP-035, tasks §3 "Policy revisions" |
@@ -471,6 +471,8 @@ pub fn finish_consumption(
     current: &Authority,
     snapshot: &PolicySnapshot,
     final_now: Microseconds,
+    issuer: &Issuer,
+    algorithm: &SigningAlgorithm,
 ) -> Result<IssuancePermit, FinishRefusal>;
 
 impl Pending {

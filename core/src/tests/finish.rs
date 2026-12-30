@@ -259,13 +259,35 @@ fn the_algorithm_is_the_callers_and_the_signer_checks_it_again() {
 fn an_uploaded_key_finishes_in_its_window() {
     let permit = permit(finish(uploaded));
     assert!(check_signable(permit, &rules(SigningAlgorithm::Es256)).is_ok());
+    // The window's last microsecond.
     finishes(
         || finish(uploaded),
-        &[
-            // The window's first microsecond and its last.
-            |f| f.now = Microseconds(900_000_000),
-            |f| f.now = Microseconds(1_099_999_999),
-        ],
+        &[|f| f.now = Microseconds(1_099_999_999)],
+    );
+    // Its first, for a version that takes effect in the decision's second.
+    fn opens() -> Case {
+        let mut case = uploaded();
+        let from = Microseconds(1_000_000_001);
+        if let Proof::Token(token) = &mut case.evidence.proof
+            && let Some(version) = token.key_version.as_mut()
+        {
+            version.effective_at = Microseconds(from.0);
+        }
+        if let Some(version) = case.authority.key_version.as_mut() {
+            version.effective_at = from;
+        }
+        case
+    }
+    fn at_opening() -> Finish {
+        let mut finish = finish(opens);
+        finish.current = opens().authority;
+        finish
+    }
+    finishes(at_opening, &[|f| f.now = Microseconds(1_000_000_001)]);
+    refused(
+        at_opening,
+        "key",
+        &[|f| f.now = Microseconds(1_000_000_000)],
     );
 }
 
@@ -277,7 +299,7 @@ fn a_token_review_finishes_while_at_most_10_seconds_old() {
         source(&mut case).assertion_profile =
             crate::exchange::AssertionProfile::ProjectedServiceAccount;
         case.evidence.proof = Proof::Review(ReviewResult {
-            reviewed_at: Microseconds(995_000_000),
+            reviewed_at: Microseconds(1_000_500_000),
         });
         case
     }
@@ -287,16 +309,16 @@ fn a_token_review_finishes_while_at_most_10_seconds_old() {
     finishes(
         at_review,
         &[
-            |f| f.now = Microseconds(995_000_000),
-            |f| f.now = Microseconds(1_005_000_000),
+            |f| f.now = Microseconds(1_000_500_000),
+            |f| f.now = Microseconds(1_010_500_000),
         ],
     );
     refused(
         at_review,
         "grant proof",
         &[
-            |f| f.now = Microseconds(1_005_000_001),
-            |f| f.now = Microseconds(994_999_999),
+            |f| f.now = Microseconds(1_010_500_001),
+            |f| f.now = Microseconds(1_000_499_999),
         ],
     );
 }
@@ -409,6 +431,32 @@ fn each_dependency_must_be_present_at_its_id_and_revision() {
                     .push(binding_row("bind_0", Vec::new(), 1))
             },
         ],
+    );
+}
+
+#[test]
+fn the_grant_must_still_allow_the_selected_binding() {
+    refused(
+        || finish(direct),
+        "grant binding",
+        &[
+            |f| f.grant().allowed_binding_ids.clear(),
+            |f| {
+                f.grant().allowed_binding_ids.retain(|id| {
+                    let kept: &[u8] = b"bind_1";
+                    id.bytes != kept
+                })
+            },
+        ],
+    );
+}
+
+#[test]
+fn a_time_before_the_tokens_iat_is_malformed() {
+    refused(
+        || finish(direct),
+        "malformed",
+        &[|f| f.now = Microseconds(0)],
     );
 }
 
@@ -657,8 +705,7 @@ fn an_uploaded_keys_keyset_and_version_are_unchanged_and_in_their_window() {
                     version.expires_at = None;
                 }
             },
-            // Outside the window.
-            |f| f.now = Microseconds(899_999_999),
+            // Past the window.
             |f| f.now = Microseconds(1_100_000_000),
         ],
     );

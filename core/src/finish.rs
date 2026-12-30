@@ -9,7 +9,8 @@
 //!
 //! The rules, in the order of the refusals ([`FinishRefusal`]):
 //!
-//! 1. `Malformed`: the time is before the epoch.
+//! 1. `Malformed`: the time is before the epoch, or in a second before the
+//!    proposed token's `iat`.
 //! 2. `Moved`: each dependency of the candidate is present at its ID and
 //!    revision: the tenant, the source, the grant, the actor, the selected
 //!    binding (some row has its ID, and every row of its ID its revision),
@@ -30,8 +31,9 @@
 //!    with the keyset, fingerprint and validity window it read, and the
 //!    window `[effective_at, expires_at)` holds the time.
 //! 6. `Grant(Replay)`: the source is `reusable`.
-//! 7. `Grant(Binding)`: each row of the selected binding's ID is of the
-//!    grant's tenant and actor, on the source and enabled.
+//! 7. `Grant(Binding)`: the grant allows the selected binding's ID, and
+//!    each row of it is of the grant's tenant and actor, on the source and
+//!    enabled.
 //! 8. `Target`: the decision's rule 12 holds again.
 //! 9. `Expired`: the proposed token's `exp` is in a later second than the
 //!    time.
@@ -49,8 +51,12 @@
 //! `act`, for delegation only, the issuer and the workload; the policy
 //! revision is the snapshot's ID.
 //!
+//! The decision's binding match against the evidence and its scope and
+//! constraint rules are not repeated: they rest on the unchanged revisions.
+//!
 //! What the finalizer leaves to its callers:
 //!
+//! - that a row at an unchanged revision has unchanged contents;
 //! - the issuer comes from the configuration and the algorithm from the
 //!   active signing key, never from the request; the signer signs with the
 //!   checked `alg` (`check_signable` rule 1);
@@ -117,7 +123,7 @@ use crate::issuance::{
 };
 use crate::opaque::{
     BindingId, BindingKind, GrantId, HumanPolicyId, Issuer, Microseconds, Opaque, PolicyRevisionId,
-    ResourceServerId, Revision, ScopeToken, TenantId, copy,
+    ResourceServerId, Revision, ScopeToken, TenantId, contains, copy,
 };
 use crate::scope::ScopeRequest;
 
@@ -317,7 +323,8 @@ pub open spec fn binding_holds(
     grant: GrantRow,
     source: SourceRow,
 ) -> bool {
-    forall|i: int|
+    &&& views(grant.allowed_binding_ids@).contains(key.id.bytes@)
+    &&& forall|i: int|
         0 <= i < rows.len() && (#[trigger] rows[i]).binding.id.bytes@ == key.id.bytes@
             ==> crate::exchange::eligible(rows[i], grant, source)
 }
@@ -409,7 +416,7 @@ pub open spec fn finish_refusal(
     let request = decided_request(candidate);
     let source = current.source->0;
     let grant = current.grant->0;
-    if now.0 < 0 {
+    if now.0 < 0 || crate::exchange::second(now) < proposed.iat.0 {
         Some(FinishRefusal::Malformed)
     } else if !unmoved(dependencies, current) {
         Some(FinishRefusal::Moved)
@@ -517,8 +524,10 @@ pub open spec fn finish_decided(
 // its own; `finish_decided` implies them.
 // ---------------------------------------------------------------------
 
-/// Every eligibility and audience rule of the decision holds at `now`, and
-/// no proof, grant or proposed token has expired then.
+/// The decision's eligibility and audience rules that read a row or the time
+/// hold at `now` (not the binding match against the evidence, nor the scope
+/// and constraint rules), and no proof, grant or proposed token has expired
+/// then.
 pub open spec fn eligible_again(candidate: Candidate, current: Authority, now: Microseconds) -> bool {
     let request = decided_request(candidate);
     let source = current.source->0;
@@ -539,7 +548,10 @@ pub open spec fn eligible_again(candidate: Candidate, current: Authority, now: M
         current.assignment,
     )
     &&& crate::exchange::grant_unexpired(grant, now)
-    &&& (facts.exp is Some ==> crate::exchange::second(now) < (facts.exp->0).0)
+    &&& (!(source.kind is KubernetesTokenReview) ==> {
+        &&& facts.exp is Some
+        &&& crate::exchange::second(now) < (facts.exp->0).0
+    })
     &&& crate::exchange::second(now) < candidate.spec_proposed().exp.0
 }
 
@@ -558,7 +570,9 @@ pub open spec fn verified_under(candidate: Candidate, current: Authority, now: M
         current.key_version,
         now,
     )
-    &&& (facts.reviewed_at is Some ==> {
+    &&& (current.source->0.kind is UploadedJwks ==> facts.key_version is Some)
+    &&& (current.source->0.kind is KubernetesTokenReview ==> {
+        &&& facts.reviewed_at is Some
         &&& (facts.reviewed_at->0).0 <= now.0
         &&& now.0 - (facts.reviewed_at->0).0 <= 10_000_000
     })
@@ -583,9 +597,9 @@ pub fn finish_reusable(
         // A permit requires the candidate's identities and revision vector
         // to equal the current authority's.
         finished is Ok ==> unmoved(candidate.spec_dependencies(), *current),
-        // Every eligibility and audience rule of the decision holds again
-        // at `final_now`, and no proof, grant or proposed token is expired
-        // then.
+        // The decision's eligibility and audience rules that read a row or
+        // the time hold again at `final_now`, and no proof, grant or
+        // proposed token is expired then.
         finished is Ok ==> eligible_again(candidate, *current, final_now),
         // The source is at the revision the evidence was verified under; an
         // uploaded key's parent and exact version are enabled and in their
@@ -633,7 +647,7 @@ fn check_finish(
     let proposed = candidate.proposed();
     let dependencies = candidate.dependencies();
     let facts = candidate.facts();
-    if now.0 < 0 {
+    if now.0 < 0 || now.0 / 1_000_000 < proposed.iat.0 {
         return Some(FinishRefusal::Malformed);
     }
     if !check_unmoved(dependencies, current) {
@@ -939,6 +953,9 @@ fn check_binding(
     ensures
         holds == binding_holds(rows@, *key, *grant, *source),
 {
+    if !contains(grant.allowed_binding_ids.as_slice(), key.id.bytes.as_slice()) {
+        return false;
+    }
     let mut at: usize = 0;
     while at < rows.len()
         invariant
