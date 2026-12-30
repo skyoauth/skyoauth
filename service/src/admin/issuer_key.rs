@@ -48,9 +48,10 @@ use super::{AdminRequest, AdminWriteError, Audited, append_applied_event};
 use crate::identity::IdentityError;
 use crate::ids::IdKind;
 use crate::jwk::Algorithm;
-use crate::operation::{OUTCOME_SUCCESS, Requester, UnstampedEvent};
+use crate::operation::{Clock, OUTCOME_SUCCESS, Requester, UnstampedEvent};
 use crate::persistence::registry::{
     self, AuditActor, IssuerKeyVersion, NewIssuerKey, RegistryError, SigningState, Status,
+    floor_to_microsecond,
 };
 use crate::signer::is_plain_file_name;
 use crate::trust::write::in_savepoint;
@@ -213,11 +214,12 @@ pub async fn enroll_issuer_key(
         if !is_plain_file_name(&new.signing_key_reference) {
             return Err(AdminWriteError::InvalidKeyReference);
         }
-        let activate_after = request
-            .now
+        // Both bounds as the database stores them.
+        let activate_after = floor_to_microsecond(request.now)
             .checked_add(PUBLICATION_WAIT)
             .ok_or(AdminWriteError::InvalidKeyValidity)?;
-        if new.valid_until.is_some_and(|end| end <= activate_after) {
+        let valid_until = new.valid_until.map(floor_to_microsecond);
+        if valid_until.is_some_and(|end| end <= activate_after) {
             return Err(AdminWriteError::InvalidKeyValidity);
         }
         match registry::lock_instance_security_policy_shared(transaction).await {
@@ -236,7 +238,7 @@ pub async fn enroll_issuer_key(
                 signing_key_reference: &new.signing_key_reference,
                 published_at: request.now,
                 activate_after,
-                valid_until: new.valid_until,
+                valid_until,
             },
         )
         .await?;
@@ -254,13 +256,19 @@ pub async fn enroll_issuer_key(
 /// the other, and a promotion waits for an issuance that holds the active
 /// key's row. A missing key is [`RegistryError::NotFound`], another revision
 /// [`RegistryError::StaleRevision`]; a key that is not an enabled standby,
-/// or that `request.now` is before the `activate_after` of or not before the
+/// or that `clock` is before the `activate_after` of or not before the
 /// `valid_until` of, is [`AdminWriteError::IssuerKeyNotPromotable`].
+///
+/// The window is checked by `clock`, not `request.now`, which a wait for a
+/// lock leaves behind: after the key locks, and again after the last audit
+/// append, which waits for the chain head. A promotion that ran past the
+/// window is undone as a whole: the retirement it made is final.
 pub async fn promote_issuer_key(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     kid: &str,
     expected_revision: i64,
+    clock: &dyn Clock,
 ) -> Result<PromotedIssuerKey, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
@@ -273,10 +281,13 @@ pub async fn promote_issuer_key(
         if target.revision != expected_revision {
             return Err(RegistryError::StaleRevision.into());
         }
+        let in_window = || {
+            let now = floor_to_microsecond(clock.now());
+            target.activate_after <= now && target.valid_until.is_none_or(|end| now < end)
+        };
         let promotable = target.signing_state == SigningState::Standby
             && target.status == Status::Enabled
-            && target.activate_after <= request.now
-            && target.valid_until.is_none_or(|end| request.now < end);
+            && in_window();
         if !promotable {
             return Err(AdminWriteError::IssuerKeyNotPromotable);
         }
@@ -309,6 +320,9 @@ pub async fn promote_issuer_key(
         .await?;
         let previous = Some(expected_revision);
         let promoted = audited(transaction, request, &requester, UPDATE, previous, row).await?;
+        if !in_window() {
+            return Err(AdminWriteError::IssuerKeyNotPromotable);
+        }
         let sink_ready = sink_ready_now(transaction).await;
         Ok(PromotedIssuerKey {
             promoted,

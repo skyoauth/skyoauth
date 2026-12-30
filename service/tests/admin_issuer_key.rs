@@ -14,7 +14,10 @@
 
 mod common;
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Mutex,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use aws_lc_rs::{
     encoding::AsDer as _,
@@ -28,13 +31,14 @@ use skyoauth_service::{
     admin::{
         AdminRequest, AdminWriteError, Audited,
         issuer_key::{
-            IssuerKeyEnrollment, PUBLICATION_WAIT, disable_issuer_key, enroll_issuer_key,
-            promote_issuer_key, retire_issuer_key,
+            self, IssuerKeyEnrollment, PUBLICATION_WAIT, PromotedIssuerKey, disable_issuer_key,
+            enroll_issuer_key, retire_issuer_key,
         },
     },
     identity::IdentityError,
     ids::test_support::SequentialIds,
     jwk::Algorithm,
+    operation::Clock,
     persistence::{
         self, PgPool,
         registry::{
@@ -44,6 +48,7 @@ use skyoauth_service::{
         },
     },
 };
+use sqlx::{AssertSqlSafe, Postgres, Transaction};
 
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0123456789ab";
 const T0: u64 = 1_790_000_000_123_456;
@@ -56,6 +61,27 @@ const KEY_AUDITOR: &str = "key_auditor";
 /// `seconds` after `T0`.
 fn at(seconds: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_micros(T0) + Duration::from_secs(seconds)
+}
+
+/// A clock a test sets.
+struct TestClock(Mutex<SystemTime>);
+
+impl Clock for TestClock {
+    fn now(&self) -> SystemTime {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// [`issuer_key::promote_issuer_key`] with a clock that stands at the
+/// request's time.
+async fn promote_issuer_key(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    kid: &str,
+    expected_revision: i64,
+) -> Result<PromotedIssuerKey, AdminWriteError> {
+    let clock = TestClock(Mutex::new(request.now));
+    issuer_key::promote_issuer_key(transaction, request, kid, expected_revision, &clock).await
 }
 
 /// A new public key on `algorithm`'s curve, as the signer writes it.
@@ -541,15 +567,19 @@ async fn an_enrollment_refuses_bad_values_and_a_known_key() {
             "{reference}: {refused:?}"
         );
     }
-    let new = IssuerKeyEnrollment {
-        valid_until: Some(at(PUBLICATION_WAIT.as_secs())),
-        ..good.clone()
-    };
-    let refused = write!(pool, &ids, KEY_SEC, 0, enroll_issuer_key(&new));
-    assert!(
-        matches!(refused, Err(AdminWriteError::InvalidKeyValidity)),
-        "{refused:?}"
-    );
+    // A nanosecond later is the same time once stored.
+    for late in [0, 1] {
+        let end = at(PUBLICATION_WAIT.as_secs()) + Duration::from_nanos(late);
+        let new = IssuerKeyEnrollment {
+            valid_until: Some(end),
+            ..good.clone()
+        };
+        let refused = write!(pool, &ids, KEY_SEC, 0, enroll_issuer_key(&new));
+        assert!(
+            matches!(refused, Err(AdminWriteError::InvalidKeyValidity)),
+            "{late}: {refused:?}"
+        );
+    }
     assert_eq!(keys(&pool).await, []);
 
     let first: Audited<IssuerKeyVersion> =
@@ -687,6 +717,76 @@ async fn an_unreadable_sink_state_stops_no_promotion_and_no_disable() {
     let stored = keys(&pool).await;
     assert_eq!(stored, [disabled.disabled.row]);
     assert_eq!(key_events(&pool).await.len(), 3);
+    db.drop([pool]).await;
+}
+
+/// A promotion that waits past the standby's end, for the key locks or for
+/// the audit chain head, changes nothing: the active key is not retired.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_promotion_that_waits_past_the_window_changes_nothing() {
+    let (db, pool) = seeded().await;
+    set_sink(&pool, true, true).await;
+    let ids = SequentialIds::default();
+    let wait = PUBLICATION_WAIT.as_secs();
+    let new = enrollment(Algorithm::Es256);
+    let first = write!(pool, &ids, KEY_SEC, 0, enroll_issuer_key(&new)).unwrap();
+    write!(
+        pool,
+        &ids,
+        KEY_SEC,
+        wait,
+        promote_issuer_key(&first.row.kid, 1)
+    )
+    .unwrap();
+    let new = IssuerKeyEnrollment {
+        valid_until: Some(at(wait + 10)),
+        ..enrollment(Algorithm::Es256)
+    };
+    let kid = write!(pool, &ids, KEY_SEC, 0, enroll_issuer_key(&new))
+        .unwrap()
+        .row
+        .kid;
+    let before = (keys(&pool).await, key_events(&pool).await);
+    let request = AdminRequest {
+        public_identity: KEY_SEC,
+        ids: &ids,
+        now: at(wait),
+    };
+
+    for lock in [
+        "SELECT kid FROM issuer_key_version FOR NO KEY UPDATE",
+        "SELECT sequence FROM audit_chain_head FOR UPDATE",
+    ] {
+        let clock = TestClock(Mutex::new(at(wait)));
+        let mut held = pool.begin().await.unwrap();
+        sqlx::query(AssertSqlSafe(lock.to_owned()))
+            .fetch_all(&mut *held)
+            .await
+            .unwrap();
+        let waiting = async {
+            let mut transaction = pool.begin().await.unwrap();
+            let result =
+                issuer_key::promote_issuer_key(&mut transaction, &request, &kid, 1, &clock).await;
+            transaction.commit().await.unwrap();
+            result
+        };
+        let release = async {
+            until_blocked(&pool).await;
+            *clock.0.lock().unwrap() = at(wait + 10);
+            held.commit().await.unwrap();
+        };
+        let (refused, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(waiting, release)
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(refused, Err(AdminWriteError::IssuerKeyNotPromotable)),
+            "{lock}: {refused:?}"
+        );
+        assert_eq!((keys(&pool).await, key_events(&pool).await), before);
+    }
     db.drop([pool]).await;
 }
 

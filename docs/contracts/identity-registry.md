@@ -721,14 +721,13 @@ slice 1a)
   current `audit_sink_config_digest`, so an endpoint that is present but
   failed validation, or a changed configuration not yet validated, is not
   configured (the digest correspondence is inferred from "validated at
-  startup" and restart-only changes). Public-signer key enrollment,
-  activation and publication MUST be refused while no sink is configured;
-  emergency disable and standby promotion MUST NOT be refused for a missing,
+  startup" and restart-only changes). Public-signer key enrollment, which
+  publishes the key, MUST be refused while no sink is configured. A key is
+  activated only by the promotion of a standby, the first key included;
+  promotion and emergency disable MUST NOT be refused for a missing,
   unvalidated or unavailable sink, which raises an alert and a local
-  append-only record. A key is activated only by the promotion of a
-  standby, the first key included, so the refusal applies to the enrollment,
-  which publishes the key, and never to an activation (lead decision,
-  2026-12-30). If the sink configuration is removed while keys are
+  append-only record (lead decision, 2026-12-30). If the sink configuration
+  is removed while keys are
   published, the instance starts degraded with an alert, and disable still
   works (public-api API-153). (design §7, §7.2; tasks §3 "Instance security
   policy", Gate M1a; ADR-002 item 4; lead decision, OQ-TM-7, OQ-TM-12,

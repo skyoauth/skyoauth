@@ -10,7 +10,10 @@ use sqlx::{FromRow, PgExecutor, Row as _, postgres::PgRow};
 
 use super::{
     Page, RegistryError, Status,
-    model::{Origin, SigningState, since_epoch, text, timestamp},
+    model::{
+        Origin, SigningState, optional_since_epoch, required_timestamp, since_epoch, text,
+        timestamp,
+    },
     updated,
 };
 
@@ -54,19 +57,13 @@ impl std::fmt::Debug for IssuerKeyVersion {
 impl FromRow<'_, PgRow> for IssuerKeyVersion {
     fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
         const ORIGIN: Origin = Origin::with_id_column("issuer_key_version", "kid");
-        let required = |column: &'static str| {
-            timestamp(row, ORIGIN, column)?.ok_or_else(|| sqlx::Error::ColumnDecode {
-                index: column.into(),
-                source: "NULL in a column that is not null".into(),
-            })
-        };
         Ok(Self {
             kid: row.try_get("kid")?,
             algorithm: row.try_get("algorithm")?,
             public_key: row.try_get("public_key")?,
             signing_key_reference: row.try_get("signing_key_reference")?,
-            published_at: required("published_at")?,
-            activate_after: required("activate_after")?,
+            published_at: required_timestamp(row, ORIGIN, "published_at")?,
+            activate_after: required_timestamp(row, ORIGIN, "activate_after")?,
             signing_state: text(row, "signing_state")?,
             valid_until: timestamp(row, ORIGIN, "valid_until")?,
             status: text(row, "status")?,
@@ -106,7 +103,7 @@ pub(crate) async fn create_issuer_key<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewIssuerKey<'_>,
 ) -> Result<IssuerKeyVersion, RegistryError> {
-    let valid_until = new.valid_until.map(since_epoch).transpose()?;
+    let valid_until = optional_since_epoch(new.valid_until)?;
     Ok(sqlx::query_as(concat!(
         "INSERT INTO issuer_key_version (kid, algorithm, public_key, signing_key_reference, \
          published_at, activate_after, signing_state, valid_until, status, revision) \
