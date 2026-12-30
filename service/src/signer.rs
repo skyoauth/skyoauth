@@ -630,8 +630,9 @@ impl SignedToken {
 }
 
 /// Whether `name` is a plain file name: 1 to [`MAX_REFERENCE_BYTES`] bytes,
-/// neither `.` nor `..`, with no `/`, `\` or NUL.
-fn is_plain_file_name(name: &str) -> bool {
+/// neither `.` nor `..`, with no `/`, `\` or NUL. An enrollment
+/// ([`crate::admin::issuer_key`]) takes only a reference that is one.
+pub(crate) fn is_plain_file_name(name: &str) -> bool {
     (1..=MAX_REFERENCE_BYTES).contains(&name.len())
         && name != "."
         && name != ".."

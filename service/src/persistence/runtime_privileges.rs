@@ -396,17 +396,15 @@ mod tests {
         // lease and replicas").
         let cursor = &entries["audit_sink_cursor"];
         assert!(cursor.select && !cursor.insert && !cursor.delete);
-        // Every table gets INSERT but these six (no route writes the
-        // issuer keys of 0013 yet, and only the provider transition, T13.9,
-        // will write the login state of 0014), and SELECT but the two of
-        // the second list.
+        // Every table gets INSERT but these five (only the provider
+        // transition, T13.9, will write the login state of 0014), and SELECT
+        // but the two of the second list.
         for (name, entry) in &entries {
             if ![
                 "schema_info",
                 "_sqlx_migrations",
                 "audit_chain_head",
                 "audit_sink_cursor",
-                "issuer_key_version",
                 "tenant_login_state",
             ]
             .contains(&name.as_str())
@@ -532,7 +530,12 @@ mod tests {
                     "revision",
                 ],
             ),
-            ("issuer_key_version", &[]),
+            // The promotion, retirement and disable of
+            // `crate::admin::issuer_key`.
+            (
+                "issuer_key_version",
+                &["signing_state", "status", "revision"],
+            ),
             // The one-time code consumption of `persistence::human` (0016).
             ("oauth_authorization_code", &["consumed_at"]),
             // The binding, approval and consumption of `persistence::human`

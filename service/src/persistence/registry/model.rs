@@ -88,6 +88,19 @@ text_enum! {
 }
 
 text_enum! {
+    /// `issuer_key_version.signing_state`, the issuing role of a public
+    /// access-token key (tasks section 3, "Key separation"; `0013`).
+    SigningState {
+        /// `active`: the one key that signs.
+        Active = "active",
+        /// `standby`: published, and must not sign.
+        Standby = "standby",
+        /// `retired`: signs no more, for good.
+        Retired = "retired",
+    }
+}
+
+text_enum! {
     /// The algorithm of an enrolled mTLS key, as
     /// [`canonical_public_identity_with_algorithm`](crate::identity::canonical_public_identity_with_algorithm)
     /// classifies it: `admin_credential.key_algorithm`,

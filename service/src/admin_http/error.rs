@@ -329,6 +329,16 @@ pub fn from_admin_write(err: &AdminWriteError) -> AdminHttpError {
         // An enable's stored destination: a refusal by the stored state.
         AdminWriteError::InvalidStoredDestination => code(ErrorCode::Conflict),
         AdminWriteError::WideningNotAcknowledged => code(ErrorCode::WideningNotAcknowledged),
+        // The issuer keys (`crate::admin::issuer_key`): a reference or a
+        // validity of the request is a refusal of its value; a missing
+        // audit sink and a key in the wrong state refusals by the stored
+        // state (and the time).
+        AdminWriteError::InvalidKeyReference | AdminWriteError::InvalidKeyValidity => {
+            code(ErrorCode::InvalidRequest)
+        }
+        AdminWriteError::AuditSinkRequired
+        | AdminWriteError::IssuerKeyNotPromotable
+        | AdminWriteError::IssuerKeyNotRetirable => code(ErrorCode::Conflict),
         // The gate is on and the write has no operation kind to go pending
         // in (a conflict with the instance policy). No write returns it since
         // every gated write has its kind (the grant list additions last,
@@ -635,6 +645,11 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | AdminWriteError::InvalidConstraintSchema
             | AdminWriteError::UnknownResourceDimension
             | AdminWriteError::RequiredDimensionInUse
+            | AdminWriteError::InvalidKeyReference
+            | AdminWriteError::InvalidKeyValidity
+            | AdminWriteError::AuditSinkRequired
+            | AdminWriteError::IssuerKeyNotPromotable
+            | AdminWriteError::IssuerKeyNotRetirable
             | AdminWriteError::Id(_)),
         ) => from_admin_write(err),
         // Every other variant, named so that a new one fails the build.
@@ -656,6 +671,11 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | AdminWriteError::InvalidConstraintSchema
             | AdminWriteError::UnknownResourceDimension
             | AdminWriteError::RequiredDimensionInUse
+            | AdminWriteError::InvalidKeyReference
+            | AdminWriteError::InvalidKeyValidity
+            | AdminWriteError::AuditSinkRequired
+            | AdminWriteError::IssuerKeyNotPromotable
+            | AdminWriteError::IssuerKeyNotRetirable
             | AdminWriteError::PublicKey(_)
             | AdminWriteError::Id(_)),
         )
@@ -677,6 +697,11 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | AdminWriteError::InvalidConstraintSchema
             | AdminWriteError::UnknownResourceDimension
             | AdminWriteError::RequiredDimensionInUse
+            | AdminWriteError::InvalidKeyReference
+            | AdminWriteError::InvalidKeyValidity
+            | AdminWriteError::AuditSinkRequired
+            | AdminWriteError::IssuerKeyNotPromotable
+            | AdminWriteError::IssuerKeyNotRetirable
             | AdminWriteError::PublicKey(_)
             | AdminWriteError::Id(_)),
         ) => from_admin_write(err),
@@ -696,6 +721,11 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | AdminWriteError::InvalidConstraintSchema
             | AdminWriteError::UnknownResourceDimension
             | AdminWriteError::RequiredDimensionInUse
+            | AdminWriteError::InvalidKeyReference
+            | AdminWriteError::InvalidKeyValidity
+            | AdminWriteError::AuditSinkRequired
+            | AdminWriteError::IssuerKeyNotPromotable
+            | AdminWriteError::IssuerKeyNotRetirable
             | AdminWriteError::PublicKey(_)
             | AdminWriteError::Id(_)),
         ) => from_admin_write(err),
@@ -1086,7 +1116,7 @@ mod tests {
                 .into_iter()
                 .map(|(err, expected)| (AdminWriteError::Registry(err), expected)),
         );
-        check(from_admin_write, rows, 20);
+        check(from_admin_write, rows, 25);
     }
 
     /// Every [`AdminWriteError`] but a registry error, with its response.
@@ -1110,6 +1140,11 @@ mod tests {
             (AdminWriteError::InvalidConstraintSchema, INVALID),
             (AdminWriteError::UnknownResourceDimension, CONFLICT),
             (AdminWriteError::RequiredDimensionInUse, CONFLICT),
+            (AdminWriteError::InvalidKeyReference, INVALID),
+            (AdminWriteError::InvalidKeyValidity, INVALID),
+            (AdminWriteError::AuditSinkRequired, CONFLICT),
+            (AdminWriteError::IssuerKeyNotPromotable, CONFLICT),
+            (AdminWriteError::IssuerKeyNotRetirable, CONFLICT),
             (AdminWriteError::Id(IdError::SourceFailed), SERVER),
             (AdminWriteError::Id(IdError::Exhausted), SERVER),
         ]

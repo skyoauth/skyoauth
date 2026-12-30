@@ -1,0 +1,203 @@
+//! The public access-token signer's key rows, `issuer_key_version` (`0013`,
+//! with the rules of `0019`). The writers are bare, as the other registry
+//! writers are: they authorize no one, append no audit event and know no
+//! life-cycle rule beyond the database's, so only the writes of
+//! [`crate::admin::issuer_key`] call them.
+
+use std::time::SystemTime;
+
+use sqlx::{FromRow, PgExecutor, Row as _, postgres::PgRow};
+
+use super::{
+    Page, RegistryError, Status,
+    model::{
+        Origin, SigningState, optional_since_epoch, required_timestamp, since_epoch, text,
+        timestamp,
+    },
+    updated,
+};
+
+/// One `issuer_key_version` row.
+///
+/// `Debug` shows every column but the reference: no column holds a secret,
+/// and the reference names a file of the deployment.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IssuerKeyVersion {
+    pub kid: String,
+    /// The JWS name of the signature algorithm, as stored.
+    pub algorithm: String,
+    /// DER `SubjectPublicKeyInfo`.
+    pub public_key: Vec<u8>,
+    pub signing_key_reference: String,
+    pub published_at: SystemTime,
+    /// The key may be promoted from this time on.
+    pub activate_after: SystemTime,
+    pub signing_state: SigningState,
+    /// The end of the key's validity, `None` for none.
+    pub valid_until: Option<SystemTime>,
+    pub status: Status,
+    pub revision: i64,
+}
+
+impl std::fmt::Debug for IssuerKeyVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuerKeyVersion")
+            .field("kid", &self.kid)
+            .field("algorithm", &self.algorithm)
+            .field("published_at", &self.published_at)
+            .field("activate_after", &self.activate_after)
+            .field("signing_state", &self.signing_state)
+            .field("valid_until", &self.valid_until)
+            .field("status", &self.status)
+            .field("revision", &self.revision)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FromRow<'_, PgRow> for IssuerKeyVersion {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        const ORIGIN: Origin = Origin::with_id_column("issuer_key_version", "kid");
+        Ok(Self {
+            kid: row.try_get("kid")?,
+            algorithm: row.try_get("algorithm")?,
+            public_key: row.try_get("public_key")?,
+            signing_key_reference: row.try_get("signing_key_reference")?,
+            published_at: required_timestamp(row, ORIGIN, "published_at")?,
+            activate_after: required_timestamp(row, ORIGIN, "activate_after")?,
+            signing_state: text(row, "signing_state")?,
+            valid_until: timestamp(row, ORIGIN, "valid_until")?,
+            status: text(row, "status")?,
+            revision: row.try_get("revision")?,
+        })
+    }
+}
+
+/// The input of [`create_issuer_key`]: a new row, which starts `standby`
+/// and `enabled`.
+pub(crate) struct NewIssuerKey<'a> {
+    pub(crate) kid: &'a str,
+    pub(crate) algorithm: &'a str,
+    pub(crate) public_key: &'a [u8],
+    pub(crate) signing_key_reference: &'a str,
+    pub(crate) published_at: SystemTime,
+    pub(crate) activate_after: SystemTime,
+    pub(crate) valid_until: Option<SystemTime>,
+}
+
+macro_rules! columns {
+    () => {
+        concat!(
+            "kid, algorithm, public_key, signing_key_reference, ",
+            super::micros!("published_at"),
+            ", ",
+            super::micros!("activate_after"),
+            ", signing_state, ",
+            super::micros!("valid_until"),
+            ", status, revision"
+        )
+    };
+}
+
+/// Inserts `new` as an enabled standby key at revision 1.
+pub(crate) async fn create_issuer_key<'e>(
+    executor: impl PgExecutor<'e>,
+    new: &NewIssuerKey<'_>,
+) -> Result<IssuerKeyVersion, RegistryError> {
+    let valid_until = optional_since_epoch(new.valid_until)?;
+    Ok(sqlx::query_as(concat!(
+        "INSERT INTO issuer_key_version (kid, algorithm, public_key, signing_key_reference, \
+         published_at, activate_after, signing_state, valid_until, status, revision) \
+         VALUES ($1, $2, $3, $4, timestamptz 'epoch' + $5::interval, \
+         timestamptz 'epoch' + $6::interval, 'standby', \
+         timestamptz 'epoch' + $7::interval, 'enabled', 1) RETURNING ",
+        columns!()
+    ))
+    .bind(new.kid)
+    .bind(new.algorithm)
+    .bind(new.public_key)
+    .bind(new.signing_key_reference)
+    .bind(since_epoch(new.published_at)?)
+    .bind(since_epoch(new.activate_after)?)
+    .bind(valid_until)
+    .fetch_one(executor)
+    .await?)
+}
+
+/// Reads a key by `kid`.
+pub async fn get_issuer_key<'e>(
+    executor: impl PgExecutor<'e>,
+    kid: &str,
+) -> Result<IssuerKeyVersion, RegistryError> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM issuer_key_version WHERE kid = $1"
+    ))
+    .bind(kid)
+    .fetch_optional(executor)
+    .await?
+    .ok_or(RegistryError::NotFound)
+}
+
+/// Lists keys by `kid`, byte-wise.
+pub async fn list_issuer_keys<'e>(
+    executor: impl PgExecutor<'e>,
+    page: Page<'_>,
+) -> Result<Vec<IssuerKeyVersion>, RegistryError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM issuer_key_version WHERE $1::text IS NULL OR kid > $1 COLLATE \"C\" \
+         ORDER BY kid COLLATE \"C\" LIMIT $2"
+    ))
+    .bind(page.after_id())
+    .bind(i64::from(page.limit()))
+    .fetch_all(executor)
+    .await?)
+}
+
+/// Every key that is not retired, by `kid`, locked `FOR NO KEY UPDATE` in
+/// that order: what a write that changes which key is active takes, so that
+/// two of them run one after the other. The lock conflicts with the
+/// `FOR SHARE` an issuance takes on the active key's row.
+pub(crate) async fn lock_unretired_issuer_keys<'e>(
+    executor: impl PgExecutor<'e>,
+) -> Result<Vec<IssuerKeyVersion>, RegistryError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM issuer_key_version WHERE signing_state <> 'retired' \
+         ORDER BY kid COLLATE \"C\" FOR NO KEY UPDATE"
+    ))
+    .fetch_all(executor)
+    .await?)
+}
+
+/// Sets the signing state or the status, those given, of the key `kid` at
+/// `expected_revision`, and advances its revision by one. A missing key is
+/// [`RegistryError::NotFound`], another revision
+/// [`RegistryError::StaleRevision`].
+pub(crate) async fn update_issuer_key<'e>(
+    executor: impl PgExecutor<'e>,
+    kid: &str,
+    expected_revision: i64,
+    signing_state: Option<SigningState>,
+    status: Option<Status>,
+) -> Result<IssuerKeyVersion, RegistryError> {
+    let row = sqlx::query(concat!(
+        "WITH updated AS (UPDATE issuer_key_version SET \
+         signing_state = coalesce($3, signing_state), status = coalesce($4, status), \
+         revision = revision + 1 WHERE kid = $1 AND revision = $2 RETURNING ",
+        columns!(),
+        ") SELECT updated.*, updated.kid AS id, \
+         EXISTS (SELECT FROM issuer_key_version WHERE kid = $1) AS found \
+         FROM (SELECT) AS one LEFT JOIN updated ON true"
+    ))
+    .bind(kid)
+    .bind(expected_revision)
+    .bind(signing_state.map(SigningState::as_str))
+    .bind(status.map(Status::as_str))
+    .fetch_one(executor)
+    .await?;
+    updated(&row)
+}

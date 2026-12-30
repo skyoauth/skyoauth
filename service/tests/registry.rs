@@ -225,7 +225,7 @@ async fn registry_constraint_names_match_the_catalog() {
                    'human_authentication', 'browser_flow_binding', 'oidc_transaction',
                    'session', 'oauth_authorization_request', 'oauth_authorization_code',
                    'cli_refresh_family', 'cli_refresh_credential',
-                   'policy_revision']::regclass[]))
+                   'policy_revision', 'issuer_key_version']::regclass[]))
             OR contypid = ANY(ARRAY[
                    'skyoauth_scope_list', 'skyoauth_profile_list',
                    'skyoauth_string_list']::regtype[])

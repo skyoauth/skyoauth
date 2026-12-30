@@ -474,6 +474,7 @@ mod event_actions;
 mod events;
 mod grant;
 mod instance;
+mod issuer_key;
 pub mod mirror;
 mod model;
 mod operation;
@@ -574,6 +575,10 @@ pub(crate) use instance::{create_egress_allowlist_entry, update_egress_allowlist
 // Crate-private: the admin API's tenant object reads the policy's two
 // mirrors with it (S10a-5).
 pub(crate) use instance::get_tenant_policy_mirrors;
+pub use issuer_key::{IssuerKeyVersion, get_issuer_key, list_issuer_keys};
+pub(crate) use issuer_key::{
+    NewIssuerKey, create_issuer_key, lock_unretired_issuer_keys, update_issuer_key,
+};
 pub use model::{
     ActivationState, AdminRole, AssertionProfile, AudienceTenantAssignment,
     AudienceTenantAssignmentChanges, BindingProfile, EgressAllowlistEntry, EgressPurpose,
@@ -584,9 +589,9 @@ pub use model::{
     PrincipalBindingChanges, PrincipalKind, PrincipalPatch, Profile, Rendered, ReplayMode,
     ResourceAction, ResourceActionChanges, ResourceServer, ResourceServerChanges,
     ResourceServerChecker, ResourceServerCheckerChanges, ServiceGrant, ServiceGrantChanges,
-    ServiceIdentity, ServiceIdentityChanges, Status, Tenant, TenantPatch, TrustKeyset,
-    TrustKeysetChanges, TrustKeysetVersion, TrustSource, TrustSourceChanges, TrustSourceKind,
-    UnknownValue,
+    ServiceIdentity, ServiceIdentityChanges, SigningState, Status, Tenant, TenantPatch,
+    TrustKeyset, TrustKeysetChanges, TrustKeysetVersion, TrustSource, TrustSourceChanges,
+    TrustSourceKind, UnknownValue,
 };
 pub(crate) use model::{EARLIEST_MICROSECONDS, LATEST_MICROSECONDS, floor_to_microsecond};
 // The row helpers `crate::persistence::human` reads and writes its rows
