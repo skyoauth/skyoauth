@@ -18,8 +18,11 @@ use sqlx::{Connection, PgPool};
 
 use std::time::Duration;
 
-use super::config::RUNTIME_ROLE_VAR;
-use super::start_checks::{RoleCheckError, RoleReport, RoleSubject, RoleViolation, check_role};
+use super::config::{EXCHANGE_ROLE_VAR, RUNTIME_ROLE_VAR};
+use super::start_checks::{
+    Privileges, RoleCheckError, RoleReport, RoleSubject, RoleViolation, check_role,
+    check_role_against, is_intended_writer,
+};
 use super::{MIGRATE_LOCK_WAIT, lock_timeout_setting};
 
 /// The grants step's SQL, run in one transaction: a dedicated
@@ -31,6 +34,9 @@ use super::{MIGRATE_LOCK_WAIT, lock_timeout_setting};
 /// same transaction.
 const RUNTIME_PRIVILEGES_SQL: &str = include_str!("runtime_privileges.sql");
 
+/// The exchange role's grants step (the Q-roles matrix; see the file).
+const EXCHANGE_PRIVILEGES_SQL: &str = include_str!("exchange_privileges.sql");
+
 /// The privilege table of the grants file: the JSON text of its
 /// `$expected$` literal, one entry per table of the schema with `select`,
 /// `insert` and `delete` (table-level) and `update` (the columns granted
@@ -38,10 +44,19 @@ const RUNTIME_PRIVILEGES_SQL: &str = include_str!("runtime_privileges.sql");
 /// it to its catalog query as its expectation, so the file is the one
 /// source of truth for both.
 pub(super) fn expected_privileges_json() -> &'static str {
+    expected_literal(RUNTIME_PRIVILEGES_SQL)
+}
+
+/// The privilege table of the exchange grants file, in the same shape; a
+/// table it does not list is one the exchange role holds nothing on.
+pub(super) fn expected_exchange_privileges_json() -> &'static str {
+    expected_literal(EXCHANGE_PRIVILEGES_SQL)
+}
+
+fn expected_literal(sql: &'static str) -> &'static str {
     // The literal is part of the embedded file, so this either always
     // finds it or never does; the unit tests below pin that it does.
-    RUNTIME_PRIVILEGES_SQL
-        .split_once("$expected$\n")
+    sql.split_once("$expected$\n")
         .and_then(|(_, rest)| rest.split_once("\n$expected$"))
         .map(|(json, _)| json)
         .expect("the grants file has a closed $expected$ literal")
@@ -136,6 +151,98 @@ pub async fn check_runtime_role(pool: &PgPool, runtime_role: &str) -> Result<(),
     }
 }
 
+/// Why `migrate` refuses the exchange role before migrating.
+#[derive(Debug)]
+pub enum ExchangeRoleError {
+    /// No role of that name exists.
+    NotFound,
+    /// The exchange role is the runtime role, or one is a member of the
+    /// other.
+    NotSeparate,
+    /// The exchange role is the migrate role or a member of it.
+    MemberOfMigrateRole,
+    /// The exchange role is a superuser, or a member of one.
+    Superuser,
+    /// The exchange role has `CREATEROLE`, or is a member of a role that
+    /// has it.
+    CreateRole,
+    /// The check itself failed.
+    Database(sqlx::Error),
+}
+
+impl fmt::Display for ExchangeRoleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let problem = match self {
+            Self::NotFound => {
+                "names a role that does not exist; create it first (a NOLOGIN group role)"
+            }
+            Self::NotSeparate => {
+                "and SKYOAUTH_DATABASE_RUNTIME_ROLE name the same role, or one is a member \
+                 of the other; the exchange role must be separate"
+            }
+            Self::MemberOfMigrateRole => "names the migrate URL's role or a member of it",
+            Self::Superuser => "names a superuser or a member of one",
+            Self::CreateRole => "names a role with CREATEROLE or a member of one",
+            Self::Database(err) => {
+                return write!(f, "cannot check {EXCHANGE_ROLE_VAR}: {err}");
+            }
+        };
+        write!(f, "{EXCHANGE_ROLE_VAR} {problem}; nothing was migrated")
+    }
+}
+
+impl std::error::Error for ExchangeRoleError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Database(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<sqlx::Error> for ExchangeRoleError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Database(err)
+    }
+}
+
+const CHECK_EXCHANGE_ROLE: &str = "\
+    SELECT pg_catalog.pg_has_role(e.oid, r.oid, 'MEMBER') \
+            OR pg_catalog.pg_has_role(r.oid, e.oid, 'MEMBER') AS shared \
+    FROM pg_catalog.pg_roles AS e, pg_catalog.pg_roles AS r \
+    WHERE e.rolname = $1 AND r.rolname = $2";
+
+/// Refuses an exchange role that [`check_runtime_role`] would refuse as the
+/// runtime role, or that is not separate from `runtime_role` (which it
+/// accepted). `migrate` calls it before migrating.
+pub async fn check_exchange_role(
+    pool: &PgPool,
+    exchange_role: &str,
+    runtime_role: &str,
+) -> Result<(), ExchangeRoleError> {
+    check_runtime_role(pool, exchange_role)
+        .await
+        .map_err(|err| match err {
+            RuntimeRoleError::NotFound => ExchangeRoleError::NotFound,
+            RuntimeRoleError::IsMigrateRole | RuntimeRoleError::MemberOfMigrateRole => {
+                ExchangeRoleError::MemberOfMigrateRole
+            }
+            RuntimeRoleError::Superuser => ExchangeRoleError::Superuser,
+            RuntimeRoleError::CreateRole => ExchangeRoleError::CreateRole,
+            RuntimeRoleError::Database(err) => ExchangeRoleError::Database(err),
+        })?;
+    let shared: Option<bool> = sqlx::query_scalar(CHECK_EXCHANGE_ROLE)
+        .bind(exchange_role)
+        .bind(runtime_role)
+        .fetch_optional(pool)
+        .await?;
+    match shared {
+        None => Err(ExchangeRoleError::NotFound),
+        Some(true) => Err(ExchangeRoleError::NotSeparate),
+        Some(false) => Ok(()),
+    }
+}
+
 /// Why the grants step failed. Either way it granted nothing: the
 /// transaction was rolled back.
 #[derive(Debug)]
@@ -149,6 +256,8 @@ pub enum GrantsStepError {
     /// grants, in the same transaction: its privileges differ from the
     /// grants file, or it could reach the tables by another route.
     Refused(Vec<RoleViolation>),
+    /// The same for the exchange role, against the exchange matrix.
+    ExchangeRefused(Vec<RoleViolation>),
 }
 
 impl GrantsStepError {
@@ -156,7 +265,7 @@ impl GrantsStepError {
     pub fn database_error(&self) -> Option<&sqlx::Error> {
         match self {
             Self::Database(err) => Some(err),
-            Self::Refused(_) => None,
+            Self::Refused(_) | Self::ExchangeRefused(_) => None,
         }
     }
 }
@@ -174,6 +283,15 @@ impl fmt::Display for GrantsStepError {
                 )?;
                 super::start_checks::write_list(f, violations)
             }
+            Self::ExchangeRefused(violations) => {
+                write!(
+                    f,
+                    "exchange grants step: after granting, the role check refuses the \
+                     exchange role, or its privileges differ from the exchange grants \
+                     file; rolled back, nothing was granted: "
+                )?;
+                super::start_checks::write_list(f, violations)
+            }
         }
     }
 }
@@ -182,7 +300,7 @@ impl std::error::Error for GrantsStepError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Database(err) => err.source(),
-            Self::Refused(_) => None,
+            Self::Refused(_) | Self::ExchangeRefused(_) => None,
         }
     }
 }
@@ -218,6 +336,26 @@ pub async fn apply_runtime_privileges_within(
     runtime_role: &str,
     lock_wait: Duration,
 ) -> Result<RoleReport, GrantsStepError> {
+    grant_runtime(pool, runtime_role, None, lock_wait).await
+}
+
+/// [`apply_runtime_privileges`] beside the exchange role `exchange_role`,
+/// whose insert of consumed assertions is then not a warning
+/// ([`is_intended_writer`]).
+pub async fn apply_runtime_privileges_beside(
+    pool: &PgPool,
+    runtime_role: &str,
+    exchange_role: Option<&str>,
+) -> Result<RoleReport, GrantsStepError> {
+    grant_runtime(pool, runtime_role, exchange_role, MIGRATE_LOCK_WAIT).await
+}
+
+async fn grant_runtime(
+    pool: &PgPool,
+    runtime_role: &str,
+    exchange_role: Option<&str>,
+    lock_wait: Duration,
+) -> Result<RoleReport, GrantsStepError> {
     let mut conn = pool.acquire().await?;
     let mut tx = conn.begin().await?;
     sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, true)")
@@ -232,7 +370,7 @@ pub async fn apply_runtime_privileges_within(
         .execute(&mut *tx)
         .await?;
     // R2 step 4: R8's role check, on the grants just made, before commit.
-    let report = match check_role(&mut tx, RoleSubject::Named(runtime_role)).await {
+    let mut report = match check_role(&mut tx, RoleSubject::Named(runtime_role)).await {
         Ok(report) => report,
         Err(RoleCheckError::Violations(violations)) => {
             // Dropping the transaction would roll it back too; a failed
@@ -242,9 +380,63 @@ pub async fn apply_runtime_privileges_within(
         }
         Err(RoleCheckError::Database(err)) => return Err(err.into()),
     };
+    if let Some(exchange_role) = exchange_role {
+        let intended = [exchange_role.to_owned()];
+        report
+            .notices
+            .retain(|warning| !is_intended_writer(warning, &intended));
+    }
     tx.commit().await?;
     for warning in &report.notices {
         tracing::warn!(runtime_role, "grants step: {warning}");
+    }
+    Ok(report)
+}
+
+/// Applies the exchange grants step to `exchange_role` in one transaction,
+/// on the migrate role's connection, after [`apply_runtime_privileges`] has
+/// granted `runtime_role`, and verifies it with the role check against the
+/// exchange matrix before it commits. It fails, and grants nothing, for an
+/// exchange role that does not exist, is not separate from the runtime and
+/// migrate roles, or that the role check refuses.
+pub async fn apply_exchange_privileges(
+    pool: &PgPool,
+    exchange_role: &str,
+    runtime_role: &str,
+) -> Result<RoleReport, GrantsStepError> {
+    let mut conn = pool.acquire().await?;
+    let mut tx = conn.begin().await?;
+    for (setting, value) in [
+        ("lock_timeout", lock_timeout_setting(MIGRATE_LOCK_WAIT)),
+        ("skyoauth.exchange_role", exchange_role.to_owned()),
+        ("skyoauth.runtime_role", runtime_role.to_owned()),
+    ] {
+        sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
+            .bind(setting)
+            .bind(value)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::raw_sql(EXCHANGE_PRIVILEGES_SQL)
+        .execute(&mut *tx)
+        .await?;
+    let checked = check_role_against(
+        &mut tx,
+        RoleSubject::Named(exchange_role),
+        Privileges::Exchange,
+    )
+    .await;
+    let report = match checked {
+        Ok(report) => report,
+        Err(RoleCheckError::Violations(violations)) => {
+            let _ = tx.rollback().await;
+            return Err(GrantsStepError::ExchangeRefused(violations));
+        }
+        Err(RoleCheckError::Database(err)) => return Err(err.into()),
+    };
+    tx.commit().await?;
+    for warning in &report.notices {
+        tracing::warn!(exchange_role, "exchange grants step: {warning}");
     }
     Ok(report)
 }
@@ -329,6 +521,47 @@ mod tests {
         "trust_keyset_version",
         "trust_source",
     ];
+
+    /// Q-roles: the exchange role reads authority rows, inserts consumed
+    /// assertions, which it cannot read, and nothing else.
+    #[test]
+    fn the_exchange_matrix_writes_only_consumed_assertions() {
+        let entries: BTreeMap<String, Entry> =
+            serde_json::from_str(expected_exchange_privileges_json()).expect("JSON");
+        for (name, entry) in &entries {
+            assert!(CLASSIFIED.contains(&name.as_str()), "{name}");
+            assert!(!entry.delete && entry.update.is_empty(), "{name}");
+            let consumed = name == "consumed_assertion";
+            assert_eq!(
+                (entry.select, entry.insert),
+                (!consumed, consumed),
+                "{name}"
+            );
+        }
+        let names: Vec<&str> = entries.keys().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "_sqlx_migrations",
+                "audience_tenant_assignment",
+                "consumed_assertion",
+                "egress_allowlist_entry",
+                "principal",
+                "principal_binding",
+                "resource_action",
+                "resource_server",
+                "service_grant",
+                "service_grant_binding",
+                "service_grant_resource_server",
+                "service_identity",
+                "service_identity_resource_server",
+                "tenant",
+                "trust_keyset",
+                "trust_keyset_version",
+                "trust_source",
+            ]
+        );
+    }
 
     #[test]
     fn the_grants_file_classifies_the_tables_of_section_4() {

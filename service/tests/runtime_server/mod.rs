@@ -103,6 +103,9 @@ pub fn server_command(url: Option<&str>) -> Command {
         .env_remove("SKYOAUTH_SIGNATURE_ALGORITHMS")
         .env_remove("SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING")
         .env_remove("SKYOAUTH_SIGNING_KEY_DIR")
+        .env_remove("SKYOAUTH_DATABASE_EXCHANGE_URL")
+        .env_remove("SKYOAUTH_DATABASE_EXCHANGE_ROLE")
+        .env_remove("SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS")
         .env_remove("SKYOAUTH_ADMIN_ADDR")
         .env_remove("SKYOAUTH_ADMIN_TLS_CERT_FILE")
         .env_remove("SKYOAUTH_ADMIN_TLS_KEY_FILE")
@@ -354,6 +357,17 @@ impl RuntimeDb {
             url,
             password,
         }
+    }
+
+    /// An exchange role as `migrate` grants it, on a login of its own, and
+    /// the server's `SKYOAUTH_DATABASE_EXCHANGE_URL` for it.
+    #[allow(dead_code, reason = "not every test binary issues tokens")]
+    pub async fn exchange_url(&mut self) -> String {
+        let (login, _) = self.db.create_login_role().await;
+        persistence::apply_exchange_privileges(&self.pool, &login, &self.runtime_role)
+            .await
+            .unwrap();
+        login_url(&self.db, &self.pool, &login).await.1
     }
 
     async fn migrated() -> (TestDb, PgPool) {

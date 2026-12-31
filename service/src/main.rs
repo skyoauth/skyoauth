@@ -109,12 +109,19 @@ const USAGE: &str = "usage: skyoauth-service [migrate]
                 the replay digest keys from that JSON file before it
                 connects and refuses to start when the file or a key file
                 it names is invalid; with $SKYOAUTH_SIGNING_KEY_DIR set (an
-                absolute path), loads the active issuer key from that
-                directory and alerts when it cannot
+                absolute path), requires the exchange role's
+                $SKYOAUTH_DATABASE_EXCHANGE_URL
+                ($SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS, default 10),
+                expects $SKYOAUTH_DATABASE_EXCHANGE_ROLE, when set, to
+                insert consumed assertions (set it on every replica),
+                loads the active issuer key from that directory and alerts
+                when it cannot
   migrate       apply pending database migrations, then exit: with
                 $SKYOAUTH_DATABASE_MIGRATE_URL, and then grant the runtime
-                role $SKYOAUTH_DATABASE_RUNTIME_ROLE its privileges; without
-                it, with $SKYOAUTH_DATABASE_URL, granting nothing";
+                role $SKYOAUTH_DATABASE_RUNTIME_ROLE its privileges, and
+                $SKYOAUTH_DATABASE_EXCHANGE_ROLE, when set, the exchange
+                privileges; without it, with $SKYOAUTH_DATABASE_URL,
+                granting nothing";
 
 /// Runs [`run`] on the server runtime ([`server_runtime`], which pins its
 /// blocking pool; `docs/proposals/s7-admin-listener.md`, section 2(a)). A
@@ -286,6 +293,14 @@ async fn serve() -> Result<(), String> {
     // (M2 WP9 will digest under them).
     let _replay_keys = replay_keys().await?;
     let signing_key_dir = signing_key_dir()?;
+    // A token-issuing replica also connects as the exchange role.
+    let exchange = match signing_key_dir {
+        None => None,
+        Some(_) => Some(
+            DatabaseConfig::exchange_from_env()
+                .map_err(|err| format!("the server refuses to start: {err}"))?,
+        ),
+    };
     tracing::info!(database = ?config, "connecting");
     let refused = |err: persistence::StartError| format!("the server refuses to start: {err}");
     let runtime = tokio::select! {
@@ -311,15 +326,53 @@ async fn serve() -> Result<(), String> {
             return Ok(());
         }
     };
-    for notice in &start.notices {
-        tracing::warn!("{notice}");
-    }
     tracing::info!(schema = %start.schema, "start checks passed");
     // The JWKS reads on connections of its own: the route is
     // unauthenticated, and takes none from the listeners, the socket or the
     // audit sink.
     let jwks_pool = runtime.side_pool(skyoauth_service::JWKS_POOL_SIZE);
     let pool = runtime.into_pool();
+    // Held while the server runs; no route exchanges yet (M2 WP6).
+    // The exchange group role, where the deployment names it: then the only
+    // expected writer. Otherwise a token-issuing replica takes the roles of
+    // its exchange login.
+    let mut intended_writers: Vec<String> = std::env::var(persistence::EXCHANGE_ROLE_VAR)
+        .into_iter()
+        .filter(|role| !role.is_empty())
+        .collect();
+    let _exchange_pool = match exchange {
+        None => None,
+        Some(exchange) => {
+            let opened = tokio::select! {
+                opened = open_exchange_pool(&exchange, &pool) => Some(opened),
+                () = &mut shutdown => None,
+            };
+            match opened {
+                Some(Ok((opened, roles))) => {
+                    if intended_writers.is_empty() {
+                        intended_writers = roles;
+                    }
+                    Some(opened)
+                }
+                Some(Err(err)) => {
+                    pool.close().await;
+                    return Err(err);
+                }
+                None => {
+                    tracing::info!("stop signal received on the exchange pool; not serving");
+                    pool.close().await;
+                    return Ok(());
+                }
+            }
+        }
+    };
+    // The runtime role's warnings, once the exchange role, whose insert of
+    // consumed assertions is expected, is known.
+    for notice in &start.notices {
+        if !persistence::is_intended_writer(notice, &intended_writers) {
+            tracing::warn!("{notice}");
+        }
+    }
     // Both listeners are bound before the mirror and served only after it
     // and the sink task's start: a start that cannot bind either writes
     // nothing to the policy row. The socket first, after the checks, so no
@@ -796,6 +849,40 @@ async fn replay_keys() -> Result<Option<ReplayKeys>, String> {
         "replay digest keys read from {REPLAY_KEYS_FILE_VAR}"
     );
     Ok(Some(keys))
+}
+
+/// The pool of the exchange role, after R8's start checks against the
+/// exchange matrix, and the roles its login is a member of. Refused unless
+/// it reaches the database and schema that `runtime`, the checked runtime
+/// pool, does ([`persistence::RuntimePool::check_beside`]): the exchange
+/// must read the authority the admin paths write.
+#[cfg(unix)]
+async fn open_exchange_pool(
+    config: &DatabaseConfig,
+    runtime: &PgPool,
+) -> Result<(PgPool, Vec<String>), String> {
+    let refused = |err: persistence::StartError| {
+        let err = persistence::StartError::Exchange(Box::new(err));
+        format!("the server refuses to start: {err}")
+    };
+    let exchange = persistence::open_exchange(config).await.map_err(refused)?;
+    let report = match exchange.check().await {
+        Ok(report) => report,
+        Err(err) => {
+            exchange.pool().close().await;
+            return Err(refused(err));
+        }
+    };
+    for notice in &report.notices {
+        tracing::warn!("exchange role: {notice}");
+    }
+    match exchange.check_beside(runtime).await {
+        Ok(roles) => Ok((exchange.into_pool(), roles)),
+        Err(err) => {
+            exchange.pool().close().await;
+            Err(format!("the server refuses to start: {err}"))
+        }
+    }
 }
 
 /// The signing key directory (`SKYOAUTH_SIGNING_KEY_DIR`; U3): set, this
@@ -1342,7 +1429,7 @@ async fn migrate() -> Result<(), String> {
     let pool = persistence::connect(config.database())
         .await
         .map_err(|err| format!("cannot connect to the database: {err}"))?;
-    let result = migrate_and_grant(&pool, runtime_role).await;
+    let result = migrate_and_grant(&pool, runtime_role, config.exchange_role()).await;
     pool.close().await;
     result?;
     let version = persistence::MIGRATOR.iter().map(|m| m.version).max();
@@ -1353,20 +1440,34 @@ async fn migrate() -> Result<(), String> {
 async fn migrate_and_grant(
     pool: &persistence::PgPool,
     runtime_role: Option<&str>,
+    exchange_role: Option<&str>,
 ) -> Result<(), String> {
     if let Some(role) = runtime_role {
         persistence::check_runtime_role(pool, role)
             .await
             .map_err(|err| err.to_string())?;
+        if let Some(exchange) = exchange_role {
+            persistence::check_exchange_role(pool, exchange, role)
+                .await
+                .map_err(|err| err.to_string())?;
+        }
     }
     persistence::migrate(pool)
         .await
         .map_err(|err| format!("migration failed: {err}"))?;
     if let Some(role) = runtime_role {
-        persistence::apply_runtime_privileges(pool, role)
+        persistence::apply_runtime_privileges_beside(pool, role, exchange_role)
             .await
             .map_err(|err| format!("granting the runtime role its privileges failed: {err}"))?;
         tracing::info!(runtime_role = role, "runtime role privileges applied");
+        if let Some(exchange) = exchange_role {
+            persistence::apply_exchange_privileges(pool, exchange, role)
+                .await
+                .map_err(|err| {
+                    format!("granting the exchange role its privileges failed: {err}")
+                })?;
+            tracing::info!(exchange_role = exchange, "exchange role privileges applied");
+        }
     }
     Ok(())
 }

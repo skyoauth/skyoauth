@@ -98,24 +98,25 @@ mod start_checks;
 
 pub use config::{
     ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR, ACQUIRE_TIMEOUT_VAR, ConfigError, DATABASE_URL_VAR,
-    DatabaseConfig, MAX_CONNECTIONS_VAR, MIGRATE_URL_VAR, MigrateConfig, Purpose, QUERY_KEYS,
-    RUNTIME_ROLE_VAR, SIGNATURE_ALGORITHMS_VAR, SINGLE_ACTOR_MODE_VAR,
-    acknowledge_algorithms_widening_from_env, acknowledge_algorithms_widening_from_lookup,
-    signature_algorithms_from_env, signature_algorithms_from_lookup, single_actor_mode_from_env,
-    single_actor_mode_from_lookup,
+    DatabaseConfig, EXCHANGE_MAX_CONNECTIONS_VAR, EXCHANGE_ROLE_VAR, EXCHANGE_URL_VAR,
+    MAX_CONNECTIONS_VAR, MIGRATE_URL_VAR, MigrateConfig, Purpose, QUERY_KEYS, RUNTIME_ROLE_VAR,
+    SIGNATURE_ALGORITHMS_VAR, SINGLE_ACTOR_MODE_VAR, acknowledge_algorithms_widening_from_env,
+    acknowledge_algorithms_widening_from_lookup, signature_algorithms_from_env,
+    signature_algorithms_from_lookup, single_actor_mode_from_env, single_actor_mode_from_lookup,
 };
 // The server runtime's sizing test (`crate::runtime`).
 #[cfg(test)]
 pub(crate) use config::MAX_CONNECTIONS;
 pub use runtime_privileges::{
-    GrantsStepError, RuntimeRoleError, apply_runtime_privileges, apply_runtime_privileges_within,
-    check_runtime_role,
+    ExchangeRoleError, GrantsStepError, RuntimeRoleError, apply_exchange_privileges,
+    apply_runtime_privileges, apply_runtime_privileges_beside, apply_runtime_privileges_within,
+    check_exchange_role, check_runtime_role,
 };
 pub use sqlx::{PgPool, migrate::MigrateError};
 pub use start_checks::{
-    RoleCheckError, RoleReport, RoleSubject, RoleViolation, RoleWarning, RuntimePool,
+    BesideError, RoleCheckError, RoleReport, RoleSubject, RoleViolation, RoleWarning, RuntimePool,
     SchemaCheckError, SchemaProblem, SessionMoved, StartError, StartReport, check_role,
-    check_schema, connect_runtime, open_runtime,
+    check_schema, connect_runtime, is_intended_writer, open_exchange, open_runtime,
 };
 
 use std::time::Duration;

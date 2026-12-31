@@ -10,10 +10,13 @@ use std::process::Command;
 /// URL leaves out (`PGHOSTADDR` changes the address it dials; the client
 /// certificate and key files are read before the ClientHello in every TLS
 /// mode, the root certificate file under `verify-ca` and `verify-full`).
-pub const DATABASE_SETTINGS: [&str; 18] = [
+pub const DATABASE_SETTINGS: [&str; 21] = [
     "SKYOAUTH_DATABASE_URL",
     "SKYOAUTH_DATABASE_MIGRATE_URL",
     "SKYOAUTH_DATABASE_RUNTIME_ROLE",
+    "SKYOAUTH_DATABASE_EXCHANGE_URL",
+    "SKYOAUTH_DATABASE_EXCHANGE_ROLE",
+    "SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS",
     "SKYOAUTH_DATABASE_MAX_CONNECTIONS",
     "SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS",
     "PGHOST",

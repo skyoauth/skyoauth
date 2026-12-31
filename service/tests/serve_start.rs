@@ -240,7 +240,10 @@ async fn the_server_refuses_the_owner_role() {
         text.contains(&format!("role {owner} owns ")),
         "{owner}: {text}"
     );
-    assert!(text.contains("the runtime role must own nothing"), "{text}");
+    assert!(
+        text.contains("the server's database roles must own nothing"),
+        "{text}"
+    );
     assert!(
         text.contains(&format!("role {owner} has CREATE on schema public")),
         "{text}"
