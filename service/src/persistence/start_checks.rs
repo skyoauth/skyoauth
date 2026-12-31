@@ -994,6 +994,13 @@ fn keeps_row(row: &CheckRow, privileges: Privileges) -> bool {
     privileges == Privileges::Runtime || row.0 != "other_writer"
 }
 
+/// `text`, a role check's wording for the runtime role, reworded for the
+/// exchange role.
+pub(super) fn for_exchange_role(text: &str) -> String {
+    text.replace("a runtime role", "an exchange role")
+        .replace("runtime role", "exchange role")
+}
+
 /// Whether `warning` is the insert the exchange matrix lists, held by one of
 /// `intended` (quoted role names): the exchange role the caller knows of.
 /// Any other role that can insert a consumed assertion, such as a former
@@ -1440,8 +1447,7 @@ impl StartError {
             Self::Role { schema, error } => {
                 // The violations' remedies are worded for the runtime role.
                 if url_var == EXCHANGE_URL_VAR {
-                    let text = error.to_string();
-                    write!(f, "{}", text.replace("runtime role", "exchange role"))?;
+                    write!(f, "{}", for_exchange_role(&error.to_string()))?;
                 } else {
                     write!(f, "{error}")?;
                 }
@@ -1708,10 +1714,15 @@ impl RuntimePool {
             kept: false,
         };
         let mut held = ours.conn.begin().await?;
-        let (first, second, locked, schema): (i32, i32, bool, Option<String>) =
-            sqlx::query_as(TAKE_PROBE_LOCK)
-                .fetch_one(&mut *held)
-                .await?;
+        let (first, second, locked, schema, ours_recovering): (
+            i32,
+            i32,
+            bool,
+            Option<String>,
+            bool,
+        ) = sqlx::query_as(TAKE_PROBE_LOCK)
+            .fetch_one(&mut *held)
+            .await?;
         if !locked {
             return Err(BesideError::Database(sqlx::Error::Protocol(
                 "the probe's advisory lock is taken".to_owned(),
@@ -1735,8 +1746,10 @@ impl RuntimePool {
         held.rollback().await?;
         ours.kept = true;
         theirs.kept = true;
-        if recovering {
-            Err(BesideError::Recovery)
+        if ours_recovering {
+            Err(BesideError::Recovery(DATABASE_URL_VAR))
+        } else if recovering {
+            Err(BesideError::Recovery(EXCHANGE_URL_VAR))
         } else if !seen {
             Err(BesideError::Different)
         } else if schema != their_schema {
@@ -1823,8 +1836,9 @@ pub enum BesideError {
     /// The exchange connection does not see the runtime connection's lock:
     /// it reaches another database, or another server.
     Different,
-    /// The exchange connection's server is in recovery, a standby.
-    Recovery,
+    /// The server that the named variable's URL reaches is in recovery, a
+    /// standby.
+    Recovery(&'static str),
     /// The two connections have different current schemas.
     Schema,
     /// A query or an acquire failed: nothing is known either way.
@@ -1838,10 +1852,10 @@ impl fmt::Display for BesideError {
         const BOTH: &str = "SKYOAUTH_DATABASE_EXCHANGE_URL and SKYOAUTH_DATABASE_URL";
         match self {
             Self::Different => write!(f, "{BOTH} must reach the same database"),
-            Self::Recovery => write!(
+            Self::Recovery(var) => write!(
                 f,
-                "SKYOAUTH_DATABASE_EXCHANGE_URL reaches a server in recovery (a \
-                 standby); {BOTH} must reach the same primary"
+                "{var} reaches a server in recovery (a standby); {BOTH} must \
+                 reach the same primary"
             ),
             Self::Schema => write!(f, "{BOTH} must select the same schema"),
             Self::Database(err) => write!(f, "cannot check that {BOTH} agree: {err}"),
@@ -1872,7 +1886,8 @@ impl From<sqlx::Error> for BesideError {
 
 /// Takes the probe's lock: two random keys, the lock on them, the schema.
 const TAKE_PROBE_LOCK: &str = "SELECT k.a, k.b, \
-    pg_catalog.pg_try_advisory_xact_lock(k.a, k.b), pg_catalog.current_schema()::text \
+    pg_catalog.pg_try_advisory_xact_lock(k.a, k.b), pg_catalog.current_schema()::text, \
+    pg_catalog.pg_is_in_recovery() \
     FROM (SELECT (pg_catalog.random() * 2147483647)::int4 AS a, \
     (pg_catalog.random() * 2147483647)::int4 AS b OFFSET 0) AS k";
 

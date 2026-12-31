@@ -91,9 +91,10 @@ privileges when `SKYOAUTH_DATABASE_EXCHANGE_ROLE` names it. The start checks
 hold the login to exactly those privileges
 (`service/src/persistence/exchange_privileges.sql`), an extra `SELECT`
 included, and require the database of `SKYOAUTH_DATABASE_URL`, its primary,
-with the same current schema. A replica that issues no token does not know
-the exchange role, so its start warns that the role can insert into
-`consumed_assertion`.
+with the same current schema. Set `SKYOAUTH_DATABASE_EXCHANGE_ROLE` on every
+server, those that issue no token included: without it their start warns that
+the exchange role can insert into `consumed_assertion`, and revoking that
+breaks the replicas that issue.
 
 `cargo coverage` is an alias (in `.cargo/config.toml`) for `cargo llvm-cov`
 that fails if line coverage is below 85%. It needs `cargo install
@@ -181,7 +182,7 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
 | `SKYOAUTH_DATABASE_MIGRATE_URL`          | The migrate role's URL, read by `migrate` only; when set and nonempty, `migrate` uses it and applies the runtime role's grants                                     |
 | `SKYOAUTH_DATABASE_RUNTIME_ROLE`         | The runtime group role, read by `migrate` only; required, with no default, whenever `SKYOAUTH_DATABASE_MIGRATE_URL` is set                                         |
 | `SKYOAUTH_DATABASE_EXCHANGE_URL`         | The exchange role's URL, read by the server only, and required by it when `SKYOAUTH_SIGNING_KEY_DIR` is set |
-| `SKYOAUTH_DATABASE_EXCHANGE_ROLE`        | The exchange group role, read by `migrate` only; when set beside `SKYOAUTH_DATABASE_MIGRATE_URL`, it is granted the exchange privileges |
+| `SKYOAUTH_DATABASE_EXCHANGE_ROLE`        | The exchange group role; `migrate` grants it the exchange privileges when `SKYOAUTH_DATABASE_MIGRATE_URL` is set, and the server takes its insert of consumed assertions as expected |
 | `SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS` | Size of the exchange pool, 1 to 100, default 10 |
 | `SKYOAUTH_DATABASE_MAX_CONNECTIONS`      | Pool size, 1 to 100, default 10                                                                                                                                    |
 | `SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS` | Connection wait, 1 to 300 seconds, default 10                                                                                                                      |

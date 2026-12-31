@@ -21,7 +21,7 @@ use std::time::Duration;
 use super::config::{EXCHANGE_ROLE_VAR, RUNTIME_ROLE_VAR};
 use super::start_checks::{
     Privileges, RoleCheckError, RoleReport, RoleSubject, RoleViolation, check_role,
-    check_role_against, is_intended_writer,
+    check_role_against, for_exchange_role, is_intended_writer,
 };
 use super::{MIGRATE_LOCK_WAIT, lock_timeout_setting};
 
@@ -280,8 +280,7 @@ impl fmt::Display for GrantsStepError {
                     if index > 0 {
                         write!(f, "; ")?;
                     }
-                    let text = violation.to_string();
-                    write!(f, "{}", text.replace("runtime role", "exchange role"))?;
+                    write!(f, "{}", for_exchange_role(&violation.to_string()))?;
                 }
                 Ok(())
             }
@@ -374,11 +373,7 @@ async fn grant_runtime(
         Err(RoleCheckError::Database(err)) => return Err(err.into()),
     };
     if let Some(exchange_role) = exchange_role {
-        let shown: String = sqlx::query_scalar("SELECT pg_catalog.format('%I', $1::text)")
-            .bind(exchange_role)
-            .fetch_one(&mut *tx)
-            .await?;
-        let intended = [shown];
+        let intended = [quoted_role(&mut *tx, exchange_role).await?];
         report
             .notices
             .retain(|warning| !is_intended_writer(warning, &intended));
@@ -388,6 +383,18 @@ async fn grant_runtime(
         tracing::warn!(runtime_role, "grants step: {warning}");
     }
     Ok(report)
+}
+
+/// The role name `role`, quoted where needed as the role check of the same
+/// session quotes the names in its warnings ([`is_intended_writer`]).
+pub async fn quoted_role<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    role: &str,
+) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar("SELECT pg_catalog.format('%I', $1::text)")
+        .bind(role)
+        .fetch_one(executor)
+        .await
 }
 
 /// Applies the exchange grants step to `exchange_role` in one transaction,

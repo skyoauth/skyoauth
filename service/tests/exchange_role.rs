@@ -13,11 +13,11 @@
 mod common;
 mod runtime_server;
 
-use std::process::Stdio;
+use std::{process::Stdio, time::Duration};
 
 use runtime_server::{RuntimeDb, login_url, server_command, spawn_until_listening};
-use skyoauth_service::persistence;
-use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
+use skyoauth_service::persistence::{self, BesideError, DatabaseConfig};
+use sqlx::{AssertSqlSafe, Connection as _, PgConnection, postgres::PgPoolOptions};
 
 const DIR_VAR: &str = "SKYOAUTH_SIGNING_KEY_DIR";
 const EXCHANGE_VAR: &str = "SKYOAUTH_DATABASE_EXCHANGE_URL";
@@ -120,9 +120,51 @@ async fn only_the_known_exchange_role_is_an_expected_writer() {
     command
         .env(DIR_VAR, "/nonexistent/keys")
         .env(EXCHANGE_VAR, &exchange);
+    let (server, lines) = spawn_until_listening(command);
+    assert!(lines.contains(&former), "{lines}");
+    assert!(!lines.contains(&ours), "{lines}");
+    drop(server);
+    // A replica that issues no token learns of the role from its variable.
+    let mut command = server_command(Some(&runtime.url));
+    command.env("SKYOAUTH_DATABASE_EXCHANGE_ROLE", &ours);
     let (_server, lines) = spawn_until_listening(command);
     assert!(lines.contains(&former), "{lines}");
     assert!(!lines.contains(&ours), "{lines}");
+    runtime.drop().await;
+}
+
+/// The two pools are refused for different current schemas, and when the
+/// check does not finish within the acquire timeout.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_probe_of_both_pools_refuses_another_schema_and_gives_up_in_time() {
+    let mut runtime = RuntimeDb::create().await;
+    let url = runtime.exchange_url().await;
+    let config = DatabaseConfig::new(url.parse().unwrap(), None, 2, Duration::from_secs(2));
+    let exchange = persistence::open_exchange(&config.unwrap()).await.unwrap();
+
+    sqlx::query("CREATE SCHEMA other")
+        .execute(&runtime.pool)
+        .await
+        .unwrap();
+    let elsewhere = runtime.db.pool_with_search_path("other").await;
+    let err = exchange.check_beside(&elsewhere).await.unwrap_err();
+    assert!(matches!(err, BesideError::Schema), "{err}");
+
+    // A pool whose only connection is held keeps the check waiting.
+    let busy = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&runtime.url)
+        .await
+        .unwrap();
+    let held = busy.acquire().await.unwrap();
+    let err = exchange.check_beside(&busy).await.unwrap_err();
+    assert!(matches!(err, BesideError::Timeout(_)), "{err}");
+    drop(held);
+
+    exchange.pool().close().await;
+    elsewhere.close().await;
+    busy.close().await;
     runtime.drop().await;
 }
 

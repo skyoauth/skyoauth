@@ -112,6 +112,8 @@ const USAGE: &str = "usage: skyoauth-service [migrate]
                 absolute path), requires the exchange role's
                 $SKYOAUTH_DATABASE_EXCHANGE_URL
                 ($SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS, default 10),
+                expects $SKYOAUTH_DATABASE_EXCHANGE_ROLE, when set, to
+                insert consumed assertions (set it on every replica),
                 loads the active issuer key from that directory and alerts
                 when it cannot
   migrate       apply pending database migrations, then exit: with
@@ -332,6 +334,27 @@ async fn serve() -> Result<(), String> {
     let pool = runtime.into_pool();
     // Held while the server runs; no route exchanges yet (M2 WP6).
     let mut intended_writers = Vec::new();
+    // The exchange group role, where the deployment names it: a replica that
+    // issues no token learns of it only here.
+    if let Ok(role) = std::env::var(persistence::EXCHANGE_ROLE_VAR)
+        && !role.is_empty()
+    {
+        let quoted = tokio::select! {
+            quoted = persistence::quoted_role(&pool, &role) => Some(quoted),
+            () = &mut shutdown => None,
+        };
+        match quoted {
+            Some(Ok(quoted)) => intended_writers.push(quoted),
+            Some(Err(err)) => {
+                tracing::warn!("cannot read {}: {err}", persistence::EXCHANGE_ROLE_VAR);
+            }
+            None => {
+                tracing::info!("stop signal received during the start checks; not serving");
+                pool.close().await;
+                return Ok(());
+            }
+        }
+    }
     let _exchange_pool = match exchange {
         None => None,
         Some(exchange) => {
@@ -341,7 +364,7 @@ async fn serve() -> Result<(), String> {
             };
             match opened {
                 Some(Ok((opened, roles))) => {
-                    intended_writers = roles;
+                    intended_writers.extend(roles);
                     Some(opened)
                 }
                 Some(Err(err)) => {
