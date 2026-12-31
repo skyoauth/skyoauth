@@ -12,7 +12,7 @@
 //! then `"result":"dry_run"`, a created row\'s `created_at` apart; the text output
 //! says whether the write would apply now or be left pending, as the
 //! answer's `mode` does; exit 0 and nothing on standard error. The rows
-//! name every route of `ADMIN_DRY_RUN_ROUTES` but [`WITHOUT_COMMAND`]. After each the tables and
+//! name every route of `ADMIN_DRY_RUN_ROUTES`. After each the tables and
 //! the audit chain's head are as before (`security::ledger`). All of it
 //! with the second approver off, with it on, and under
 //! `single_actor_mode`. A refused dry run is exit 1 with the write's code
@@ -28,6 +28,7 @@ use std::{collections::BTreeSet, fs};
 
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
+use skyoauth_scenarios::jws::b64url_decode;
 use skyoauth_service::admin_http::{
     ADMIN_DRY_RUN_ROUTES, BINDING, BINDINGS, CHECKER_IDENTITIES, CHECKER_IDENTITY, CHECKER_TENANT,
     CHECKER_TENANTS, EGRESS_ALLOWLIST, EGRESS_ENTRY, GRANT, GRANT_AUDIENCE, GRANT_AUDIENCES,
@@ -45,8 +46,8 @@ use super::{
     a22_dry_run::dry_route,
     a22_tls_write_refusals::{
         ASSIGNMENT_ID, BINDING_IDS, BINDING_SOURCE_ID, CHECKERS, Case, EGRESS_ID,
-        GRANT_BINDING_IDS, GRANT_IDS, INSTANCE_ID, PRINCIPAL_ID, RESOURCE_SERVER_ID, SEC,
-        SERVICE_IDS, Stage, TRUST_A, cases, stage,
+        GRANT_BINDING_IDS, GRANT_IDS, INSTANCE_ID, ISSUER_KEY_ID, ISSUER_PUBLIC_KEY, PRINCIPAL_ID,
+        RESOURCE_SERVER_ID, SEC, SERVICE_IDS, Stage, TRUST_A, cases, stage,
     },
     a49_wire::base64url,
     ledger::{assert_unchanged, ledger},
@@ -63,6 +64,9 @@ enum Sent {
     /// Its `public_key_der`, the SPKI of the key of this seed, by
     /// `--public-key FILE`; its other members by their flags.
     Key(u8),
+    /// As [`Sent::Key`], but the key is the P-256 one of
+    /// [`ISSUER_PUBLIC_KEY`]: an issuer key is ECDSA.
+    IssuerKey,
 }
 
 /// One remote write command and the request it sends to its write's route.
@@ -110,19 +114,22 @@ impl Row {
                 let file = dir.file("body.json", &body.to_string());
                 arguments.extend(["--body".to_owned(), file.display().to_string()]);
             }
-            Sent::Key(seed) => {
-                let file = dir.path("key.der");
-                fs::write(&file, spki(seed)).unwrap();
-                arguments.extend(["--public-key".to_owned(), file.display().to_string()]);
+            Sent::Key(seed) => public_key(dir, &spki(seed), &mut arguments),
+            Sent::IssuerKey => {
+                let der = b64url_decode(ISSUER_PUBLIC_KEY).unwrap();
+                public_key(dir, &der, &mut arguments);
             }
         }
         arguments
     }
 }
 
-/// The writes the binary has no command for yet.
-const WITHOUT_COMMAND: [(Method, &str); 2] =
-    [(Method::POST, ISSUER_KEYS), (Method::PATCH, ISSUER_KEY)];
+/// `--public-key` naming a file under `dir` of the DER `der`.
+fn public_key(dir: &PrivateDir, der: &[u8], arguments: &mut Vec<String>) {
+    let file = dir.path("key.der");
+    fs::write(&file, der).unwrap();
+    arguments.extend(["--public-key".to_owned(), file.display().to_string()]);
+}
 
 /// Every remote write command, on the objects of `stage`. The three enables
 /// come last, each after its object's disable.
@@ -383,6 +390,43 @@ fn rows(stage: &Stage) -> Vec<Row> {
             &rs(&["--checker", CHECKERS[2].0, "--tenant", "ten_a"]),
             Sent::Flags,
             case(delete(), CHECKER_TENANT),
+        ),
+        row(
+            &["issuer-keys", "enroll"],
+            &[
+                "--algorithm",
+                "ES256",
+                "--signing-key-reference",
+                "issuer-2.pem",
+            ],
+            Sent::IssuerKey,
+            case(post(), ISSUER_KEYS),
+        ),
+        row(
+            &["issuer-keys", "promote"],
+            &["--kid", ISSUER_KEY_ID],
+            Sent::Flags,
+            with(
+                patch(),
+                ISSUER_KEY,
+                json!({"signing_state": "active", "expected_revision": 1}),
+            ),
+        ),
+        row(
+            &["issuer-keys", "retire"],
+            &["--kid", ISSUER_KEY_ID],
+            Sent::Flags,
+            with(
+                patch(),
+                ISSUER_KEY,
+                json!({"signing_state": "retired", "expected_revision": 1}),
+            ),
+        ),
+        row(
+            &["issuer-keys", "disable"],
+            &["--kid", ISSUER_KEY_ID],
+            Sent::Flags,
+            case(patch(), ISSUER_KEY),
         ),
         row(
             &["tenants", "create"],
@@ -712,14 +756,7 @@ async fn dry_runs(stage: Stage, policy: &[&'static str]) -> Vec<(String, String)
         assert_unchanged(&what, &before, &ledger(&stage.pool).await);
         modes.push((what, mode));
     }
-    let without_command: BTreeSet<_> = WITHOUT_COMMAND
-        .map(|(method, route)| dry_route(method, route))
-        .into();
-    assert!(routes.is_disjoint(&without_command), "{routes:?}");
-    assert_eq!(
-        routes.len() + without_command.len(),
-        ADMIN_DRY_RUN_ROUTES.len()
-    );
+    assert_eq!(routes.len(), ADMIN_DRY_RUN_ROUTES.len());
     stage.finish().await;
     modes
 }
