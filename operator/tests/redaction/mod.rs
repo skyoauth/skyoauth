@@ -505,14 +505,29 @@ const REMOTE_SIGNER_NAMES: [&str; 7] = [
     "dalek",
 ];
 
+/// The one member of the admin API whose name holds a signer name: an
+/// issuer key's reference to its key file on the service's host
+/// (`service/src/admin_http/issuer_keys.rs`), which a remote source may
+/// name as these exact characters, both quotes included (the lead's ruling
+/// of 2026-12-31). The scan matches the source text, so the quoted name
+/// passes wherever it stands, a comment or a raw string included; without
+/// its quotes, with an escaped quote (`\"`) or as the start of a longer
+/// name it is refused. The binary's scan
+/// ([`the_binary_signs_and_writes_only_in_sign`]) has no such exemption.
+const REMOTE_REFERENCE_MEMBER: &str = "\"signing_key_reference\"";
+
 /// The refusal, if any, of the remote source at `relative` (its path under
 /// `src/`, with `/`) of text `text` by its signer names: none of
 /// [`REMOTE_SIGNER_NAMES`] anywhere in it, comments included, but in the
-/// seam file's forms ([`SIGNER_SEAM_FORMS`], with no `impl SigningKey`)
-/// and the adapter's ([`SIGNER_ADAPTER_FORMS`], each exactly once: a second
-/// implementation or import, or none, is refused too).
+/// seam file's forms ([`SIGNER_SEAM_FORMS`], with no `impl SigningKey`),
+/// the adapter's ([`SIGNER_ADAPTER_FORMS`], each exactly once: a second
+/// implementation or import, or none, is refused too) and, in a file of
+/// the remote module only, [`REMOTE_REFERENCE_MEMBER`].
 fn remote_signer_refusal(relative: &str, text: &str) -> Option<String> {
     let mut named = text.to_owned();
+    if relative.starts_with(&format!("{REMOTE_MODULE}/")) {
+        named = named.replace(REMOTE_REFERENCE_MEMBER, " ");
+    }
     if relative == REMOTE_SEAM_FILE {
         if text.contains("impl SigningKey") {
             return Some(format!("impl SigningKey in {relative}"));
@@ -792,13 +807,14 @@ fn the_local_client_never_names_the_signer() {
 ///   permission, prints, reads the environment, touches the process, uses
 ///   `unsafe` or names the signer, its request, its key or a seed in code,
 ///   nor `ed25519-dalek`;
-/// - two exemptions ([`remote_signer_refusal`]): [`REMOTE_SEAM_FILE`]
+/// - three exemptions ([`remote_signer_refusal`]): [`REMOTE_SEAM_FILE`]
 ///   names `rustls`'s trait `SigningKey` (the signer seam, S9c), in the
-///   forms of [`SIGNER_SEAM_FORMS`] alone, and implements it nowhere; and
+///   forms of [`SIGNER_SEAM_FORMS`] alone, and implements it nowhere;
 ///   [`REMOTE_SIGNER_FILE`], the PKCS#11 adapter, names it in its import and
 ///   its one implementation ([`SIGNER_ADAPTER_FORMS`]), each exactly once,
 ///   and nowhere else; it is held to every other rule here (no file, no
-///   `std::io`);
+///   `std::io`); and any of its files may name an issuer key's reference
+///   member as its exact JSON string ([`REMOTE_REFERENCE_MEMBER`]);
 /// - [`REMOTE_READING_FILE`] also checks the PKCS#11 module before it is
 ///   loaded (a link refused, the path and the opened file checked, owner
 ///   root or the effective user, no write bit for group or others) and
@@ -1020,6 +1036,55 @@ fn the_signer_trait_is_named_in_the_seam_and_the_adapter_only() {
         remote_signer_refusal(REMOTE_SEAM_FILE, &format!("{seam}\n{implementation}}}\n")),
         Some(format!("impl SigningKey in {REMOTE_SEAM_FILE}"))
     );
+}
+
+/// The issuer key's reference member ([`REMOTE_REFERENCE_MEMBER`]) passes
+/// the scan's signer-name rule as that exact JSON string in a file of the
+/// remote module, once or more, alone or within a raw JSON text; every
+/// other spelling of a signer name there is refused, and the string itself
+/// outside the remote module.
+// Mutants, in `remote_signer_refusal`: the exemption dropped (the module's
+// own writes refused); keyed on a looser form (the bare name, the name
+// without its closing quote, `signing_key` itself), so that a comment, an
+// identifier, a longer name or an escaped string passes; given to every
+// file, not to the remote module's only.
+#[test]
+fn the_issuer_key_reference_is_named_as_its_member_only() {
+    let module = "remote/issuer_key_write.rs";
+    let member = REMOTE_REFERENCE_MEMBER;
+    for taken in [
+        format!("const MEMBER: &str = {member};\n"),
+        format!("let body = r#\"{{{member}:\"issuer.pem\"}}\"#;\n"),
+        format!("/// Its {member} member.\nfn f() -> &'static str {{ {member} }}\n"),
+    ] {
+        assert_eq!(remote_signer_refusal(module, &taken), None, "{taken}");
+        assert_eq!(remote_signer_refusal("remote/reads.rs", &taken), None);
+    }
+    let bare = member.trim_matches('"');
+    for refused in [
+        format!("// the {bare} of a key\n"),
+        format!("let {bare} = 0;\n"),
+        format!("fn {bare}() {{}}\n"),
+        format!("let name = \"{bare}s\";\n"),
+        format!("let body = \"{{\\\"{bare}\\\":1}}\";\n"),
+        format!("let name = '{bare}';\n"),
+        "let signing_key = 0;\n".to_owned(),
+        "let name = \"signing_key\";\n".to_owned(),
+        "fn key() -> SigningKey {}\n".to_owned(),
+        format!("let name = {member};\nlet signing_key = 0;\n"),
+        format!("let name = {member};\n// SigningKey\n"),
+    ] {
+        assert!(
+            remote_signer_refusal(module, &refused).is_some(),
+            "{refused}"
+        );
+    }
+    for relative in ["lib.rs", "recovery/mod.rs", "bin/skyoauth-operator/args.rs"] {
+        assert!(
+            remote_signer_refusal(relative, &format!("const MEMBER: &str = {member};\n")).is_some(),
+            "{relative}"
+        );
+    }
 }
 
 /// The scan's rule of the adapter's open ([`adapter_order_refusal`])

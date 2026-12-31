@@ -94,6 +94,11 @@
 //!   and their writes, crate-internal, each body the client's own: `POST
 //!   .../keysets` (a create) and `PATCH .../keysets/{keyset}` (an update, a
 //!   full replace: the service has no short disable of a keyset).
+//! - the instance's issuer keys, with no tenant: `GET
+//!   /admin/v1/issuer-keys` and `.../issuer-keys/{kid}`; and their writes,
+//!   crate-internal, each body the client's own: `POST
+//!   /admin/v1/issuer-keys` (an enrollment) and `PATCH
+//!   .../issuer-keys/{kid}` (a promotion, a retirement or a disable).
 //!
 //! - the decisions on a pending operation (S9b PR 1b-a), crate-internal so
 //!   that one is sent only after its review: `POST .../operations/
@@ -145,6 +150,7 @@ const SERVICES: &str = "services";
 const AUDIENCES: &str = "audiences";
 const BINDINGS: &str = "bindings";
 const GRANTS: &str = "grants";
+const ISSUER_KEYS: &str = "issuer-keys";
 /// The cursor's query parameter, the one a list sends.
 const AFTER: &str = "after";
 
@@ -453,6 +459,46 @@ impl Request {
         let mut segments = keysets(tenant);
         segments.push(Segment::Value(keyset));
         Self::get(&segments, &[], MAX_OBJECT_BODY_BYTES)
+    }
+
+    /// One page of the instance's issuer keys, after the cursor `after`, if
+    /// given.
+    #[must_use]
+    pub fn issuer_keys_list(after: Option<&PathValue>) -> Self {
+        Self::get(
+            &[Segment::Fixed(ISSUER_KEYS)],
+            &cursor(after),
+            MAX_PAGE_BODY_BYTES,
+        )
+    }
+
+    /// The issuer key `kid`.
+    #[must_use]
+    pub fn issuer_key(kid: &PathValue) -> Self {
+        Self::get(
+            &[Segment::Fixed(ISSUER_KEYS), Segment::Value(kid)],
+            &[],
+            MAX_OBJECT_BODY_BYTES,
+        )
+    }
+
+    /// The enrollment of an issuer key: `POST /admin/v1/issuer-keys` with
+    /// `body`, the client's own
+    /// ([`IssuerKeyWrite::enroll`](super::IssuerKeyWrite::enroll)).
+    pub(crate) fn issuer_key_enroll(body: Vec<u8>) -> Self {
+        Self::post(&[Segment::Fixed(ISSUER_KEYS)], body, MAX_WRITE_BODY_BYTES)
+    }
+
+    /// A change of the issuer key `kid`'s state (a promotion, a retirement
+    /// or a disable): `PATCH /admin/v1/issuer-keys/{kid}` with `body`, the
+    /// client's own ([`IssuerKeyWrite::promote`](super::IssuerKeyWrite::promote)
+    /// and its siblings).
+    pub(crate) fn issuer_key_patch(kid: &PathValue, body: Vec<u8>) -> Self {
+        Self::patch(
+            &[Segment::Fixed(ISSUER_KEYS), Segment::Value(kid)],
+            body,
+            MAX_WRITE_BODY_BYTES,
+        )
     }
 
     /// The approve of the pending operation `operation` (the instance's
@@ -1678,6 +1724,21 @@ mod tests {
                 "GET /admin/v1/tenants/ten_a/keysets/tks_0-x HTTP/1.1",
                 MAX_OBJECT_BODY_BYTES,
             ),
+            (
+                Request::issuer_keys_list(None),
+                "GET /admin/v1/issuer-keys HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::issuer_keys_list(Some(&after)),
+                "GET /admin/v1/issuer-keys?after=op_0-x HTTP/1.1",
+                MAX_PAGE_BODY_BYTES,
+            ),
+            (
+                Request::issuer_key(&value("ikey_0-x")),
+                "GET /admin/v1/issuer-keys/ikey_0-x HTTP/1.1",
+                MAX_OBJECT_BODY_BYTES,
+            ),
         ] {
             assert_eq!(line(&request), expected);
             assert_eq!(request.success_cap(), cap, "{expected}");
@@ -2134,6 +2195,16 @@ mod tests {
                 ),
                 "PATCH /admin/v1/tenants/ten_0-x/keysets/tks_1-y",
                 r#"{"u":8}"#,
+            ),
+            (
+                Request::issuer_key_enroll(br#"{"v":9}"#.to_vec()),
+                "POST /admin/v1/issuer-keys",
+                r#"{"v":9}"#,
+            ),
+            (
+                Request::issuer_key_patch(&value("ikey_1-y"), br#"{"w":1}"#.to_vec()),
+                "PATCH /admin/v1/issuer-keys/ikey_1-y",
+                r#"{"w":1}"#,
             ),
             (
                 Request::service_create(&value("ten_0-x"), br#"{"r":5}"#.to_vec()),

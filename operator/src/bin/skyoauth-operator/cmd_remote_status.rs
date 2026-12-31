@@ -199,6 +199,17 @@
 //! is inconclusive, since an update can have given an applied create's
 //! keyset another name).
 //!
+//! The issuer keys (the M2 decision record, "Operator CLI commands for
+//! issuer keys": `remote issuer-keys list` and `get`, the instance's, of no
+//! tenant) are two more reads, and their writes (`enroll`, `promote`,
+//! `retire` and `disable`) are [`run_issuer_key_write`]
+//! ([`write_issuer_key`]): an enrollment's `--public-key` file is read as
+//! an operator enrollment's ([`read_public_key`]), every body is the
+//! command's own, and the answer is printed as a checker write's; never
+//! gated, their exit 5 names the key's read alone (an enrollment's: the
+//! instance's list, by the key's `public_key_der`), and an enrollment's
+//! `conflict` names the three causes the service does not tell apart.
+//!
 //! `--dry-run` (T13.3, public-api API-164), on every remote write above but
 //! a decision: the same checks and the same request, sent to the write's
 //! dry run after the instance read ([`dry_run_outcome`]). Every write
@@ -222,27 +233,28 @@ use std::{
 use skyoauth_operator::remote::{
     ActionWrite, AssignmentWrite, BindingWrite, BodyError, CertificateChain, CheckerWrite,
     ClientKey, ClientTls, CommandDeadline, CredentialError, CredentialFlag, Decision, DecisionKind,
-    EgressWrite, EnrollWrite, GrantWrite, KeysetParentWrite, KeysetWrite, Object, OperatorWrite,
-    Page, Pkcs11Key, PolicyWrite, Preview, PrincipalWrite, ReadFailure, Remote, RemoteError,
-    Request, Reread, RoleWrite, ServerWrite, ServiceWrite, SourceWrite, Step, TenantWrite, Value,
-    Written, decide, read_body, read_instance_identity, read_keyset_body, read_public_key,
-    read_route, reread_operator, write_action, write_binding, write_checker, write_egress,
-    write_enroll, write_grant, write_keyset, write_keyset_parent, write_operator, write_policy,
-    write_principal, write_resource_server, write_role, write_service, write_source, write_tenant,
-    write_tenant_assignment,
+    EgressWrite, EnrollWrite, GrantWrite, IssuerKeyWrite, KeysetParentWrite, KeysetWrite, Object,
+    OperatorWrite, Page, Pkcs11Key, PolicyWrite, Preview, PrincipalWrite, ReadFailure, Remote,
+    RemoteError, Request, Reread, RoleWrite, ServerWrite, ServiceWrite, SourceWrite, Step,
+    TenantWrite, Value, Written, decide, read_body, read_instance_identity, read_keyset_body,
+    read_public_key, read_route, reread_operator, write_action, write_binding, write_checker,
+    write_egress, write_enroll, write_grant, write_issuer_key, write_keyset, write_keyset_parent,
+    write_operator, write_policy, write_principal, write_resource_server, write_role,
+    write_service, write_source, write_tenant, write_tenant_assignment,
 };
 
 use crate::{
     Failure, Outcome,
     args::{
         ActionWriteFlags, AssignmentWriteFlags, BindingWriteFlags, CheckerWriteFlags, Conn, Decide,
-        EgressWriteFlags, GrantList, GrantWriteFlags, KeySource, KeysetWriteFlags,
-        OperatorWriteFlags, PrincipalWriteFlags, Read, RemoteActionWrite, RemoteAssignmentWrite,
-        RemoteBindingWrite, RemoteCheckerWrite, RemoteDecide, RemoteEgressWrite, RemoteEnrollWrite,
-        RemoteGrantWrite, RemoteKeysetParentWrite, RemoteKeysetWrite, RemoteOperatorWrite,
-        RemotePolicyWrite, RemotePrincipalWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite,
-        RemoteServiceWrite, RemoteSourceWrite, RemoteStatus, RemoteTenantWrite, RoleWriteFlags,
-        ServerWriteFlags, ServiceWriteFlags, SourceWriteFlags, TenantWriteFlags,
+        EgressWriteFlags, GrantList, GrantWriteFlags, IssuerKeyChange, IssuerKeyWriteFlags,
+        KeySource, KeysetWriteFlags, OperatorWriteFlags, PrincipalWriteFlags, Read,
+        RemoteActionWrite, RemoteAssignmentWrite, RemoteBindingWrite, RemoteCheckerWrite,
+        RemoteDecide, RemoteEgressWrite, RemoteEnrollWrite, RemoteGrantWrite, RemoteIssuerKeyWrite,
+        RemoteKeysetParentWrite, RemoteKeysetWrite, RemoteOperatorWrite, RemotePolicyWrite,
+        RemotePrincipalWrite, RemoteRead, RemoteRoleWrite, RemoteServerWrite, RemoteServiceWrite,
+        RemoteSourceWrite, RemoteStatus, RemoteTenantWrite, RoleWriteFlags, ServerWriteFlags,
+        ServiceWriteFlags, SourceWriteFlags, TenantWriteFlags,
     },
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
@@ -351,6 +363,8 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
         Read::Grant { tenant, grant } => Request::grant(tenant, grant),
         Read::Keysets { tenant, after } => Request::keysets_list(tenant, after.as_ref()),
         Read::Keyset { tenant, keyset } => Request::keyset(tenant, keyset),
+        Read::IssuerKeys { after } => Request::issuer_keys_list(after.as_ref()),
+        Read::IssuerKey { kid } => Request::issuer_key(kid),
     };
     let shown = read_route(
         &tls,
@@ -509,6 +523,10 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
             Read::Keyset { tenant, keyset } => {
                 object(&Object::keyset(body, tenant, keyset)?, conn.json)
             }
+            Read::IssuerKeys { after } => {
+                page(&Page::issuer_keys(body, after.as_ref())?, conn.json, size)
+            }
+            Read::IssuerKey { kid } => object(&Object::issuer_key(body, kid)?, conn.json),
         })
     });
     match shown {
@@ -5654,6 +5672,306 @@ fn keyset_parent_written(
              keeps its name with --status disabled: read the keyset with remote keysets get \
              --json (the same --tenant and --keyset) and compare its name with --name as a JSON \
              value"
+        }
+        _ => return refused(name, error),
+    };
+    Failure::Refused(message).with_line(hint)
+}
+
+/// An issuer key write (the M2 decision record, "Operator CLI commands for
+/// issuer keys"): the credential files, then (an enrollment) the
+/// `--public-key` file, read as an operator enrollment's (no byte of it, nor
+/// its path, is ever shown), then the instance read and the write on one
+/// connection; its answer printed as a checker write's, the applied key as
+/// `get` prints it. Every body is the command's own, and none is gated.
+pub fn run_issuer_key_write(flags: &RemoteIssuerKeyWrite) -> Outcome {
+    let conn = &flags.conn;
+    let (tls, deadline) = match client(conn) {
+        Ok(opened) => opened,
+        Err(failure) => return failure.into(),
+    };
+    // A key file that cannot be read is exit 3 or 1 (`failure`); a key the
+    // service refuses is still sent, its 400 the answer.
+    let built = match &flags.write {
+        IssuerKeyWriteFlags::Enroll {
+            algorithm,
+            public_key,
+            reference,
+            valid_until,
+        } => read_public_key(public_key)
+            .map_err(failure)
+            .map(|key| IssuerKeyWrite::enroll(*algorithm, &key, reference.clone(), *valid_until)),
+        IssuerKeyWriteFlags::Change {
+            change,
+            kid,
+            expected_revision,
+        } => Ok(match change {
+            IssuerKeyChange::Promote => IssuerKeyWrite::promote(kid.clone(), *expected_revision),
+            IssuerKeyChange::Retire => IssuerKeyWrite::retire(kid.clone(), *expected_revision),
+            IssuerKeyChange::Disable => IssuerKeyWrite::disable(kid.clone(), *expected_revision),
+        }),
+    };
+    let write = match built {
+        Ok(write) => write,
+        Err(failure) => return failure.into(),
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: deadline.waits(),
+    };
+    let written = match sent(
+        flags.write.name(),
+        conn,
+        |steps| write.dry_run(&remote, steps),
+        |steps| write_issuer_key(&remote, &write, steps),
+    ) {
+        ControlFlow::Break(previewed) => return previewed,
+        ControlFlow::Continue(written) => written,
+    };
+    match written {
+        Ok(Written::Applied(key)) => Outcome {
+            output: shown(&key, conn.json, "applied"),
+            result: Ok(()),
+        },
+        // Never returned for an issuer key write (its 202 is an error,
+        // `IssuerKeyWrite::answer`): if it were, it is the same
+        // contradiction.
+        Ok(Written::Pending(_)) => issuer_key_written(
+            &flags.write,
+            &write,
+            RemoteError::WriteFailed(ReadFailure::NeverPending),
+        )
+        .into(),
+        Err(error) => issuer_key_written(&flags.write, &write, error).into(),
+    }
+}
+
+/// How the `--public-key` file's key is found among the issuer keys: by
+/// its `public_key_der`, compared as a JSON string, the list read with
+/// `--json`, page by page.
+macro_rules! issuer_key_listed {
+    () => {
+        "remote issuer-keys list --json, every page (run it again with --after set to each page's \
+         next until next is null), comparing each public_key_der as a JSON string with the \
+         --public-key file's DER as unpadded base64url"
+    };
+}
+
+/// [`contradicted!`] for an enrollment the service never takes
+/// ([`ReadFailure::UnacceptedBody`]).
+const ISSUER_KEY_UNACCEPTED: &str = contradicted!(
+    "this enrollment with a 2xx (success) status, but the --public-key file holds a key the \
+     service never takes for --algorithm, or --valid-until is outside the range it stores (it \
+     cannot apply such an enrollment as sent)",
+    "the instance's issuer keys with remote issuer-keys list --json (every page, following next \
+     with --after)",
+    "instance's",
+    ""
+);
+
+/// [`contradicted!`] for the 202 (pending) status to an issuer key write,
+/// which the service applies at once and never queues
+/// ([`ReadFailure::NeverPending`]).
+const ISSUER_KEY_PENDING: &str = contradicted!(
+    "this write with a pending (202) status, which it never does (it applies every issuer key \
+     write at once)",
+    "the instance's issuer keys with remote issuer-keys list --json (every page, following next \
+     with --after)",
+    "instance's",
+    ""
+);
+
+/// What to do after the unknown outcome of an enrollment the service never
+/// takes (`sends_unaccepted_body`) when no 2xx was seen, as [`REFUSED_KEY`]:
+/// the flags are to be checked before any write. It claims no answer.
+const REFUSED_ISSUER_KEY: &str = "Reconcile first: the --public-key file holds a key the service \
+                                  never takes for --algorithm (only the 91 bytes of a P-256 \
+                                  SubjectPublicKeyInfo for ES256 or the 120 of a P-384 one for \
+                                  ES384, the named curve, its point uncompressed and on the \
+                                  curve), or --valid-until is outside the range the service \
+                                  stores; the service cannot apply such an enrollment as sent, so \
+                                  check and correct --algorithm, the --public-key file and \
+                                  --valid-until before writing again.";
+
+/// The reconciliation of a change of an issuer key's state: its read, by
+/// the stored revision (`$unapplied` saying what an unchanged one allows),
+/// then, past it, `$compare`.
+macro_rules! issuer_key_changed {
+    ($write:literal, $unapplied:literal, $compare:literal) => {
+        concat!(
+            settled!(),
+            "read the key with remote issuer-keys get --json (the same --kid): its revision still \
+             --expected-revision means the ",
+            $write,
+            " was not applied",
+            $unapplied,
+            "; below it, --expected-revision was too high, \
+             so the ",
+            $write,
+            " was not applied (the service refuses it, stale_revision), but do not simply run it \
+             again: check that --kid names the key intended, review its current state and write \
+             afresh at its actual revision; past it, ",
+            $compare,
+            ". An issuer key write is never gated: no pending operation is from it, and a repeat \
+             of an applied ",
+            $write,
+            " is refused (stale_revision), so this read is enough."
+        )
+    };
+}
+
+/// What to run, after an issuer key write's exit 5, before it is run
+/// again, as [`checker_reconcile`]: no write is ever gated. An enrollment's
+/// natural key is its public key: unique across the instance's keys,
+/// whatever their state, never changed and never deleted, so a key holding
+/// it means an enrollment of it committed and none that none did. Every
+/// other write is checked against the stored revision, one below
+/// `--expected-revision` read as for a checker (not applied, written afresh
+/// at the stored revision, never repeated as it is); past it, the state the
+/// write sets is compared as a JSON value, read with `--json`. An unchanged
+/// revision does not by itself allow a promotion again: it retires whichever
+/// key is active when it runs, and promoting another since leaves this key's
+/// revision as it was.
+const fn issuer_key_reconcile(write: &IssuerKeyWriteFlags) -> &'static str {
+    match write {
+        IssuerKeyWriteFlags::Enroll { .. } => concat!(
+            settled!(),
+            "find the key in ",
+            issuer_key_listed!(),
+            ": a public key is held by at most one issuer key across the instance, whatever its \
+             state, and the service never changes a key's public_key_der nor deletes a key, so a \
+             key holding it means an enrollment of it committed (this one or another write's): do \
+             not run it again; none means no enrollment of it committed, and it may be run again. \
+             An enrollment is never gated: no pending operation is from it."
+        ),
+        IssuerKeyWriteFlags::Change {
+            change: IssuerKeyChange::Promote,
+            ..
+        } => issuer_key_changed!(
+            "promotion",
+            ", but before running it again see with remote issuer-keys list --json which key is \
+             active now and confirm that retiring it is still intended: a promotion retires \
+             whichever key is active when it runs, and one promoted since leaves this key's \
+             revision as it was",
+            "compare its signing_state with \"active\" and its status with \"enabled\", each as a \
+             JSON value: both equal, the key is the active one (this write or another promoted \
+             it; the key that was active is retired, as remote issuer-keys list --json shows): do \
+             not run it again; either differing, another write intervened: review before writing"
+        ),
+        IssuerKeyWriteFlags::Change {
+            change: IssuerKeyChange::Retire,
+            ..
+        } => issuer_key_changed!(
+            "retirement",
+            " and may be run again",
+            "compare its signing_state with \"retired\" as a JSON value: equal, the key is retired \
+             (this write or another retired it): do not run it again; differing, another write \
+             intervened: review before writing"
+        ),
+        IssuerKeyWriteFlags::Change {
+            change: IssuerKeyChange::Disable,
+            ..
+        } => issuer_key_changed!(
+            "disable",
+            " and may be run again",
+            "compare its status with \"disabled\" as a JSON value: equal, the key is disabled \
+             (this write or another disabled it; the service never enables a key again): do not \
+             run it again; differing, another write intervened: review before writing"
+        ),
+    }
+}
+
+/// The hint of an enrollment's `conflict`: the service answers it for
+/// three causes it does not tell apart (`enroll_issuer_key`,
+/// `service/src/admin/issuer_key.rs`, and its route), so each is named.
+const ISSUER_KEY_ENROLL_CONFLICT: &str = concat!(
+    "the service answers this conflict for three causes it does not tell apart, so check each: \
+     (1) the instance has no audit sink set and validated, which an enrollment requires: read \
+     remote instance-security-policy get --json, whose audit_sink_config_digest and \
+     audit_sink_validated_at are both non-null only when it has; (2) the service's audit \
+     forwarder failed to start, though the sink is set: see the service's logs, and restart it \
+     once the sink is reachable; (3) an issuer key holds this public key already, enabled or \
+     not, in any signing state (a public key is held by at most one key across the instance; if \
+     an earlier enrollment may have committed, it is that key): find it in ",
+    issuer_key_listed!()
+);
+
+/// The failure of an issuer key write, as [`checker_written`]'s: exit 1
+/// for a refusal, with the hint of a `conflict` (an enrollment: the three
+/// causes, [`ISSUER_KEY_ENROLL_CONFLICT`]; a promotion: not an enabled
+/// standby inside its window; a retirement: not a standby), a
+/// `stale_revision` or a `not_found` (all but an enrollment); exit 5 when
+/// it was sent and its outcome is unknown, with the reads that reconcile it
+/// ([`ISSUER_KEY_PENDING`], [`ISSUER_KEY_UNACCEPTED`],
+/// [`REFUSED_ISSUER_KEY`] for another unknown outcome of an enrollment the
+/// service refuses, else [`issuer_key_reconcile`]); else 6. No hint repeats
+/// an ID or a value.
+fn issuer_key_written(
+    write: &IssuerKeyWriteFlags,
+    sent: &IssuerKeyWrite,
+    error: RemoteError,
+) -> Failure {
+    let name = write.name();
+    let message = format!("{name}: {error}");
+    match error {
+        RemoteError::WriteFailed(ReadFailure::NeverPending) => {
+            return Failure::Unknown(message).with_line(ISSUER_KEY_PENDING);
+        }
+        RemoteError::WriteFailed(ReadFailure::UnacceptedBody) => {
+            return Failure::Unknown(message).with_line(ISSUER_KEY_UNACCEPTED);
+        }
+        _ => {}
+    }
+    if error.is_unknown() {
+        let hint = if sent.sends_unaccepted_body() {
+            REFUSED_ISSUER_KEY
+        } else {
+            issuer_key_reconcile(write)
+        };
+        return Failure::Unknown(message).with_line(hint);
+    }
+    // The restrictions by kind are kept as defence: the service answers no
+    // `stale_revision` or `not_found` to an enrollment and no `conflict` to
+    // a disable.
+    let hint = match (write, &error) {
+        (IssuerKeyWriteFlags::Enroll { .. }, RemoteError::Refused("conflict")) => {
+            ISSUER_KEY_ENROLL_CONFLICT
+        }
+        (
+            IssuerKeyWriteFlags::Change {
+                change: IssuerKeyChange::Promote,
+                ..
+            },
+            RemoteError::Refused("conflict"),
+        ) => {
+            "only an enabled standby key is promoted, and only inside its window (from its \
+             activate_after, until before its valid_until, if any): read the key with remote \
+             issuer-keys get --json (the same --kid) and compare its signing_state, status, \
+             activate_after and valid_until"
+        }
+        (
+            IssuerKeyWriteFlags::Change {
+                change: IssuerKeyChange::Retire,
+                ..
+            },
+            RemoteError::Refused("conflict"),
+        ) => {
+            "only a standby key is retired (an active one is retired only by the promotion of \
+             another): read the key with remote issuer-keys get --json (the same --kid) and \
+             compare its signing_state"
+        }
+        (IssuerKeyWriteFlags::Change { .. }, RemoteError::Refused("stale_revision")) => {
+            "if an earlier attempt of this write may have committed, read the key with remote \
+             issuer-keys get --json (the same --kid) and compare its revision with \
+             --expected-revision and its signing_state and status with what this write sets, each \
+             as a JSON value, before writing again"
+        }
+        (IssuerKeyWriteFlags::Change { .. }, RemoteError::Refused("not_found")) => {
+            "no issuer key has this --kid: find the key in remote issuer-keys list --json, every \
+             page (run it again with --after set to each page's next until next is null)"
         }
         _ => return refused(name, error),
     };

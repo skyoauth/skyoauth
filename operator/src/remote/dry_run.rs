@@ -21,7 +21,9 @@
 //!   object whose `id` is the change's; an update's `before` and `after`
 //!   objects of the same members, at least one, its `id` the object of the
 //!   write's path (the policy's: `--instance-id`); a delete's `after`
-//!   `null` and its `before` the object of the write's path. An `id` is
+//!   `null` and its `before` the object of the write's path. An issuer
+//!   key's promotion shows first, when a key is active, the update of that
+//!   key, which it retires: another ID than its path's. An `id` is
 //!   `null` exactly when `generated` names it, a create's then named
 //!   twice, as `changes.I.id` and `changes.I.after.id` (the service nulls
 //!   every string of an ID the run generated); no path in a `before`,
@@ -158,6 +160,9 @@ pub(crate) enum Id<'a> {
     /// The instance security policy, named by its `instance_id`, the
     /// `--instance-id`.
     Instance,
+    /// Another object of the change's kind than the one of the write's
+    /// path: any ID, not empty, but that one.
+    Other(&'a PathValue),
 }
 
 /// The operation a write would leave pending.
@@ -176,6 +181,9 @@ type PlanCheck<'a> = Box<dyn Fn(&str) -> bool + 'a>;
 /// What a write's dry run must answer (the module docs).
 pub(crate) struct Expected<'a> {
     changes: Vec<Change<'a>>,
+    /// A change the write may make before its own, shown first when it
+    /// does (a promotion's retirement of the active issuer key).
+    leading: Option<Change<'a>>,
     pending: Option<Pending<'a>>,
     not_shown: &'static [&'static str],
     acknowledgement: Option<bool>,
@@ -187,10 +195,18 @@ impl<'a> Expected<'a> {
     pub(crate) const fn applied(changes: Vec<Change<'a>>) -> Self {
         Self {
             changes,
+            leading: None,
             pending: None,
             not_shown: &[],
             acknowledgement: None,
         }
+    }
+
+    /// The same write, which may also make `change` first, shown before
+    /// its own changes when it does, and not at all when it does not.
+    pub(crate) fn maybe_first(mut self, change: Change<'a>) -> Self {
+        self.leading = Some(change);
+        self
     }
 
     /// The create of one object of `kind`.
@@ -321,9 +337,12 @@ impl<'a> Expected<'a> {
         let Value::Array(changes) = value else {
             return false;
         };
-        if changes.len() != self.changes.len() {
-            return false;
-        }
+        let expected: Vec<&Change<'_>> =
+            match (&self.leading, changes.len().checked_sub(self.changes.len())) {
+                (_, Some(0)) => self.changes.iter().collect(),
+                (Some(leading), Some(1)) => std::iter::once(leading).chain(&self.changes).collect(),
+                _ => return false,
+            };
         let in_changes = |path: &str| {
             path.strip_prefix("changes.")
                 .is_some_and(|rest| null_at(value, Some(rest)) && !in_before(rest))
@@ -333,7 +352,7 @@ impl<'a> Expected<'a> {
         }
         changes
             .iter()
-            .zip(&self.changes)
+            .zip(expected)
             .enumerate()
             .all(|(index, (change, expected))| {
                 let named =
@@ -406,11 +425,14 @@ fn is_change(change: &Value, expected: &Change<'_>, named: bool, instance_id: &I
                 && after.member("id") == Some(id)
         }
         Change::Update(updated, target) => {
-            let target = match target {
-                Id::Path(id) => id.as_str(),
-                Id::Instance => instance_id.as_str(),
+            let named = match target {
+                Id::Path(path) => id_is(path.as_str()),
+                Id::Instance => id_is(instance_id.as_str()),
+                Id::Other(path) => id
+                    .as_str()
+                    .is_some_and(|other| !other.is_empty() && other != path.as_str()),
             };
-            kind.as_str() == Some(*updated) && id_is(target) && is_difference(before, after)
+            kind.as_str() == Some(*updated) && named && is_difference(before, after)
         }
         Change::Delete(deleted, target) => {
             kind.as_str() == Some(*deleted)

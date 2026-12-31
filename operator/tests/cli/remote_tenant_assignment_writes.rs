@@ -212,8 +212,8 @@ fn the_help_shows_the_tenant_assignment_writes() {
         "as is any other unknown outcome of it (check the file before writing\nagain)",
         "a resource\nserver, tenant assignment, action, checker, tenant, principal or service\nwrite: \
          applied;",
-        "a credential add, a\nresource server, tenant assignment, action, checker, tenant, \
-         principal\nor service write)\nis unknown",
+        "a credential add, an issuer key write, a\nresource server, tenant assignment, action, \
+         checker, tenant, principal\nor service write)\nis unknown",
         "tenant-assignments get, with --json for an update",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");

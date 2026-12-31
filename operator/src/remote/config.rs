@@ -140,6 +140,9 @@ pub enum ValueError {
     /// A trust keyset's `--name` is not 1 to 2048 bytes with no space and
     /// no control character ([`KeysetName`]).
     KeysetName,
+    /// An issuer key's `--signing-key-reference` is not a plain file name
+    /// ([`KeyReference`]).
+    KeyReference,
 }
 
 impl fmt::Display for ValueError {
@@ -159,6 +162,9 @@ impl fmt::Display for ValueError {
             Self::TrustAnchorRef => "not 1 to 2048 bytes with no space and no control character",
             Self::PrincipalName => "not 1 to 2048 bytes with no control character",
             Self::KeysetName => "not 1 to 2048 bytes with no space and no control character",
+            Self::KeyReference => {
+                "not a plain file name: 1 to 255 bytes, neither . nor .., and no /, \\ or NUL"
+            }
         })
     }
 }
@@ -527,6 +533,88 @@ impl KeysetName {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// `--signing-key-reference` of `remote issuer-keys enroll`: the issuer
+/// key's `"signing_key_reference"`, the name of its private key's file in
+/// the service's key directory, as the service takes one
+/// (`is_plain_file_name`, `service/src/signer.rs`): 1 to
+/// [`MAX_KEY_REFERENCE_BYTES`] bytes, neither `.` nor `..`, with no `/`,
+/// `\` or NUL. Every other character is taken. Checked before any
+/// connection. `Debug` prints the type's name only: no message echoes the
+/// value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeyReference(String);
+
+/// The longest key reference, in bytes: the service's bound
+/// (`MAX_REFERENCE_BYTES`, `service/src/signer.rs`).
+pub const MAX_KEY_REFERENCE_BYTES: usize = 255;
+
+impl fmt::Debug for KeyReference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KeyReference(..)")
+    }
+}
+
+impl KeyReference {
+    /// The key reference of `text`.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError::KeyReference`] when `text` is empty, longer than
+    /// [`MAX_KEY_REFERENCE_BYTES`], `.` or `..`, or holds a `/`, a `\` or a
+    /// NUL.
+    pub fn parse(text: &str) -> Result<Self, ValueError> {
+        if (1..=MAX_KEY_REFERENCE_BYTES).contains(&text.len())
+            && text != "."
+            && text != ".."
+            && !text.bytes().any(|byte| matches!(byte, b'/' | b'\\' | 0))
+        {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(ValueError::KeyReference)
+        }
+    }
+
+    /// The reference's text, as given.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// `--algorithm` of `remote issuer-keys enroll`: one of the two signature
+/// algorithms the service enrolls an issuer key under
+/// (`service/src/admin_http/issuer_keys.rs`), exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IssuerAlgorithm {
+    /// `ES256`: ECDSA on P-256 with SHA-256.
+    Es256,
+    /// `ES384`: ECDSA on P-384 with SHA-384.
+    Es384,
+}
+
+impl IssuerAlgorithm {
+    /// The two algorithms, in the service's order.
+    pub const ALL: [Self; 2] = [Self::Es256, Self::Es384];
+
+    /// The algorithm named `text` exactly, else `None`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|algorithm| algorithm.as_str() == text)
+    }
+
+    /// The name the service takes and stores.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Es256 => "ES256",
+            Self::Es384 => "ES384",
+        }
     }
 }
 
@@ -1143,6 +1231,51 @@ mod tests {
             ValueError::KeysetName.to_string(),
             "not 1 to 2048 bytes with no space and no control character"
         );
+    }
+
+    // Mutants: the bound counted in characters, or off by one (an empty
+    // reference or 256 bytes taken, 255 refused); `.`, `..`, `/`, `\` or
+    // NUL taken; a dot, a space or a control character refused; the value
+    // shown by the error or by `Debug`; an algorithm matched in another
+    // case or by prefix.
+    #[test]
+    fn a_key_reference_is_a_plain_file_name_and_an_algorithm_exact() {
+        let longest = format!("kkk{}", "\u{20ac}".repeat(84));
+        assert_eq!(longest.len(), MAX_KEY_REFERENCE_BYTES);
+        for text in [
+            "a",
+            "issuer.pem",
+            "...",
+            ".hidden",
+            "a b\tc",
+            "\u{e9}\u{202e}",
+            longest.as_str(),
+        ] {
+            assert_eq!(KeyReference::parse(text).unwrap().as_str(), text);
+        }
+        let over = format!("{longest}a");
+        for text in ["", ".", "..", "a/b", "/a", "a\\b", "a\0", over.as_str()] {
+            assert_eq!(
+                KeyReference::parse(text),
+                Err(ValueError::KeyReference),
+                "{text:?}"
+            );
+        }
+        let reference = KeyReference::parse("sentinel_7f3a").unwrap();
+        assert_eq!(format!("{reference:?}"), "KeyReference(..)");
+        assert_eq!(
+            ValueError::KeyReference.to_string(),
+            "not a plain file name: 1 to 255 bytes, neither . nor .., and no /, \\ or NUL"
+        );
+
+        for algorithm in IssuerAlgorithm::ALL {
+            assert_eq!(IssuerAlgorithm::parse(algorithm.as_str()), Some(algorithm));
+        }
+        assert_eq!(IssuerAlgorithm::Es256.as_str(), "ES256");
+        assert_eq!(IssuerAlgorithm::Es384.as_str(), "ES384");
+        for text in ["", "es256", "ES25", "ES2560", "ES512", "EdDSA", " ES256"] {
+            assert_eq!(IssuerAlgorithm::parse(text), None, "{text:?}");
+        }
     }
 
     // Mutant: a `Debug` that prints the value (a derived one).
