@@ -153,3 +153,4 @@ Nothing was built. Not checked: hosted-runner feasibility of the Envoy/k3s leg, 
 - 12-31 ~02:05 merged: #665 (WP20 signer key load). Next: PR 3 (exchange DB role/pool), then PR 4 adapters.
 - 12-31 ~03:55 merged: #666 (6a /oauth/token shapes, unrouted; route obligations under T21). #667 (exchange role) in fix round.
 - 12-31 ~07:05 merged: #667 (exchange DB role/pool). Next: PR 4 adapters (tenant in VerifiedEvidence; selection refuses stored misfit bindings; lock order). PR 5 needs owner items H-N.
+- 12-31 ~09:30 merged: #668 (4a adapters; template fit in core). 4b: registry -> Authority + policy snapshot; carries two doc P3s from Astra on #668; held until owner item O (lock-only grants vs Q-roles ruling).
