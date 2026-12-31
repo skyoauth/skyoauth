@@ -6,20 +6,18 @@
 //! - the authority is every row the request and the grant name, and every
 //!   row of the grant's allowed bindings, of the source's tenant, read into
 //!   the core's types; a stored value the core cannot hold refuses the read;
-//! - its rows are locked `FOR SHARE` until the transaction ends: a writer
-//!   of any of them waits for the commit, a write committed before the read
-//!   is read, one the read waited for is read as committed, and a grant
-//!   whose allowed bindings moved while the read waited is `Moved`;
-//! - the read and the writers of the gated order (a grant, a binding and a
-//!   source update, a keyset version disable, a tenant status write) wait
-//!   for each other instead of deadlocking, whichever starts first;
+//! - it holds the instance key and its tenant's key shared until the
+//!   transaction ends, and locks no row: a writer of any table it reads
+//!   waits for the commit, and a later exchange waits behind a waiting
+//!   writer;
+//! - a write of those tables without its key is refused;
 //! - concurrent resolvers of one policy snapshot converge on one row, which
-//!   an invalidation waits for until the signing transaction ends.
+//!   an invalidation waits for until the signing transaction ends;
+//! - a snapshot read back finishes the decision it was resolved for.
 //!
-//! Each writer here is the statements of the order its registry writer
-//! takes (migrations README, "The order of the gated tenant writes"), run
-//! as the database's owner: the tenant row `FOR SHARE` first where the
-//! writer takes it, then its domain rows.
+//! Each writer here is the statements of its registry writer, run as the
+//! database's owner behind the key that writer takes (migrations README,
+//! "The order of the gated tenant writes").
 //!
 //! The database tests need `SKYOAUTH_IT_DATABASE_URL` with `CREATEROLE`
 //! (see `common/mod.rs`); each creates and drops its own database.
@@ -34,10 +32,16 @@ use std::time::Duration;
 use common::TestDb;
 use skyoauth_core::{
     approval::{ObjectKey, Status},
-    exchange::{Authority, BindingProfile, Dependencies, PrincipalType, SourceType},
-    finish::{PolicyProfile, PolicySnapshot},
-    issuance::{Allowlist, Dimension},
-    opaque::{Opaque, Revision, ScopeToken},
+    binding::Claim,
+    exchange::{
+        Authority, BindingProfile, Decision, Dependencies, ExchangeRequest, GrantRefusal,
+        PrincipalType, Proof, Refusal, ReplayFacts, SourceType, VerifiedEvidence, VerifiedToken,
+        decide_exchange,
+    },
+    finish::{PolicyProfile, PolicySnapshot, finish_reusable},
+    issuance::{Allowlist, Dimension, ExchangeMode, SigningAlgorithm},
+    opaque::{Microseconds, Opaque, Revision, ScopeToken, Seconds},
+    scope::ScopeRequest,
 };
 use skyoauth_service::persistence::{
     self, PgPool,
@@ -197,6 +201,10 @@ fn every_row() -> AuthorityKeys<'static> {
 
 fn text<Kind>(value: &Opaque<Kind>) -> String {
     String::from_utf8(value.bytes.clone()).unwrap()
+}
+
+fn opaque<Kind>(value: &str) -> Opaque<Kind> {
+    Opaque::new(value.as_bytes().to_vec())
 }
 
 fn texts<Kind>(values: &[Opaque<Kind>]) -> Vec<String> {
@@ -1161,6 +1169,98 @@ async fn a_later_exchange_waits_behind_a_queued_writer() {
     tx.rollback().await.unwrap();
     holding.rollback().await.unwrap();
     drop(writer);
+    db.drop().await;
+}
+
+/// The decision the core takes for `grt_deleg` through `src_ci`, on the
+/// authority the exchange role reads.
+fn decide(authority: &Authority, now_micros: i64) -> Decision {
+    let now = Microseconds(now_micros);
+    let source = authority.source.as_ref().unwrap();
+    let request = ExchangeRequest {
+        mode: ExchangeMode::Delegation,
+        source: opaque("src_ci"),
+        grant: opaque("grt_deleg"),
+        audience: opaque("api-1"),
+        scope: ScopeRequest::Omitted,
+    };
+    let evidence = VerifiedEvidence {
+        source: opaque("src_ci"),
+        tenant: opaque("ten_a"),
+        source_revision: Revision(source.revision.0),
+        claims: vec![Claim {
+            name: opaque("sub"),
+            value: opaque("repo:acme/one"),
+        }],
+        proof: Proof::Token(VerifiedToken {
+            exp: Seconds(now.0 / 1_000_000 + 600),
+            jti: Some(opaque("proof_1")),
+            key_version: None,
+        }),
+    };
+    decide_exchange(
+        &request,
+        &evidence,
+        authority,
+        now,
+        opaque("jti_1"),
+        &ReplayFacts { skew: 60 },
+    )
+}
+
+/// A real decision, its snapshot written and read back by the exchange
+/// role, finishes: the two adapters agree with the core on every value. A
+/// grant that ended before the Unix epoch is read and judged expired.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_read_back_snapshot_finishes_its_decision() {
+    let db = Db::seeded().await;
+    let now = 1_800_000_000_000_000;
+    let named = keys("src_ci", "grt_deleg", "api-1");
+
+    let mut tx = db.exchange.begin().await.unwrap();
+    let authority = read_authority(&mut tx, &named).await.unwrap();
+    let Decision::Reusable(candidate) = decide(&authority, now) else {
+        panic!("the exchange is reusable");
+    };
+    let proposed = candidate.proposed();
+    let snapshot = resolve_policy_revision(
+        &mut tx,
+        "pr_1",
+        &authority,
+        candidate.dependencies(),
+        &proposed.scope,
+        &proposed.constraints,
+    )
+    .await
+    .unwrap();
+    let finished = finish_reusable(
+        candidate,
+        &authority,
+        &snapshot,
+        Microseconds(now),
+        &opaque("https://identity.example.com"),
+        &SigningAlgorithm::Es256,
+    );
+    assert!(finished.is_ok());
+    tx.commit().await.unwrap();
+
+    sqlx::query(
+        "UPDATE service_grant SET valid_until = '1969-12-31 23:59:59.999999+00', \
+         revision = revision + 1 WHERE id = 'grt_deleg'",
+    )
+    .execute(&db.owner)
+    .await
+    .unwrap();
+    let mut tx = db.exchange.begin().await.unwrap();
+    let authority = read_authority(&mut tx, &named).await.unwrap();
+    let grant = authority.grant.as_ref().unwrap();
+    assert_eq!(grant.valid_until.as_ref().unwrap().0, -1);
+    assert!(matches!(
+        decide(&authority, now),
+        Decision::Refused(Refusal::Grant(GrantRefusal::Expired))
+    ));
+    tx.rollback().await.unwrap();
     db.drop().await;
 }
 

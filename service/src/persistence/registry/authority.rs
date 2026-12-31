@@ -66,7 +66,8 @@
 //! table and the column, never the value: an empty ID, issuer, audience or
 //! fingerprint, which no stored row has; a text value that is not of its
 //! enumeration (a binding's profile included); a time the registry cannot
-//! read or before the Unix epoch; a grant's `resource_constraints` or a
+//! read (a grant's or a key version's time before the Unix epoch is read
+//! with its sign, and the core judges it); a grant's `resource_constraints` or a
 //! service identity's `max_resource_constraints` that is not an object of
 //! arrays of strings (each member a dimension, sorted by name byte-wise,
 //! its values in their stored order); a resource server's
@@ -645,25 +646,10 @@ impl<'r> Fields<'r> {
         dimensions(&self.json::<Value>(column)?).ok_or_else(|| self.unreadable(column))
     }
 
-    /// The time `column`, read by [`micros!`] as `index`: never the marker
-    /// of an unreadable time, nor before the Unix epoch.
-    fn time(
-        &self,
-        column: &'static str,
-        index: &'static str,
-    ) -> Result<Option<Microseconds>, AuthorityError> {
-        match self.get::<Option<i64>>(index)? {
-            None => Ok(None),
-            Some(micros) if micros < 0 || micros == UNREADABLE_MICROSECONDS => {
-                Err(self.unreadable(column))
-            }
-            Some(micros) => Ok(Some(Microseconds(micros))),
-        }
-    }
-
-    /// The time `column`, read as [`Fields::time`] reads one, but with its
-    /// sign: a key version's times may be before the Unix epoch, as the
-    /// registry reads them.
+    /// The time `column`, read by [`micros!`] as `index`, with its sign:
+    /// one before the Unix epoch is a time the core judges (an expired
+    /// grant), as the registry reads it. Never the marker of an unreadable
+    /// time.
     fn signed_time(
         &self,
         column: &'static str,
@@ -857,7 +843,7 @@ fn grant_row(row: &PgRow, lists: &Lists) -> Result<GrantRow, AuthorityError> {
         default_scopes,
         resource_constraints: fields.dimensions("resource_constraints")?,
         max_ttl: i64::from(fields.get::<i32>("max_ttl")?),
-        valid_until: fields.time("valid_until", "valid_until_us")?,
+        valid_until: fields.signed_time("valid_until", "valid_until_us")?,
         status: fields.status()?,
         activation_state: match fields.parse::<ActivationState>("activation_state")? {
             ActivationState::NotRequired => approval::ActivationState::NotRequired,
