@@ -5,7 +5,12 @@
 use std::{net::SocketAddr, process::ExitCode, time::SystemTime};
 
 #[cfg(unix)]
-use std::{os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
+use std::{
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 #[cfg(unix)]
 use skyoauth_service::{
@@ -13,6 +18,7 @@ use skyoauth_service::{
     local_transport::{self, LocalListener, LocalTransport, SOCKET_PATH_VAR},
     operation::SystemClock,
     replay_keys::{REPLAY_KEYS_FILE_VAR, ReplayKeys},
+    signer::{KeyRegistration, SigningKey},
 };
 use skyoauth_service::{
     algorithm_enforcement::{BLOCKED_ALERT, FLAGGED_ALERT},
@@ -23,7 +29,7 @@ use skyoauth_service::{
         self, ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR, DatabaseConfig, MIGRATE_URL_VAR, MigrateConfig,
         PgPool, SIGNATURE_ALGORITHMS_VAR,
         registry::{
-            self, IdentityKeyCounts, PolicyKeyCounts, RegistryError,
+            self, IdentityKeyCounts, PolicyKeyCounts, RegistryError, Status,
             mirror::{
                 self, Acknowledgement, ConfiguredAlgorithms, Deployment, MirrorError, MirroredSink,
                 SyncOutcome,
@@ -102,7 +108,9 @@ const USAGE: &str = "usage: skyoauth-service [migrate]
                 $SKYOAUTH_REPLAY_KEYS_FILE set (an absolute path), reads
                 the replay digest keys from that JSON file before it
                 connects and refuses to start when the file or a key file
-                it names is invalid
+                it names is invalid; with $SKYOAUTH_SIGNING_KEY_DIR set (an
+                absolute path), loads the active issuer key from that
+                directory and alerts when it cannot
   migrate       apply pending database migrations, then exit: with
                 $SKYOAUTH_DATABASE_MIGRATE_URL, and then grant the runtime
                 role $SKYOAUTH_DATABASE_RUNTIME_ROLE its privileges; without
@@ -240,6 +248,10 @@ async fn run() -> ExitCode {
 /// a path or key material, and a retiring key whose drain has ended is a
 /// WARN.
 ///
+/// With `SKYOAUTH_SIGNING_KEY_DIR` set ([`signing_key_dir`]; a relative
+/// path refuses the start before the server connects), the active issuer
+/// key is loaded from it after the mirror ([`active_signing_key`]).
+///
 /// The signal handlers are installed first, so a stop signal that arrives
 /// while the server connects, runs the checks (which can wait on a lock,
 /// up to the acquire timeout) or binds the socket is not lost, also when
@@ -273,6 +285,7 @@ async fn serve() -> Result<(), String> {
     // Held while the server runs; nothing consumes a single-use proof yet
     // (M2 WP9 will digest under them).
     let _replay_keys = replay_keys().await?;
+    let signing_key_dir = signing_key_dir()?;
     tracing::info!(database = ?config, "connecting");
     let refused = |err: persistence::StartError| format!("the server refuses to start: {err}");
     let runtime = tokio::select! {
@@ -493,6 +506,30 @@ async fn serve() -> Result<(), String> {
         drop((local, listener, admin));
         pool.close().await;
         return Ok(());
+    };
+    // Held while the server runs; no route signs yet (M2 WP6).
+    let _signing_key = match signing_key_dir {
+        None => None,
+        Some(dir) => {
+            let loaded = tokio::select! {
+                loaded = active_signing_key(&pool, dir, bound) => Some(loaded),
+                () = &mut shutdown => None,
+            };
+            let Some(loaded) = loaded else {
+                tracing::info!("stop signal received while loading the signing key; not serving");
+                drop((local, listener, admin));
+                pool.close().await;
+                return Ok(());
+            };
+            match loaded {
+                Ok(key) => key,
+                Err(refusal) => {
+                    drop((local, listener, admin));
+                    pool.close().await;
+                    return Err(refusal);
+                }
+            }
+        }
     };
     let mirrored_digest = if outcome.mirror.created || outcome.mirror.digest_changed {
         MirroredDigest::Changed
@@ -759,6 +796,104 @@ async fn replay_keys() -> Result<Option<ReplayKeys>, String> {
         "replay digest keys read from {REPLAY_KEYS_FILE_VAR}"
     );
     Ok(Some(keys))
+}
+
+/// The signing key directory (`SKYOAUTH_SIGNING_KEY_DIR`; U3): set, this
+/// replica issues tokens (lead decision: the role follows from what is
+/// configured), and it must be an absolute path. Unset or empty, the
+/// replica reads no signing key.
+#[cfg(unix)]
+fn signing_key_dir() -> Result<Option<PathBuf>, String> {
+    let Some(dir) = std::env::var_os(SIGNING_KEY_DIR_VAR).filter(|dir| !dir.is_empty()) else {
+        tracing::info!("{SIGNING_KEY_DIR_VAR} is not set: this replica signs no token");
+        return Ok(None);
+    };
+    let dir = PathBuf::from(dir);
+    if !dir.is_absolute() {
+        return Err(format!(
+            "the server refuses to start: {SIGNING_KEY_DIR_VAR} must be an absolute path"
+        ));
+    }
+    if !dir.is_dir() {
+        tracing::warn!("{SIGNING_KEY_DIR_VAR} does not name a directory: no key can be loaded");
+    }
+    Ok(Some(dir))
+}
+
+/// The active issuer key, loaded from `dir`, the signing key directory, at
+/// start; a promotion takes effect at the next one (U3). A read of the key's
+/// row that fails or takes longer than twice `bound` refuses the start (lead
+/// ruling): a replica does not serve not knowing its key. Otherwise the
+/// start goes on: with no key loaded the replica serves, and signs nothing.
+/// An active, enabled key that is past its `valid_until` or does not load is
+/// an alert naming its `kid` and why, never the key, its reference or a
+/// path. A standby's file is not read.
+#[cfg(unix)]
+async fn active_signing_key(
+    pool: &PgPool,
+    dir: PathBuf,
+    bound: Duration,
+) -> Result<Option<SigningKey>, String> {
+    let refused = |err: &dyn std::fmt::Display| {
+        format!("the server refuses to start: the active issuer key could not be read: {err}")
+    };
+    let row = tokio::time::timeout(
+        bound.saturating_mul(2),
+        registry::read_active_issuer_key(pool, bound),
+    )
+    .await
+    .map_err(|err| refused(&err))?
+    .map_err(|err| refused(&err))?;
+    let Some(row) = row.filter(|row| row.status == Status::Enabled) else {
+        tracing::warn!("no enabled issuer key is active: this replica signs no token");
+        return Ok(None);
+    };
+    let kid = row.kid.clone();
+    if row
+        .valid_until
+        .is_some_and(|until| until <= SystemTime::now())
+    {
+        tracing::error!(
+            alert = "issuer_key.signing_key_unavailable",
+            kid,
+            "the active issuer key is past its valid_until, so this replica signs no token"
+        );
+        return Ok(None);
+    }
+    let loaded = tokio::task::spawn_blocking(move || {
+        SigningKey::load(
+            &dir,
+            &KeyRegistration {
+                kid: &row.kid,
+                algorithm: &row.algorithm,
+                public_key: &row.public_key,
+                signing_key_reference: &row.signing_key_reference,
+            },
+        )
+    })
+    .await;
+    match loaded {
+        Ok(Ok(key)) => {
+            tracing::info!(kid = key.kid(), "signing key loaded");
+            Ok(Some(key))
+        }
+        Ok(Err(err)) => {
+            tracing::error!(
+                alert = "issuer_key.signing_key_unavailable",
+                kid,
+                "the active issuer key is not loaded, so this replica signs no token: {err}"
+            );
+            Ok(None)
+        }
+        Err(err) => {
+            tracing::error!(
+                alert = "issuer_key.signing_key_unavailable",
+                kid,
+                "loading the signing key failed, so this replica signs no token: {err}"
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// The smallest pool (`SKYOAUTH_DATABASE_MAX_CONNECTIONS`) the server
@@ -1149,6 +1284,7 @@ fn counted_or_warn<T>(
 
 /// The variable of the address the server listens on.
 const ADDR_VAR: &str = "SKYOAUTH_ADDR";
+const SIGNING_KEY_DIR_VAR: &str = "SKYOAUTH_SIGNING_KEY_DIR";
 
 /// The addresses `SKYOAUTH_ADDR` names (default `127.0.0.1:8080`), resolved
 /// as the listener's bind resolves them, so an address that does not parse
