@@ -343,12 +343,14 @@ fn grant_changes(grant: &ServiceGrant) -> ServiceGrantChanges {
 /// `svc_b`, `rs_2` assigned, keyset `ks_b`, source `src_b`, binding `bnd_b`,
 /// service identity `svc_b` and grant `grt_b`. The enabled egress entries of
 /// [`EGRESS`], which the `0011` guard needs for every destination written.
-/// `0021`'s guard has a second owner write wait for the instance key; the
-/// races of this file need both writers to reach the row.
+/// `0021`'s guards have a second owner write wait for the instance key, or
+/// refuse a write without its key; the races of this file need both writers
+/// to reach the row.
 async fn without_key_guards(pool: &PgPool, tables: &[&str]) {
     for table in tables {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "ALTER TABLE {table} DISABLE TRIGGER {table}_authority_key"
+            "ALTER TABLE {table} DISABLE TRIGGER {table}_authority_key;
+             ALTER TABLE {table} DISABLE TRIGGER {table}_authority_lock"
         )))
         .execute(pool)
         .await

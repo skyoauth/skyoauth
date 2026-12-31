@@ -12,10 +12,11 @@
 --   * per statement, for the table's owner (or a role with its privileges:
 --     manual statements and migrations): takes the instance key, unless the
 --     backend holds one of the keys already;
---   * per row, for any other role: refuses the write (SK001) unless the
---     backend holds the instance key or the key of the row's tenant
---     exclusive. The trigger's argument is the column that names the tenant;
---     without one the row is the instance's.
+--   * per row, for every role: refuses the write (SK001) unless the backend
+--     holds the instance key or the key of the row's tenant exclusive, so an
+--     owner that holds a shared key, or another tenant's, is refused too.
+--     The trigger's argument is the column that names the tenant; without
+--     one the row is the instance's.
 --
 -- On `policy_revision` an insert is not guarded: the exchange inserts its
 -- snapshot itself, and a new row changes nothing another exchange read.
@@ -52,23 +53,19 @@ BEGIN
     ELSE
         written := pg_catalog.to_jsonb(NEW);
     END IF;
-    IF NOT pg_catalog.pg_has_role(
-            (SELECT relowner FROM pg_catalog.pg_class WHERE oid = TG_RELID), 'USAGE')
+    IF TG_NARGS = 1 THEN
+        tenant := written ->> TG_ARGV[0];
+    END IF;
+    IF NOT EXISTS (
+        SELECT FROM pg_catalog.pg_locks
+        WHERE locktype = 'advisory' AND pid = pg_catalog.pg_backend_pid()
+            AND granted AND objsubid = 2 AND mode = 'ExclusiveLock'
+            AND ((classid = 1397446985 AND objid = 0)
+                OR (classid = 1397446996
+                    AND objid = pg_catalog.hashtext(tenant)::oid)))
     THEN
-        IF TG_NARGS = 1 THEN
-            tenant := written ->> TG_ARGV[0];
-        END IF;
-        IF NOT EXISTS (
-            SELECT FROM pg_catalog.pg_locks
-            WHERE locktype = 'advisory' AND pid = pg_catalog.pg_backend_pid()
-                AND granted AND objsubid = 2 AND mode = 'ExclusiveLock'
-                AND ((classid = 1397446985 AND objid = 0)
-                    OR (classid = 1397446996
-                        AND objid = pg_catalog.hashtext(tenant)::oid)))
-        THEN
-            RAISE EXCEPTION 'a write of % without its authority lock', TG_TABLE_NAME
-                USING ERRCODE = 'SK001';
-        END IF;
+        RAISE EXCEPTION 'a write of % without its authority lock', TG_TABLE_NAME
+            USING ERRCODE = 'SK001';
     END IF;
     IF TG_OP = 'DELETE' THEN
         RETURN OLD;

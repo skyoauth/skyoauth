@@ -16,14 +16,18 @@
 //! server, a new tenant) the instance key exclusive
 //! ([`lock_authority_write`]); a writer that needed both would take the
 //! instance key first. A writer takes its key before the first row lock it
-//! takes on a table of the authority. No cycle of waits can go through
-//! these keys: the exchange locks no row, and a writer holds one key.
+//! takes on a table of the authority.
+//!
+//! The exchange takes no row lock of its own, but the foreign keys of the
+//! rows it inserts lock the rows they name `FOR KEY SHARE`. No cycle of
+//! waits goes through these keys as long as a writer holds one key and
+//! takes neither `FOR UPDATE` nor `DELETE` on such a row before it.
 //!
 //! The migration `0021` enforces the writers' side with triggers on every
-//! table the exchange reads: a role that does not own a table may write a
-//! row only while it holds the row's key exclusive. The owner (manual
-//! statements, migrations) takes the instance key instead, unless it holds
-//! a key already. The class numbers are the migration's.
+//! table the exchange reads: any role may write a row only while it holds
+//! the row's key exclusive. For the owner (manual statements, migrations)
+//! that holds no key, a write takes the instance key. The class numbers are
+//! the migration's.
 
 use sqlx::PgConnection;
 

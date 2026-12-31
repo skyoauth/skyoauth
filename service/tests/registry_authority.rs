@@ -1082,9 +1082,10 @@ async fn every_table_of_the_finalize_transaction_is_guarded() {
     db.drop().await;
 }
 
-/// A role that does not own the tables writes a row only holding its key:
-/// its tenant's or the instance's, and for a resource server the
-/// instance's.
+/// A role writes a row only holding its key: its tenant's or the
+/// instance's, and for a resource server the instance's. The tables' owner
+/// that holds none takes the instance key on its own; holding a shared key,
+/// or another tenant's, it is refused like any role.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_write_without_its_key_is_refused() {
@@ -1108,22 +1109,28 @@ async fn a_write_without_its_key_is_refused() {
         (Some(OWN), SERVER, false),
         (Some(INSTANCE), SERVER, true),
     ] {
-        let mut tx = runtime.begin().await.unwrap();
-        if let Some(held) = held {
-            sqlx::query(held).execute(&mut *tx).await.unwrap();
-        }
-        let written = sqlx::query(write).execute(&mut *tx).await;
-        match written {
-            Ok(done) => assert!(allowed && done.rows_affected() == 1, "{held:?} {write}"),
-            Err(err) => {
-                let code = err.as_database_error().and_then(|err| err.code());
-                assert!(
-                    !allowed && code.as_deref() == Some("SK001"),
-                    "{held:?} {write}: {err}"
-                );
+        for (pool, owner) in [(&runtime, false), (&db.owner, true)] {
+            let allowed = allowed || (owner && held.is_none());
+            let mut tx = pool.begin().await.unwrap();
+            if let Some(held) = held {
+                sqlx::query(held).execute(&mut *tx).await.unwrap();
             }
+            let written = sqlx::query(write).execute(&mut *tx).await;
+            match written {
+                Ok(done) => assert!(
+                    allowed && done.rows_affected() == 1,
+                    "{owner} {held:?} {write}"
+                ),
+                Err(err) => {
+                    let code = err.as_database_error().and_then(|err| err.code());
+                    assert!(
+                        !allowed && code.as_deref() == Some("SK001"),
+                        "{owner} {held:?} {write}: {err}"
+                    );
+                }
+            }
+            tx.rollback().await.unwrap();
         }
-        tx.rollback().await.unwrap();
     }
     runtime.close().await;
     db.drop().await;
@@ -1169,6 +1176,30 @@ async fn a_later_exchange_waits_behind_a_queued_writer() {
     tx.rollback().await.unwrap();
     holding.rollback().await.unwrap();
     drop(writer);
+    db.drop().await;
+}
+
+/// Above `READ COMMITTED` the statements after the keys would read a
+/// snapshot taken before they were granted, so the read refuses.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_read_refuses_a_snapshot_isolation_level() {
+    let db = Db::seeded().await;
+    for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+        let mut tx = db.exchange.begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET TRANSACTION ISOLATION LEVEL {level}"
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let err = read_authority(&mut tx, &every_row()).await.err().unwrap();
+        assert!(
+            matches!(err, AuthorityError::UnsupportedIsolation) && !err.is_retry(),
+            "{level}: {err}"
+        );
+        tx.rollback().await.unwrap();
+    }
     db.drop().await;
 }
 

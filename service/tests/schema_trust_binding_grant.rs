@@ -2053,13 +2053,16 @@ async fn removal_after_an_immediate_check_at(first_level: &str, level: &str) {
     db.drop([pool]).await;
 }
 
-/// `0021`'s guard has a second owner write wait for the instance key; a
-/// race of two removals needs both transactions open at once.
+/// `0021`'s guards have a second owner write wait for the instance key, or
+/// refuse a write without its key; a race of two removals needs both
+/// transactions open at once.
 async fn let_two_owner_removals_overlap(pool: &PgPool) {
     run(
         pool,
         "ALTER TABLE service_grant_binding
-         DISABLE TRIGGER service_grant_binding_authority_key",
+         DISABLE TRIGGER service_grant_binding_authority_key;
+         ALTER TABLE service_grant_binding
+         DISABLE TRIGGER service_grant_binding_authority_lock",
     )
     .await;
 }

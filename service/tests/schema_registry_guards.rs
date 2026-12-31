@@ -913,11 +913,12 @@ async fn wait_until_blocked(pool: &PgPool, blocked: i32, holder: i32) {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn binding_delete_guard_sees_a_concurrent_status_change() {
     let (db, pool) = seeded().await;
-    // The deleter must reach the row: `0021`'s guard would have it wait for
-    // the instance key first.
+    // The deleter must reach the row: `0021`'s guards would have it wait for
+    // the instance key, or refuse it without one.
     run(
         &pool,
-        "ALTER TABLE principal_binding DISABLE TRIGGER principal_binding_authority_key",
+        "ALTER TABLE principal_binding DISABLE TRIGGER principal_binding_authority_key;
+         ALTER TABLE principal_binding DISABLE TRIGGER principal_binding_authority_lock",
     )
     .await;
     let mut updater = pool.acquire().await.unwrap().detach();

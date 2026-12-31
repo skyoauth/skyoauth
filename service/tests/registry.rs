@@ -137,12 +137,14 @@ fn new_action(id: &str, resource_server_id: &str, action_name: &str) -> NewResou
 
 /// Tenants `ten_a` and `ten_b`, resource servers `rs_1` and `rs_2`, and
 /// assignments of `rs_1` to `ten_a` and of `rs_2` to `ten_b`.
-/// `0021`'s guard has a second owner write wait for the instance key; the
-/// races of this file need both writers to reach the row.
+/// `0021`'s guards have a second owner write wait for the instance key, or
+/// refuse a write without its key; the races of this file need both writers
+/// to reach the row.
 async fn without_key_guards(pool: &PgPool, tables: &[&str]) {
     for table in tables {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "ALTER TABLE {table} DISABLE TRIGGER {table}_authority_key"
+            "ALTER TABLE {table} DISABLE TRIGGER {table}_authority_key;
+             ALTER TABLE {table} DISABLE TRIGGER {table}_authority_lock"
         )))
         .execute(pool)
         .await
@@ -980,17 +982,10 @@ async fn a_second_updater_from_the_same_revision_must_retry_under_repeatable_rea
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_deadlock_between_two_updaters_must_retry() {
     let (db, pool) = seeded().await;
+    // Their row locks alone decide.
+    without_key_guards(&pool, &["resource_server"]).await;
     let mut first = pool.begin().await.unwrap();
     let mut second = pool.begin().await.unwrap();
-    // The owner's writes take the instance key exclusive unless the session
-    // holds a key (`0021`), which would serialize the two before any row:
-    // each holds it shared, so their row locks alone decide.
-    for transaction in [&mut first, &mut second] {
-        sqlx::query("SELECT pg_advisory_xact_lock_shared(1397446985, 0)")
-            .execute(&mut **transaction)
-            .await
-            .unwrap();
-    }
     let (first_pid, second_pid) = (
         backend_pid(&mut first).await,
         backend_pid(&mut second).await,

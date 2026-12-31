@@ -105,14 +105,19 @@ fn principal_patch(patch: TenantPatch) -> PrincipalPatch {
 /// human `usr_1`, in `ten_b` the workload `wld_b`; in each tenant a keyset
 /// (`ks_1`, `ks_b`) with one version (`kv_1`, `kv_b`). Every row is at
 /// revision 1.
-/// `0021`'s guard has a second owner write wait for the instance key; the
-/// races of this file need both writers to reach the row.
+/// `0021`'s guards have a second owner write wait for the instance key, or
+/// refuse a write without its key; the races of this file need both writers
+/// to reach the row.
 async fn without_key_guards(pool: &PgPool) {
     sqlx::raw_sql(
         "ALTER TABLE tenant DISABLE TRIGGER tenant_authority_key;
+         ALTER TABLE tenant DISABLE TRIGGER tenant_authority_lock;
          ALTER TABLE principal DISABLE TRIGGER principal_authority_key;
+         ALTER TABLE principal DISABLE TRIGGER principal_authority_lock;
          ALTER TABLE trust_keyset_version
-             DISABLE TRIGGER trust_keyset_version_authority_key",
+             DISABLE TRIGGER trust_keyset_version_authority_key;
+         ALTER TABLE trust_keyset_version
+             DISABLE TRIGGER trust_keyset_version_authority_lock",
     )
     .execute(pool)
     .await

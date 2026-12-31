@@ -150,9 +150,32 @@ async fn only_the_known_exchange_role_is_an_expected_writer() {
     // A replica that issues no token learns of the role from its variable.
     let mut command = server_command(Some(&runtime.url));
     command.env("SKYOAUTH_DATABASE_EXCHANGE_ROLE", &ours);
-    let (_server, lines) = spawn_until_listening(command);
+    let (server, lines) = spawn_until_listening(command);
     assert!(lines.contains(&former), "{lines}");
     assert!(!lines.contains(&ours), "{lines}");
+    drop(server);
+    // Only the matrix's columns are expected: another column, or the whole
+    // of the snapshot table, is warned of.
+    for excess in ["INSERT (invalidated_at)", "INSERT"] {
+        let change = |verb: &str, preposition: &str| {
+            AssertSqlSafe(format!(
+                "{verb} {excess} ON policy_revision {preposition} {ours}"
+            ))
+        };
+        sqlx::query(change("GRANT", "TO"))
+            .execute(&runtime.pool)
+            .await
+            .unwrap();
+        let mut command = server_command(Some(&runtime.url));
+        command.env("SKYOAUTH_DATABASE_EXCHANGE_ROLE", &ours);
+        let (server, lines) = spawn_until_listening(command);
+        assert!(lines.contains(&ours), "{excess}: {lines}");
+        drop(server);
+        sqlx::query(change("REVOKE", "FROM"))
+            .execute(&runtime.pool)
+            .await
+            .unwrap();
+    }
     runtime.drop().await;
 }
 

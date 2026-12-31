@@ -305,33 +305,6 @@ impl Header {
     }
 }
 
-/// Whether an approval of `kind` writes a row the exchange reads.
-fn writes_authority(kind: OperationKind) -> bool {
-    match kind {
-        OperationKind::TrustKeysetVersionCreate
-        | OperationKind::TrustKeysetVersionEnable
-        | OperationKind::TrustSourceCreate
-        | OperationKind::TrustSourceUpdate
-        | OperationKind::ServiceGrantCreate
-        | OperationKind::ServiceGrantUpdate
-        | OperationKind::ServiceGrantDelete
-        | OperationKind::ServiceGrantBindingAdd
-        | OperationKind::ServiceGrantAudienceAdd
-        | OperationKind::PrincipalBindingCreate
-        | OperationKind::PrincipalBindingUpdate
-        | OperationKind::PrincipalBindingDelete
-        | OperationKind::TrustKeysetCreate
-        | OperationKind::TrustKeysetEnable => true,
-        OperationKind::InstanceSecurityPolicyUpdate
-        | OperationKind::OperatorEnroll
-        | OperationKind::OperatorCredentialAdd
-        | OperationKind::OperatorRoleBindingCreate
-        | OperationKind::OperatorRoleBindingEnable
-        | OperationKind::EgressAllowlistEntryCreate
-        | OperationKind::EgressAllowlistEntryEnable => false,
-    }
-}
-
 /// The approver's request: instance `security_admin` (IR-054).
 fn approver_request(public_identity: &str) -> OperatorRequest<'_> {
     OperatorRequest {
@@ -775,11 +748,10 @@ async fn approve_steps(
             }
             CredentialKey::Unavailable => true,
         };
-    // Step 3, a kind that writes rows of the exchange's authority: the
-    // tenant's authority key, before any row of those tables is locked.
-    if let Some(tenant_id) = &header.tenant_id
-        && writes_authority(kind)
-    {
+    // Step 3, a tenant's kind, each of which writes rows of the exchange's
+    // authority: the tenant's authority key, before any row of those tables
+    // is locked. An instance kind writes none.
+    if let OperatorScope::Tenant(tenant_id) = requester_scope {
         lock_authority_write(transaction, AuthorityScope::Tenant(tenant_id)).await?;
     }
     // Step 3, a binding enable only: the binding it updates FOR NO KEY

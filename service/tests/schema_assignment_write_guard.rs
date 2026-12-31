@@ -201,8 +201,9 @@ async fn seeded() -> (TestDb, PgPool) {
     (db, pool)
 }
 
-/// `0021`'s guard has a second owner write wait for the instance key, which
-/// a race of this file must not: it asserts the waits of `0010`'s guard.
+/// `0021`'s guards have a second owner write wait for the instance key, or
+/// refuse a write without its key, which a race of this file must not do: it
+/// asserts the waits of `0010`'s guard.
 async fn without_the_key_guards(pool: &PgPool) {
     for table in [
         "audience_tenant_assignment",
@@ -212,7 +213,10 @@ async fn without_the_key_guards(pool: &PgPool) {
     ] {
         run(
             pool,
-            &format!("ALTER TABLE {table} DISABLE TRIGGER {table}_authority_key"),
+            &format!(
+                "ALTER TABLE {table} DISABLE TRIGGER {table}_authority_key;
+                 ALTER TABLE {table} DISABLE TRIGGER {table}_authority_lock"
+            ),
         )
         .await;
     }

@@ -14,11 +14,11 @@
 //! scope ceilings of an exchange and
 //! [`policy::resolve_scopes`](crate::policy::resolve_scopes) applies them
 //! (IR-062, IR-063, IR-083; see their modules). [`read_authority`] reads
-//! the exchange's authority into the core's, locked `FOR SHARE` in one
-//! fixed order, and [`resolve_policy_revision`] resolves or writes its
-//! policy snapshot and reads it back locked, both in the caller's finalize
-//! transaction (M2 WP6; see their modules, which say why the order cannot
-//! deadlock with the writers here). Like [`bootstrap_instance`] they run
+//! the exchange's authority into the core's under the instance's and the
+//! tenant's advisory locks, and [`resolve_policy_revision`] resolves or
+//! writes its policy snapshot and reads it back, both in the caller's
+//! finalize transaction (M2 WP6; see their modules, which say how the
+//! writers here wait). Like [`bootstrap_instance`] they run
 //! several statements, in a caller
 //! [`Transaction`](sqlx::Transaction). The operator identities,
 //! credentials and role bindings of `0005` have their own functions (the

@@ -1904,11 +1904,12 @@ async fn unordered_races_never_commit_through_a_disabled_entry() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn writes_on_one_entry_do_not_block_each_other() {
     let (db, pool) = seeded().await;
-    // Two open writes of one owner: without this, `0021`'s guard has the
-    // second wait for the instance key.
+    // Two open writes of one owner: without this, `0021`'s guards have the
+    // second wait for the instance key, or refuse it without one.
     run(
         &pool,
-        "ALTER TABLE trust_source DISABLE TRIGGER trust_source_authority_key",
+        "ALTER TABLE trust_source DISABLE TRIGGER trust_source_authority_key;
+         ALTER TABLE trust_source DISABLE TRIGGER trust_source_authority_lock",
     )
     .await;
     let mut n = 0;

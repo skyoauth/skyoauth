@@ -119,12 +119,27 @@ What this costs, accepted:
 
 1. The protection is cooperative: it holds because every writer takes the
    key, which the triggers enforce, not because PostgreSQL locks the rows.
-2. Any database login, a compromised exchange replica included, can take a
-   key and so stall issuance or admin writes, as `FOR UPDATE` did with the
-   lock-only grants; the remedy is `pg_terminate_backend`.
-3. Admin writes within one tenant run one at a time.
+2. Any role with `CONNECT` on the database, with or without a grant on a
+   table, can take a key and so stall issuance or admin writes. The
+   lock-only grants let only the exchange role stall a writer. The remedy
+   is `pg_terminate_backend`.
+3. Admin writes within one tenant run one at a time, and an admin write in a
+   tenant stalls that tenant's issuance for as long as it holds the key.
 4. A queued writer of an instance row holds every new exchange behind it
    until it gets the key or gives up.
+5. Between `migrate` and the last admin replica's upgrade, an old writer's
+   writes fail (`SK001`), and the binary cannot be rolled back, since an
+   older one refuses a database with `0021`. Drain the old admin writers
+   first.
+
+For the pull request that wires the exchange:
+
+- bound the whole finalize transaction, signing included, under the
+  writers' 5 s, and treat `25P03` or a lost connection as "not issued";
+- a policy snapshot row planted ahead of its exchange makes that exchange
+  refused until one of the snapshot's dependencies changes;
+- pin the `search_path` and the timing of `0021`'s triggers and functions
+  in a test.
 
 ## Processes, keys and channels
 

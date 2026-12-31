@@ -3760,13 +3760,15 @@ On each such table, and on `policy_revision` for `UPDATE` and `DELETE`, two
 - `<table>_authority_key`, per statement: for the table's owner (manual
   statements, migrations), takes the instance key unless the session holds
   one of the keys already;
-- `<table>_authority_lock`, per row: for any other role, refuses the write
+- `<table>_authority_lock`, per row: for every role, refuses the write
   (`SK001`) unless the session holds the instance key or the row's tenant's
-  key exclusive.
+  key exclusive. An owner's session that holds a shared key, or another
+  tenant's, is refused too.
 
 A release older than this migration writes without the keys, so on a
 migrated database its admin writes in these tables fail (`SK001`) until it
-is upgraded. The keys are ordinary advisory locks, which any login of the
+is upgraded, and it refuses to start against a database that holds a
+migration it does not know. Stop the old admin writers before migrating. The keys are ordinary advisory locks, which any login of the
 database can take: a session that holds one stalls issuance or admin
 writes until it ends (`pg_terminate_backend`).
 

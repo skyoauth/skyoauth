@@ -142,6 +142,10 @@ pub enum AuthorityError {
     /// A statement failed: [`RegistryError::Retry`] means run the whole
     /// transaction again, anything else is a store failure.
     Store(RegistryError),
+    /// The transaction does not run at `READ COMMITTED`: a snapshot taken
+    /// before the keys would hide a write committed while they were waited
+    /// for.
+    UnsupportedIsolation,
 }
 
 impl AuthorityError {
@@ -160,6 +164,9 @@ impl fmt::Display for AuthorityError {
                 write!(f, "{table}.{column} holds a value the decision cannot take")
             }
             Self::Store(err) => write!(f, "the exchange's authority could not be read: {err}"),
+            Self::UnsupportedIsolation => {
+                f.write_str("the exchange's authority is read at READ COMMITTED only")
+            }
         }
     }
 }
@@ -168,7 +175,7 @@ impl std::error::Error for AuthorityError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Store(err) => Some(err),
-            Self::Unreadable { .. } => None,
+            Self::Unreadable { .. } | Self::UnsupportedIsolation => None,
         }
     }
 }
@@ -194,8 +201,10 @@ pub(super) fn retried(err: &RegistryError) -> bool {
 }
 
 /// The finalize transaction's time bounds, for the rest of it: the wait for
-/// a lock, one statement, and a pause between statements.
-const BOUNDS: &str = "SELECT set_config('lock_timeout', '2s', true), \
+/// a lock, one statement, and a pause between statements. It answers the
+/// transaction's isolation level.
+const BOUNDS: &str = "SELECT current_setting('transaction_isolation'), \
+     set_config('lock_timeout', '2s', true), \
      set_config('statement_timeout', '5s', true), \
      set_config('idle_in_transaction_session_timeout', '5s', true)";
 
@@ -297,7 +306,12 @@ pub async fn read_authority(
     transaction: &mut Transaction<'_, Postgres>,
     keys: &AuthorityKeys<'_>,
 ) -> Result<Authority, AuthorityError> {
-    sqlx::query(BOUNDS).execute(&mut **transaction).await?;
+    let isolation: String = sqlx::query_scalar(BOUNDS)
+        .fetch_one(&mut **transaction)
+        .await?;
+    if isolation != "read committed" {
+        return Err(AuthorityError::UnsupportedIsolation);
+    }
     let uploaded = keys.uploaded_key.as_ref();
     if [keys.source_id, keys.grant_id, keys.audience]
         .into_iter()
