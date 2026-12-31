@@ -165,6 +165,33 @@ scope"):
   RFC 8693 two-token delegation or as an IANA-registered grant. (design §5.7;
   tasks T00.9)
 
+The shape of a WIF exchange request and of its refusals (lead decision,
+2026-12-31). It holds for the requests that reach the endpoint: the listener
+answers a declared body length over 64 KiB with a bare 413 before them (§1),
+so only a body that exceeds the bound as it streams is `invalid_request`.
+
+- `resource` is looked for in the body and in the query of the request
+  target, and in the query even when the body cannot be read for parameters.
+  ERR-024 is for the WIF profiles: a request whose body names one
+  `grant_type` of neither gets `unsupported_grant_type`, `resource` or not.
+- A query, and an `Authorization` header (the workload profiles take no
+  client authentication), are `invalid_request`.
+- The `Content-Type` is `application/x-www-form-urlencoded`, with at most a
+  `charset` of `utf-8`.
+- Bounds, each `invalid_request`: the body 64 KiB, the proof 16 KiB,
+  `skyoauth_trust_source` and `skyoauth_grant_id` 255 bytes each and without
+  NUL, `audience` 2048 bytes of `0x21` to `0x7E`.
+- Two departures from RFC 6749 §3.2, which ignores an unrecognized parameter
+  and treats one sent without a value as omitted. A parameter the profile
+  does not take is `invalid_request`. An empty value counts as present: an
+  empty required parameter is missing, an empty `requested_token_type` is
+  unsupported, and an empty `scope` is the explicit empty scope
+  (`invalid_scope`, IR-063).
+- A grant whose constraints cannot be issued for the audience is
+  `invalid_target`.
+- The limit on reusable re-exchange of a proof (ADR-016 item 5) answers 429
+  `rate_limited` with `Retry-After`.
+
 Native token requirements (design §5.2, §5.2.2):
 
 - **API-020** Authorization codes MUST be single-use across replicas and bound
