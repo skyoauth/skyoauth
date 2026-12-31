@@ -3614,9 +3614,11 @@ keys are reference targets: `human_authentication_principal_key`
 The `PolicyRevision` of tasks section 3 ("Policy revisions"; M2 WP1):
 `policy_revision`, the immutable snapshot of one issuance decision, whose
 ID a credential signs as `skyoauth_policy_revision` (TP-035; design
-section 6). The table and its grants only: no writer, route, ID kind or
-command writes it yet; the issuance adapter will write or resolve a row in
-its finalize transaction (`docs/proposals/m2-decision-record.md`).
+section 6). The table and its grants only: no route, ID kind or command
+writes it yet; the issuance adapter's writer
+(`persistence::registry::resolve_policy_revision`), which writes or resolves
+a row in its finalize transaction
+(`docs/proposals/m2-decision-record.md`), has no caller yet.
 
 | Table | Columns |
 | --- | --- |
@@ -3674,6 +3676,9 @@ its finalize transaction (`docs/proposals/m2-decision-record.md`).
   foreign-key check of their deletes.
 - **Runtime grants:** `SELECT` and `INSERT`; no `UPDATE`, not even of
   `invalidated_at`, until a writer invalidates rows; no `DELETE`.
+- **Exchange grants** (`service/src/persistence/exchange_privileges.sql`):
+  `SELECT`, and `INSERT` on the columns of a `wif` snapshot only, never
+  `invalidated_at`, `created_at` or `human_access_policy_id`.
 - **Inferred, beyond the sources:** `snapshot_digest` and its partial
   unique key; the 32-byte length; `created_at` by `statement_timestamp()`;
   `invalidated_at` not before `created_at`; no assignment guard and no

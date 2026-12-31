@@ -877,7 +877,8 @@ SELECT CASE WHEN x.listed THEN 'missing' ELSE 'extra' END,
     format('%I', c.relname), x.privilege, format('%I', c.attname), NULL, c.attnum
 FROM checked AS s, actor AS a, cols AS c,
     LATERAL (VALUES
-        ('INSERT', coalesce((c.entry ->> 'insert')::boolean, false)),
+        ('INSERT', coalesce((c.entry ->> 'insert')::boolean, false)
+            OR coalesce((c.entry -> 'insert_columns') ? c.attname::text, false)),
         ('UPDATE', coalesce((c.entry -> 'update') ? c.attname::text, false)),
         ('SELECT', coalesce((c.entry ->> 'select')::boolean, false))
     ) AS x(privilege, listed)
@@ -996,15 +997,17 @@ fn keeps_row(row: &CheckRow, privileges: Privileges) -> bool {
     privileges == Privileges::Runtime || row.0 != "other_writer"
 }
 
-/// Whether `warning` is the insert the exchange matrix lists, held by one of
-/// `intended` (role names, unquoted): the exchange role the caller knows of.
-/// Any other role that can insert a consumed assertion, such as a former
-/// exchange role, stays a warning.
+/// Whether `warning` is an insert the exchange matrix lists (of a consumed
+/// assertion, or of a policy snapshot's columns), held by one of `intended`
+/// (role names, unquoted): the exchange role the caller knows of. Any other
+/// role that can insert there, such as a former exchange role, stays a
+/// warning. Which columns the insert covers is the exchange role's own
+/// check's to refuse: it holds exactly its matrix.
 pub fn is_intended_writer(warning: &RoleWarning, intended: &[String]) -> bool {
     matches!(
         warning,
         RoleWarning::OtherWriter { grantee, table, privileges }
-            if unquoted(table) == "consumed_assertion"
+            if matches!(&*unquoted(table), "consumed_assertion" | "policy_revision")
                 && privileges.len() == 1
                 && privileges[0] == "INSERT"
                 && intended.iter().any(|name| *name == unquoted(grantee))

@@ -213,10 +213,11 @@ the receiver never saw leaves no trace there.
 The exchange role (Q-roles of the
 [runtime-role proposal](runtime-role-split.md)) may insert records and
 select only `id`, `issued_at` and `delivered_at`, for the bound. Its
-`FOR SHARE` locks, on the issuer key row and on every other authority row of
-finalization, need `UPDATE` on at least one column of each table: it gets it
-on a column that cannot change, as for the list rows of `0010` (migrations
-README), an exception Q-roles has to state. The runtime
+locks on the other authority rows of finalization are advisory and need no
+grant (the decision record, "Authority locks"); whether the issuer key is
+locked the same way is still to be settled, and a `FOR SHARE` lock of its
+row would need `UPDATE` on a column of that table that cannot change, an
+exception Q-roles would have to state. The runtime
 role, in which the sealing loop and the forwarder run, may select records and
 update `seal_sequence` and `delivered_at`. A trigger lets `seal_sequence` be
 set where it is null, and cleared again only while `delivered_at` is null

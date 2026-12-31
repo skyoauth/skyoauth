@@ -340,6 +340,45 @@ async fn the_exchange_grants_are_the_matrix_and_separate_from_the_runtime_role()
     runtime.drop().await;
 }
 
+/// The exchange role inserts a policy snapshot by its columns, never one
+/// that is already invalidated or dated by the caller, and updates, deletes
+/// and locks no row.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_exchange_role_inserts_a_snapshot_by_its_columns_and_locks_no_row() {
+    let mut runtime = RuntimeDb::create().await;
+    let exchange = runtime.exchange_url().await;
+    let mut connection = PgConnection::connect(&exchange).await.unwrap();
+    let insert = |column: &str, value: &str| {
+        format!(
+            "INSERT INTO policy_revision (id, tenant_id, profile, resource_server_id, \
+                 dependency_revisions, effective_scopes, effective_constraints, \
+                 snapshot_digest, {column}) \
+             VALUES ('pr_1', 'ten_a', 'wif', 'rs_1', '[]', '[]', '{{}}', sha256('1'), {value})"
+        )
+    };
+    let mut refused = vec![
+        insert("invalidated_at", "statement_timestamp()"),
+        insert("created_at", "statement_timestamp()"),
+        insert("human_access_policy_id", "'hap_1'"),
+        "DELETE FROM policy_revision".to_owned(),
+    ];
+    for table in ["tenant", "service_grant", "policy_revision"] {
+        refused.push(format!("UPDATE {table} SET id = id"));
+        refused.push(format!("SELECT 1 FROM {table} FOR SHARE"));
+    }
+    for sql in refused {
+        let err = sqlx::query(AssertSqlSafe(sql.clone()))
+            .execute(&mut connection)
+            .await
+            .expect_err(&sql);
+        let code = err.as_database_error().and_then(|err| err.code());
+        assert_eq!(code.as_deref(), Some("42501"), "{sql}: {err}");
+    }
+    connection.close().await.unwrap();
+    runtime.drop().await;
+}
+
 /// `migrate` grants the exchange role it is given, without warning of that
 /// role's insert when it runs again, and refuses a missing one before it
 /// migrates.
