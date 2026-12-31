@@ -88,9 +88,12 @@ A token-issuing replica also connects as a separate **exchange role**, with
 start without it. Create a `NOLOGIN` group role for it, separate from the
 runtime role, and a login that is its member; `migrate` grants it its
 privileges when `SKYOAUTH_DATABASE_EXCHANGE_ROLE` names it. The start checks
-hold the login to those privileges
-(`service/src/persistence/exchange_privileges.sql`), and require the same
-database and schema as `SKYOAUTH_DATABASE_URL`.
+hold the login to exactly those privileges
+(`service/src/persistence/exchange_privileges.sql`), an extra `SELECT`
+included, and require the database of `SKYOAUTH_DATABASE_URL`, its primary,
+with the same current schema. A replica that issues no token does not know
+the exchange role, so its start warns that the role can insert into
+`consumed_assertion`.
 
 `cargo coverage` is an alias (in `.cargo/config.toml`) for `cargo llvm-cov`
 that fails if line coverage is below 85%. It needs `cargo install
@@ -177,6 +180,9 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
 | `SKYOAUTH_DATABASE_URL`                  | The runtime URL (`postgres://` or `postgresql://`), required by the server; `migrate` uses it only when `SKYOAUTH_DATABASE_MIGRATE_URL` is unset                   |
 | `SKYOAUTH_DATABASE_MIGRATE_URL`          | The migrate role's URL, read by `migrate` only; when set and nonempty, `migrate` uses it and applies the runtime role's grants                                     |
 | `SKYOAUTH_DATABASE_RUNTIME_ROLE`         | The runtime group role, read by `migrate` only; required, with no default, whenever `SKYOAUTH_DATABASE_MIGRATE_URL` is set                                         |
+| `SKYOAUTH_DATABASE_EXCHANGE_URL`         | The exchange role's URL, read by the server only, and required by it when `SKYOAUTH_SIGNING_KEY_DIR` is set |
+| `SKYOAUTH_DATABASE_EXCHANGE_ROLE`        | The exchange group role, read by `migrate` only; when set beside `SKYOAUTH_DATABASE_MIGRATE_URL`, it is granted the exchange privileges |
+| `SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS` | Size of the exchange pool, 1 to 100, default 10 |
 | `SKYOAUTH_DATABASE_MAX_CONNECTIONS`      | Pool size, 1 to 100, default 10                                                                                                                                    |
 | `SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS` | Connection wait, 1 to 300 seconds, default 10                                                                                                                      |
 | `SKYOAUTH_LOCAL_SOCKET`                  | The deployment-local socket's path, read by the server only: absolute, naming the socket (not a directory), at most 107 bytes; unset or empty is `/run/skyoauth/local.sock` |
@@ -223,9 +229,10 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   `session_replication_role`, or a stored setting of the role or of the
   database (`ALTER ROLE … SET`, `ALTER DATABASE … SET`) gives its sessions
   a `session_replication_role` other than `origin`. An extra `SELECT` is a WARN only, and so is
-  another role that holds `INSERT`, `UPDATE` or `DELETE` on the tables: a
-  renamed runtime role keeps its old grants until the operator removes
-  them (`REVOKE` or `DROP ROLE`).
+  another role that holds `INSERT`, `UPDATE` or `DELETE` on the tables (the
+  known exchange role's `INSERT` into `consumed_assertion` excepted): a
+  renamed runtime or former exchange role keeps its old grants until the
+  operator removes them (`REVOKE` or `DROP ROLE`).
 - The application schema must hold only skyoauth's objects. An extension
   such as `pgcrypto` or `pg_stat_statements` installed in that schema makes
   `migrate` refuse (R2 step 2), because the schema's objects are not all
@@ -347,9 +354,9 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   apply to both alike. `PGHOSTADDR` would redirect both connections and
   decide the "remote" judgement of both, so `migrate` refuses it when both
   `SKYOAUTH_DATABASE_MIGRATE_URL` and `SKYOAUTH_DATABASE_URL` are set; put
-  `hostaddr` in each URL that needs one. The server does not refuse
-  `PGHOSTADDR`: it reads only `SKYOAUTH_DATABASE_URL`, so there the
-  refusal would protect nothing.
+  `hostaddr` in each URL that needs one. The server refuses it only when it
+  also connects with `SKYOAUTH_DATABASE_EXCHANGE_URL`: without that it
+  reads one URL, and the refusal would protect nothing.
 - The URL is checked before sqlx reads it and rejected, with an error that
   repeats none of it, if it has an unencoded `@`, `/`, `?` or `#` in the user
   name or password, an unencoded `@` or `/` in the database name, an unencoded
@@ -397,7 +404,7 @@ tests that need a superuser themselves (the last row):
 | Test role privilege                                         | Needed by                                       |
 | ----------------------------------------------------------- | ----------------------------------------------- |
 | `CREATEDB`                                                  | every database test                             |
-| `CREATEROLE`                                                | the tests that create roles: in `service/tests`, the search-path tests, `runtime_privileges.rs` (login roles, and also `NOLOGIN` roles and a `CREATEROLE` role) and every test that runs as the runtime role (`TestDb::runtime_role`, `runtime_login` and `runtime_pool`), `policy_mirror.rs` among them, and `serve_start.rs`, `serve_audit_sink.rs`, `serve_policy_mirror.rs`, `serve_local_socket.rs` and `shutdown.rs`, which start the server as a `runtime_login`; in the `pg` scenarios, A24 (`a24_neg_store_failure_never_consumes`), A25 (`a25_neg_store_failure_is_not_a_miss`), the A48 tests that start the server's startup mirror on the runtime pool (`security::a48`, every test whose fixture is `Policy::Mirrored`), the A48 grant chain over TLS (`security::a48_grants_tls`), the A48 chains from an empty installation (`security::a48_chain`, `security::a48_chain_policy` and `security::a48_chain_workload`) and the server binary's start (`security::a48_server_start`), `demo::m1a_1`, `demo::m1a_2`, `demo::m1a_4`, `demo::m1a_5` and `demo::m1a_6`, which start the startup mirror and the servers on runtime pools, and the harness's teardown and runtime role tests. The runtime role is one per test database, `<database>_runtime`, `NOLOGIN`, with the grants file applied to it in that database only and dropped with it; the runtime pool's login inherits it |
+| `CREATEROLE`                                                | the tests that create roles: in `service/tests`, the search-path tests, `runtime_privileges.rs` (login roles, and also `NOLOGIN` roles and a `CREATEROLE` role) and every test that runs as the runtime role (`TestDb::runtime_role`, `runtime_login` and `runtime_pool`), `policy_mirror.rs` among them, `exchange_role.rs`, which also creates an exchange role, and `serve_start.rs`, `serve_audit_sink.rs`, `serve_policy_mirror.rs`, `serve_local_socket.rs` and `shutdown.rs`, which start the server as a `runtime_login`; in the `pg` scenarios, A24 (`a24_neg_store_failure_never_consumes`), A25 (`a25_neg_store_failure_is_not_a_miss`), the A48 tests that start the server's startup mirror on the runtime pool (`security::a48`, every test whose fixture is `Policy::Mirrored`), the A48 grant chain over TLS (`security::a48_grants_tls`), the A48 chains from an empty installation (`security::a48_chain`, `security::a48_chain_policy` and `security::a48_chain_workload`) and the server binary's start (`security::a48_server_start`), `demo::m1a_1`, `demo::m1a_2`, `demo::m1a_4`, `demo::m1a_5` and `demo::m1a_6`, which start the startup mirror and the servers on runtime pools, and the harness's teardown and runtime role tests. The runtime role is one per test database, `<database>_runtime`, `NOLOGIN`, with the grants file applied to it in that database only and dropped with it; the runtime pool's login inherits it |
 | `GRANT SET ON PARAMETER session_replication_role TO <role>` | the replica-role tests in `service/tests` (`migrations.rs` and the `schema_*.rs` files), which `SET session_replication_role` and fail with SQLSTATE 42501 without it, and `the_role_check_refuses_a_stored_replica_session_replication_role`, `a_role_wide_stored_replica_setting_is_refused_whatever_its_case` and `a_stored_replica_setting_for_every_role_in_the_database_is_refused` in `service/tests/start_checks.rs`, which store the setting with `ALTER ROLE … SET`, `ALTER ROLE ALL IN DATABASE … SET` and `ALTER DATABASE … SET`, and `the_runtime_pool_refuses_a_connection_with_a_replica_replication_role`, `the_start_checks_refuse_a_session_with_a_replica_replication_role` and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `service/tests/serve_start.rs`, which store it with `ALTER ROLE … SET`; of the `pg` scenarios only `a53_neg_the_database_refuses_to_store_an_active_record` in `tests/security/a53.rs` and `a53_pos_dormant_record_unchanged_across_a_forward_migration` in `tests/security/a53_migration.rs` need it |
 | `GRANT pg_signal_backend TO <role>`                         | the `pg` scenarios: each drops its database with `DROP DATABASE … WITH (FORCE)`, which may terminate only backends of roles whose privileges the role has, unless it is in `pg_signal_backend`; a backend of another role still connected (an autovacuum worker, or a session of a test's login role) otherwise makes the drop fail with SQLSTATE 42501, which the harness retries for 5 seconds before it fails the test. In `service/tests`, the tests that hold a pool of a login role they create, the runtime-role tests (`TestDb::runtime_pool`), some of `runtime_privileges.rs` and `start_checks.rs`, and the tests of `serve_start.rs`, `serve_audit_sink.rs`, `serve_policy_mirror.rs`, `serve_local_socket.rs` and `shutdown.rs` whose server, a subprocess, holds a pool of one among them: one that fails can leave that role's sessions open, and a role that is not a superuser then cannot drop the database without `pg_signal_backend`, so the database is left behind; and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `serve_start.rs`, which terminates its login's session with `pg_terminate_backend` and fails without it |
 | superuser                                                   | seven tests: `the_runtime_role_check_refuses_members_of_a_superuser_role` in `service/tests/runtime_privileges.rs`, which creates a `SUPERUSER` role, and six in `service/tests/start_checks.rs`: `the_grants_step_refuses_members_of_the_server_file_and_program_roles` (grants `pg_execute_server_program` and `pg_write_server_files`), `the_role_check_refuses_a_role_that_may_set_session_replication_role` and `the_probe_refusal_names_the_login_and_the_role_it_ran_as` (grant `SET` on the parameter to another role), `the_role_check_refuses_a_superuser_and_a_member_of_one` (creates a `SUPERUSER` role), `a_stored_replica_setting_for_every_role_everywhere_is_refused_by_name` (stores `ALTER ROLE ALL SET session_replication_role`, for every database, in a transaction it never commits) and `the_role_check_refuses_a_member_of_pg_maintain_from_postgresql_17_on` (grants `pg_maintain`; on PostgreSQL 16 or earlier it returns before it asks, so there only six need one); as a role that is not a superuser each prints a notice and passes (nextest and libtest capture a passing test's output, so the notice shows only with nextest's `--no-capture` or `--success-output`, or libtest's `--nocapture` or `--show-output`), or fails when `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set to a non-empty value, as CI sets it |

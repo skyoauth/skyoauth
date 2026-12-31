@@ -8,8 +8,13 @@
 -- (`persistence::start_checks`) reads the table below as its expectation.
 --
 -- Unlike the runtime file, a table with no entry here is one the exchange
--- role holds nothing on. A privilege is added by the change that adds the
--- code using it. `update` stays empty until the exchange takes row locks.
+-- role holds nothing on. The reads are those the Q-roles matrix expects of
+-- the exchange, some before the code that reads them; a later privilege is
+-- added by the change that needs it. `update` stays empty until the
+-- exchange takes row locks.
+-- The role check refuses any privilege beyond the table, a `SELECT` too.
+-- The runtime role keeps its own `INSERT` on `consumed_assertion` for now:
+-- older binaries expect it.
 
 SELECT pg_advisory_xact_lock(8316874656153171048);
 

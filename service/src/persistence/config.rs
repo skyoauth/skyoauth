@@ -149,7 +149,7 @@ pub const QUERY_KEYS: [&str; 18] = [
 /// its own, nothing written in one is inherited by the other, and a
 /// [`ConfigError`] names the variable that was read.
 ///
-/// `Debug` prints the purpose (`migrate` or `runtime`), host, `hostaddr`,
+/// `Debug` prints the purpose (`migrate`, `runtime` or `exchange`), host, `hostaddr`,
 /// port, database, username, the SSL mode and the pool limits, never the
 /// password or the URL. The parsed sqlx connect options are not exposed
 /// outside the `persistence` module, because their `Debug` includes the
@@ -180,6 +180,14 @@ pub enum Purpose {
 }
 
 impl Purpose {
+    /// The variable holding the pool size of this purpose.
+    fn pool_size_var(self) -> &'static str {
+        match self {
+            Self::Migrate | Self::Runtime => MAX_CONNECTIONS_VAR,
+            Self::Exchange => EXCHANGE_MAX_CONNECTIONS_VAR,
+        }
+    }
+
     /// `migrate`, `runtime` or `exchange`.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -371,7 +379,7 @@ impl DatabaseConfig {
         acquire_timeout: Duration,
     ) -> Result<Self, ConfigError> {
         if !MAX_CONNECTIONS.contains(&max_connections) {
-            return Err(out_of_range(MAX_CONNECTIONS_VAR, MAX_CONNECTIONS));
+            return Err(out_of_range(purpose.pool_size_var(), MAX_CONNECTIONS));
         }
         let (min, max) = ACQUIRE_TIMEOUT_SECS.into_inner();
         if !(Duration::from_secs(min.into())..=Duration::from_secs(max.into()))
@@ -478,11 +486,7 @@ impl DatabaseConfig {
             None => Ok(default),
             Some(value) => value.parse().map_err(|_| out_of_range(var, bounds)),
         };
-        let pool_size_var = match purpose {
-            Purpose::Migrate | Purpose::Runtime => MAX_CONNECTIONS_VAR,
-            Purpose::Exchange => EXCHANGE_MAX_CONNECTIONS_VAR,
-        };
-        let max_connections = number(pool_size_var, 10, MAX_CONNECTIONS)?;
+        let max_connections = number(purpose.pool_size_var(), 10, MAX_CONNECTIONS)?;
         let acquire_timeout = number(ACQUIRE_TIMEOUT_VAR, 10, ACQUIRE_TIMEOUT_SECS)?;
         Self::build(
             purpose,
@@ -1101,6 +1105,26 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "SKYOAUTH_DATABASE_MAX_CONNECTIONS must be an integer from 1 to 100"
+        );
+        // The exchange pool's refusals name its own variable.
+        let exchange = |size: &'static str| {
+            DatabaseConfig::from_lookup(EXCHANGE_URL_VAR, Purpose::Exchange, |var| match var {
+                EXCHANGE_URL_VAR => Some("postgres://localhost/skyoauth".to_owned()),
+                EXCHANGE_MAX_CONNECTIONS_VAR => Some(size.to_owned()),
+                _ => None,
+            })
+        };
+        for size in ["0", "101", "ten"] {
+            assert_eq!(
+                exchange(size).unwrap_err().to_string(),
+                "SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS must be an integer from 1 to 100"
+            );
+        }
+        assert_eq!(
+            config(&[url, (ACQUIRE_TIMEOUT_VAR, "10")])
+                .unwrap()
+                .max_connections(),
+            10
         );
     }
 

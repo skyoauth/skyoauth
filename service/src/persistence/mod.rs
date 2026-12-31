@@ -108,14 +108,15 @@ pub use config::{
 #[cfg(test)]
 pub(crate) use config::MAX_CONNECTIONS;
 pub use runtime_privileges::{
-    GrantsStepError, RuntimeRoleError, apply_exchange_privileges, apply_runtime_privileges,
-    apply_runtime_privileges_within, check_runtime_role,
+    ExchangeRoleError, GrantsStepError, RuntimeRoleError, apply_exchange_privileges,
+    apply_runtime_privileges, apply_runtime_privileges_beside, apply_runtime_privileges_within,
+    check_exchange_role, check_runtime_role,
 };
 pub use sqlx::{PgPool, migrate::MigrateError};
 pub use start_checks::{
-    RoleCheckError, RoleReport, RoleSubject, RoleViolation, RoleWarning, RuntimePool,
+    BesideError, RoleCheckError, RoleReport, RoleSubject, RoleViolation, RoleWarning, RuntimePool,
     SchemaCheckError, SchemaProblem, SessionMoved, StartError, StartReport, check_role,
-    check_schema, connect_runtime, open_exchange, open_runtime,
+    check_schema, connect_runtime, is_intended_writer, open_exchange, open_runtime,
 };
 
 use std::time::Duration;

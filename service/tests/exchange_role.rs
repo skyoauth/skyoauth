@@ -73,6 +73,70 @@ async fn a_token_issuing_replica_needs_a_login_held_to_the_exchange_matrix() {
     runtime.drop().await;
 }
 
+/// What refuses the exchange pool beyond the matrix: another database, and
+/// a privilege the matrix does not list, a `SELECT` included.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_exchange_login_must_be_beside_the_runtime_one_and_hold_no_more() {
+    let mut runtime = RuntimeDb::create().await;
+    let mut other = RuntimeDb::create().await;
+    let elsewhere = other.exchange_url().await;
+    let text = refusal(&runtime, Some(&elsewhere));
+    assert!(text.contains("must reach the same database"), "{text}");
+    other.drop().await;
+
+    let exchange = runtime.exchange_url().await;
+    let login = login_of(&exchange).await;
+    let grant = format!("GRANT SELECT ON audit_event TO {login}");
+    sqlx::query(AssertSqlSafe(grant))
+        .execute(&runtime.pool)
+        .await
+        .unwrap();
+    let text = refusal(&runtime, Some(&exchange));
+    assert!(
+        text.contains("SKYOAUTH_DATABASE_EXCHANGE_URL")
+            && text.contains("has SELECT on audit_event"),
+        "{text}"
+    );
+    runtime.drop().await;
+}
+
+/// The runtime role's start warns of a role that can insert a consumed
+/// assertion unless it is the exchange role the server connects as; the
+/// schema is compared unquoted.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn only_the_known_exchange_role_is_an_expected_writer() {
+    let mut runtime = RuntimeDb::create().await;
+    let exchange = runtime.exchange_url().await;
+    let ours = login_of(&exchange).await;
+    let former = login_of(&runtime.exchange_url().await).await;
+    let quoting = format!("ALTER ROLE {ours} SET quote_all_identifiers = on");
+    sqlx::query(AssertSqlSafe(quoting))
+        .execute(&runtime.pool)
+        .await
+        .unwrap();
+    let mut command = server_command(Some(&runtime.url));
+    command
+        .env(DIR_VAR, "/nonexistent/keys")
+        .env(EXCHANGE_VAR, &exchange);
+    let (_server, lines) = spawn_until_listening(command);
+    assert!(lines.contains(&former), "{lines}");
+    assert!(!lines.contains(&ours), "{lines}");
+    runtime.drop().await;
+}
+
+/// The role `url` logs in as.
+async fn login_of(url: &str) -> String {
+    let mut connection = PgConnection::connect(url).await.unwrap();
+    let login: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    login
+}
+
 /// The exchange role inserts a consumed assertion and reads authority rows;
 /// it reads no consumed assertion and changes nothing. The grants step
 /// refuses the runtime role, a member of it and a missing role, and leaves
@@ -87,6 +151,14 @@ async fn the_exchange_grants_are_the_matrix_and_separate_from_the_runtime_role()
         .execute(&mut connection)
         .await
         .unwrap();
+    // No row, and so no constraint: the insert privilege alone is asked.
+    sqlx::query(
+        "INSERT INTO consumed_assertion (tenant_id, trust_source_id) \
+         SELECT tenant_id, id FROM trust_source WHERE false",
+    )
+    .execute(&mut connection)
+    .await
+    .unwrap();
     for sql in [
         "SELECT count(*) FROM consumed_assertion",
         "UPDATE trust_source SET name = name",
@@ -112,9 +184,86 @@ async fn the_exchange_grants_are_the_matrix_and_separate_from_the_runtime_role()
                 .await
                 .expect_err(&role);
         assert!(error.to_string().contains(reason), "{error}");
+        // `migrate` asks the same before it migrates.
+        let error = persistence::check_exchange_role(&runtime.pool, &role, &runtime.runtime_role)
+            .await
+            .expect_err(&role);
+        assert!(
+            error.to_string().contains("nothing was migrated"),
+            "{error}"
+        );
     }
+    // The migrate role itself, however the test's role is set up.
+    let migrate: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&runtime.pool)
+        .await
+        .unwrap();
+    let error = persistence::check_exchange_role(&runtime.pool, &migrate, &runtime.runtime_role)
+        .await
+        .expect_err("the migrate role");
+    assert!(
+        error.to_string().contains("nothing was migrated"),
+        "{error}"
+    );
     persistence::apply_runtime_privileges(&runtime.pool, &runtime.runtime_role)
         .await
         .unwrap();
+    runtime.drop().await;
+}
+
+/// `migrate` grants the exchange role it is given, without warning of that
+/// role's insert when it runs again, and refuses a missing one before it
+/// migrates.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn migrate_grants_the_exchange_role_it_is_given() {
+    let mut runtime = RuntimeDb::create().await;
+    let exchange = runtime.db.create_role("NOLOGIN").await;
+    let url = runtime.db.database_url();
+    let migrate = |exchange: &str| {
+        let mut command = server_command(None);
+        command
+            .arg("migrate")
+            .env("SKYOAUTH_DATABASE_MIGRATE_URL", &url)
+            .env("SKYOAUTH_DATABASE_RUNTIME_ROLE", &runtime.runtime_role)
+            .env("SKYOAUTH_DATABASE_EXCHANGE_ROLE", exchange);
+        let output = command.output().unwrap();
+        (output.status.success(), runtime_server::all_output(&output))
+    };
+    for run in ["first", "again"] {
+        let (success, text) = migrate(&exchange);
+        assert!(success, "{run}: {text}");
+        assert!(
+            text.contains("exchange role privileges applied"),
+            "{run}: {text}"
+        );
+        assert!(!text.contains("can write"), "{run}: {text}");
+        assert!(!text.contains("consumed_assertion"), "{run}: {text}");
+    }
+    let (success, text) = migrate("skyoauth_no_such_role");
+    assert!(!success, "{text}");
+    assert!(
+        text.contains("SKYOAUTH_DATABASE_EXCHANGE_ROLE names a role that does not exist")
+            && text.contains("nothing was migrated"),
+        "{text}"
+    );
+    runtime.drop().await;
+}
+
+/// `PGHOSTADDR` would redirect the exchange connection and the runtime one
+/// alike.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_token_issuing_replica_refuses_pghostaddr() {
+    let runtime = RuntimeDb::create().await;
+    let mut command = server_command(Some(&runtime.url));
+    command
+        .env("PGHOSTADDR", "127.0.0.1")
+        .env(DIR_VAR, "/nonexistent/keys")
+        .env(EXCHANGE_VAR, &runtime.url);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let text = runtime_server::all_output(&output);
+    assert!(text.contains("PGHOSTADDR is set"), "{text}");
     runtime.drop().await;
 }

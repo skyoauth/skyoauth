@@ -987,21 +987,26 @@ impl Privileges {
     }
 }
 
-/// Whether an "other writer" `row` is worth a warning. The runtime role
-/// writes most tables, so the exchange role's check reports none (the runtime
-/// role's check covers them), and the runtime role's check expects the
-/// inserts the exchange matrix lists.
-fn reports_writer(row: &CheckRow, privileges: Privileges) -> bool {
-    let (kind, _, _, object, privilege, ..) = row;
-    if kind != "other_writer" {
-        return true;
-    }
-    if privileges == Privileges::Exchange {
-        return false;
-    }
-    let expected =
-        privilege.as_deref() == Some("INSERT") && object.as_deref() == Some("consumed_assertion");
-    !expected
+/// Whether `row` is kept. The runtime role writes most tables, so the
+/// exchange role's check reports no other writer: the runtime role's check
+/// covers them.
+fn keeps_row(row: &CheckRow, privileges: Privileges) -> bool {
+    privileges == Privileges::Runtime || row.0 != "other_writer"
+}
+
+/// Whether `warning` is the insert the exchange matrix lists, held by one of
+/// `intended` (quoted role names): the exchange role the caller knows of.
+/// Any other role that can insert a consumed assertion, such as a former
+/// exchange role, stays a warning.
+pub fn is_intended_writer(warning: &RoleWarning, intended: &[String]) -> bool {
+    matches!(
+        warning,
+        RoleWarning::OtherWriter { grantee, table, privileges }
+            if table == "consumed_assertion"
+                && privileges.len() == 1
+                && privileges[0] == "INSERT"
+                && intended.contains(grantee)
+    )
 }
 
 /// [`check_role`], against the privilege table of `privileges`.
@@ -1031,7 +1036,7 @@ pub(super) async fn check_role_against(
         .bind(maintain_exists(version))
         .fetch_all(&mut *tx)
         .await?;
-    rows.retain(|row| reports_writer(row, privileges));
+    rows.retain(|row| keeps_row(row, privileges));
     let probed = if subject == RoleSubject::CurrentUser {
         match sqlx::query(REPLICA_PROBE).execute(&mut *tx).await {
             Ok(_) => Some(true),
@@ -1042,7 +1047,29 @@ pub(super) async fn check_role_against(
         None
     };
     tx.rollback().await?;
-    let (mut violations, notices) = classify(rows)?;
+    let (mut violations, mut notices) = classify(rows)?;
+    // The exchange role holds exactly its matrix: a privilege that is only a
+    // warning on the runtime role refuses it.
+    if privileges == Privileges::Exchange {
+        notices.retain(|warning| match warning {
+            RoleWarning::ExtraSelect {
+                role,
+                table,
+                columns,
+            } => {
+                violations.push(RoleViolation::Extra {
+                    role: role.clone(),
+                    privilege: "SELECT".to_owned(),
+                    table: table.clone(),
+                    columns: columns.clone(),
+                });
+                false
+            }
+            RoleWarning::OtherWriter { .. } => true,
+        });
+        violations.sort();
+        violations.dedup();
+    }
     if probed == Some(true) {
         // The probe ran as current_user, a role in R of the login
         // (session_user), which the not-found row would have named had it
@@ -1411,16 +1438,29 @@ impl StartError {
                 write_checked_schema(f, schema.as_deref(), url_var)
             }
             Self::Role { schema, error } => {
-                write!(f, "{error}")?;
+                // The violations' remedies are worded for the runtime role.
+                if url_var == EXCHANGE_URL_VAR {
+                    let text = error.to_string();
+                    write!(f, "{}", text.replace("runtime role", "exchange role"))?;
+                } else {
+                    write!(f, "{error}")?;
+                }
                 write_checked_schema(f, schema.as_deref(), url_var)
             }
             Self::Database(err) => write!(f, "cannot run the start checks: {err}"),
             Self::SessionMoved(err) => write!(f, "{err}"),
-            Self::NoSchema => write!(
-                f,
-                "the database connection selects no schema; grant the runtime role USAGE \
-                 on the application schema"
-            ),
+            Self::NoSchema => {
+                let role = if url_var == EXCHANGE_URL_VAR {
+                    "exchange"
+                } else {
+                    "runtime"
+                };
+                write!(
+                    f,
+                    "the database connection selects no schema; grant the {role} role \
+                     USAGE on the application schema"
+                )
+            }
             Self::Timeout(limit) => write!(
                 f,
                 "the start checks did not finish within {} s ({ACQUIRE_TIMEOUT_VAR}); a \
@@ -1643,6 +1683,69 @@ impl RuntimePool {
         &self.pool
     }
 
+    /// Checks that this pool, the exchange one, reaches the database that
+    /// `runtime`, the checked runtime pool, does, in the same schema, and on
+    /// a server that is not in recovery. Names alone would accept another
+    /// cluster, and the cluster's identifier and the database's OID a clone
+    /// of it: instead the runtime connection takes an advisory lock of a
+    /// random key in a transaction, and this pool's connection must see it
+    /// held. Returns the roles this login is a member of, quoted, itself
+    /// included ([`is_intended_writer`]). Bounded by the acquire timeout and
+    /// cancel-safe, as [`RuntimePool::check`] is.
+    pub async fn check_beside(&self, runtime: &PgPool) -> Result<Vec<String>, BesideError> {
+        tokio::time::timeout(self.deadline, self.check_beside_once(runtime))
+            .await
+            .map_err(|_| BesideError::Timeout(self.deadline))?
+    }
+
+    async fn check_beside_once(&self, runtime: &PgPool) -> Result<Vec<String>, BesideError> {
+        let mut ours = CloseUnlessKept {
+            conn: runtime.acquire().await?,
+            kept: false,
+        };
+        let mut theirs = CloseUnlessKept {
+            conn: self.pool.acquire().await?,
+            kept: false,
+        };
+        let mut held = ours.conn.begin().await?;
+        let (first, second, locked, schema): (i32, i32, bool, Option<String>) =
+            sqlx::query_as(TAKE_PROBE_LOCK)
+                .fetch_one(&mut *held)
+                .await?;
+        if !locked {
+            return Err(BesideError::Database(sqlx::Error::Protocol(
+                "the probe's advisory lock is taken".to_owned(),
+            )));
+        }
+        let (recovering, seen, their_schema): (bool, bool, Option<String>) =
+            sqlx::query_as(SEE_PROBE_LOCK)
+                .bind(first)
+                .bind(second)
+                .fetch_one(&mut *theirs.conn)
+                .await?;
+        let roles: Vec<String> = sqlx::query_scalar(MEMBER_ROLES)
+            .fetch_all(&mut *theirs.conn)
+            .await?;
+        // Quoted as the runtime role's check quotes its warnings: the two
+        // sessions may differ in `quote_all_identifiers`.
+        let roles: Vec<String> = sqlx::query_scalar(QUOTE_ROLES)
+            .bind(roles)
+            .fetch_all(&mut *held)
+            .await?;
+        held.rollback().await?;
+        ours.kept = true;
+        theirs.kept = true;
+        if recovering {
+            Err(BesideError::Recovery)
+        } else if !seen {
+            Err(BesideError::Different)
+        } else if schema != their_schema {
+            Err(BesideError::Schema)
+        } else {
+            Ok(roles)
+        }
+    }
+
     /// Another pool of at most `connections`, to the same database as the
     /// same login, none of them opened before a query asks for one. Each is
     /// held to this pool's pinned session, as this pool's own later
@@ -1713,6 +1816,83 @@ impl Drop for CloseUnlessKept {
         }
     }
 }
+
+/// Why [`RuntimePool::check_beside`] refuses.
+#[derive(Debug)]
+pub enum BesideError {
+    /// The exchange connection does not see the runtime connection's lock:
+    /// it reaches another database, or another server.
+    Different,
+    /// The exchange connection's server is in recovery, a standby.
+    Recovery,
+    /// The two connections have different current schemas.
+    Schema,
+    /// A query or an acquire failed: nothing is known either way.
+    Database(sqlx::Error),
+    /// The check did not finish within this time, the acquire timeout.
+    Timeout(Duration),
+}
+
+impl fmt::Display for BesideError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const BOTH: &str = "SKYOAUTH_DATABASE_EXCHANGE_URL and SKYOAUTH_DATABASE_URL";
+        match self {
+            Self::Different => write!(f, "{BOTH} must reach the same database"),
+            Self::Recovery => write!(
+                f,
+                "SKYOAUTH_DATABASE_EXCHANGE_URL reaches a server in recovery (a \
+                 standby); {BOTH} must reach the same primary"
+            ),
+            Self::Schema => write!(f, "{BOTH} must select the same schema"),
+            Self::Database(err) => write!(f, "cannot check that {BOTH} agree: {err}"),
+            Self::Timeout(limit) => write!(
+                f,
+                "the check that {BOTH} agree did not finish within {} s \
+                 ({ACQUIRE_TIMEOUT_VAR})",
+                limit.as_secs()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BesideError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Database(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<sqlx::Error> for BesideError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Database(err)
+    }
+}
+
+/// Takes the probe's lock: two random keys, the lock on them, the schema.
+const TAKE_PROBE_LOCK: &str = "SELECT k.a, k.b, \
+    pg_catalog.pg_try_advisory_xact_lock(k.a, k.b), pg_catalog.current_schema()::text \
+    FROM (SELECT (pg_catalog.random() * 2147483647)::int4 AS a, \
+    (pg_catalog.random() * 2147483647)::int4 AS b OFFSET 0) AS k";
+
+/// Whether this server is in recovery, whether the lock on the keys `$1`
+/// and `$2` is held in this database, and the schema.
+const SEE_PROBE_LOCK: &str = "SELECT pg_catalog.pg_is_in_recovery(), \
+    EXISTS (SELECT FROM pg_catalog.pg_locks AS l \
+    WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 2 \
+    AND l.database = (SELECT d.oid FROM pg_catalog.pg_database AS d \
+    WHERE d.datname = pg_catalog.current_database()) \
+    AND l.classid::int8 = $1::int8 AND l.objid::int8 = $2::int8), \
+    pg_catalog.current_schema()::text";
+
+/// The roles `current_user` is a member of, itself included.
+const MEMBER_ROLES: &str = "SELECT r.rolname::text FROM pg_catalog.pg_roles AS r \
+    WHERE pg_catalog.pg_has_role(current_user, r.oid, 'MEMBER')";
+
+/// The names `$1`, quoted as identifiers where needed.
+const QUOTE_ROLES: &str =
+    "SELECT pg_catalog.format('%I', name) FROM pg_catalog.unnest($1::text[]) AS name";
 
 /// The session the start checks run in, `found`, read as their transaction
 /// begins: it must be the pinned one ([`pin_session`], which pins it when

@@ -18,10 +18,10 @@ use sqlx::{Connection, PgPool};
 
 use std::time::Duration;
 
-use super::config::RUNTIME_ROLE_VAR;
+use super::config::{EXCHANGE_ROLE_VAR, RUNTIME_ROLE_VAR};
 use super::start_checks::{
     Privileges, RoleCheckError, RoleReport, RoleSubject, RoleViolation, check_role,
-    check_role_against,
+    check_role_against, is_intended_writer,
 };
 use super::{MIGRATE_LOCK_WAIT, lock_timeout_setting};
 
@@ -151,6 +151,84 @@ pub async fn check_runtime_role(pool: &PgPool, runtime_role: &str) -> Result<(),
     }
 }
 
+/// Why `migrate` refuses the exchange role before migrating.
+#[derive(Debug)]
+pub enum ExchangeRoleError {
+    /// No role of that name exists.
+    NotFound,
+    /// The exchange role is the runtime role, or one is a member of the
+    /// other.
+    NotSeparate,
+    /// The exchange role is the migrate role or a member of it, a superuser
+    /// included.
+    MemberOfMigrateRole,
+    /// The check itself failed.
+    Database(sqlx::Error),
+}
+
+impl fmt::Display for ExchangeRoleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let problem = match self {
+            Self::NotFound => {
+                "names a role that does not exist; create it first (a NOLOGIN group role)"
+            }
+            Self::NotSeparate => {
+                "and SKYOAUTH_DATABASE_RUNTIME_ROLE name the same role, or one is a member \
+                 of the other; the exchange role must be separate"
+            }
+            Self::MemberOfMigrateRole => "names the migrate URL's role or a member of it",
+            Self::Database(err) => {
+                return write!(f, "cannot check {EXCHANGE_ROLE_VAR}: {err}");
+            }
+        };
+        write!(f, "{EXCHANGE_ROLE_VAR} {problem}; nothing was migrated")
+    }
+}
+
+impl std::error::Error for ExchangeRoleError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Database(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<sqlx::Error> for ExchangeRoleError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Database(err)
+    }
+}
+
+const CHECK_EXCHANGE_ROLE: &str = "\
+    SELECT pg_catalog.pg_has_role(e.oid, r.oid, 'MEMBER') \
+            OR pg_catalog.pg_has_role(r.oid, e.oid, 'MEMBER') AS shared, \
+        pg_catalog.pg_has_role(e.oid, current_user, 'MEMBER') AS member_of_migrate_role \
+    FROM pg_catalog.pg_roles AS e, pg_catalog.pg_roles AS r \
+    WHERE e.rolname = $1 AND r.rolname = $2";
+
+/// Refuses an exchange role that does not exist, is not separate from
+/// `runtime_role` (which [`check_runtime_role`] accepted) or is a member of
+/// the role `pool` connects as. `migrate` calls it before migrating; the
+/// exchange grants step asks the same again.
+pub async fn check_exchange_role(
+    pool: &PgPool,
+    exchange_role: &str,
+    runtime_role: &str,
+) -> Result<(), ExchangeRoleError> {
+    let row: Option<(bool, bool)> = sqlx::query_as(CHECK_EXCHANGE_ROLE)
+        .bind(exchange_role)
+        .bind(runtime_role)
+        .fetch_optional(pool)
+        .await?;
+    match row {
+        None => Err(ExchangeRoleError::NotFound),
+        Some((true, _)) => Err(ExchangeRoleError::NotSeparate),
+        Some((_, true)) => Err(ExchangeRoleError::MemberOfMigrateRole),
+        Some(_) => Ok(()),
+    }
+}
+
 /// Why the grants step failed. Either way it granted nothing: the
 /// transaction was rolled back.
 #[derive(Debug)]
@@ -164,6 +242,8 @@ pub enum GrantsStepError {
     /// grants, in the same transaction: its privileges differ from the
     /// grants file, or it could reach the tables by another route.
     Refused(Vec<RoleViolation>),
+    /// The same for the exchange role, against the exchange matrix.
+    ExchangeRefused(Vec<RoleViolation>),
 }
 
 impl GrantsStepError {
@@ -171,7 +251,7 @@ impl GrantsStepError {
     pub fn database_error(&self) -> Option<&sqlx::Error> {
         match self {
             Self::Database(err) => Some(err),
-            Self::Refused(_) => None,
+            Self::Refused(_) | Self::ExchangeRefused(_) => None,
         }
     }
 }
@@ -189,6 +269,22 @@ impl fmt::Display for GrantsStepError {
                 )?;
                 super::start_checks::write_list(f, violations)
             }
+            Self::ExchangeRefused(violations) => {
+                write!(
+                    f,
+                    "exchange grants step: after granting, the role check refuses the \
+                     exchange role, or its privileges differ from the exchange grants \
+                     file; rolled back, nothing was granted: "
+                )?;
+                for (index, violation) in violations.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, "; ")?;
+                    }
+                    let text = violation.to_string();
+                    write!(f, "{}", text.replace("runtime role", "exchange role"))?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -197,7 +293,7 @@ impl std::error::Error for GrantsStepError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Database(err) => err.source(),
-            Self::Refused(_) => None,
+            Self::Refused(_) | Self::ExchangeRefused(_) => None,
         }
     }
 }
@@ -233,6 +329,26 @@ pub async fn apply_runtime_privileges_within(
     runtime_role: &str,
     lock_wait: Duration,
 ) -> Result<RoleReport, GrantsStepError> {
+    grant_runtime(pool, runtime_role, None, lock_wait).await
+}
+
+/// [`apply_runtime_privileges`] beside the exchange role `exchange_role`,
+/// whose insert of consumed assertions is then not a warning
+/// ([`is_intended_writer`]).
+pub async fn apply_runtime_privileges_beside(
+    pool: &PgPool,
+    runtime_role: &str,
+    exchange_role: Option<&str>,
+) -> Result<RoleReport, GrantsStepError> {
+    grant_runtime(pool, runtime_role, exchange_role, MIGRATE_LOCK_WAIT).await
+}
+
+async fn grant_runtime(
+    pool: &PgPool,
+    runtime_role: &str,
+    exchange_role: Option<&str>,
+    lock_wait: Duration,
+) -> Result<RoleReport, GrantsStepError> {
     let mut conn = pool.acquire().await?;
     let mut tx = conn.begin().await?;
     sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, true)")
@@ -247,7 +363,7 @@ pub async fn apply_runtime_privileges_within(
         .execute(&mut *tx)
         .await?;
     // R2 step 4: R8's role check, on the grants just made, before commit.
-    let report = match check_role(&mut tx, RoleSubject::Named(runtime_role)).await {
+    let mut report = match check_role(&mut tx, RoleSubject::Named(runtime_role)).await {
         Ok(report) => report,
         Err(RoleCheckError::Violations(violations)) => {
             // Dropping the transaction would roll it back too; a failed
@@ -257,6 +373,16 @@ pub async fn apply_runtime_privileges_within(
         }
         Err(RoleCheckError::Database(err)) => return Err(err.into()),
     };
+    if let Some(exchange_role) = exchange_role {
+        let shown: String = sqlx::query_scalar("SELECT pg_catalog.format('%I', $1::text)")
+            .bind(exchange_role)
+            .fetch_one(&mut *tx)
+            .await?;
+        let intended = [shown];
+        report
+            .notices
+            .retain(|warning| !is_intended_writer(warning, &intended));
+    }
     tx.commit().await?;
     for warning in &report.notices {
         tracing::warn!(runtime_role, "grants step: {warning}");
@@ -301,7 +427,7 @@ pub async fn apply_exchange_privileges(
         Ok(report) => report,
         Err(RoleCheckError::Violations(violations)) => {
             let _ = tx.rollback().await;
-            return Err(GrantsStepError::Refused(violations));
+            return Err(GrantsStepError::ExchangeRefused(violations));
         }
         Err(RoleCheckError::Database(err)) => return Err(err.into()),
     };

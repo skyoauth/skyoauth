@@ -324,9 +324,6 @@ async fn serve() -> Result<(), String> {
             return Ok(());
         }
     };
-    for notice in &start.notices {
-        tracing::warn!("{notice}");
-    }
     tracing::info!(schema = %start.schema, "start checks passed");
     // The JWKS reads on connections of its own: the route is
     // unauthenticated, and takes none from the listeners, the socket or the
@@ -334,15 +331,19 @@ async fn serve() -> Result<(), String> {
     let jwks_pool = runtime.side_pool(skyoauth_service::JWKS_POOL_SIZE);
     let pool = runtime.into_pool();
     // Held while the server runs; no route exchanges yet (M2 WP6).
+    let mut intended_writers = Vec::new();
     let _exchange_pool = match exchange {
         None => None,
         Some(exchange) => {
             let opened = tokio::select! {
-                opened = open_exchange_pool(&exchange, &pool, &start.schema) => Some(opened),
+                opened = open_exchange_pool(&exchange, &pool) => Some(opened),
                 () = &mut shutdown => None,
             };
             match opened {
-                Some(Ok(opened)) => Some(opened),
+                Some(Ok((opened, roles))) => {
+                    intended_writers = roles;
+                    Some(opened)
+                }
                 Some(Err(err)) => {
                     pool.close().await;
                     return Err(err);
@@ -355,6 +356,13 @@ async fn serve() -> Result<(), String> {
             }
         }
     };
+    // The runtime role's warnings, once the exchange role, whose insert of
+    // consumed assertions is expected, is known.
+    for notice in &start.notices {
+        if !persistence::is_intended_writer(notice, &intended_writers) {
+            tracing::warn!("{notice}");
+        }
+    }
     // Both listeners are bound before the mirror and served only after it
     // and the sink task's start: a start that cannot bind either writes
     // nothing to the policy row. The socket first, after the checks, so no
@@ -834,15 +842,15 @@ async fn replay_keys() -> Result<Option<ReplayKeys>, String> {
 }
 
 /// The pool of the exchange role, after R8's start checks against the
-/// exchange matrix. Refused unless it reaches the database and schema that
-/// `runtime`, the checked runtime pool, does (`schema`, quoted): the
-/// exchange must read the authority the admin paths write.
+/// exchange matrix, and the roles its login is a member of. Refused unless
+/// it reaches the database and schema that `runtime`, the checked runtime
+/// pool, does ([`persistence::RuntimePool::check_beside`]): the exchange
+/// must read the authority the admin paths write.
 #[cfg(unix)]
 async fn open_exchange_pool(
     config: &DatabaseConfig,
     runtime: &PgPool,
-    schema: &str,
-) -> Result<PgPool, String> {
+) -> Result<(PgPool, Vec<String>), String> {
     let refused = |err: persistence::StartError| {
         let err = persistence::StartError::Exchange(Box::new(err));
         format!("the server refuses to start: {err}")
@@ -858,23 +866,13 @@ async fn open_exchange_pool(
     for notice in &report.notices {
         tracing::warn!("exchange role: {notice}");
     }
-    const DATABASE: &str = "SELECT pg_catalog.current_database()::text";
-    let exchange = exchange.into_pool();
-    let names = async {
-        let ours: String = sqlx::query_scalar(DATABASE).fetch_one(runtime).await?;
-        let theirs: String = sqlx::query_scalar(DATABASE).fetch_one(&exchange).await?;
-        Ok::<_, sqlx::Error>(ours == theirs)
-    };
-    let same = names.await;
-    if !matches!(same, Ok(true)) || report.schema != schema {
-        exchange.close().await;
-        return Err(
-            "the server refuses to start: SKYOAUTH_DATABASE_EXCHANGE_URL and \
-             SKYOAUTH_DATABASE_URL must reach the same database and schema"
-                .to_owned(),
-        );
+    match exchange.check_beside(runtime).await {
+        Ok(roles) => Ok((exchange.into_pool(), roles)),
+        Err(err) => {
+            exchange.pool().close().await;
+            Err(format!("the server refuses to start: {err}"))
+        }
     }
-    Ok(exchange)
 }
 
 /// The signing key directory (`SKYOAUTH_SIGNING_KEY_DIR`; U3): set, this
@@ -1438,12 +1436,17 @@ async fn migrate_and_grant(
         persistence::check_runtime_role(pool, role)
             .await
             .map_err(|err| err.to_string())?;
+        if let Some(exchange) = exchange_role {
+            persistence::check_exchange_role(pool, exchange, role)
+                .await
+                .map_err(|err| err.to_string())?;
+        }
     }
     persistence::migrate(pool)
         .await
         .map_err(|err| format!("migration failed: {err}"))?;
     if let Some(role) = runtime_role {
-        persistence::apply_runtime_privileges(pool, role)
+        persistence::apply_runtime_privileges_beside(pool, role, exchange_role)
             .await
             .map_err(|err| format!("granting the runtime role its privileges failed: {err}"))?;
         tracing::info!(runtime_role = role, "runtime role privileges applied");
