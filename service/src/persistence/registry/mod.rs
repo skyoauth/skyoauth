@@ -638,11 +638,13 @@ use operator::insert_admin_credential;
 // Crate-private: `bootstrap` and `recovery` enroll an operator with the
 // creates, and `crate::admin::operator` calls them all from its audited,
 // authorized writes (S5b); tests reach them through `test_support`.
+pub(crate) use grant::binding_profiles_of_source;
 pub(crate) use operator::{
     create_admin_credential, create_admin_identity, create_admin_role_binding,
     disable_enabled_admin_identity, lock_active_security_admin, revoke_unrevoked_admin_credential,
     update_admin_role_binding, usable_security_admin_exists,
 };
+pub(crate) use predicate::template_fits;
 pub use predicate::{GITHUB_JOB_WORKFLOW_REF, required_claims, validate_claim_match_policy};
 #[cfg(feature = "test-support")]
 pub use recovery::IssueChallenge;
@@ -727,8 +729,8 @@ pub(crate) use trust::{
 // `TrustSourceText`) read with them; a pending binding create's plan
 // carries its source as they read it, and its approve locks it.
 pub(crate) use trust::{
-    TrustSourcePage, TrustSourceText, list_trust_source_page, lock_trust_source_text_shared,
-    read_trust_source_text,
+    TrustSourcePage, TrustSourceText, list_trust_source_page, lock_trust_source_text_key_shared,
+    lock_trust_source_text_shared, read_trust_source_text,
 };
 // Crate-private: the selected-source verifier's reads (`crate::verifier`).
 pub(crate) use trust::{SelectedVersion, read_selected_source, read_selected_versions};

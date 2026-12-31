@@ -98,7 +98,7 @@ const AUDIENCE: &str = "https://api.a49-services.example";
 /// The one scope of the server, the assignments, the services and grants.
 pub(super) const SCOPE: &str = "projects:read";
 /// The issuer of each tenant's trust source.
-const ISSUER: &str = "https://token.actions.githubusercontent.com";
+const ISSUER: &str = "https://ci.a49.example";
 /// Another name, for the controls.
 pub(super) const OTHER_NAME: &str = "deploy-bot-2";
 

@@ -73,10 +73,9 @@
 //! one picked, so a change of the reading cannot fail A25.
 //!
 //! The fixture puts `github_production` bindings only on GitHub-issuer
-//! sources and `generic_production` ones only on a non-GitHub source. The
-//! ADR-016 item 4 check that a binding's template fits its source is not
-//! built; once it is, it may refuse a `generic_production` template on a
-//! GitHub source, which matters mainly to A50's bindings.
+//! sources and `generic_production` ones only on a non-GitHub source, as
+//! the ADR-016 item 4 fit check of the audited writers requires (A37 tests
+//! it).
 //!
 //! Not covered here: the defensive matrices of the service tests
 //! (`service/tests/registry_selection.rs`): the tenant and actor rechecks

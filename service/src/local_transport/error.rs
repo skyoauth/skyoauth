@@ -124,9 +124,9 @@ pub(super) fn from_registry(err: &RegistryError) -> ErrorCode {
         RegistryError::UnreadableTimestamp { .. } => ErrorCode::ServerError,
         RegistryError::Retry(_) => ErrorCode::AuthUnavailable,
         RegistryError::Other(err) => from_store_failure(err),
-        RegistryError::ReservedActorId | RegistryError::RequiredPredicate { .. } => {
-            ErrorCode::InvalidRequest
-        }
+        RegistryError::ReservedActorId
+        | RegistryError::RequiredPredicate { .. }
+        | RegistryError::TemplateMisfit => ErrorCode::InvalidRequest,
     }
 }
 
@@ -188,7 +188,8 @@ pub(super) fn from_status(err: &StatusError) -> ErrorCode {
             | RegistryError::Invariant { .. }
             | RegistryError::UnreadableTimestamp { .. }
             | RegistryError::ReservedActorId
-            | RegistryError::RequiredPredicate { .. } => ErrorCode::ServerError,
+            | RegistryError::RequiredPredicate { .. }
+            | RegistryError::TemplateMisfit => ErrorCode::ServerError,
         },
     }
 }

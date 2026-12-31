@@ -1070,6 +1070,28 @@ pub(crate) async fn lock_trust_source_text_shared<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// [`read_trust_source_text`], the row locked `FOR KEY SHARE`: the source a
+/// binding write checks its profile against (ADR-016 item 4). A source
+/// update that replaces its members (`FOR UPDATE`) and this lock wait for
+/// each other; the short disable (`FOR NO KEY UPDATE`) and this lock do
+/// not.
+pub(crate) async fn lock_trust_source_text_key_shared<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+) -> Result<TrustSourceText, RegistryError> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        source_text_columns!(),
+        " FROM trust_source WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE"
+    ))
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_optional(executor)
+    .await?
+    .ok_or(RegistryError::NotFound)
+}
+
 /// Lists the trust sources of `tenant_id` by ID.
 pub async fn list_trust_sources<'e>(
     executor: impl PgExecutor<'e>,

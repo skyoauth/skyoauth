@@ -303,9 +303,9 @@ pub fn from_registry(err: &RegistryError) -> AdminHttpError {
         RegistryError::UnreadableTimestamp { .. } => code(ErrorCode::ServerError),
         RegistryError::Retry(_) => AdminHttpError::retry(ErrorCode::AuthUnavailable),
         RegistryError::Other(err) => from_store_failure(err),
-        RegistryError::ReservedActorId | RegistryError::RequiredPredicate { .. } => {
-            code(ErrorCode::InvalidRequest)
-        }
+        RegistryError::ReservedActorId
+        | RegistryError::RequiredPredicate { .. }
+        | RegistryError::TemplateMisfit => code(ErrorCode::InvalidRequest),
     }
 }
 
@@ -413,6 +413,10 @@ pub fn from_source_write(err: &SourceWriteError) -> AdminHttpError {
         // See [`from_admin_write`].
         SourceWriteError::PolicyUnavailable => AdminHttpError::retry(ErrorCode::AuthUnavailable),
         SourceWriteError::TenantDisabled => code(ErrorCode::TenantDisabled),
+        // A source update that would leave a stored binding misfit: a
+        // refusal by the stored bindings, which another write must change
+        // first. A binding write's misfit is a refusal of its value.
+        SourceWriteError::Registry(RegistryError::TemplateMisfit) => code(ErrorCode::Conflict),
         SourceWriteError::Registry(err) => from_registry(err),
     }
 }
@@ -431,7 +435,8 @@ fn from_applied_registry(err: &RegistryError) -> AdminHttpError {
         RegistryError::Invariant {
             kind: InvariantKind::Check | InvariantKind::NotNull,
             ..
-        } => code(ErrorCode::NotApprovable),
+        }
+        | RegistryError::TemplateMisfit => code(ErrorCode::NotApprovable),
         RegistryError::Invariant {
             kind:
                 InvariantKind::ForeignKey
@@ -558,7 +563,9 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             ),
         )
         | ApprovalError::Source(SourceWriteError::Registry(
-            RegistryError::StaleRevision | RegistryError::AlreadyExists { .. },
+            RegistryError::StaleRevision
+            | RegistryError::AlreadyExists { .. }
+            | RegistryError::TemplateMisfit,
         )) => code(ErrorCode::NotApprovable),
         // A trust source plan's `jwks_keyset_id` that names no keyset of
         // the tenant (`ForeignKey`): the create checked no foreign key at
@@ -613,6 +620,7 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | RegistryError::AlreadyExists { .. }
             | RegistryError::Guard
             | RegistryError::RequiredPredicate { .. }
+            | RegistryError::TemplateMisfit
             | RegistryError::Invariant {
                 kind:
                     InvariantKind::ForeignKey
@@ -1228,6 +1236,10 @@ mod tests {
                 SourceWriteError::Registry(RegistryError::NotFound),
                 NOT_FOUND,
             ),
+            (
+                SourceWriteError::Registry(RegistryError::TemplateMisfit),
+                CONFLICT,
+            ),
         ]
     }
 
@@ -1300,6 +1312,8 @@ mod tests {
             let expected = match &err {
                 SourceWriteError::InvalidDestination { .. }
                 | SourceWriteError::AlgorithmName { .. } => NOT_APPROVABLE,
+                // Direct: 409 `conflict`, by the stored bindings.
+                SourceWriteError::Registry(RegistryError::TemplateMisfit) => NOT_APPROVABLE,
                 SourceWriteError::Registry(err) => unfixable(err, expected),
                 _ => expected,
             };
