@@ -58,7 +58,10 @@ use skyoauth_service::persistence::{
     RUNTIME_ROLE_VAR, RuntimeRoleError, apply_runtime_privileges, check_runtime_role,
     registry::{RegistryError, test_support::delete_service_grant},
 };
-use sqlx::{AssertSqlSafe, postgres::PgConnectOptions};
+use sqlx::{
+    AssertSqlSafe,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 
 /// The grants file, as `persistence::runtime_privileges` embeds it.
 const GRANTS_FILE: &str = include_str!("../src/persistence/runtime_privileges.sql");
@@ -1523,7 +1526,9 @@ async fn delete_grant_row(pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
 /// an enabled or an impersonation grant with the guards' `SK001`
 /// ([`RegistryError::Guard`]), never a missing privilege (`42501`). The
 /// expectation is section 4's, not the grants file's: a grants file
-/// without `DELETE` on `service_grant` fails here.
+/// without `DELETE` on `service_grant` fails here. A delete by the runtime
+/// role also needs the tenant's authority lock (`0021`), so the deletes
+/// after the first run on a session that holds it.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_runtime_role_deletes_service_grants_as_section_4_says() {
@@ -1554,6 +1559,26 @@ async fn the_runtime_role_deletes_service_grants_as_section_4_says() {
             .unwrap()
         }
     };
+    // Without the tenant's authority lock the delete is refused, before the
+    // row guard.
+    let err = delete_grant_row(&login_pool, "grt_off").await.unwrap_err();
+    assert_eq!(sqlstate(&err), "SK001", "{err}");
+    assert_eq!(
+        err.as_database_error().unwrap().message(),
+        "a write of service_grant without its authority lock"
+    );
+    // One connection, holding the lock for its session: it covers
+    // `delete_service_grant`'s own transaction too.
+    let locked_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*login_pool.connect_options()).clone())
+        .await
+        .unwrap();
+    run(
+        &locked_pool,
+        "SELECT pg_advisory_lock(1397446996, hashtext('ten_a'))",
+    )
+    .await;
     // The `0006` row guard, not the privilege, refuses the grant row of an
     // enabled or an impersonation grant.
     for (id, message) in [
@@ -1566,7 +1591,7 @@ async fn the_runtime_role_deletes_service_grants_as_section_4_says() {
             "an impersonation grant of service_grant is never deleted",
         ),
     ] {
-        let err = delete_grant_row(&login_pool, id).await.unwrap_err();
+        let err = delete_grant_row(&locked_pool, id).await.unwrap_err();
         assert_eq!(sqlstate(&err), "SK001", "{id}: {err}");
         assert_eq!(err.as_database_error().unwrap().message(), message, "{id}");
     }
@@ -1574,14 +1599,14 @@ async fn the_runtime_role_deletes_service_grants_as_section_4_says() {
     // direct grant deleted with its list rows.
     for id in ["grt_on", "grt_imp"] {
         let revision = revision_of(id).await;
-        let result = delete_service_grant(&login_pool, "ten_a", id, revision).await;
+        let result = delete_service_grant(&locked_pool, "ten_a", id, revision).await;
         assert!(
             matches!(result, Err(RegistryError::Guard)),
             "{id}: {result:?}"
         );
     }
     let revision = revision_of("grt_off").await;
-    delete_service_grant(&login_pool, "ten_a", "grt_off", revision)
+    delete_service_grant(&locked_pool, "ten_a", "grt_off", revision)
         .await
         .unwrap();
     let grants: Vec<String> = sqlx::query_scalar("SELECT id FROM service_grant ORDER BY id")
@@ -1592,5 +1617,5 @@ async fn the_runtime_role_deletes_service_grants_as_section_4_says() {
     for table in ["service_grant_binding", "service_grant_resource_server"] {
         assert_eq!(list_rows(table).await, ["grt_imp", "grt_on"], "{table}");
     }
-    db.drop([pool, login_pool]).await;
+    db.drop([pool, login_pool, locked_pool]).await;
 }
