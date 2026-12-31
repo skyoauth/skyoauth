@@ -1616,8 +1616,9 @@ mod tests {
         )
         .unwrap();
         // A service identity as a create answers it (its constraints'
-        // members and numbers as the writer renders them), then one whose
-        // stored constraints cannot be rendered, disabled with no audience.
+        // members, each a list of strings, as the writer renders them),
+        // then one whose stored constraints cannot be rendered, disabled
+        // with no audience.
         let identity_row = crate::persistence::registry::ServiceIdentity {
             id: "svc_1".into(),
             tenant_id: "ten_a".into(),
@@ -1625,8 +1626,8 @@ mod tests {
             max_scopes: vec!["orders:read".into(), "orders:write".into()],
             max_resource_constraints: serde_json::json!({
                 "region": ["eu", "us"],
-                "n": 100,
-                "limit": 1.5,
+                "n": ["100"],
+                "limit": ["1.5"],
             })
             .as_object()
             .cloned()
@@ -1649,8 +1650,8 @@ mod tests {
         );
         // Three service grants (S10b-9), each one the table stores, with
         // the names of the rows above: a delegation grant as a create answers
-        // it (its constraints' members and numbers as the writer renders
-        // them, a `valid_until`, default scopes, two bindings and two
+        // it (its constraints' members, each a list of strings, as the
+        // writer renders them, a `valid_until`, default scopes, two bindings and two
         // audiences); a direct grant whose stored constraints cannot be
         // rendered, as a read answers it, disabled, its `valid_until` before
         // the epoch, no default scopes and no audience; and a dormant
@@ -1666,8 +1667,8 @@ mod tests {
             default_scopes: Some(vec!["orders:read".into()]),
             resource_constraints: serde_json::json!({
                 "region": ["eu"],
-                "n": 100,
-                "limit": 1.5,
+                "n": ["100"],
+                "limit": ["1.5"],
             })
             .as_object()
             .cloned()

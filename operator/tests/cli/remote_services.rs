@@ -208,8 +208,8 @@ mod unix {
     };
 
     // The shared bodies read here: `service` (`svc_1` of `ten_a`, enabled
-    // at revision 1, with two scopes, constraints holding an integer, a
-    // fraction and an array, and two audiences) and `service_unrendered`
+    // at revision 1, with two scopes, constraints holding three lists of
+    // strings, and two audiences) and `service_unrendered`
     // (the same identity disabled at revision 4, its constraints `null`
     // and no audience).
 
@@ -231,7 +231,7 @@ mod unix {
         tenant_id: \"ten_a\"\n\
         name: \"billing\"\n\
         max_scopes: [\"orders:read\",\"orders:write\"]\n\
-        max_resource_constraints: {\"limit\":1.5,\"n\":100,\"region\":[\"eu\",\"us\"]}\n\
+        max_resource_constraints: {\"limit\":[\"1.5\"],\"n\":[\"100\"],\"region\":[\"eu\",\"us\"]}\n\
         resource_server_ids: [\"rsrv_1\",\"rsrv_2\"]\n\
         status: \"enabled\"\n\
         revision: 1\n";
@@ -257,7 +257,7 @@ mod unix {
         let (run, _, _) = ask_read(FAMILY, "get", &json, response("200 OK", &object), &[]);
         assert_eq!(run, json_ok(&object));
         let shown: Value = serde_json::from_str(&run.stdout).unwrap();
-        assert_eq!(shown["max_resource_constraints"]["limit"], 1.5);
+        assert_eq!(shown["max_resource_constraints"]["limit"][0], "1.5");
         assert_eq!(shown["resource_server_ids"][1], "rsrv_2");
 
         let unrendered = shared("service_unrendered");

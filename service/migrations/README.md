@@ -3810,9 +3810,14 @@ ORDER BY kind, tenant_id, id;
 
 Repair each one with an admin update of that object that gives the column as
 lists of strings (a single value becomes a one-member list; check what each
-member is meant to allow before changing it). Until then every other update
-of the row is refused, an enable included; a disable still applies. An
-impersonation grant cannot be updated; it is stored disabled.
+member is meant to allow before changing it). Until then every other full
+update (`PATCH`) of the row is refused, an enable included; a disable still
+applies, and the list additions and removals and the delete do not read the
+values. An impersonation grant cannot be updated; it is stored disabled.
+
+A pending grant create or update queued before that check may hold such a
+value. Its approval is refused (409 `not_approvable`) and it stays pending:
+cancel or reject it, and make the request again with lists of strings.
 
 ## Limits
 

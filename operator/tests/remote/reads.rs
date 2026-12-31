@@ -1336,20 +1336,16 @@ fn the_services_service_identity_bodies_are_read() {
         *member(&created, "max_scopes"),
         Value::Array(vec![text("orders:read"), text("orders:write")])
     );
-    let Value::Object(constraints) = member(&created, "max_resource_constraints") else {
-        panic!("constraints not an object");
-    };
-    let numbers: Vec<(&str, &Value)> = constraints
-        .iter()
-        .map(|(name, value)| (name.as_str(), value))
-        .filter(|(_, value)| matches!(value, Value::Number(_)))
-        .collect();
     assert_eq!(
-        numbers,
-        [
-            ("limit", &Value::Number("1.5".to_owned())),
-            ("n", &Value::Number("100".to_owned()))
-        ]
+        *member(&created, "max_resource_constraints"),
+        Value::Object(vec![
+            ("limit".to_owned(), Value::Array(vec![text("1.5")])),
+            ("n".to_owned(), Value::Array(vec![text("100")])),
+            (
+                "region".to_owned(),
+                Value::Array(vec![text("eu"), text("us")])
+            ),
+        ])
     );
     assert_eq!(
         *member(&created, "resource_server_ids"),
@@ -1443,20 +1439,13 @@ fn the_services_grant_bodies_are_read() {
         *member(&delegation, "default_scopes"),
         Value::Array(vec![text("orders:read")])
     );
-    let Value::Object(constraints) = member(&delegation, "resource_constraints") else {
-        panic!("constraints not an object");
-    };
-    let numbers: Vec<(&str, &Value)> = constraints
-        .iter()
-        .map(|(name, value)| (name.as_str(), value))
-        .filter(|(_, value)| matches!(value, Value::Number(_)))
-        .collect();
     assert_eq!(
-        numbers,
-        [
-            ("limit", &Value::Number("1.5".to_owned())),
-            ("n", &Value::Number("100".to_owned()))
-        ]
+        *member(&delegation, "resource_constraints"),
+        Value::Object(vec![
+            ("limit".to_owned(), Value::Array(vec![text("1.5")])),
+            ("n".to_owned(), Value::Array(vec![text("100")])),
+            ("region".to_owned(), Value::Array(vec![text("eu")])),
+        ])
     );
     assert_eq!(
         *member(&delegation, "max_ttl"),

@@ -218,8 +218,8 @@ mod unix {
 
     // The shared bodies read here, three grants of `ten_a` a table stores
     // together (their names differ): `grant` (`grnt_1`, a delegation to
-    // `svc_1`, enabled, with default scopes, constraints holding a
-    // fraction, an integer and an array, a `valid_until`, two bindings and
+    // `svc_1`, enabled, with default scopes, constraints holding three
+    // lists of strings, a `valid_until`, two bindings and
     // two audiences), `grant_unrendered` (`grnt_2`, a direct grant,
     // disabled, no default scopes, its constraints `null`, a TTL of 1, a
     // `valid_until` before the epoch, no audience) and `grant_dormant`
@@ -248,7 +248,7 @@ mod unix {
         mode: \"delegation\"\n\
         scopes: [\"orders:read\",\"orders:write\"]\n\
         default_scopes: [\"orders:read\"]\n\
-        resource_constraints: {\"limit\":1.5,\"n\":100,\"region\":[\"eu\"]}\n\
+        resource_constraints: {\"limit\":[\"1.5\"],\"n\":[\"100\"],\"region\":[\"eu\"]}\n\
         max_ttl: 300\n\
         valid_until: 1798761600123456\n\
         status: \"enabled\"\n\
@@ -279,7 +279,7 @@ mod unix {
         let (run, _, _) = ask_read(FAMILY, "get", &json, response("200 OK", &object), &[]);
         assert_eq!(run, json_ok(&object));
         let shown: Value = serde_json::from_str(&run.stdout).unwrap();
-        assert_eq!(shown["resource_constraints"]["limit"], 1.5);
+        assert_eq!(shown["resource_constraints"]["limit"][0], "1.5");
         assert_eq!(shown["valid_until"], 1_798_761_600_123_456_i64);
         assert_eq!(shown["allowed_binding_ids"][1], "bnd_9");
 

@@ -1376,6 +1376,107 @@ async fn a_delete_whose_grant_is_enabled_at_the_approve_is_not_approvable() {
     db.drop([pool]).await;
 }
 
+/// A create and an update queued before the constraint value check, their
+/// plans holding a constraint value that is not a list of strings (written
+/// here with their own digests, as a request before the check queued
+/// them): the approve checks the value again before the write and refuses
+/// it, 409 `not_approvable`, nothing written and each still pending. The
+/// same operations, their
+/// plans holding lists of strings again, apply: nothing else refused them.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_plan_with_a_constraint_value_not_a_list_of_strings_is_not_approved() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(60);
+    let stored_grant = grant(&pool, "grt_1").await.unwrap();
+    let create = pending(&pool, &ids, &Write::Create(direct("grant-legacy"))).await;
+    let update = pending(
+        &pool,
+        &ids,
+        &Write::Update(
+            "grt_1",
+            ServiceGrantChanges {
+                resource_constraints: object(json!({"version": ["2"]})),
+                ..changes(&stored_grant)
+            },
+        ),
+    )
+    .await;
+    for (pending, bad, good) in [
+        (&create, r#"{"version":1}"#, r#"{"version":["1"]}"#),
+        (&update, r#"{"version":2}"#, r#"{"version":["2"]}"#),
+    ] {
+        let mut plan = operation(&pool, &pending.id).await.immutable_plan;
+        assert_eq!(plan["resource_constraints"], json!(good));
+        plan["resource_constraints"] = json!(bad);
+        let echoed = rewrite_plan(&pool, &pending.id, plan.clone()).await;
+        let prepared = prepare(&pool, KEY_SEC2, &pending.id).await.unwrap();
+        let before = snapshot(&pool).await;
+        let result = approve(&pool, KEY_SEC2, &prepared, &echoed, 10).await;
+        assert_eq!(
+            wire(&from_approval(result.as_ref().unwrap_err())),
+            (409, "not_approvable"),
+            "{bad}"
+        );
+        refused(
+            result,
+            "Grant(Registry(Invariant { kind: Check, constraint: None }))",
+        );
+        assert_eq!(snapshot(&pool).await, before, "{bad}");
+        assert_eq!(operation(&pool, &pending.id).await.outcome, "pending");
+
+        plan["resource_constraints"] = json!(good);
+        let echoed = rewrite_plan(&pool, &pending.id, plan).await;
+        let prepared = prepare(&pool, KEY_SEC2, &pending.id).await.unwrap();
+        let row = applied_grant(approve(&pool, KEY_SEC2, &prepared, &echoed, 10).await);
+        let good: Value = serde_json::from_str(good).unwrap();
+        assert_eq!(Value::Object(row.resource_constraints), good);
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A grant stored with a constraint value that is not a list of strings
+/// (before the check; seeded through the registry's writer) is repaired
+/// with the gate on: the update giving lists of strings goes pending, its
+/// plan's `prior` the stored value, and its approve applies it.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_stored_constraint_value_not_a_list_of_strings_is_repaired_through_the_approve() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(61);
+    let stored = registry::test_support::update_service_grant(
+        &pool,
+        "ten_a",
+        "grt_1",
+        1,
+        &ServiceGrantChanges {
+            resource_constraints: object(json!({"version": 1})),
+            ..changes(&grant(&pool, "grt_1").await.unwrap())
+        },
+    )
+    .await
+    .unwrap();
+    let repaired = object(json!({"version": ["1"]}));
+    let repair = Write::Update(
+        "grt_1",
+        ServiceGrantChanges {
+            resource_constraints: repaired.clone(),
+            ..changes(&stored)
+        },
+    );
+    let queued = pending(&pool, &ids, &repair).await;
+    let plan = operation(&pool, &queued.id).await.immutable_plan;
+    assert_eq!(
+        plan["prior"],
+        json!({"resource_constraints": r#"{"version":1}"#})
+    );
+    let row = applied_grant(prepare_and_approve(&pool, &queued).await);
+    assert_eq!((row.resource_constraints, row.revision), (repaired, 3));
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
 /// A grant that a policy snapshot names since the request has issued: the
 /// delete's approve is refused, 409 `not_approvable` (the registry's
 /// `Guard`), nothing is written and it stays pending.
@@ -1685,6 +1786,23 @@ async fn resource_constraints_past_the_plan_readers_limit_are_refused() {
     }
     assert_eq!(operations(&pool).await, 0);
     assert_eq!(grant(&pool, "grt_1").await.unwrap(), stored);
+    // A row stored 127 levels deep (through the registry's writer, which
+    // does not check the value) still reads back strictly.
+    let limit = nested(127);
+    let deep = registry::test_support::update_service_grant(
+        &pool,
+        "ten_a",
+        "grt_1",
+        stored.revision,
+        &ServiceGrantChanges {
+            resource_constraints: limit.clone(),
+            ..changes(&stored)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(deep.resource_constraints, limit);
+    assert_eq!(grant(&pool, "grt_1").await.unwrap(), deep);
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

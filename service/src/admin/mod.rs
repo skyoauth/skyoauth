@@ -837,12 +837,17 @@
 //! ([`workload::update_service_identity`],
 //! [`workload::update_service_grant`]), applied or pending; the approve of a
 //! grant create or update and the pilot's approval check it again before
-//! the write. An update that changes only the status, to `disabled`, does
+//! the write, for an operation queued before the check: the approve is
+//! refused (409 `not_approvable`), nothing is written, and the operation
+//! stays pending until it is cancelled or rejected, or expires.
+//! An update that changes only the status, to `disabled`, does
 //! not check, and neither do the short disables
 //! ([`workload::disable_service_identity`],
 //! [`workload::disable_service_grant`]): a row stored before this check can
-//! always be disabled. Any other update of such a row, an enable included,
-//! is refused until the same update gives lists of strings.
+//! always be disabled. Any other full update (`PATCH`) of such a row, an
+//! enable included, is refused until the same update gives lists of
+//! strings. The list additions and removals and the delete do not read the
+//! values.
 //!
 //! # A tenant's `secret_namespace`
 //!

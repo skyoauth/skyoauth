@@ -15,7 +15,9 @@ const CREATE_FILE: &[u8] = br#"{"name":"billing-delegate","actor_principal_id":"
 
 /// The grant [`CREATE_FILE`] creates as the service answers it: the shared
 /// fixture's (`tests/fixtures/admin_bodies.v1.json`, `grant`, the
-/// service's serializer's text), its lists sorted.
+/// service's serializer's text), its lists sorted. Here and in the plans
+/// below, the grant's `limit` and `n` stay numbers, as a row stored before
+/// the service required lists of strings reads; the fixture has strings.
 const CREATED: &str = r#"{"id":"grnt_1","tenant_id":"ten_a","name":"billing-delegate","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"delegation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{"limit":1.5,"n":100,"region":["eu"]},"max_ttl":300,"valid_until":1798761600123456,"status":"enabled","activation_state":"not_required","allowed_binding_ids":["bnd_1","bnd_9"],"resource_server_ids":["rsrv_1","rsrv_2"],"revision":1}"#;
 
 /// The create of a dormant impersonation grant.
