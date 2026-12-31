@@ -464,7 +464,7 @@ impl fmt::Display for RoleViolation {
                 }
                 write!(
                     f,
-                    "; the runtime role must own nothing and be no member of an owner: \
+                    "; the server's database roles must own nothing and be no member of an owner: \
                      revoke the membership, or reassign the objects to the migrate role"
                 )
             }
@@ -474,9 +474,9 @@ impl fmt::Display for RoleViolation {
                 database,
             } => write!(
                 f,
-                "{} owns database {database}; the runtime role must own nothing: make \
-                 another role its owner (ALTER DATABASE {database} OWNER TO ...) or use \
-                 another runtime role",
+                "{} owns database {database}; the server's database roles must own \
+                 nothing: make another role its owner (ALTER DATABASE {database} OWNER TO \
+                 ...) or give the server another role",
                 who(role, through)
             ),
             Self::ServerRole { role, server_role } => write!(
@@ -490,8 +490,9 @@ impl fmt::Display for RoleViolation {
                 database,
             } => write!(
                 f,
-                "{} owns objects or holds privileges in database {database}; a runtime role \
-                 serves one database: use a role of its own for each instance, or remove \
+                "{} owns objects or holds privileges in database {database}; each of the \
+                 server's database roles serves one database: use a role of its own for each \
+                 instance, or remove \
                  them (REASSIGN OWNED, DROP OWNED in that database)",
                 who(role, through)
             ),
@@ -995,13 +996,6 @@ fn keeps_row(row: &CheckRow, privileges: Privileges) -> bool {
     privileges == Privileges::Runtime || row.0 != "other_writer"
 }
 
-/// `text`, a role check's wording for the runtime role, reworded for the
-/// exchange role.
-pub(super) fn for_exchange_role(text: &str) -> String {
-    text.replace("a runtime role", "an exchange role")
-        .replace("runtime role", "exchange role")
-}
-
 /// Whether `warning` is the insert the exchange matrix lists, held by one of
 /// `intended` (role names, unquoted): the exchange role the caller knows of.
 /// Any other role that can insert a consumed assertion, such as a former
@@ -1459,12 +1453,7 @@ impl StartError {
                 write_checked_schema(f, schema.as_deref(), url_var)
             }
             Self::Role { schema, error } => {
-                // The violations' remedies are worded for the runtime role.
-                if url_var == EXCHANGE_URL_VAR {
-                    write!(f, "{}", for_exchange_role(&error.to_string()))?;
-                } else {
-                    write!(f, "{error}")?;
-                }
+                write!(f, "{error}")?;
                 write_checked_schema(f, schema.as_deref(), url_var)
             }
             Self::Database(err) => write!(f, "cannot run the start checks: {err}"),
@@ -2195,8 +2184,8 @@ mod tests {
                 "role admin (role runtime is a member of it) is a superuser; use a role that \
                  is not one and is not a member of one",
                 "role owner (role runtime is a member of it) owns schema public, tenant; the \
-                 runtime role must own nothing and be no member of an owner: revoke the \
-                 membership, or reassign the objects to the migrate role",
+                 server's database roles must own nothing and be no member of an owner: \
+                 revoke the membership, or reassign the objects to the migrate role",
                 "role runtime lacks USAGE on schema public; grant it (GRANT USAGE ON SCHEMA \
                  public TO runtime) as the schema's owner, or give the migrate role USAGE \
                  WITH GRANT OPTION on it and rerun `skyoauth-service migrate`",

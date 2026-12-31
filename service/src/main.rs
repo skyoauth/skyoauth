@@ -333,8 +333,9 @@ async fn serve() -> Result<(), String> {
     let jwks_pool = runtime.side_pool(skyoauth_service::JWKS_POOL_SIZE);
     let pool = runtime.into_pool();
     // Held while the server runs; no route exchanges yet (M2 WP6).
-    // The exchange group role, where the deployment names it: a replica that
-    // issues no token learns of it only here.
+    // The exchange group role, where the deployment names it: then the only
+    // expected writer. Otherwise a token-issuing replica takes the roles of
+    // its exchange login.
     let mut intended_writers: Vec<String> = std::env::var(persistence::EXCHANGE_ROLE_VAR)
         .into_iter()
         .filter(|role| !role.is_empty())
@@ -348,7 +349,9 @@ async fn serve() -> Result<(), String> {
             };
             match opened {
                 Some(Ok((opened, roles))) => {
-                    intended_writers.extend(roles);
+                    if intended_writers.is_empty() {
+                        intended_writers = roles;
+                    }
                     Some(opened)
                 }
                 Some(Err(err)) => {

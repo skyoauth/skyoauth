@@ -111,13 +111,19 @@ async fn only_the_known_exchange_role_is_an_expected_writer() {
     let exchange = runtime.exchange_url().await;
     let ours = login_of(&exchange).await;
     let former = login_of(&runtime.exchange_url().await).await;
-    // For every session opened from here on: runtime, exchange and migrate.
+    // For the runtime and migrate sessions opened from here on; the exchange
+    // login's do not quote, so the two write the same name differently.
     let database: String = sqlx::query_scalar("SELECT current_database()::text")
         .fetch_one(&runtime.pool)
         .await
         .unwrap();
     let quoting = format!("ALTER DATABASE \"{database}\" SET quote_all_identifiers = on");
     sqlx::query(AssertSqlSafe(quoting))
+        .execute(&runtime.pool)
+        .await
+        .unwrap();
+    let unquoted = format!("ALTER ROLE {ours} SET quote_all_identifiers = off");
+    sqlx::query(AssertSqlSafe(unquoted))
         .execute(&runtime.pool)
         .await
         .unwrap();
@@ -147,6 +153,37 @@ async fn only_the_known_exchange_role_is_an_expected_writer() {
     let (_server, lines) = spawn_until_listening(command);
     assert!(lines.contains(&former), "{lines}");
     assert!(!lines.contains(&ours), "{lines}");
+    runtime.drop().await;
+}
+
+/// Where the variable names the exchange group role, another group of the
+/// exchange login, such as the one being rotated out, is still a warning.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_named_group_is_the_only_expected_writer() {
+    let mut runtime = RuntimeDb::create().await;
+    let current = runtime.db.create_role("NOLOGIN").await;
+    let former = runtime.db.create_role("NOLOGIN").await;
+    let (login, _) = runtime.db.create_login_role().await;
+    for group in [&current, &former] {
+        persistence::apply_exchange_privileges(&runtime.pool, group, &runtime.runtime_role)
+            .await
+            .unwrap();
+        let grant = format!("GRANT {group} TO {login}");
+        sqlx::query(AssertSqlSafe(grant))
+            .execute(&runtime.pool)
+            .await
+            .unwrap();
+    }
+    let exchange = login_url(&runtime.db, &runtime.pool, &login).await.1;
+    let mut command = server_command(Some(&runtime.url));
+    command
+        .env(DIR_VAR, "/nonexistent/keys")
+        .env(EXCHANGE_VAR, &exchange)
+        .env("SKYOAUTH_DATABASE_EXCHANGE_ROLE", &current);
+    let (_server, lines) = spawn_until_listening(command);
+    assert!(lines.contains(&former), "{lines}");
+    assert!(!lines.contains(&current), "{lines}");
     runtime.drop().await;
 }
 

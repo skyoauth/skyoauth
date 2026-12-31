@@ -21,7 +21,7 @@ use std::time::Duration;
 use super::config::{EXCHANGE_ROLE_VAR, RUNTIME_ROLE_VAR};
 use super::start_checks::{
     Privileges, RoleCheckError, RoleReport, RoleSubject, RoleViolation, check_role,
-    check_role_against, for_exchange_role, is_intended_writer,
+    check_role_against, is_intended_writer,
 };
 use super::{MIGRATE_LOCK_WAIT, lock_timeout_setting};
 
@@ -290,13 +290,7 @@ impl fmt::Display for GrantsStepError {
                      exchange role, or its privileges differ from the exchange grants \
                      file; rolled back, nothing was granted: "
                 )?;
-                for (index, violation) in violations.iter().enumerate() {
-                    if index > 0 {
-                        write!(f, "; ")?;
-                    }
-                    write!(f, "{}", for_exchange_role(&violation.to_string()))?;
-                }
-                Ok(())
+                super::start_checks::write_list(f, violations)
             }
         }
     }

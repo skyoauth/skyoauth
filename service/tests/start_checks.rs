@@ -1925,8 +1925,9 @@ async fn privileges_in_another_database_through_a_membership_are_refused() {
         found[0].to_string(),
         format!(
             "role {member} (role {rt} is a member of it) owns objects or holds privileges in \
-             database {other_name}; a runtime role serves one database: use a role of its own \
-             for each instance, or remove them (REASSIGN OWNED, DROP OWNED in that database)"
+             database {other_name}; each of the server's database roles serves one database: \
+             use a role of its own for each instance, or remove them (REASSIGN OWNED, DROP \
+             OWNED in that database)"
         )
     );
     assert_eq!(refused(apply_runtime_privileges(&pool, rt).await), expected);
