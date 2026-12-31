@@ -86,6 +86,7 @@ pub(super) fn direct() -> Case {
         },
         evidence: VerifiedEvidence {
             source: text("src_1"),
+            tenant: text("ten_1"),
             source_revision: Revision(2),
             claims: vec![claim("sub", "repo:x"), claim("ref", "main")],
             proof: Proof::Token(VerifiedToken {
@@ -821,6 +822,92 @@ fn the_proof_is_the_source_kinds_and_current() {
                     reviewed_at: Microseconds(1_000_500_001),
                 })
             },
+        ],
+    );
+}
+
+/// Evidence whose tenant is not the source row's, byte for byte, is
+/// refused as a proof refusal on every path: reusable and single-use, a
+/// token, an uploaded key's token and a TokenReview result. It comes after
+/// the source, grant, tenant, actor and service rules and before the
+/// replay, binding and audience ones.
+#[test]
+fn evidence_of_another_tenant_is_refused_before_either_path() {
+    fn single_use(mut case: Case) -> Case {
+        source(&mut case).replay_mode = ReplayMode::SingleUse;
+        source(&mut case).assertion_profile = AssertionProfile::OnDemandJwt;
+        case
+    }
+    fn review() -> Case {
+        let mut case = direct();
+        source(&mut case).kind = SourceType::KubernetesTokenReview;
+        source(&mut case).assertion_profile = AssertionProfile::ProjectedServiceAccount;
+        case.evidence.proof = Proof::Review(ReviewResult {
+            reviewed_at: Microseconds(990_500_000),
+        });
+        case
+    }
+    fn other(mut case: Case) -> Case {
+        case.evidence.tenant = text("ten_2");
+        case
+    }
+    let tenants: [fn(&mut Case); 4] = [
+        |case| case.evidence.tenant = text("ten_2"),
+        |case| case.evidence.tenant = text("TEN_1"),
+        |case| case.evidence.tenant = text("ten_1 "),
+        |case| case.evidence.tenant = text(""),
+    ];
+    let paths: [fn() -> Case; 6] = [
+        direct,
+        delegation,
+        || single_use(direct()),
+        uploaded,
+        || single_use(uploaded()),
+        review,
+    ];
+    for (at, path) in paths.into_iter().enumerate() {
+        // The path is taken with the source's tenant.
+        assert!(
+            !matches!(path().decide(), Decision::Refused(_)),
+            "path {at}"
+        );
+        refused(path, "grant proof", &tenants);
+    }
+    // The evidence's tenant is the source's even when the grant's and
+    // the tenant row's are the same other tenant: the tenant rule refuses
+    // first.
+    refused(
+        || {
+            let mut case = direct();
+            case.evidence.tenant = text("ten_2");
+            case
+        },
+        "grant tenant",
+        &[|case| {
+            grant(case).tenant = text("ten_2");
+            if let Some(tenant) = case.authority.tenant.as_mut() {
+                tenant.id = text("ten_2");
+            }
+        }],
+    );
+    // Earlier rules refuse first; the replay, binding and audience rules
+    // only after it.
+    refused(
+        || other(direct()),
+        "grant actor",
+        &[|case| {
+            if let Some(actor) = case.authority.actor.as_mut() {
+                actor.status = Status::Disabled;
+            }
+        }],
+    );
+    refused(
+        || other(single_use(direct())),
+        "grant proof",
+        &[
+            |case| source(case).assertion_profile = AssertionProfile::ReusableJwt,
+            |case| case.evidence.claims = vec![claim("sub", "repo:other")],
+            |case| case.request.audience = text("api://other"),
         ],
     );
 }

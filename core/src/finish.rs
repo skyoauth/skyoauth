@@ -54,13 +54,15 @@
 //! The decision's binding match against the evidence and its scope and
 //! constraint rules are not repeated: they rest on the unchanged revisions.
 //!
+//! That the evidence was verified for the decision's tenant is the
+//! decision's: [`crate::exchange::VerifiedEvidence`] carries the tenant the
+//! verifier read with the source (the service's `SourceEvidence::tenant_id`),
+//! and [`crate::exchange::decide_exchange`] refuses evidence whose tenant is
+//! not the source row's (its rule 8) before either path, so no candidate
+//! of a reusable or a single-use decision has one.
+//!
 //! What the finalizer leaves to its callers:
 //!
-//! - that the evidence was verified for the decision's tenant: the core's
-//!   [`crate::exchange::VerifiedEvidence`] names its source and no tenant,
-//!   so the caller refuses, before the decision and on either path,
-//!   evidence whose verifying tenant (the service's
-//!   `SourceEvidence::tenant_id`) is not the source row's;
 //! - that a row at an unchanged revision has unchanged contents;
 //! - the issuer comes from the configuration and the algorithm from the
 //!   active signing key, never from the request; the signer signs with the

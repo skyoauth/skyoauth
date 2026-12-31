@@ -339,7 +339,7 @@ claims name is V2's and V3's.
 
 | Theorem | Requirements |
 | --- | --- |
-| An accepted decision names the tenant of the source and grant, both of it, and takes no tenant, subject or mode from the request | IR-033, ADR-015 items 4 and 6 |
+| An accepted decision names the tenant of the source and grant, both of it, and of the evidence, and takes no tenant, subject or mode from the request; evidence of another tenant than the source's is a proof refusal | IR-033, ADR-015 items 4 and 6 |
 | Tenant, source, grant, actor, selected binding and, for delegation, service are enabled; the binding belongs to the source; the grant's mode matches the request's profile, its activation state is `not_required` and, where it has a `valid_until`, the second of `now` is before its second, so its last second already refuses; an impersonation grant never issues | T12.6, T12.7, IR-045, A25, A38 |
 | The claims' `sub` is the grant's actor (direct) or its service (delegation), `act.sub` is the actor, and `jti` is `output_jti` | TP-043, T20.3, T21.4 |
 | The selected binding is the least by ID of the grant's allowed bindings of its actor that match the evidence; none matching refuses | ADR-015 items 3 and 4, A50 |
@@ -397,12 +397,17 @@ selected version's window, and `finish_reusable` checks the keyset and
 version rows against them. The single-use path (`finish_consumption`) is
 still to come.
 
-WP6 obligation: the core's `VerifiedEvidence` names its source and no tenant.
+WP6 obligation: the core's `VerifiedEvidence` named its source and no tenant.
 The pull request that adds the adapter from `SourceEvidence` also carries the
 verifying tenant in `VerifiedEvidence`, so that the core refuses, before either
 path, evidence whose tenant is not the source row's (lead decision, rather than
-a check left to the adapter), with a test of that refusal. Until then the
-caller's duty stated in `skyoauth_core::finish` holds.
+a check left to the adapter), with a test of that refusal. Met:
+`VerifiedEvidence` carries the tenant the verifier read with the source
+(`SourceEvidence::tenant_id`, through the service's adapter), V2's proof rule
+refuses evidence of another tenant before the reusable and the single-use
+path part, and an accepted decision names the evidence's tenant; the core's
+`evidence_of_another_tenant_is_refused_before_either_path` tests it. The
+caller's duty stated in `skyoauth_core::finish` is gone.
 
 Follow-up, for the work package that adds the first production caller of the
 service's `match_binding`: tighten `EligibleBindings`

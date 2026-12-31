@@ -2,9 +2,10 @@
 //! (`persistence::registry::select_grant` and `policy::match_binding`;
 //! ADR-015 item 4 steps 1, 3 and 4; design section 5.7; T12.3). The database tests select grants of one
 //! tenant that share an audience but differ in actor, target and mode, check
-//! that every miss is the same `NotSelectable`, and match evidence that
-//! bindings of two actors both fit. The tests without a database check the
-//! matching rules on their own.
+//! that every miss is the same `NotSelectable`, match evidence that
+//! bindings of two actors both fit, and load no binding whose profile does
+//! not fit its source (ADR-016 item 4, T12.2). The tests without a database
+//! check the matching rules on their own.
 //!
 //! The database tests need `SKYOAUTH_IT_DATABASE_URL` (see
 //! `common/mod.rs`); each creates and drops its own database. These are
@@ -28,26 +29,29 @@ use skyoauth_service::persistence::{
         SelectionError, Status, select_grant,
     },
 };
-use skyoauth_service::policy::{EligibleBinding, EligibleBindings, Evidence, match_binding};
-use sqlx::postgres::PgPoolOptions;
+use skyoauth_service::policy::{
+    EligibleBinding, EligibleBindings, Evidence, is_github_issuer, match_binding,
+};
+use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 
 /// The `sub` every binding of the seed names.
 const SUB: &str = "repo:acme/platform:environment:production";
 
 /// Tenants `ten_a` and `ten_b`. In `ten_a`: workloads `wld_a` and `wld_b`,
-/// services `svc_1` and `svc_2`, the audience `rs_1`, sources `src_gh`
-/// and `src_alt`, and the disabled source `src_off`. Bindings, all
+/// services `svc_1` and `svc_2`, the audience `rs_1`, sources `src_ci`
+/// and `src_alt`, and the disabled source `src_off`, none of them a GitHub
+/// or Kubernetes source, so every template fits them. Bindings, all
 /// `generic_production`:
 ///
-/// - `bnd_a_repo` of `wld_a` on `src_gh`: repo-wide (`sub` and the
+/// - `bnd_a_repo` of `wld_a` on `src_ci`: repo-wide (`sub` and the
 ///   repository).
-/// - `bnd_Z_env` of `wld_a` on `src_gh`: the same plus the environment. Its
+/// - `bnd_Z_env` of `wld_a` on `src_ci`: the same plus the environment. Its
 ///   ID sorts before `bnd_a_repo` byte-wise, after it case-insensitively.
-/// - `bnd_a_off` of `wld_a` on `src_gh`: disabled, `sub` only.
+/// - `bnd_a_off` of `wld_a` on `src_ci`: disabled, `sub` only.
 /// - `bnd_a_alt` of `wld_a` on `src_alt`: `sub` only.
-/// - `bnd_a_free` of `wld_a` on `src_gh`: `sub` only; `grt_a` does not
+/// - `bnd_a_free` of `wld_a` on `src_ci`: `sub` only; `grt_a` does not
 ///   list it.
-/// - `bnd_b_deploy` of `wld_b` on `src_gh`: the deployment binding, the
+/// - `bnd_b_deploy` of `wld_b` on `src_ci`: the deployment binding, the
 ///   same predicates as `bnd_Z_env`.
 /// - `bnd_a_srcoff` of `wld_a` on the disabled `src_off`: enabled, `sub`
 ///   only.
@@ -88,12 +92,12 @@ const SEED: &str = r#"
         ('svc_2', 'ten_a', 'audit-api', '["read"]', '{}', 'enabled');
     -- Enabled egress entries for the seeded destinations (0011 guard).
     INSERT INTO egress_allowlist_entry VALUES
-        ('egr_seed_1', 'oidc_discovery', 'https://token.actions.githubusercontent.com/.well-known/openid-configuration', 'enabled'),
+        ('egr_seed_1', 'oidc_discovery', 'https://ci.example.com/.well-known/openid-configuration', 'enabled'),
         ('egr_seed_2', 'oidc_discovery', 'https://issuer.example.com/.well-known/openid-configuration', 'enabled'),
         ('egr_seed_3', 'oidc_discovery', 'https://retired.example.com/.well-known/openid-configuration', 'enabled');
     INSERT INTO trust_source VALUES
-        ('src_gh', 'ten_a', 'github', 'oidc_discovery', 'https://token.actions.githubusercontent.com',
-         'https://token.actions.githubusercontent.com/.well-known/openid-configuration',
+        ('src_ci', 'ten_a', 'ci', 'oidc_discovery', 'https://ci.example.com',
+         'https://ci.example.com/.well-known/openid-configuration',
          NULL, NULL, NULL, NULL, NULL, NULL, NULL,
          '["https://identity.example.com"]', '["RS256"]', '{}', 'reusable_jwt', NULL, 'reusable', 'enabled'),
         ('src_alt', 'ten_a', 'partner', 'oidc_discovery', 'https://issuer.example.com',
@@ -104,23 +108,23 @@ const SEED: &str = r#"
          'https://retired.example.com/.well-known/openid-configuration',
          NULL, NULL, NULL, NULL, NULL, NULL, NULL,
          '["https://identity.example.com"]', '["RS256"]', '{}', 'reusable_jwt', NULL, 'reusable', 'disabled'),
-        ('src_x', 'ten_b', 'github', 'oidc_discovery', 'https://token.actions.githubusercontent.com',
-         'https://token.actions.githubusercontent.com/.well-known/openid-configuration',
+        ('src_x', 'ten_b', 'ci', 'oidc_discovery', 'https://ci.example.com',
+         'https://ci.example.com/.well-known/openid-configuration',
          NULL, NULL, NULL, NULL, NULL, NULL, NULL,
          '["https://identity.example.com"]', '["RS256"]', '{}', 'reusable_jwt', NULL, 'reusable', 'enabled');
     INSERT INTO principal_binding VALUES
-        ('bnd_a_repo', 'ten_a', 'a-repo', 'src_gh', 'generic_production',
+        ('bnd_a_repo', 'ten_a', 'a-repo', 'src_ci', 'generic_production',
          '{"sub": "repo:acme/platform:environment:production", "repository_id": "456789"}', 'wld_a', 'enabled'),
-        ('bnd_Z_env', 'ten_a', 'a-env', 'src_gh', 'generic_production',
+        ('bnd_Z_env', 'ten_a', 'a-env', 'src_ci', 'generic_production',
          '{"sub": "repo:acme/platform:environment:production", "repository_id": "456789", "environment": "production"}',
          'wld_a', 'enabled'),
-        ('bnd_a_off', 'ten_a', 'a-off', 'src_gh', 'generic_production',
+        ('bnd_a_off', 'ten_a', 'a-off', 'src_ci', 'generic_production',
          '{"sub": "repo:acme/platform:environment:production"}', 'wld_a', 'disabled'),
         ('bnd_a_alt', 'ten_a', 'a-alt', 'src_alt', 'generic_production',
          '{"sub": "repo:acme/platform:environment:production"}', 'wld_a', 'enabled'),
-        ('bnd_a_free', 'ten_a', 'a-free', 'src_gh', 'generic_production',
+        ('bnd_a_free', 'ten_a', 'a-free', 'src_ci', 'generic_production',
          '{"sub": "repo:acme/platform:environment:production"}', 'wld_a', 'enabled'),
-        ('bnd_b_deploy', 'ten_a', 'b-deploy', 'src_gh', 'generic_production',
+        ('bnd_b_deploy', 'ten_a', 'b-deploy', 'src_ci', 'generic_production',
          '{"sub": "repo:acme/platform:environment:production", "repository_id": "456789", "environment": "production"}',
          'wld_b', 'enabled'),
         ('bnd_a_srcoff', 'ten_a', 'a-srcoff', 'src_off', 'generic_production',
@@ -175,8 +179,8 @@ fn claims(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 /// Evidence of a push to the production environment of the repository:
 /// every predicate of the seed's bindings, plus claims none of them names.
 /// The `workflow_ref` and `job_workflow_ref` of an ordinary job: the
-/// GitHub rule of `match_binding` (`src_gh` and `src_x` have GitHub's
-/// issuer) needs `job_workflow_ref`.
+/// GitHub rule of `match_binding` on a GitHub source (`src_gh` of
+/// [`FIT_SEED`]) needs `job_workflow_ref`.
 const WORKFLOW_REF: &str = "acme/platform/.github/workflows/deploy.yml@refs/heads/main";
 
 /// `pairs`, with an ordinary job's `workflow_ref` and `job_workflow_ref`.
@@ -223,7 +227,7 @@ async fn select(
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn each_selector_selects_its_own_actor_and_target() {
     let (db, pool) = seeded().await;
-    let direct = select(&pool, "ten_a", "grt_a", "src_gh", GrantMode::Direct)
+    let direct = select(&pool, "ten_a", "grt_a", "src_ci", GrantMode::Direct)
         .await
         .unwrap();
     assert_eq!(
@@ -235,7 +239,7 @@ async fn each_selector_selects_its_own_actor_and_target() {
             direct.grant.mode,
             direct.source.id.as_str(),
         ),
-        ("grt_a", "ten_a", "wld_a", None, GrantMode::Direct, "src_gh")
+        ("grt_a", "ten_a", "wld_a", None, GrantMode::Direct, "src_ci")
     );
     // Byte-wise, "bnd_Z_env" sorts first; the disabled, other-source and
     // unlisted bindings of the actor are not loaded.
@@ -257,7 +261,7 @@ async fn each_selector_selects_its_own_actor_and_target() {
     );
     assert_eq!(
         direct.source,
-        registry::get_trust_source(&pool, "ten_a", "src_gh")
+        registry::get_trust_source(&pool, "ten_a", "src_ci")
             .await
             .unwrap()
     );
@@ -266,7 +270,7 @@ async fn each_selector_selects_its_own_actor_and_target() {
         &pool,
         "ten_a",
         "grt_a_svc2",
-        "src_gh",
+        "src_ci",
         GrantMode::Delegation,
     )
     .await
@@ -281,7 +285,7 @@ async fn each_selector_selects_its_own_actor_and_target() {
     );
     assert_eq!(ids(&to_svc2), ["bnd_a_free"]);
 
-    let to_svc1 = select(&pool, "ten_a", "grt_b", "src_gh", GrantMode::Delegation)
+    let to_svc1 = select(&pool, "ten_a", "grt_b", "src_ci", GrantMode::Delegation)
         .await
         .unwrap();
     assert_eq!(
@@ -325,33 +329,33 @@ async fn every_miss_is_the_same_not_selectable() {
     let (db, pool) = seeded().await;
     let misses = [
         // Another tenant's selector for a grant and source of ten_a.
-        ("ten_b", "grt_a", "src_gh", GrantMode::Direct),
+        ("ten_b", "grt_a", "src_ci", GrantMode::Direct),
         // Mode overrides.
-        ("ten_a", "grt_a", "src_gh", GrantMode::Delegation),
-        ("ten_a", "grt_b", "src_gh", GrantMode::Direct),
-        ("ten_a", "grt_b", "src_gh", GrantMode::Impersonation),
+        ("ten_a", "grt_a", "src_ci", GrantMode::Delegation),
+        ("ten_a", "grt_b", "src_ci", GrantMode::Direct),
+        ("ten_a", "grt_b", "src_ci", GrantMode::Impersonation),
         // Another tenant's source, and another tenant's grant.
         ("ten_a", "grt_a", "src_x", GrantMode::Direct),
         ("ten_a", "grt_x", "src_x", GrantMode::Direct),
-        ("ten_a", "grt_x", "src_gh", GrantMode::Direct),
+        ("ten_a", "grt_x", "src_ci", GrantMode::Direct),
         // Unknown IDs.
-        ("ten_a", "grt_none", "src_gh", GrantMode::Direct),
+        ("ten_a", "grt_none", "src_ci", GrantMode::Direct),
         ("ten_a", "grt_a", "src_none", GrantMode::Direct),
-        ("ten_none", "grt_a", "src_gh", GrantMode::Direct),
+        ("ten_none", "grt_a", "src_ci", GrantMode::Direct),
         ("", "", "", GrantMode::Direct),
         // No eligible binding: only a disabled one, only one on another
         // source, or none of the grant's actor on the source.
-        ("ten_a", "grt_a_off", "src_gh", GrantMode::Direct),
-        ("ten_a", "grt_a_alt", "src_gh", GrantMode::Direct),
+        ("ten_a", "grt_a_off", "src_ci", GrantMode::Direct),
+        ("ten_a", "grt_a_alt", "src_ci", GrantMode::Direct),
         ("ten_a", "grt_b", "src_alt", GrantMode::Delegation),
         ("ten_a", "grt_a_svc2", "src_alt", GrantMode::Delegation),
         // A disabled grant, and a disabled source, each with an enabled
         // binding of the grant's actor on the source.
-        ("ten_a", "grt_a_dis", "src_gh", GrantMode::Direct),
+        ("ten_a", "grt_a_dis", "src_ci", GrantMode::Direct),
         ("ten_a", "grt_a_srcoff", "src_off", GrantMode::Direct),
         // The dormant impersonation grant, selected in its own mode: the
         // schema keeps it disabled, so the status filter covers it.
-        ("ten_a", "grt_a_imp", "src_gh", GrantMode::Impersonation),
+        ("ten_a", "grt_a_imp", "src_ci", GrantMode::Impersonation),
     ];
     for (tenant, grant, source, mode) in misses {
         let err = select(&pool, tenant, grant, source, mode)
@@ -380,10 +384,10 @@ async fn every_miss_is_the_same_not_selectable() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_grant_actors_binding_matches_despite_another_actors_overlap() {
     let (db, pool) = seeded().await;
-    let of_a = select(&pool, "ten_a", "grt_a", "src_gh", GrantMode::Direct)
+    let of_a = select(&pool, "ten_a", "grt_a", "src_ci", GrantMode::Direct)
         .await
         .unwrap();
-    let of_b = select(&pool, "ten_a", "grt_b", "src_gh", GrantMode::Delegation)
+    let of_b = select(&pool, "ten_a", "grt_b", "src_ci", GrantMode::Delegation)
         .await
         .unwrap();
     let evidence = production_push();
@@ -431,30 +435,18 @@ async fn the_grant_actors_binding_matches_despite_another_actors_overlap() {
     let sub_only = ordinary_job(&[("sub", SUB)]);
     assert_eq!(match_binding(&of_a.eligible_bindings, &sub_only), None);
 
-    // On the GitHub source, evidence without an ordinary job's
-    // `job_workflow_ref` matches nothing.
+    // Neither source is a GitHub source: no `job_workflow_ref` needed (the
+    // GitHub rule is `selection_loads_only_bindings_whose_profile_fits`'s).
     let without = Evidence::new(claims(&[
         ("sub", SUB),
         ("repository_id", "456789"),
         ("environment", "production"),
     ]));
-    assert!(of_a.eligible_bindings.on_github_source());
-    assert_eq!(match_binding(&of_a.eligible_bindings, &without), None);
-    let mut reusable_job = claims(&[
-        ("sub", SUB),
-        ("repository_id", "456789"),
-        ("environment", "production"),
-        ("workflow_ref", WORKFLOW_REF),
-    ]);
-    reusable_job.insert(
-        "job_workflow_ref".into(),
-        "acme/shared/.github/workflows/release.yml@v1".into(),
-    );
+    assert!(!of_a.eligible_bindings.on_github_source());
     assert_eq!(
-        match_binding(&of_a.eligible_bindings, &Evidence::new(reusable_job)),
-        None
+        match_binding(&of_a.eligible_bindings, &without).map(|b| b.id.as_str()),
+        Some("bnd_Z_env")
     );
-    // Another source is not a GitHub source: no `job_workflow_ref` needed.
     let alt = select(&pool, "ten_a", "grt_a_alt", "src_alt", GrantMode::Direct)
         .await
         .unwrap();
@@ -487,7 +479,7 @@ async fn the_grant_actors_binding_matches_despite_another_actors_overlap() {
     )
     .await
     .unwrap();
-    let again = select(&pool, "ten_a", "grt_a", "src_gh", GrantMode::Direct)
+    let again = select(&pool, "ten_a", "grt_a", "src_ci", GrantMode::Direct)
         .await
         .unwrap();
     let selected = match_binding(&again.eligible_bindings, &evidence).unwrap();
@@ -514,9 +506,9 @@ async fn selection_rechecks_the_tenant_and_actor_the_foreign_keys_guarantee() {
                DROP CONSTRAINT principal_binding_trust_source_id_fkey,
                DROP CONSTRAINT principal_binding_workload_principal_id_fkey;
            INSERT INTO principal_binding VALUES
-               ('bnd_0_actor', 'ten_a', 'other-actor', 'src_gh', 'generic_production',
+               ('bnd_0_actor', 'ten_a', 'other-actor', 'src_ci', 'generic_production',
                 '{"sub": "repo:acme/platform:environment:production"}', 'wld_b', 'enabled'),
-               ('bnd_0_tenant', 'ten_b', 'other-tenant', 'src_gh', 'generic_production',
+               ('bnd_0_tenant', 'ten_b', 'other-tenant', 'src_ci', 'generic_production',
                 '{"sub": "repo:acme/platform:environment:production"}', 'wld_a', 'enabled'),
                ('bnd_0_source', 'ten_a', 'other-source', 'src_x', 'generic_production',
                 '{"sub": "repo:acme/platform:environment:production"}', 'wld_a', 'enabled');
@@ -528,7 +520,7 @@ async fn selection_rechecks_the_tenant_and_actor_the_foreign_keys_guarantee() {
     .execute(&mut *conn)
     .await
     .unwrap();
-    let selection = select_grant(&mut *conn, "ten_a", "grt_a", "src_gh", GrantMode::Direct)
+    let selection = select_grant(&mut *conn, "ten_a", "grt_a", "src_ci", GrantMode::Direct)
         .await
         .unwrap();
     assert_eq!(ids(&selection), ["bnd_Z_env", "bnd_a_repo"]);
@@ -539,7 +531,7 @@ async fn selection_rechecks_the_tenant_and_actor_the_foreign_keys_guarantee() {
     for (tenant, grant, source) in [
         ("ten_a", "grt_a", "src_x"),
         ("ten_b", "grt_a", "src_x"),
-        ("ten_b", "grt_x", "src_gh"),
+        ("ten_b", "grt_x", "src_ci"),
     ] {
         assert_eq!(
             select_grant(&mut *conn, tenant, grant, source, GrantMode::Direct)
@@ -582,7 +574,7 @@ async fn a_miss_decodes_no_grant_row_even_a_corrupt_one() {
     // would not show this: the mode filter already drops the grant row.)
     for (grant, source) in [
         // No eligible binding: its only binding is disabled.
-        ("grt_a_off", "src_gh"),
+        ("grt_a_off", "src_ci"),
         // A source of another tenant, and an unknown source.
         ("grt_a", "src_x"),
         ("grt_a", "src_none"),
@@ -597,7 +589,7 @@ async fn a_miss_decodes_no_grant_row_even_a_corrupt_one() {
     }
     // A hit on the same corrupt row decodes it: `valid_until` is unreadable,
     // so the hit is a store failure naming the row, never `NotSelectable`.
-    let hit = select_grant(&mut *conn, "ten_a", "grt_a", "src_gh", GrantMode::Direct)
+    let hit = select_grant(&mut *conn, "ten_a", "grt_a", "src_ci", GrantMode::Direct)
         .await
         .unwrap_err();
     assert!(
@@ -611,6 +603,314 @@ async fn a_miss_decodes_no_grant_row_even_a_corrupt_one() {
         ),
         "{hit:?}"
     );
+    sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+    drop(conn);
+    db.drop([pool]).await;
+}
+
+/// The predicates `github_production` requires, of an ordinary push job.
+const GITHUB_POLICY: &str = r#"{"repository_owner_id": "123", "repository_id": "456789",
+    "event_name": "push", "ref": "refs/heads/main", "environment": "production",
+    "workflow_ref": "acme/platform/.github/workflows/deploy.yml@refs/heads/main"}"#;
+
+/// The predicates `kubernetes_production` requires.
+const KUBERNETES_POLICY: &str = r#"{"kubernetes.io/serviceaccount/namespace": "ns",
+    "kubernetes.io/serviceaccount/service-account.name": "deployer",
+    "kubernetes.io/serviceaccount/service-account.uid": "uid-1"}"#;
+
+/// Added to [`SEED`], written as a registry writer or an older release
+/// could, with no template fit check (ADR-016 item 4; `GITHUB_POLICY` and
+/// `KUBERNETES_POLICY` stand for those constants, quoted): in `ten_a`, the
+/// GitHub source `src_gh` (GitHub's issuer) and `src_sa`, of projected
+/// service-account tokens with uploaded keys (keyset `ks_a`). Bindings of
+/// `wld_a`, each of every template on each source, the one that fits
+/// last by ID on the first two:
+///
+/// - on `src_gh`: `bnd_gh_1_generic`, `bnd_gh_2_k8s` (misfits) and
+///   `bnd_gh_3_prod` (`github_production`);
+/// - on `src_sa`: `bnd_sa_1_generic`, `bnd_sa_2_gh` (misfits) and
+///   `bnd_sa_3_prod` (`kubernetes_production`);
+/// - on `src_ci`, which every template fits: `bnd_ci_gh` and `bnd_ci_k8s`.
+///
+/// Grants of `wld_a`, direct: `grt_fit`, listing all eight, and
+/// `grt_misfit`, listing only the four misfits.
+const FIT_SEED: &str = r#"
+    INSERT INTO egress_allowlist_entry VALUES
+        ('egr_seed_4', 'oidc_discovery', 'https://token.actions.githubusercontent.com/.well-known/openid-configuration', 'enabled');
+    INSERT INTO trust_keyset VALUES ('ks_a', 'ten_a', 'keys-a', 'enabled');
+    INSERT INTO trust_source VALUES
+        ('src_gh', 'ten_a', 'github', 'oidc_discovery', 'https://token.actions.githubusercontent.com',
+         'https://token.actions.githubusercontent.com/.well-known/openid-configuration',
+         NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+         '["https://identity.example.com"]', '["RS256"]', '{}', 'reusable_jwt', NULL, 'reusable', 'enabled'),
+        ('src_sa', 'ten_a', 'cluster', 'uploaded_jwks', 'https://cluster.example.com',
+         NULL, 'ks_a', NULL, NULL, NULL, NULL, NULL, NULL,
+         '["https://identity.example.com"]', '["RS256"]', '{}', 'projected_service_account', true,
+         'reusable', 'enabled');
+    INSERT INTO principal_binding
+        SELECT id, 'ten_a', id, source, profile, policy::jsonb, 'wld_a', 'enabled'
+        FROM (VALUES
+            ('bnd_gh_1_generic', 'src_gh', 'generic_production',
+             '{"sub": "repo:acme/platform:environment:production", "repository_id": "456789"}'),
+            ('bnd_gh_2_k8s', 'src_gh', 'kubernetes_production', KUBERNETES_POLICY),
+            ('bnd_gh_3_prod', 'src_gh', 'github_production', GITHUB_POLICY),
+            ('bnd_sa_1_generic', 'src_sa', 'generic_production',
+             '{"sub": "system:serviceaccount:ns:deployer"}'),
+            ('bnd_sa_2_gh', 'src_sa', 'github_production', GITHUB_POLICY),
+            ('bnd_sa_3_prod', 'src_sa', 'kubernetes_production', KUBERNETES_POLICY),
+            ('bnd_ci_gh', 'src_ci', 'github_production', GITHUB_POLICY),
+            ('bnd_ci_k8s', 'src_ci', 'kubernetes_production', KUBERNETES_POLICY)
+        ) AS b (id, source, profile, policy);
+    INSERT INTO service_grant VALUES
+        ('grt_fit', 'ten_a', 'fit', 'wld_a', NULL, 'direct', '["read"]', NULL, '{}', 300, NULL, 'enabled', 'not_required'),
+        ('grt_misfit', 'ten_a', 'misfit', 'wld_a', NULL, 'direct', '["read"]', NULL, '{}', 300, NULL, 'enabled', 'not_required');
+    INSERT INTO service_grant_binding
+        SELECT 'grt_fit', id, 'ten_a', 'wld_a' FROM principal_binding WHERE id IN
+            ('bnd_gh_1_generic', 'bnd_gh_2_k8s', 'bnd_gh_3_prod', 'bnd_sa_1_generic',
+             'bnd_sa_2_gh', 'bnd_sa_3_prod', 'bnd_ci_gh', 'bnd_ci_k8s')
+        UNION ALL
+        SELECT 'grt_misfit', id, 'ten_a', 'wld_a' FROM principal_binding WHERE id IN
+            ('bnd_gh_1_generic', 'bnd_gh_2_k8s', 'bnd_sa_1_generic', 'bnd_sa_2_gh');
+"#;
+
+/// [`SEED`] and [`FIT_SEED`].
+async fn fit_seeded() -> (TestDb, PgPool) {
+    let (db, pool) = seeded().await;
+    let fit = FIT_SEED
+        .replace("GITHUB_POLICY", &format!("'{GITHUB_POLICY}'"))
+        .replace("KUBERNETES_POLICY", &format!("'{KUBERNETES_POLICY}'"));
+    // Audited: the two constants above, quoted; neither holds a quote.
+    sqlx::raw_sql(AssertSqlSafe(fit))
+        .execute(&pool)
+        .await
+        .unwrap();
+    (db, pool)
+}
+
+/// ADR-016 item 4, T12.2: selection loads no binding whose profile does
+/// not fit its source, whatever its ID. On the GitHub source only the
+/// `github_production` binding is eligible, and the GitHub rule applies to
+/// it; on the service-account source only the `kubernetes_production`
+/// one; on a source neither is, every template. A grant whose bindings
+/// on the source all misfit is the one `NotSelectable`, as is a grant
+/// whose only fitting binding a writer without the check turns into a
+/// misfit.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn selection_loads_only_bindings_whose_profile_fits() {
+    let (db, pool) = fit_seeded().await;
+    let on_gh = select(&pool, "ten_a", "grt_fit", "src_gh", GrantMode::Direct)
+        .await
+        .unwrap();
+    assert_eq!(ids(&on_gh), ["bnd_gh_3_prod"]);
+    assert!(on_gh.eligible_bindings.on_github_source());
+    let on_sa = select(&pool, "ten_a", "grt_fit", "src_sa", GrantMode::Direct)
+        .await
+        .unwrap();
+    assert_eq!(ids(&on_sa), ["bnd_sa_3_prod"]);
+    let on_ci = select(&pool, "ten_a", "grt_fit", "src_ci", GrantMode::Direct)
+        .await
+        .unwrap();
+    assert_eq!(ids(&on_ci), ["bnd_ci_gh", "bnd_ci_k8s"]);
+    for source in ["src_gh", "src_sa"] {
+        let err = select(&pool, "ten_a", "grt_misfit", source, GrantMode::Direct)
+            .await
+            .unwrap_err();
+        assert_not_selectable(&err, source);
+    }
+
+    // Evidence that every predicate of the GitHub source's bindings holds:
+    // the misfit with the least ID is not there to be chosen.
+    let push = ordinary_job(&[
+        ("sub", SUB),
+        ("repository_owner_id", "123"),
+        ("repository_id", "456789"),
+        ("event_name", "push"),
+        ("ref", "refs/heads/main"),
+        ("environment", "production"),
+    ]);
+    assert_eq!(
+        match_binding(&on_gh.eligible_bindings, &push).map(|b| b.id.as_str()),
+        Some("bnd_gh_3_prod")
+    );
+    // The GitHub rule: no `job_workflow_ref`, or a reusable workflow's the
+    // binding does not pin, matches nothing.
+    let mut without = claims(&[
+        ("sub", SUB),
+        ("repository_owner_id", "123"),
+        ("repository_id", "456789"),
+        ("event_name", "push"),
+        ("ref", "refs/heads/main"),
+        ("environment", "production"),
+        ("workflow_ref", WORKFLOW_REF),
+    ]);
+    assert_eq!(
+        match_binding(&on_gh.eligible_bindings, &Evidence::new(without.clone())),
+        None
+    );
+    without.insert(
+        "job_workflow_ref".into(),
+        "acme/shared/.github/workflows/release.yml@v1".into(),
+    );
+    assert_eq!(
+        match_binding(&on_gh.eligible_bindings, &Evidence::new(without)),
+        None
+    );
+
+    // A writer without the check moves the fitting binding to a template
+    // that does not fit: the grant has no eligible binding there any more.
+    registry::test_support::update_principal_binding(
+        &pool,
+        "ten_a",
+        "bnd_gh_3_prod",
+        1,
+        &PrincipalBindingChanges {
+            name: "bnd_gh_3_prod".into(),
+            profile: BindingProfile::GenericProduction,
+            claim_match_policy: claims(&[("sub", SUB)]),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    let err = select(&pool, "ten_a", "grt_fit", "src_gh", GrantMode::Direct)
+        .await
+        .unwrap_err();
+    assert_not_selectable(&err, "bnd_gh_3_prod as generic_production");
+    db.drop([pool]).await;
+}
+
+/// The statement states the GitHub issuers in SQL; it must agree with
+/// `is_github_issuer` (and the service-account rule with the source's
+/// assertion profile). Each case is a source with one `generic_production`
+/// binding and a grant listing it whose stored `valid_until` the registry
+/// cannot read (the `0007` range check dropped in a rolled-back
+/// transaction). When the statement finds the binding a misfit, it returns
+/// no row, so the selection is `NotSelectable`; when it finds it a fit, the
+/// grant row is decoded and the selection is that store failure. So the
+/// outcome shows what the statement decided, before the Rust check could.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_statement_finds_the_github_issuers_is_github_issuer_finds() {
+    const REUSABLE: &str = "reusable_jwt";
+    const SERVICE_ACCOUNT: &str = "projected_service_account";
+    let cases = [
+        ("https://token.actions.githubusercontent.com", REUSABLE),
+        ("https://token.actions.githubusercontent.com/", REUSABLE),
+        (
+            "https://token.actions.githubusercontent.com/enterprise",
+            REUSABLE,
+        ),
+        ("https://token.actions.octo.ghe.com", REUSABLE),
+        ("https://token.actions.octo.ghe.com/path", REUSABLE),
+        ("https://token.actions.a.b.ghe.com", REUSABLE),
+        ("https://token.actions.x.ghe.com.ghe.com", REUSABLE),
+        ("https://ghes.example/_services/token", REUSABLE),
+        ("https://ghes.example/a/_services/token", REUSABLE),
+        // Near misses.
+        (
+            "https://token.actions.githubusercontent.com.example",
+            REUSABLE,
+        ),
+        ("https://token.actions.githubusercontent.comx", REUSABLE),
+        ("https://TOKEN.actions.githubusercontent.com", REUSABLE),
+        ("http://token.actions.githubusercontent.com", REUSABLE),
+        ("https://token.actions.ghe.com", REUSABLE),
+        ("https://token.actions..ghe.com", REUSABLE),
+        ("https://token.actions.octo.ghe.com.example", REUSABLE),
+        ("https://token.actions.octo.ghe.comx/path", REUSABLE),
+        ("https://token.actions.octoxghexcom", REUSABLE),
+        ("https://ghes.example/_services/tokens", REUSABLE),
+        ("https://ghes.example/_services/token/", REUSABLE),
+        ("https://ghes.example/_servicesxtoken", REUSABLE),
+        ("https://issuer.example", REUSABLE),
+        // Service accounts take `kubernetes_production` alone.
+        ("https://issuer.example", SERVICE_ACCOUNT),
+        (
+            "https://token.actions.githubusercontent.com",
+            SERVICE_ACCOUNT,
+        ),
+    ];
+    let (db, pool) = seeded().await;
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "BEGIN;
+         ALTER TABLE service_grant DROP CONSTRAINT service_grant_valid_until_range_check;
+         INSERT INTO trust_keyset VALUES ('ks_a', 'ten_a', 'keys-a', 'enabled')",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let mut misfits = 0;
+    for (index, (issuer, profile)) in cases.into_iter().enumerate() {
+        let (source, binding, grant) = (
+            format!("src_f{index}"),
+            format!("bnd_f{index}"),
+            format!("grt_f{index}"),
+        );
+        sqlx::query(
+            "INSERT INTO trust_source (id, tenant_id, name, kind, exact_issuer, jwks_keyset_id, \
+                 audiences, algorithms, proof_bounds, assertion_profile, \
+                 stale_revocation_acknowledged, replay_mode, status) \
+             VALUES ($1, 'ten_a', $1, 'uploaded_jwks', $2, 'ks_a', \
+                 '[\"https://identity.example.com\"]', '[\"RS256\"]', '{}', $3, \
+                 CASE WHEN $3 = 'projected_service_account' THEN true END, 'reusable', 'enabled')",
+        )
+        .bind(&source)
+        .bind(issuer)
+        .bind(profile)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO principal_binding (id, tenant_id, name, trust_source_id, profile, \
+                 claim_match_policy, workload_principal_id, status) \
+             VALUES ($1, 'ten_a', $1, $2, 'generic_production', '{\"sub\": \"s\"}', 'wld_a', \
+                 'enabled')",
+        )
+        .bind(&binding)
+        .bind(&source)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO service_grant VALUES ($1, 'ten_a', $1, 'wld_a', NULL, 'direct', \
+                 '[\"read\"]', NULL, '{}', 300, 'infinity', 'enabled', 'not_required')",
+        )
+        .bind(&grant)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO service_grant_binding VALUES ($1, $2, 'ten_a', 'wld_a')")
+            .bind(&grant)
+            .bind(&binding)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let misfit = is_github_issuer(issuer) || profile == SERVICE_ACCOUNT;
+        let result = select_grant(&mut *conn, "ten_a", &grant, &source, GrantMode::Direct).await;
+        let case = format!("{issuer} {profile}");
+        if misfit {
+            misfits += 1;
+            assert_not_selectable(&result.unwrap_err(), &case);
+        } else {
+            let err = result.unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    SelectionError::Store(RegistryError::UnreadableTimestamp {
+                        table: "service_grant",
+                        column: "valid_until",
+                        id,
+                    }) if *id == grant
+                ),
+                "{case}: {err:?}"
+            );
+        }
+    }
+    // Both kinds are tried: nine GitHub issuers and two service-account
+    // sources are misfits, the thirteen others fits.
+    assert_eq!(misfits, 11);
     sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
     drop(conn);
     db.drop([pool]).await;
@@ -639,14 +939,14 @@ async fn a_store_failure_is_store_never_not_selectable() {
     let (db, pool) = seeded().await;
     let selectors = [
         // A hit.
-        ("ten_a", "grt_a", "src_gh", GrantMode::Direct),
+        ("ten_a", "grt_a", "src_ci", GrantMode::Direct),
         // An unknown grant, a disabled grant, a wrong tenant, a disabled
         // source and no eligible binding.
-        ("ten_a", "grt_none", "src_gh", GrantMode::Direct),
-        ("ten_a", "grt_a_dis", "src_gh", GrantMode::Direct),
-        ("ten_b", "grt_a", "src_gh", GrantMode::Direct),
+        ("ten_a", "grt_none", "src_ci", GrantMode::Direct),
+        ("ten_a", "grt_a_dis", "src_ci", GrantMode::Direct),
+        ("ten_b", "grt_a", "src_ci", GrantMode::Direct),
         ("ten_a", "grt_a_srcoff", "src_off", GrantMode::Direct),
-        ("ten_a", "grt_a_off", "src_gh", GrantMode::Direct),
+        ("ten_a", "grt_a_off", "src_ci", GrantMode::Direct),
     ];
     for (index, (tenant, grant, source, mode)) in selectors.into_iter().enumerate() {
         let result = select(&pool, tenant, grant, source, mode).await;
@@ -684,7 +984,7 @@ async fn a_store_failure_is_store_never_not_selectable() {
     let (result, (blocked_by, terminated)) = tokio::join!(
         async {
             let result =
-                select_grant(&mut victim, "ten_a", "grt_a", "src_gh", GrantMode::Direct).await;
+                select_grant(&mut victim, "ten_a", "grt_a", "src_ci", GrantMode::Direct).await;
             returned.set(true);
             result
         },

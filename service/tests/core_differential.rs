@@ -610,6 +610,7 @@ fn exchange(
     };
     let verified = VerifiedEvidence {
         source: opaque("src"),
+        tenant: opaque("ten"),
         source_revision: Revision(1),
         claims: claim_list(evidence),
         proof: Proof::Token(VerifiedToken {

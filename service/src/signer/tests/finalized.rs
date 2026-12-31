@@ -136,6 +136,7 @@ fn candidate(mode: ExchangeMode) -> Candidate {
     };
     let evidence = VerifiedEvidence {
         source: text("src_1"),
+        tenant: text("ten_1"),
         source_revision: Revision(2),
         claims: vec![claim()],
         proof: Proof::Token(VerifiedToken {
