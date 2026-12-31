@@ -1698,11 +1698,26 @@ fn the_services_issuer_key_bodies_are_read() {
         );
     }
     // A page of two, in the service's order and with its cursor.
-    let second = active_body.replace(r#""id":"isk_1""#, r#""id":"isk_2""#);
+    let second_id = active_body.replace(r#""id":"isk_1""#, r#""id":"isk_2""#);
+    let second = second_id.replace(r#""public_key_der":""#, r#""public_key_der":"B"#);
+    assert_ne!(second, second_id);
     let both = format!(r#"{{"issuer_keys":[{body},{second}],"next":"isk_2"}}"#);
     let page = Page::issuer_keys(both.as_bytes(), None).unwrap();
     assert_eq!(page.objects().len(), 2);
     assert!(Page::issuer_keys(both.as_bytes(), Some(&id("isk_1"))).is_err());
     let reversed = format!(r#"{{"issuer_keys":[{second},{body}],"next":"isk_1"}}"#);
     assert!(Page::issuer_keys(reversed.as_bytes(), None).is_err());
+    // Two IDs for one public key, and two active keys: the table holds
+    // neither.
+    let other_key = active_body.replace(r#""public_key_der":""#, r#""public_key_der":"C"#);
+    for (first, second) in [(&body, &second_id), (&other_key, &second)] {
+        let page = format!(r#"{{"issuer_keys":[{first},{second}],"next":"isk_2"}}"#);
+        assert!(
+            matches!(
+                Page::issuer_keys(page.as_bytes(), None),
+                Err(RemoteError::RequestFailed(ReadFailure::Shape))
+            ),
+            "{page}"
+        );
+    }
 }

@@ -1091,14 +1091,16 @@ pub(super) fn is_stored_micros(micros: i64) -> bool {
     (EARLIEST_MICROSECONDS..=LATEST_MICROSECONDS).contains(&micros)
 }
 
-/// Whether no two grants (or keysets) of `page` share a name: each table's
-/// `UNIQUE (tenant_id, name)`, and a page reads one snapshot of one tenant.
-fn has_distinct_names(page: &Page) -> bool {
-    let mut names = std::collections::BTreeSet::new();
+/// Whether no two objects of `page` hold the same string in `member`, each
+/// holding one: a grant's or a keyset's `name` (each table's
+/// `UNIQUE (tenant_id, name)`, a page reading one snapshot of one tenant)
+/// and an issuer key's `public_key_der` (unique across the table).
+fn has_distinct(page: &Page, member: &str) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
     page.objects.iter().all(|object| {
-        json::member_in(object.members(), "name")
+        json::member_in(object.members(), member)
             .and_then(Value::as_str)
-            .is_some_and(|name| names.insert(name))
+            .is_some_and(|value| seen.insert(value))
     })
 }
 
@@ -2068,7 +2070,7 @@ impl Page {
     ) -> Result<Self, RemoteError> {
         let pinned = [(TENANT_ID, &text(tenant))];
         let page = advancing(body, GRANTS, &GRANT, &pinned, after, is_stored_grant)?;
-        if has_distinct_names(&page) {
+        if has_distinct(&page, "name") {
             Ok(page)
         } else {
             Err(SHAPE)
@@ -2094,7 +2096,7 @@ impl Page {
     ) -> Result<Self, RemoteError> {
         let pinned = [(TENANT_ID, &text(tenant))];
         let page = advancing(body, KEYSETS, &KEYSET, &pinned, after, |_| true)?;
-        if has_distinct_names(&page) {
+        if has_distinct(&page, "name") {
             Ok(page)
         } else {
             Err(SHAPE)
@@ -2106,21 +2108,32 @@ impl Page {
     /// (`is_stored_issuer_key`), with a resource servers page's rule
     /// (`advances`: the service lists `kid > after` by `kid`, byte-wise,
     /// retired and disabled keys alike, and sets `next` to the last `kid`
-    /// exactly when a key follows it).
+    /// exactly when a key follows it), no two keys with the same
+    /// `public_key_der` and at most one of them active (the table's two
+    /// unique indexes, `service/migrations/0019_issuer_key_rules.sql`).
     ///
     /// # Errors
     ///
     /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
     /// is not such a page.
     pub fn issuer_keys(body: &[u8], after: Option<&PathValue>) -> Result<Self, RemoteError> {
-        advancing(
+        let page = advancing(
             body,
             ISSUER_KEYS,
             &ISSUER_KEY,
             &[],
             after,
             is_stored_issuer_key,
-        )
+        )?;
+        let active = page.objects.iter().filter(|object| {
+            json::member_in(object.members(), "signing_state").and_then(Value::as_str)
+                == Some("active")
+        });
+        if has_distinct(&page, "public_key_der") && active.count() <= 1 {
+            Ok(page)
+        } else {
+            Err(SHAPE)
+        }
     }
 
     /// The name of the page's array: `operations`, `sources`, `versions`,

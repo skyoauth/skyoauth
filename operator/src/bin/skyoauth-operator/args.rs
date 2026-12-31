@@ -1838,7 +1838,8 @@ form, else exit 2); the kid is the server's, never sent. The key is
 enrolled as an enabled standby, published at once and promotable 450
 seconds later. --signing-key-reference is the plain name of the private
 key's file on the service's host: 1 to 255 bytes, neither . nor .., with
-no /, \\ or NUL (else exit 2, before any file is read; never echoed).
+no /, \\ or NUL (else exit 2, before any file is read; the refusal does
+not echo it).
 promote sends {\"signing_state\":\"active\",\"expected_revision\":N} to
 --kid (PATCH): the key becomes the active one, and the key that was
 active is retired. retire sends

@@ -199,9 +199,12 @@ mod unix {
 
     const KEYS: &str = "/admin/v1/issuer-keys";
 
-    /// The second key of a page: the shared active key as `isk_2`.
+    /// The second key of a page: the shared active key as `isk_2`, with a
+    /// public key of its own.
     fn second() -> String {
-        shared("issuer_key_active").replace(r#""id":"isk_1""#, r#""id":"isk_2""#)
+        shared("issuer_key_active")
+            .replace(r#""id":"isk_1""#, r#""id":"isk_2""#)
+            .replace(r#""public_key_der":""#, r#""public_key_der":"B"#)
     }
 
     // Mutants: the list's or the get's path wrong (a tenant's path, the kid

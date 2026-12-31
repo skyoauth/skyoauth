@@ -1161,7 +1161,7 @@ body file, each body the command's own, with the same exit codes; none
 is gated or takes `--acknowledge-widening`. An enrollment sends
 `--algorithm` (`ES256` or `ES384`), the `--public-key` file's key (read
 as a checker's), `--signing-key-reference` (the plain file name of the
-private key on the service's host, never echoed) and an optional
+private key on the service's host; a refused value is not echoed) and an optional
 `--valid-until`, and makes an enabled standby key (its kid is the
 service's); a promote, a retire and a disable of a `--kid` at an
 `--expected-revision` make it the active key (retiring the key that

@@ -5797,15 +5797,18 @@ const REFUSED_ISSUER_KEY: &str = "Reconcile first: the --public-key file holds a
                                   --valid-until before writing again.";
 
 /// The reconciliation of a change of an issuer key's state: its read, by
-/// the stored revision, then, past it, `$compare`.
+/// the stored revision (`$unapplied` saying what an unchanged one allows),
+/// then, past it, `$compare`.
 macro_rules! issuer_key_changed {
-    ($write:literal, $compare:literal) => {
+    ($write:literal, $unapplied:literal, $compare:literal) => {
         concat!(
             settled!(),
             "read the key with remote issuer-keys get --json (the same --kid): its revision still \
              --expected-revision means the ",
             $write,
-            " was not applied and may be run again; below it, --expected-revision was too high, \
+            " was not applied",
+            $unapplied,
+            "; below it, --expected-revision was too high, \
              so the ",
             $write,
             " was not applied (the service refuses it, stale_revision), but do not simply run it \
@@ -5828,7 +5831,10 @@ macro_rules! issuer_key_changed {
 /// other write is checked against the stored revision, one below
 /// `--expected-revision` read as for a checker (not applied, written afresh
 /// at the stored revision, never repeated as it is); past it, the state the
-/// write sets is compared as a JSON value, read with `--json`.
+/// write sets is compared as a JSON value, read with `--json`. An unchanged
+/// revision does not by itself allow a promotion again: it retires whichever
+/// key is active when it runs, and promoting another since leaves this key's
+/// revision as it was.
 const fn issuer_key_reconcile(write: &IssuerKeyWriteFlags) -> &'static str {
     match write {
         IssuerKeyWriteFlags::Enroll { .. } => concat!(
@@ -5846,6 +5852,10 @@ const fn issuer_key_reconcile(write: &IssuerKeyWriteFlags) -> &'static str {
             ..
         } => issuer_key_changed!(
             "promotion",
+            ", but before running it again see with remote issuer-keys list --json which key is \
+             active now and confirm that retiring it is still intended: a promotion retires \
+             whichever key is active when it runs, and one promoted since leaves this key's \
+             revision as it was",
             "compare its signing_state with \"active\" and its status with \"enabled\", each as a \
              JSON value: both equal, the key is the active one (this write or another promoted \
              it; the key that was active is retired, as remote issuer-keys list --json shows): do \
@@ -5856,6 +5866,7 @@ const fn issuer_key_reconcile(write: &IssuerKeyWriteFlags) -> &'static str {
             ..
         } => issuer_key_changed!(
             "retirement",
+            " and may be run again",
             "compare its signing_state with \"retired\" as a JSON value: equal, the key is retired \
              (this write or another retired it): do not run it again; differing, another write \
              intervened: review before writing"
@@ -5865,6 +5876,7 @@ const fn issuer_key_reconcile(write: &IssuerKeyWriteFlags) -> &'static str {
             ..
         } => issuer_key_changed!(
             "disable",
+            " and may be run again",
             "compare its status with \"disabled\" as a JSON value: equal, the key is disabled \
              (this write or another disabled it; the service never enables a key again): do not \
              run it again; differing, another write intervened: review before writing"

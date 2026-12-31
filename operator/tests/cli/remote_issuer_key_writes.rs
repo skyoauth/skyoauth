@@ -775,8 +775,10 @@ mod unix {
                 &PROMOTE,
                 vec![
                     BY_REVISION,
-                    "promotion was not applied and may be run again; below it, \
-                     --expected-revision was too high",
+                    "promotion was not applied, but before running it again see with remote \
+                     issuer-keys list --json which key is active now and confirm that retiring it \
+                     is still intended: a promotion retires whichever key is active when it runs",
+                    "below it, --expected-revision was too high",
                     "past it, compare its signing_state with \"active\" and its status with \
                      \"enabled\", each as a JSON value",
                     "the key that was active is retired",
