@@ -155,3 +155,4 @@ Nothing was built. Not checked: hosted-runner feasibility of the Envoy/k3s leg, 
 - 12-31 ~07:05 merged: #667 (exchange DB role/pool). Next: PR 4 adapters (tenant in VerifiedEvidence; selection refuses stored misfit bindings; lock order). PR 5 needs owner items H-N.
 - 12-31 ~09:30 merged: #668 (4a adapters; template fit in core). 4b: registry -> Authority + policy snapshot; carries two doc P3s from Astra on #668; held until owner item O (lock-only grants vs Q-roles ruling).
 - 12-31 ~10:30: #669 review found FOR SHARE starves disables (H1). Ruling: advisory xact locks (exchange shared I,T; writers exclusive; migration 0021 triggers enforce; issuance record -> 0022); no UPDATE grants. Held for re-review + owner item O (INSERT on policy_revision).
+- #670 merged (operator issuer-keys CLI).
