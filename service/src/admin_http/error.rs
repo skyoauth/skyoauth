@@ -413,6 +413,10 @@ pub fn from_source_write(err: &SourceWriteError) -> AdminHttpError {
         // See [`from_admin_write`].
         SourceWriteError::PolicyUnavailable => AdminHttpError::retry(ErrorCode::AuthUnavailable),
         SourceWriteError::TenantDisabled => code(ErrorCode::TenantDisabled),
+        // A source update that would leave a stored binding misfit: a
+        // refusal by the stored bindings, which another write must change
+        // first. A binding write's misfit is a refusal of its value.
+        SourceWriteError::Registry(RegistryError::TemplateMisfit) => code(ErrorCode::Conflict),
         SourceWriteError::Registry(err) => from_registry(err),
     }
 }
@@ -1232,6 +1236,10 @@ mod tests {
                 SourceWriteError::Registry(RegistryError::NotFound),
                 NOT_FOUND,
             ),
+            (
+                SourceWriteError::Registry(RegistryError::TemplateMisfit),
+                CONFLICT,
+            ),
         ]
     }
 
@@ -1304,6 +1312,8 @@ mod tests {
             let expected = match &err {
                 SourceWriteError::InvalidDestination { .. }
                 | SourceWriteError::AlgorithmName { .. } => NOT_APPROVABLE,
+                // Direct: 409 `conflict`, by the stored bindings.
+                SourceWriteError::Registry(RegistryError::TemplateMisfit) => NOT_APPROVABLE,
                 SourceWriteError::Registry(err) => unfixable(err, expected),
                 _ => expected,
             };

@@ -55,9 +55,11 @@ use skyoauth_service::{
             NewAudienceTenantAssignment, NewAuditEvent, NewPrincipal, NewPrincipalBinding,
             NewResourceServer, NewServiceGrant, NewTenant, NewTrustSource, PrincipalBinding,
             PrincipalBindingChanges, PrincipalKind, Profile, RegistryError, ReplayMode, Status,
-            TrustSourceKind, bootstrap_instance, verify_audit_chain,
+            TrustSource, TrustSourceChanges, TrustSourceKind, bootstrap_instance,
+            verify_audit_chain,
         },
     },
+    trust::{SourceAudit, test_support::update_source},
 };
 use sqlx::{AssertSqlSafe, Postgres, Transaction};
 
@@ -1015,6 +1017,178 @@ async fn a_binding_write_refuses_a_template_that_misfits_its_source() {
 
     assert_eq!(snapshot(&pool).await, before);
     db.drop([pool]).await;
+}
+
+/// A binding write holds its source `FOR KEY SHARE`, so the short disable's
+/// `FOR NO KEY UPDATE` does not wait for it, and a full replace's
+/// `FOR UPDATE` does, for a create and for an update. (Two audited writes
+/// still queue on the audit chain head, so the source row's lock is probed
+/// on its own.)
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_binding_write_leaves_its_source_to_the_short_disable() {
+    let (db, pool) = seeded().await;
+    set_policy(&pool, false, false).await;
+    let ids = SequentialIds::with_seed(9);
+    let create = BindingCreate {
+        trust_source_id: "src_g".into(),
+        ..binding_create("held", Status::Enabled)
+    };
+    let request = request(KEY_TRUST_A, &ids);
+    let mut held = pool.begin().await.unwrap();
+    admin::create_principal_binding(&mut held, &request, "ten_a", &create, ACK)
+        .await
+        .unwrap();
+    let stored = binding(&pool, "bnd_5").await;
+    let renamed = PrincipalBindingChanges {
+        name: "renamed".into(),
+        ..changes_of(&stored)
+    };
+    for (mode, free) in [("FOR NO KEY UPDATE", true), ("FOR UPDATE", false)] {
+        let mut probe = pool.begin().await.unwrap();
+        let locked = sqlx::query(AssertSqlSafe(format!(
+            "SELECT 1 FROM trust_source WHERE id = 'src_g' {mode} NOWAIT"
+        )))
+        .execute(&mut *probe)
+        .await;
+        assert_eq!(locked.is_ok(), free, "create: {mode}: {locked:?}");
+        probe.rollback().await.unwrap();
+    }
+    held.rollback().await.unwrap();
+    let mut updating = pool.begin().await.unwrap();
+    admin::update_principal_binding(
+        &mut updating,
+        &request,
+        ("ten_a", "bnd_5", stored.revision),
+        &renamed,
+        ACK,
+    )
+    .await
+    .unwrap();
+    for (mode, free) in [("FOR NO KEY UPDATE", true), ("FOR UPDATE", false)] {
+        let mut probe = pool.begin().await.unwrap();
+        let locked = sqlx::query(AssertSqlSafe(format!(
+            "SELECT 1 FROM trust_source WHERE id = 'src_g' {mode} NOWAIT"
+        )))
+        .execute(&mut *probe)
+        .await;
+        assert_eq!(locked.is_ok(), free, "update: {mode}: {locked:?}");
+        probe.rollback().await.unwrap();
+    }
+    updating.rollback().await.unwrap();
+    db.drop([pool]).await;
+}
+
+/// The changes that move the exact issuer of `source` to GitHub's.
+fn to_github(source: &TrustSource) -> TrustSourceChanges {
+    TrustSourceChanges {
+        name: source.name.clone(),
+        exact_issuer: "https://token.actions.githubusercontent.com/moved".into(),
+        discovery_url: source.discovery_url.clone(),
+        token_review_endpoint: source.token_review_endpoint.clone(),
+        ca_bundle_ref: source.ca_bundle_ref.clone(),
+        ca_fingerprint: source.ca_fingerprint.clone(),
+        reviewer_credential_ref: source.reviewer_credential_ref.clone(),
+        review_timeout_ms: source.review_timeout_ms,
+        audiences: source.audiences.clone(),
+        algorithms: source.algorithms.clone(),
+        proof_bounds: source.proof_bounds.clone(),
+        assertion_profile: source.assertion_profile,
+        stale_revocation_acknowledged: source.stale_revocation_acknowledged,
+        replay_mode: source.replay_mode,
+        status: source.status,
+    }
+}
+
+/// A `generic_production` binding of `src_g`, which fits it while it is no
+/// GitHub source.
+fn generic_on_partner() -> BindingCreate {
+    BindingCreate {
+        trust_source_id: "src_g".into(),
+        profile: BindingProfile::GenericProduction,
+        claim_match_policy: [("sub".to_string(), "x".to_string())].into(),
+        ..binding_create("generic", Status::Enabled)
+    }
+}
+
+/// A source update that would leave a binding misfit and a binding create
+/// serialize in both orders. The update that starts while the create is
+/// uncommitted waits, then sees the binding and is refused. The create
+/// that starts while an update is uncommitted waits, then reads the
+/// updated source and is refused.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_source_update_and_a_binding_create_serialize_on_the_fit() {
+    for create_first in [true, false] {
+        let (db, pool) = seeded().await;
+        set_policy(&pool, false, false).await;
+        // `bnd_5`, the only binding of `src_g`, is `github_production`: it
+        // fits after the move too, so only the create's binding would not.
+        let source = registry::get_trust_source(&pool, "ten_a", "src_g")
+            .await
+            .unwrap();
+        let change = to_github(&source);
+        let audit = SourceAudit {
+            event_id: "evt_move",
+            now: at(5),
+        };
+        let mut first = pool.begin().await.unwrap();
+        let first_pid = backend_pid(&mut first).await;
+        let mut second = pool.begin().await.unwrap();
+        let second_pid = backend_pid(&mut second).await;
+        if create_first {
+            let ids = SequentialIds::with_seed(9);
+            let request = request(KEY_TRUST_A, &ids);
+            let create = generic_on_partner();
+            admin::create_principal_binding(&mut first, &request, "ten_a", &create, ACK)
+                .await
+                .unwrap();
+            let update = tokio::spawn(async move {
+                let target = ("ten_a", "src_g", 1);
+                let result = update_source(
+                    &mut second,
+                    KEY_TRUST_A,
+                    target.0,
+                    target.1,
+                    target.2,
+                    &change,
+                    &audit,
+                )
+                .await;
+                second.rollback().await.unwrap();
+                result.map(|_| ())
+            });
+            wait_until_blocked(&pool, second_pid, first_pid).await;
+            first.commit().await.unwrap();
+            refused(update.await.unwrap(), "Registry(TemplateMisfit)");
+        } else {
+            update_source(
+                &mut first,
+                KEY_TRUST_A,
+                "ten_a",
+                "src_g",
+                1,
+                &change,
+                &audit,
+            )
+            .await
+            .unwrap();
+            let create = tokio::spawn(async move {
+                let ids = SequentialIds::with_seed(9);
+                let request = request(KEY_TRUST_A, &ids);
+                let create = generic_on_partner();
+                let result =
+                    admin::create_principal_binding(&mut second, &request, "ten_a", &create, ACK)
+                        .await;
+                second.rollback().await.unwrap();
+                result.map(|_| ())
+            });
+            wait_until_blocked(&pool, second_pid, first_pid).await;
+            first.commit().await.unwrap();
+            refused(create.await.unwrap(), "Registry(TemplateMisfit)");
+        }
+        db.drop([pool]).await;
+    }
 }
 
 /// With `widening_second_approver` off, every write applies by `ten_a`'s

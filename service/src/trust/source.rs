@@ -1641,9 +1641,16 @@ fn check_update_values(
 
 /// When `changes` moves the exact issuer or the `assertion_profile` of
 /// `stored`, checks that every binding of the source still fits it
-/// (ADR-016 item 4; [`template_fits`]). The caller has locked the source,
-/// and a binding's writer locks it `FOR SHARE` before its write, so none
-/// appears or changes its profile between this read and the commit.
+/// (ADR-016 item 4; [`template_fits`]).
+///
+/// A binding's writer locks the source `FOR KEY SHARE` before its write.
+/// An applying update calls this after its compare-and-set, which holds
+/// the row `FOR UPDATE` (module docs, step 4): the compare-and-set has
+/// waited for every earlier writer, whose binding this read then sees, and
+/// a later writer waits for the commit and checks the new row. The short
+/// disable's `FOR NO KEY UPDATE` conflicts with neither. A pending update
+/// calls this before any write, so its answer is advisory: the approve
+/// checks again.
 async fn check_bindings_fit(
     transaction: &mut Transaction<'_, Postgres>,
     stored: &TrustSource,
@@ -2149,7 +2156,6 @@ pub(crate) async fn apply_locked_update(
         UpdateClass::DisableOnly => StoredBounds::Keep,
         UpdateClass::Widening => {
             check_update_values(stored, changes)?;
-            check_bindings_fit(transaction, stored, changes).await?;
             StoredBounds::Replace
         }
     };
@@ -2162,6 +2168,9 @@ pub(crate) async fn apply_locked_update(
         bounds,
     )
     .await?;
+    // After the compare-and-set, for its row lock (`check_bindings_fit`);
+    // a disable-only update moves neither member.
+    check_bindings_fit(transaction, stored, changes).await?;
     let event = unstamped(requester, UPDATE_ACTION, Some(stored.revision), &source);
     warn_flagged_keys(UPDATE_SURFACE, &source.id, &flagged);
     Ok((source, event, flagged))

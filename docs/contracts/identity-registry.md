@@ -1203,12 +1203,17 @@ A binding's `profile` MUST fit its trust source (ADR-016 item 4; #588). A
 source is a **GitHub source** when its `exact_issuer` is
 `https://token.actions.githubusercontent.com`, with or without a path, is
 `https://token.actions.<subdomain>.ghe.com`, with or without a path, or ends
-in `/_services/token` (GitHub Enterprise Server). `generic_production` is
-refused on a GitHub source, and only `kubernetes_production` fits a
-`kubernetes_token_review` source or one of `assertion_profile`
-`projected_service_account`. A binding write, and a source update that moves
-`exact_issuer` or `assertion_profile`, is refused when it would leave a
-binding that does not fit; a disable never is. On a GitHub source a binding
+in `/_services/token` (GitHub Enterprise Server). A source is a
+**Kubernetes source** when its `kind` is `kubernetes_token_review` or its
+`assertion_profile` is `projected_service_account`. A GitHub source takes
+only `github_production` bindings; a Kubernetes source takes only
+`kubernetes_production` bindings; a source that is both takes no binding; a
+source that is neither takes all three profiles. A binding create, a binding
+update that is not disable-only, and a source update that moves
+`exact_issuer` or `assertion_profile` are refused when they would leave a
+binding that does not fit; a disable never is. A binding stored before the
+check may not fit: it is not rewritten, and the exchange MUST NOT issue
+through it (not yet built; tasks T12.2). On a GitHub source a binding
 matches only evidence that carries `job_workflow_ref`, and, when that differs
 from `workflow_ref`, only if the binding pins it. A binding MAY pin
 `runner_environment`.

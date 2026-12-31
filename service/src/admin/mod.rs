@@ -692,7 +692,12 @@
 //! and `prior`, a delete's stored binding. The approve takes the tenant
 //! row, then a create's principal and source `FOR SHARE`, an update's
 //! binding `FOR NO KEY UPDATE`, a delete's binding `FOR UPDATE` at the
-//! plan's revision before its references; a stored object at another
+//! plan's revision before its references. A create, and an update that is
+//! not disable-only, also locks the binding's source `FOR KEY SHARE` for
+//! the profile's fit (ADR-016 item 4), a direct one before its insert or
+//! compare-and-set, an update's approve after its binding's lock; a source
+//! update's `FOR UPDATE` waits for that lock and it for the update, the
+//! short disable's `FOR NO KEY UPDATE` neither. A stored object at another
 //! revision is not approvable, one equal in revision and unequal in
 //! content is a plan integrity failure. It applies the plan with the
 //! direct write's registry write and event (the crate-private

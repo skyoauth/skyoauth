@@ -3665,7 +3665,10 @@ fn check_binding_reference_ids(new: &BindingCreate) -> Result<(), AdminWriteErro
 /// must exist and be enabled, and the policy must hold every predicate its
 /// profile requires ([`RegistryError::RequiredPredicate`]), and the two
 /// referenced IDs be at most 255 bytes (`check_binding_reference_ids`),
-/// before any ID is generated. Applied at once, the database checks the rest: a source
+/// before any ID is generated. Applied at once, the source is then read
+/// under `FOR KEY SHARE` for the profile's fit (ADR-016 item 4,
+/// [`RegistryError::TemplateMisfit`]; `lock_source_and_check_fit`), and
+/// the database checks the rest: a source
 /// and a workload principal of the same tenant
 /// (`principal_binding_trust_source_id_fkey`,
 /// `principal_binding_workload_principal_id_fkey`, so another tenant's or a
@@ -3791,6 +3794,28 @@ fn check_binding_fit(profile: BindingProfile, source: &TrustSource) -> Result<()
     }
 }
 
+/// Locks the source `trust_source_id` of `tenant_id` `FOR KEY SHARE` and
+/// refuses a `profile` that does not fit it ([`check_binding_fit`]): a
+/// source update that moves what the fit reads waits for the caller's
+/// transaction, and this waits for such an update, then reads the row it
+/// wrote. The short disable neither waits nor is waited for. A missing
+/// source is the insert's foreign-key refusal
+/// (`principal_binding_trust_source_id_fkey`).
+async fn lock_source_and_check_fit(
+    transaction: &mut Transaction<'_, Postgres>,
+    (tenant_id, trust_source_id): (&str, &str),
+    profile: BindingProfile,
+) -> Result<(), AdminWriteError> {
+    let source =
+        registry::lock_trust_source_text_key_shared(&mut **transaction, tenant_id, trust_source_id)
+            .await;
+    match source {
+        Ok(source) => check_binding_fit(profile, &source.source),
+        Err(RegistryError::NotFound) => Err(foreign_key("principal_binding_trust_source_id_fkey")),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// The insert of a binding create, applied at once or at the approve of a
 /// `principal_binding_create`: `new`, and its event, unstamped.
 pub(crate) async fn apply_principal_binding_create(
@@ -3798,15 +3823,12 @@ pub(crate) async fn apply_principal_binding_create(
     requester: &Requester,
     new: &NewPrincipalBinding,
 ) -> Result<(PrincipalBinding, UnstampedEvent), AdminWriteError> {
-    // The source stays as checked until the insert commits: its writers
-    // wait for this lock.
-    let names = (
-        new.tenant_id.as_str(),
-        new.trust_source_id.as_str(),
-        new.workload_principal_id.as_str(),
-    );
-    let (_, source) = check_binding_references(transaction, names, true).await?;
-    check_binding_fit(new.profile, &source.source)?;
+    lock_source_and_check_fit(
+        transaction,
+        (&new.tenant_id, &new.trust_source_id),
+        new.profile,
+    )
+    .await?;
     let row = registry::create_principal_binding(&mut **transaction, new).await?;
     let event = binding_event(requester, BINDING.create, &row, None, Some(row.revision));
     Ok((row, event))
@@ -3831,13 +3853,12 @@ pub(crate) async fn apply_principal_binding_update(
     if !disable_only {
         // Before the fit, as a create and a pending update check them.
         validate_claim_match_policy(changes.profile, &changes.claim_match_policy)?;
-        let source = registry::lock_trust_source_text_shared(
-            &mut **transaction,
-            &before.tenant_id,
-            &before.trust_source_id,
+        lock_source_and_check_fit(
+            transaction,
+            (&before.tenant_id, &before.trust_source_id),
+            changes.profile,
         )
         .await?;
-        check_binding_fit(changes.profile, &source.source)?;
     }
     let row = registry::update_principal_binding(
         &mut **transaction,
