@@ -106,7 +106,7 @@ use skyoauth_core::{
     scope::ScopeRequest,
 };
 
-use crate::policy::is_scope_token;
+use crate::{jwk::base64url, policy::is_scope_token};
 
 /// The `grant_type` of the direct profile (RFC 8693).
 pub const GRANT_TYPE_TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -769,8 +769,18 @@ impl IntoResponse for TokenError {
     }
 }
 
-/// What [`TokenResponse::new`] refuses: an access token that is empty or
-/// not compact-JWS text, an `expires_in` outside 1 to 300, or a scope list
+/// Whether `token` has a compact JWS's form: three nonempty segments of
+/// canonical unpadded base64url, joined by dots. Nothing of it is verified.
+fn is_compact_jws(token: &str) -> bool {
+    let mut segments = 0;
+    token.split('.').all(|segment| {
+        segments += 1;
+        !segment.is_empty() && base64url::decode(segment).is_ok()
+    }) && segments == 3
+}
+
+/// What [`TokenResponse::new`] refuses: an access token that is not of a
+/// compact JWS's form, an `expires_in` outside 1 to 300, or a scope list
 /// that is empty, not sorted byte-wise without repeats, or holds a token
 /// outside the `scope-token` grammar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -808,9 +818,7 @@ impl TokenResponse {
         expires_in: u32,
         scopes: &[ScopeToken],
     ) -> Result<Self, InvalidTokenResponse> {
-        let compact =
-            |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.');
-        if access_token.is_empty() || !access_token.bytes().all(|byte| compact(&byte)) {
+        if !is_compact_jws(&access_token) {
             return Err(InvalidTokenResponse);
         }
         if !(1..=MAX_EXPIRES_IN_SECONDS).contains(&expires_in) {
@@ -1605,8 +1613,23 @@ mod tests {
     #[test]
     fn a_malformed_success_is_refused() {
         let good = scopes(&["a"]);
-        assert!(TokenResponse::new("a.b.c".into(), 1, &good).is_ok());
-        for token in ["", "a b", "a\"b", "a/b", "a+b", "a=b"] {
+        assert!(TokenResponse::new(PROOF.into(), 1, &good).is_ok());
+        for token in [
+            "",
+            "abc",
+            "..",
+            "a..b",
+            "c2ln.c2ln",
+            "c2ln.c2ln.c2ln.c2ln",
+            "c2ln.c2ln.",
+            "c2ln.c2ln.a",
+            "c2ln.c2ln.c2ln=",
+            "c2ln.c2ln.c2 n",
+            "c2ln.c2ln.c2+n",
+            "c2ln.c2ln.c2/n",
+            // Not canonical: unused bits of the last character are set.
+            "c2ln.c2ln.Zh",
+        ] {
             assert_eq!(
                 TokenResponse::new(token.into(), 1, &good),
                 Err(InvalidTokenResponse),
@@ -1615,7 +1638,7 @@ mod tests {
         }
         for expires_in in [0, 301, u32::MAX] {
             assert_eq!(
-                TokenResponse::new("a".into(), expires_in, &good),
+                TokenResponse::new(PROOF.into(), expires_in, &good),
                 Err(InvalidTokenResponse)
             );
         }
@@ -1628,14 +1651,14 @@ mod tests {
             &["a\"b"],
         ] {
             assert_eq!(
-                TokenResponse::new("a".into(), 1, &scopes(tokens)),
+                TokenResponse::new(PROOF.into(), 1, &scopes(tokens)),
                 Err(InvalidTokenResponse),
                 "{tokens:?}"
             );
         }
         let not_utf8 = vec![Opaque::new(vec![0xFF])];
         assert_eq!(
-            TokenResponse::new("a".into(), 1, &not_utf8),
+            TokenResponse::new(PROOF.into(), 1, &not_utf8),
             Err(InvalidTokenResponse)
         );
     }

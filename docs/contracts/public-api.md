@@ -166,7 +166,9 @@ scope"):
   tasks T00.9)
 
 The shape of a WIF exchange request and of its refusals (lead decision,
-2026-12-31):
+2026-12-31). It holds for the requests that reach the endpoint: the listener
+answers a declared body length over 64 KiB with a bare 413 before them (§1),
+so only a body that exceeds the bound as it streams is `invalid_request`.
 
 - `resource` is looked for in the body and in the query of the request
   target, and in the query even when the body cannot be read for parameters.
