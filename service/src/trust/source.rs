@@ -664,7 +664,8 @@ use crate::operation::{
 use crate::persistence::registry::{
     AssertionProfile, AuditActor, EgressPurpose, InvariantKind, JsonObject, NewTrustSource,
     RegistryError, ReplayMode, Status, StoredBounds, TrustSource, TrustSourceChanges,
-    TrustSourceKind, TrustSourceText, append_audit_event, create_trust_source, update_trust_source,
+    TrustSourceKind, TrustSourceText, append_audit_event, binding_profiles_of_source,
+    create_trust_source, template_fits, update_trust_source,
 };
 use crate::verifier::proof_bounds_hold;
 
@@ -1638,6 +1639,45 @@ fn check_update_values(
     first_refusal(lists, refused)
 }
 
+/// When `changes` moves the exact issuer or the `assertion_profile` of
+/// `stored`, checks that every binding of the source still fits it
+/// (ADR-016 item 4; [`template_fits`]).
+///
+/// A binding's writer locks the source `FOR KEY SHARE` before its write.
+/// An applying update calls this after its compare-and-set, which holds
+/// the row `FOR UPDATE` (module docs, step 4): the compare-and-set has
+/// waited for every earlier writer, whose binding this read then sees, and
+/// a later writer waits for the commit and checks the new row. The short
+/// disable's `FOR NO KEY UPDATE` conflicts with neither. A pending update
+/// calls this before any write, so its answer is advisory: the approve
+/// checks again.
+async fn check_bindings_fit(
+    transaction: &mut Transaction<'_, Postgres>,
+    stored: &TrustSource,
+    changes: &TrustSourceChanges,
+) -> Result<(), SourceWriteError> {
+    if changes.exact_issuer == stored.exact_issuer
+        && changes.assertion_profile == stored.assertion_profile
+    {
+        return Ok(());
+    }
+    let profiles =
+        binding_profiles_of_source(&mut **transaction, &stored.tenant_id, &stored.id).await?;
+    let fits = profiles.into_iter().all(|profile| {
+        template_fits(
+            profile,
+            &changes.exact_issuer,
+            stored.kind,
+            changes.assertion_profile,
+        )
+    });
+    if fits {
+        Ok(())
+    } else {
+        Err(RegistryError::TemplateMisfit.into())
+    }
+}
+
 /// The post-authorization steps of a create (D26): steps 3 and 4, by
 /// `requester`, whom the caller authorized: the syntax of the destinations
 /// and the algorithm names (again, for the approve, whose plan no request
@@ -2128,6 +2168,9 @@ pub(crate) async fn apply_locked_update(
         bounds,
     )
     .await?;
+    // After the compare-and-set, for its row lock (`check_bindings_fit`);
+    // a disable-only update moves neither member.
+    check_bindings_fit(transaction, stored, changes).await?;
     let event = unstamped(requester, UPDATE_ACTION, Some(stored.revision), &source);
     warn_flagged_keys(UPDATE_SURFACE, &source.id, &flagged);
     Ok((source, event, flagged))
@@ -2504,6 +2547,7 @@ async fn submit_update_steps(
                     // write, where it would run them: none is queued that
                     // no approve can apply.
                     check_update_values(&stored, changes)?;
+                    check_bindings_fit(transaction, &stored, changes).await?;
                     let plan =
                         UpdateSourcePlan::new(&requester.credential_id, &stored, changes, equal);
                     let request = PendingRequest {

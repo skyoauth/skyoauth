@@ -22,11 +22,9 @@
 //! production deployment fits both, and `wld_b`'s sorts first. A
 //! `github_production` binding cannot express a repository-wide binding:
 //! its template requires `ref`, `environment` and `workflow_ref` (ADR-016
-//! item 3). The ADR-016 item 4 check that a binding's template fits its
-//! source and its `assertion_profile` is not built; once it is, it may
-//! refuse this pairing of `generic_production` bindings with a
-//! `reusable_jwt` OIDC source, and this overlap would have to be rebuilt
-//! on whatever pairing it accepts. The fixture keeps its rule:
+//! item 3). The ADR-016 item 4 fit check of the audited writers (A37 tests
+//! it) accepts this pairing of `generic_production` bindings with a
+//! non-GitHub `reusable_jwt` OIDC source. The fixture keeps that rule:
 //! `github_production` only on GitHub-issuer sources, `generic_production`
 //! only on non-GitHub ones.
 //!

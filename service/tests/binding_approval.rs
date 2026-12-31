@@ -1088,6 +1088,59 @@ async fn another_security_admin_applies_each_binding_plan() {
     db.drop([pool]).await;
 }
 
+/// ADR-016 item 4: an update's plan pins no source, so the approve checks
+/// the fit again. A change to `generic_production` queued while `src_b` was
+/// no GitHub source is 409 `not_approvable` once its issuer is GitHub's,
+/// writes nothing and stays pending.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_binding_update_that_no_longer_fits_its_source_is_not_approvable() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(3);
+    registry::test_support::create_principal_binding(
+        &pool,
+        &NewPrincipalBinding {
+            id: "bnd_b".into(),
+            tenant_id: "ten_a".into(),
+            name: "binding-bnd_b".into(),
+            trust_source_id: "src_b".into(),
+            profile: BindingProfile::GithubProduction,
+            claim_match_policy: github_claims("production"),
+            workload_principal_id: "wld_1".into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    let stored = binding(&pool, "bnd_b").await.unwrap();
+    let write = Write::Update(
+        "bnd_b",
+        PrincipalBindingChanges {
+            profile: BindingProfile::GenericProduction,
+            claim_match_policy: [("sub".to_string(), "x".to_string())].into(),
+            ..changes(&stored)
+        },
+    );
+    let pending = pending(&pool, &ids, &write).await;
+    let prepared = prepare(&pool, KEY_SEC2, &pending.id).await.unwrap();
+    moved(
+        &pool,
+        "trust_source",
+        "src_b",
+        "exact_issuer = 'https://token.actions.githubusercontent.com/b'",
+    )
+    .await;
+    assert_refused_and_pending(
+        &pool,
+        &[(&pending, &prepared)],
+        "Binding(Registry(TemplateMisfit))",
+        (409, "not_approvable"),
+    )
+    .await;
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
 /// A plan the stored state refuses since the request is refused at the
 /// approval inside `Binding`, 409 `not_approvable` (the approver cannot fix
 /// it): a create whose workload principal moved or whose trust source was
