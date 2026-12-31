@@ -41,10 +41,9 @@
 //!
 //! Each binding profile is on a source of its kind: `github_production`
 //! only on the GitHub issuer, `generic_production` only on `src_gen`. The
-//! check that a binding's template fits its source (ADR-016 item 4) is not
-//! built; once it is, it may refuse a `generic_production` template on a
-//! GitHub source, so a scenario that adds bindings here should keep this
-//! pairing.
+//! audited writers refuse another template on a GitHub source (ADR-016
+//! item 4); the bare registry writers used here do not check it, so a
+//! scenario that adds bindings here should keep this pairing.
 //!
 //! **The A50 additions.** [`two_tenants_with_matching`] seeds the same two
 //! tenants plus, per tenant, the records of A50 only, so A25's database and

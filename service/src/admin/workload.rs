@@ -63,9 +63,9 @@ use crate::persistence::registry::{
     PrincipalBindingChanges, PrincipalKind, PrincipalPatch, Profile, RegistryError, Rendered,
     ResourceAction, ResourceActionChanges, ResourceServer, ResourceServerChanges,
     ResourceServerChecker, ResourceServerCheckerChanges, ServiceGrant, ServiceGrantChanges,
-    ServiceIdentity, ServiceIdentityChanges, Status, Tenant, TenantChild, TenantPatch,
+    ServiceIdentity, ServiceIdentityChanges, Status, Tenant, TenantChild, TenantPatch, TrustSource,
     TrustSourceText, append_audit_event, authorize_operator_locked, check_tenant_child,
-    validate_claim_match_policy,
+    template_fits, validate_claim_match_policy,
 };
 use crate::policy::is_scope_token;
 use crate::trust::write::{
@@ -3665,7 +3665,10 @@ fn check_binding_reference_ids(new: &BindingCreate) -> Result<(), AdminWriteErro
 /// must exist and be enabled, and the policy must hold every predicate its
 /// profile requires ([`RegistryError::RequiredPredicate`]), and the two
 /// referenced IDs be at most 255 bytes (`check_binding_reference_ids`),
-/// before any ID is generated. Applied at once, the database checks the rest: a source
+/// before any ID is generated. Applied at once, the source is then read
+/// under `FOR KEY SHARE` for the profile's fit (ADR-016 item 4,
+/// [`RegistryError::TemplateMisfit`]; `lock_source_and_check_fit`), and
+/// the database checks the rest: a source
 /// and a workload principal of the same tenant
 /// (`principal_binding_trust_source_id_fkey`,
 /// `principal_binding_workload_principal_id_fkey`, so another tenant's or a
@@ -3711,6 +3714,7 @@ pub async fn create_principal_binding(
                 );
                 let (principal, source) =
                     check_binding_references(transaction, names, false).await?;
+                check_binding_fit(new.profile, &source.source)?;
                 let credential_id = &gated.requester.credential_id;
                 let plan = CreateBindingPlan::new(credential_id, &new, &source, &principal)
                     .ok_or_else(time_out_of_range)?;
@@ -3774,6 +3778,44 @@ pub(crate) async fn check_binding_references(
     Ok((principal, source))
 }
 
+/// Refuses a binding whose `profile` does not fit its `source` (ADR-016
+/// item 4; [`template_fits`]).
+fn check_binding_fit(profile: BindingProfile, source: &TrustSource) -> Result<(), AdminWriteError> {
+    let fits = template_fits(
+        profile,
+        &source.exact_issuer,
+        source.kind,
+        source.assertion_profile,
+    );
+    if fits {
+        Ok(())
+    } else {
+        Err(RegistryError::TemplateMisfit.into())
+    }
+}
+
+/// Locks the source `trust_source_id` of `tenant_id` `FOR KEY SHARE` and
+/// refuses a `profile` that does not fit it ([`check_binding_fit`]): a
+/// source update that moves what the fit reads waits for the caller's
+/// transaction, and this waits for such an update, then reads the row it
+/// wrote. The short disable neither waits nor is waited for. A missing
+/// source is the insert's foreign-key refusal
+/// (`principal_binding_trust_source_id_fkey`).
+async fn lock_source_and_check_fit(
+    transaction: &mut Transaction<'_, Postgres>,
+    (tenant_id, trust_source_id): (&str, &str),
+    profile: BindingProfile,
+) -> Result<(), AdminWriteError> {
+    let source =
+        registry::lock_trust_source_text_key_shared(&mut **transaction, tenant_id, trust_source_id)
+            .await;
+    match source {
+        Ok(source) => check_binding_fit(profile, &source.source),
+        Err(RegistryError::NotFound) => Err(foreign_key("principal_binding_trust_source_id_fkey")),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// The insert of a binding create, applied at once or at the approve of a
 /// `principal_binding_create`: `new`, and its event, unstamped.
 pub(crate) async fn apply_principal_binding_create(
@@ -3781,6 +3823,12 @@ pub(crate) async fn apply_principal_binding_create(
     requester: &Requester,
     new: &NewPrincipalBinding,
 ) -> Result<(PrincipalBinding, UnstampedEvent), AdminWriteError> {
+    lock_source_and_check_fit(
+        transaction,
+        (&new.tenant_id, &new.trust_source_id),
+        new.profile,
+    )
+    .await?;
     let row = registry::create_principal_binding(&mut **transaction, new).await?;
     let event = binding_event(requester, BINDING.create, &row, None, Some(row.revision));
     Ok((row, event))
@@ -3798,6 +3846,20 @@ pub(crate) async fn apply_principal_binding_update(
     (before, expected_revision): (&PrincipalBinding, i64),
     changes: &PrincipalBindingChanges,
 ) -> Result<(PrincipalBinding, UnstampedEvent), AdminWriteError> {
+    // A disable always lands, whatever the binding; anything else leaves
+    // one that fits its source.
+    let disable_only = status_only(&binding_changed_members(before, changes))
+        && changes.status == Status::Disabled;
+    if !disable_only {
+        // Before the fit, as a create and a pending update check them.
+        validate_claim_match_policy(changes.profile, &changes.claim_match_policy)?;
+        lock_source_and_check_fit(
+            transaction,
+            (&before.tenant_id, &before.trust_source_id),
+            changes.profile,
+        )
+        .await?;
+    }
     let row = registry::update_principal_binding(
         &mut **transaction,
         &before.tenant_id,
@@ -3954,6 +4016,13 @@ pub async fn update_principal_binding(
                 Mode::Pending => {
                     check_tenant(transaction, tenant_id, false).await?;
                     validate_claim_match_policy(changes.profile, &changes.claim_match_policy)?;
+                    let source = registry::read_trust_source_text(
+                        &mut **transaction,
+                        tenant_id,
+                        &before.trust_source_id,
+                    )
+                    .await?;
+                    check_binding_fit(changes.profile, &source.source)?;
                     let credential_id = &gated.requester.credential_id;
                     let plan = UpdateBindingPlan::new(credential_id, &before, changes);
                     let kind = (OperationKind::PrincipalBindingUpdate, Some(tenant_id));

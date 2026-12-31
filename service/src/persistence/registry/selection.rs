@@ -99,8 +99,12 @@
 //!   dependencies (T12.6). Wiring all of it into the exchange is M2's
 //!   (T21.4, T21.5).
 //! - Whether the binding's profile template fits the source (ADR-016
-//!   item 4), audit (T20.6) and the mapping of a miss to `invalid_grant`
-//!   (ERR-020, the token endpoint's).
+//!   item 4). The binding and source writes refuse a misfit, but a binding
+//!   stored before that check may not fit: the exchange adapter work (M2,
+//!   T12.2) must make selection refuse it, reading the binding's profile
+//!   with the source, before the exchange issues through it.
+//! - Audit (T20.6) and the mapping of a miss to `invalid_grant` (ERR-020,
+//!   the token endpoint's).
 
 use std::{collections::BTreeMap, fmt};
 

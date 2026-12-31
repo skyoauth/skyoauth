@@ -2176,6 +2176,76 @@ async fn an_update_waiting_for_a_consumer_holds_no_audit_head() {
     db.drop([pool]).await;
 }
 
+/// ADR-016 item 4: an update that would leave a binding of the source on a
+/// template that no longer fits it is refused, and writes nothing. A source
+/// without such a binding takes the same change.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn an_update_that_would_leave_a_binding_misfit_is_refused() {
+    const GITHUB: &str = "https://token.actions.githubusercontent.com";
+    let (db, pool) = seeded().await;
+    registry::test_support::create_principal(
+        &pool,
+        &NewPrincipal {
+            id: "wld_1".into(),
+            tenant_id: "ten_a".into(),
+            kind: PrincipalKind::Workload,
+            name: "workload".into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    let bound = create(&pool, "key_adm_trust", &oidc("src_1", DISCOVERY), "aud_1")
+        .await
+        .unwrap();
+    let free = create(&pool, "key_adm_trust", &oidc("src_2", DISCOVERY_2), "aud_2")
+        .await
+        .unwrap();
+    registry::test_support::create_principal_binding(
+        &pool,
+        &NewPrincipalBinding {
+            id: "bnd_1".into(),
+            tenant_id: "ten_a".into(),
+            name: "binding".into(),
+            trust_source_id: "src_1".into(),
+            profile: BindingProfile::GenericProduction,
+            claim_match_policy: [("sub".to_string(), "x".to_string())].into(),
+            workload_principal_id: "wld_1".into(),
+            status: Status::Disabled,
+        },
+    )
+    .await
+    .unwrap();
+    let to_github = TrustSourceChanges {
+        exact_issuer: GITHUB.into(),
+        ..changes(&bound)
+    };
+    let to_accounts = TrustSourceChanges {
+        assertion_profile: AssertionProfile::ProjectedServiceAccount,
+        stale_revocation_acknowledged: Some(true),
+        replay_mode: ReplayMode::Reusable,
+        ..changes(&bound)
+    };
+    for (case, change) in [("issuer", &to_github), ("assertion profile", &to_accounts)] {
+        assert_registry(
+            update(&pool, "key_adm_trust", "src_1", 1, change, "aud_3").await,
+            |err| matches!(err, RegistryError::TemplateMisfit),
+            case,
+        );
+    }
+    let moved = TrustSourceChanges {
+        exact_issuer: GITHUB.into(),
+        ..changes(&free)
+    };
+    let moved = update(&pool, "key_adm_trust", "src_2", 1, &moved, "aud_4")
+        .await
+        .unwrap();
+    assert_eq!(moved.revision, 2);
+    assert_eq!(events(&pool).await.len(), 3);
+    db.drop([pool]).await;
+}
+
 /// The module is reachable as `skyoauth_service::trust` with its member
 /// names.
 #[test]

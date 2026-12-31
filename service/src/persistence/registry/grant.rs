@@ -7,10 +7,11 @@ use sqlx::{PgConnection, PgExecutor, types::Json};
 
 use super::trust::within;
 use super::{
-    JsonObject, NewPrincipalBinding, NewServiceGrant, NewServiceIdentity, Page, PrincipalBinding,
-    PrincipalBindingChanges, RegistryError, Rendered, ServiceGrant, ServiceGrantChanges,
-    ServiceIdentity, ServiceIdentityChanges, list_change, micros, model::optional_since_epoch,
-    tenant_compare_and_set, tenant_list_page, updated, validate_claim_match_policy,
+    BindingProfile, JsonObject, NewPrincipalBinding, NewServiceGrant, NewServiceIdentity, Page,
+    PrincipalBinding, PrincipalBindingChanges, RegistryError, Rendered, ServiceGrant,
+    ServiceGrantChanges, ServiceIdentity, ServiceIdentityChanges, list_change, micros,
+    model::optional_since_epoch, tenant_compare_and_set, tenant_list_page, updated,
+    validate_claim_match_policy,
 };
 
 macro_rules! binding_columns {
@@ -264,6 +265,30 @@ pub async fn list_principal_bindings<'e>(
             .fetch_all(executor)
             .await?,
     )
+}
+
+/// The profiles of the bindings of the trust source `trust_source_id` of
+/// `tenant_id`, each once.
+pub(crate) async fn binding_profiles_of_source<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    trust_source_id: &str,
+) -> Result<Vec<BindingProfile>, RegistryError> {
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT profile FROM principal_binding \
+         WHERE tenant_id = $1 AND trust_source_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(trust_source_id)
+    .fetch_all(executor)
+    .await?;
+    names
+        .iter()
+        .map(|name| name.parse())
+        .collect::<Result<_, _>>()
+        .map_err(|err: super::UnknownValue| {
+            RegistryError::Other(sqlx::Error::Decode(Box::new(err)))
+        })
 }
 
 /// Replaces the mutable columns of a binding of `tenant_id` at

@@ -122,20 +122,22 @@
 //! which claims no stage), and A48's M1a stage for the toggle and the
 //! operator kinds.
 //!
-//! **Known gaps, asserted by no test.**
+//! **The template fits the source** (ADR-016 item 4; identity-registry
+//! §10). Moving a `github_production` binding to `generic_production` with
+//! a policy of only `sub` meets the new set, although every GitHub
+//! predicate is gone. On a GitHub source the audited writers refuse that
+//! move and every other misfit (`TemplateMisfit`): a binding create or
+//! update, and a source update that moves `exact_issuer` to a GitHub issuer
+//! or `assertion_profile` to `projected_service_account` under a binding
+//! that would not fit; a disable applies. The requests go straight to the
+//! writers, gate off and on. A `kubernetes_token_review` source is not
+//! driven here (`service/src/persistence/registry/predicate.rs` has the
+//! whole table as a unit test), nor is the approve of an operation queued
+//! before its binding or source moved.
 //!
-//! - A profile change can drop predicates: moving a `github_production`
-//!   binding to `generic_production` with a policy of only `sub` meets the
-//!   new set, although every GitHub predicate is gone. Through the audited
-//!   writer it now takes the gate as every update does (refused without
-//!   the acknowledgement, gate off and on, by the negative above), but
-//!   with it the move applies or is approved like any update, the bare
-//!   registry writer accepts it, and the enrollment fit check
-//!   (ADR-016 item 4) is not built. The spec does not settle whether that
-//!   check would reject `generic_production` on a GitHub `oidc_discovery`
-//!   source.
-//!
-//! No test here pins that acceptance as correct.
+//! The bare registry writers and the database do not run the check: the
+//! tests store misfit bindings that way only to set up a refusal or a
+//! disable, and none pins that acceptance as correct.
 //!
 //! Not covered here either: the defensive matrices of
 //! `service/tests/registry_predicates.rs` (whitespace-only values,
@@ -171,10 +173,12 @@ use skyoauth_service::{
             NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewPrincipal,
             NewPrincipalBinding, NewServiceGrant, NewTenant, NewTrustSource, Page,
             PrincipalBinding, PrincipalBindingChanges, PrincipalKind, RegistryError, ReplayMode,
-            Status, TrustSourceKind, lock_administrative_operation, select_grant,
+            Status, TrustSource, TrustSourceChanges, TrustSourceKind,
+            lock_administrative_operation, select_grant,
         },
     },
     policy::{Evidence, match_binding},
+    trust::{SourceWriteError, submit_update_source},
 };
 
 use super::egress_fixture::Egress;
@@ -186,8 +190,8 @@ const ACTOR: &str = "wld_a";
 /// The GitHub Actions source of the `github_production` bindings.
 const GITHUB_SOURCE: &str = "src_github";
 /// A generic OIDC source, of the `kubernetes_production` and
-/// `generic_production` bindings. The schema does not tie a template to a
-/// source kind (that enrollment check of ADR-016 item 4 is not built), so
+/// `generic_production` bindings. A source that is neither GitHub's nor one
+/// of Kubernetes service accounts takes every template (ADR-016 item 4), so
 /// no Kubernetes source is needed.
 const GENERIC_SOURCE: &str = "src_generic";
 
@@ -1206,7 +1210,8 @@ fn dropped(stored: &PrincipalBinding, claims: &[&str]) -> BTreeMap<String, Strin
 /// predicates: each optional one, both, `repository` while disabling the
 /// binding (not disable-only, so not exempt), and a move to
 /// `generic_production` with only `sub`, which drops every GitHub
-/// predicate (the profile change of the module docs' known gaps).
+/// predicate (on this source also a misfit; see the module docs, "The
+/// template fits the source").
 fn removals(stored: &PrincipalBinding) -> Vec<(&'static str, PrincipalBindingChanges)> {
     vec![
         (
@@ -1800,5 +1805,281 @@ async fn a37_neg_required_predicate_removed_through_the_audited_write_refused() 
     for (_, binding) in &stored {
         assert_unchanged(pool, binding).await;
     }
+    flow.db.drop([flow.pool]).await;
+}
+
+/// Issuers of each GitHub form that identity-registry §10 names.
+const GITHUB_ISSUERS: [&str; 3] = [
+    "https://token.actions.githubusercontent.com/acme",
+    "https://token.actions.acme.ghe.com",
+    "https://ghes.example/_services/token",
+];
+
+/// The stored source `id`.
+async fn source(pool: &PgPool, id: &str) -> TrustSource {
+    registry::get_trust_source(pool, TENANT, id).await.unwrap()
+}
+
+/// The mutable columns of `source`, unchanged.
+fn unchanged(source: &TrustSource) -> TrustSourceChanges {
+    TrustSourceChanges {
+        name: source.name.clone(),
+        exact_issuer: source.exact_issuer.clone(),
+        discovery_url: source.discovery_url.clone(),
+        token_review_endpoint: source.token_review_endpoint.clone(),
+        ca_bundle_ref: source.ca_bundle_ref.clone(),
+        ca_fingerprint: source.ca_fingerprint.clone(),
+        reviewer_credential_ref: source.reviewer_credential_ref.clone(),
+        review_timeout_ms: source.review_timeout_ms,
+        audiences: source.audiences.clone(),
+        algorithms: source.algorithms.clone(),
+        proof_bounds: source.proof_bounds.clone(),
+        assertion_profile: source.assertion_profile,
+        stale_revocation_acknowledged: source.stale_revocation_acknowledged,
+        replay_mode: source.replay_mode,
+        status: source.status,
+    }
+}
+
+/// `source` moved to the issuer `issuer`.
+fn to_issuer(source: &TrustSource, issuer: &str) -> TrustSourceChanges {
+    TrustSourceChanges {
+        exact_issuer: issuer.into(),
+        ..unchanged(source)
+    }
+}
+
+/// `source` moved to `projected_service_account`.
+fn to_service_accounts(source: &TrustSource) -> TrustSourceChanges {
+    TrustSourceChanges {
+        assertion_profile: AssertionProfile::ProjectedServiceAccount,
+        stale_revocation_acknowledged: Some(true),
+        ..unchanged(source)
+    }
+}
+
+#[track_caller]
+fn assert_misfit<T: Debug>(result: Result<T, RegistryError>, label: &str) {
+    assert!(
+        matches!(result, Err(RegistryError::TemplateMisfit)),
+        "{label}: {result:?}"
+    );
+}
+
+impl Flow {
+    /// The update of `source` to `changes` by `adm_trust`, acknowledged, in
+    /// a transaction committed whatever the outcome.
+    async fn update_source(
+        &self,
+        source: &TrustSource,
+        changes: &TrustSourceChanges,
+    ) -> Result<Gated<TrustSource>, SourceWriteError> {
+        let mut transaction = self.pool.begin().await.unwrap();
+        let result = submit_update_source(
+            &mut transaction,
+            &Submission {
+                public_identity: TRUST_KEY,
+                acknowledge_widening: true,
+                operation_id: "op_source",
+                event_id: "evt_op_source",
+                now: at(10),
+            },
+            TENANT,
+            &source.id,
+            source.revision,
+            changes,
+        )
+        .await;
+        transaction.commit().await.unwrap();
+        result
+    }
+}
+
+/// On the GitHub source, the audited create of a binding of another
+/// template, and the audited update of a `github_production` binding to one
+/// (to `generic_production`, a policy of only `sub`), are refused though
+/// acknowledged, gate off and on, and write nothing.
+#[tokio::test]
+async fn a37_neg_template_misfitting_the_github_source_refused() {
+    let flow = flow_fixture().await;
+    let pool = &flow.pool;
+    let stored = flow.create("release", GITHUB, GITHUB.complete()).await;
+    for gate in [false, true] {
+        if gate {
+            flow.gate_on().await;
+        }
+        let before = written(pool).await;
+        for target in [GENERIC, KUBERNETES] {
+            let label = format!("{}, gate {gate}", target.name);
+            let new = BindingCreate {
+                name: format!("misfit-{}", target.name),
+                trust_source_id: GITHUB_SOURCE.into(),
+                profile: target.profile,
+                claim_match_policy: target.complete(),
+                workload_principal_id: ACTOR.into(),
+                status: Status::Enabled,
+            };
+            assert_misfit(
+                registry_error(flow.try_create(&new, true, at(10)).await),
+                &label,
+            );
+            assert_eq!(written(pool).await, before, "create: {label}");
+            let changes = PrincipalBindingChanges {
+                profile: target.profile,
+                ..policy_changes(&stored, target.complete())
+            };
+            for key in [TRUST_KEY, BOTH_KEY] {
+                let at_stored = (stored.id.as_str(), stored.revision);
+                assert_misfit(
+                    registry_error(flow.update(key, at_stored, &changes, true, at(10)).await),
+                    &label,
+                );
+                assert_eq!(written(pool).await, before, "update: {label}");
+            }
+        }
+    }
+    assert_unchanged(pool, &stored).await;
+    flow.db.drop([flow.pool]).await;
+}
+
+/// A source update that would leave a `generic_production` binding on a
+/// GitHub issuer (each form), or on a `projected_service_account` source, is
+/// refused, gate off and on, and writes nothing: the source keeps its
+/// columns and no operation is queued.
+#[tokio::test]
+async fn a37_neg_source_move_under_a_misfit_binding_refused() {
+    let flow = flow_fixture().await;
+    let pool = &flow.pool;
+    flow.create("release", GENERIC, GENERIC.complete()).await;
+    let stored = source(pool, GENERIC_SOURCE).await;
+    let mut moves: Vec<(&str, TrustSourceChanges)> = GITHUB_ISSUERS
+        .into_iter()
+        .map(|issuer| (issuer, to_issuer(&stored, issuer)))
+        .collect();
+    moves.push(("projected_service_account", to_service_accounts(&stored)));
+    for gate in [false, true] {
+        if gate {
+            flow.gate_on().await;
+        }
+        let before = written(pool).await;
+        for (label, changes) in &moves {
+            match flow.update_source(&stored, changes).await {
+                Err(SourceWriteError::Registry(RegistryError::TemplateMisfit)) => {}
+                other => panic!("{label}, gate {gate}: {other:?}"),
+            }
+            assert_eq!(written(pool).await, before, "{label}, gate {gate}");
+        }
+    }
+    assert_eq!(source(pool, GENERIC_SOURCE).await, stored);
+    flow.db.drop([flow.pool]).await;
+}
+
+/// The refusals above come from the binding: the same source moves apply
+/// where the source's binding fits the result.
+#[tokio::test]
+async fn a37_pos_source_move_applies_when_every_binding_fits() {
+    let on_generic = Template {
+        source: GENERIC_SOURCE,
+        ..GITHUB
+    };
+    for (template, issuer) in [(on_generic, Some(GITHUB_ISSUERS[1])), (KUBERNETES, None)] {
+        let flow = flow_fixture().await;
+        let pool = &flow.pool;
+        flow.create("release", template, template.complete()).await;
+        let stored = source(pool, GENERIC_SOURCE).await;
+        let changes = match issuer {
+            Some(issuer) => to_issuer(&stored, issuer),
+            None => to_service_accounts(&stored),
+        };
+        let result = flow.update_source(&stored, &changes).await;
+        let Ok(Gated::Applied(row)) = result else {
+            panic!("{}: not applied: {result:?}", template.name);
+        };
+        assert_eq!(
+            (row.exact_issuer, row.assertion_profile, row.revision),
+            (
+                changes.exact_issuer,
+                changes.assertion_profile,
+                stored.revision + 1
+            )
+        );
+        flow.db.drop([flow.pool]).await;
+    }
+}
+
+/// A `generic_production` binding already on the GitHub source (stored by
+/// the bare registry writer) takes no audited update but a disable, which
+/// applies without the acknowledgement; so does the disable of its source.
+#[tokio::test]
+async fn a37_neg_misfit_binding_takes_only_a_disable() {
+    let flow = flow_fixture().await;
+    let pool = &flow.pool;
+    let on_github = Template {
+        source: GITHUB_SOURCE,
+        ..GENERIC
+    };
+    let new = binding("bnd_misfit", on_github, GENERIC.complete(), Status::Enabled);
+    let stored = assert_stored(pool, &new).await;
+    let rename = PrincipalBindingChanges {
+        name: "renamed".into(),
+        ..policy_changes(&stored, stored.claim_match_policy.clone())
+    };
+    let disable = PrincipalBindingChanges {
+        status: Status::Disabled,
+        ..policy_changes(&stored, stored.claim_match_policy.clone())
+    };
+    let before = written(pool).await;
+    let at_stored = (stored.id.as_str(), stored.revision);
+    for changes in [
+        &rename,
+        &PrincipalBindingChanges {
+            status: Status::Disabled,
+            ..rename.clone()
+        },
+    ] {
+        assert_misfit(
+            registry_error(
+                flow.update(TRUST_KEY, at_stored, changes, true, at(10))
+                    .await,
+            ),
+            &changes.name,
+        );
+        assert_eq!(written(pool).await, before);
+    }
+
+    let result = flow
+        .update(TRUST_KEY, at_stored, &disable, false, at(11))
+        .await;
+    let Ok(Gated::Applied(Audited { row, .. })) = result else {
+        panic!("the disable is not applied: {result:?}");
+    };
+    assert_eq!(
+        (row.status, row.revision),
+        (Status::Disabled, stored.revision + 1)
+    );
+    let enable = PrincipalBindingChanges {
+        status: Status::Enabled,
+        ..disable.clone()
+    };
+    let before = written(pool).await;
+    assert_misfit(
+        registry_error(
+            flow.update(TRUST_KEY, (&row.id, row.revision), &enable, true, at(12))
+                .await,
+        ),
+        "enable",
+    );
+    assert_eq!(written(pool).await, before);
+
+    let github = source(pool, GITHUB_SOURCE).await;
+    let changes = TrustSourceChanges {
+        status: Status::Disabled,
+        ..unchanged(&github)
+    };
+    let result = flow.update_source(&github, &changes).await;
+    let Ok(Gated::Applied(row)) = result else {
+        panic!("the source disable is not applied: {result:?}");
+    };
+    assert_eq!(row.status, Status::Disabled);
     flow.db.drop([flow.pool]).await;
 }
