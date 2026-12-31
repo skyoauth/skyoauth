@@ -50,17 +50,75 @@ pub(crate) fn read_secret_file(path: &Path, max: usize) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// The regular file at `path`, open for reading.
+/// `O_NONBLOCK`, 0o4000 on x86_64, aarch64 and riscv64 Linux (the servers'
+/// platforms); no flag elsewhere.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(all(
+    unix,
+    not(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))
+))]
+const O_NONBLOCK: i32 = 0;
+
+/// The regular file at `path`, open for reading. The path is checked before
+/// the open, so that no device is opened, and the open file after it, so
+/// that a swap in between is refused too.
 fn open_regular(path: &Path) -> Option<File> {
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
-    File::open(path).ok()
+    open_checked(path)
+}
+
+/// Opens `path` without blocking on a FIFO with no writer (`O_NONBLOCK`,
+/// which changes nothing for a regular file) and gives the file only when
+/// what was opened is a regular one.
+fn open_checked(path: &Path) -> Option<File> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    let file = options.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A FIFO swapped in after the path's check: the open returns at once,
+    /// though nothing writes to it, and the handle is refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_is_refused_without_blocking() {
+        let path = std::env::temp_dir().join(format!("skyoauth-fifo-{}", std::process::id()));
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let opened = path.clone();
+        std::thread::spawn(move || sender.send(open_checked(&opened).is_none()));
+        let refused = receiver.recv_timeout(std::time::Duration::from_secs(10));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(refused, Ok(true));
+    }
 
     #[test]
     fn a_secret_is_read_to_one_byte_past_its_bound_into_one_buffer() {

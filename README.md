@@ -72,9 +72,15 @@ signing key (U3 and "Process roles" of the
 [M2 decision record](docs/proposals/m2-decision-record.md#processes-keys-and-channels)).
 At start it loads the active issuer key from the file its
 `signing_key_reference` names, so a promotion takes effect at the next start.
-A standby's file need not be mounted. When the active key does not load, the
-server logs the alert `issuer_key.signing_key_unavailable` and serves all the
-same. No route signs a token yet (M2 WP6).
+A standby's file need not be mounted. A key file is one unencrypted PKCS#8
+`PRIVATE KEY` PEM section, on P-256 (`ES256`) or P-384 (`ES384`), of at most
+4096 bytes. To rotate, mount the new key's file on every token-issuing
+replica, enroll it, promote it once its `activate_after` has passed, then
+restart those replicas; a replica holds the key it loaded until it restarts.
+When the active key does not load, or is past its `valid_until`, the server
+logs the alert `issuer_key.signing_key_unavailable` and serves all the same;
+when its row cannot be read, the server refuses to start. No route signs a
+token yet (M2 WP6).
 
 A token-issuing replica also connects as a separate **exchange role**, with
 `SKYOAUTH_DATABASE_EXCHANGE_URL` (its pool size is

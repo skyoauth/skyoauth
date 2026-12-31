@@ -556,7 +556,14 @@ async fn serve() -> Result<(), String> {
                 pool.close().await;
                 return Ok(());
             };
-            loaded
+            match loaded {
+                Ok(key) => key,
+                Err(refusal) => {
+                    drop((local, listener, admin));
+                    pool.close().await;
+                    return Err(refusal);
+                }
+            }
         }
     };
     let mirrored_digest = if outcome.mirror.created || outcome.mirror.digest_changed {
@@ -886,32 +893,52 @@ fn signing_key_dir() -> Result<Option<PathBuf>, String> {
             "the server refuses to start: {SIGNING_KEY_DIR_VAR} must be an absolute path"
         ));
     }
+    if !dir.is_dir() {
+        tracing::warn!("{SIGNING_KEY_DIR_VAR} does not name a directory: no key can be loaded");
+    }
     Ok(Some(dir))
 }
 
 /// The active issuer key, loaded from `dir`, the signing key directory, at
-/// start; a promotion takes effect at the next one (U3). Never a refusal of
-/// the start: with no key loaded the replica serves, and signs nothing. An
-/// active, enabled key that does not load is an alert naming why, never the
-/// key, its reference or a path. A standby's file is not read.
+/// start; a promotion takes effect at the next one (U3). A read of the key's
+/// row that fails or takes longer than twice `bound` refuses the start (lead
+/// ruling): a replica does not serve not knowing its key. Otherwise the
+/// start goes on: with no key loaded the replica serves, and signs nothing.
+/// An active, enabled key that is past its `valid_until` or does not load is
+/// an alert naming its `kid` and why, never the key, its reference or a
+/// path. A standby's file is not read.
 #[cfg(unix)]
-async fn active_signing_key(pool: &PgPool, dir: PathBuf, bound: Duration) -> Option<SigningKey> {
-    let read = tokio::time::timeout(
-        bound.saturating_mul(2),
-        registry::get_active_issuer_key(pool),
-    )
-    .await;
-    let Ok(Ok(row)) = read else {
-        tracing::error!(
-            alert = "issuer_key.signing_key_unavailable",
-            "the active issuer key could not be read: this replica signs no token"
-        );
-        return None;
+async fn active_signing_key(
+    pool: &PgPool,
+    dir: PathBuf,
+    bound: Duration,
+) -> Result<Option<SigningKey>, String> {
+    let refused = |err: &dyn std::fmt::Display| {
+        format!("the server refuses to start: the active issuer key could not be read: {err}")
     };
+    let row = tokio::time::timeout(
+        bound.saturating_mul(2),
+        registry::read_active_issuer_key(pool, bound),
+    )
+    .await
+    .map_err(|err| refused(&err))?
+    .map_err(|err| refused(&err))?;
     let Some(row) = row.filter(|row| row.status == Status::Enabled) else {
         tracing::warn!("no enabled issuer key is active: this replica signs no token");
-        return None;
+        return Ok(None);
     };
+    let kid = row.kid.clone();
+    if row
+        .valid_until
+        .is_some_and(|until| until <= SystemTime::now())
+    {
+        tracing::error!(
+            alert = "issuer_key.signing_key_unavailable",
+            kid,
+            "the active issuer key is past its valid_until, so this replica signs no token"
+        );
+        return Ok(None);
+    }
     let loaded = tokio::task::spawn_blocking(move || {
         SigningKey::load(
             &dir,
@@ -927,21 +954,23 @@ async fn active_signing_key(pool: &PgPool, dir: PathBuf, bound: Duration) -> Opt
     match loaded {
         Ok(Ok(key)) => {
             tracing::info!(kid = key.kid(), "signing key loaded");
-            Some(key)
+            Ok(Some(key))
         }
         Ok(Err(err)) => {
             tracing::error!(
                 alert = "issuer_key.signing_key_unavailable",
+                kid,
                 "the active issuer key is not loaded, so this replica signs no token: {err}"
             );
-            None
+            Ok(None)
         }
         Err(err) => {
             tracing::error!(
                 alert = "issuer_key.signing_key_unavailable",
+                kid,
                 "loading the signing key failed, so this replica signs no token: {err}"
             );
-            None
+            Ok(None)
         }
     }
 }

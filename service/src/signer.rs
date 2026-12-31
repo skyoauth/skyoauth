@@ -2,8 +2,9 @@
 //! decision record, U2, U3, "Public key life cycle" and "WP5 (lead
 //! decisions)"; token-profiles TP-001, TP-004, TP-012, TP-014 and TP-031 to
 //! TP-046): the library that loads an issuer key's private half and signs
-//! what the core's [`check_signable`] let through. No route, configuration
-//! or database write uses it yet.
+//! what the core's [`check_signable`] let through. The server's start loads
+//! the active key when `SKYOAUTH_SIGNING_KEY_DIR` is set; no route signs with
+//! it yet.
 //!
 //! # The key
 //!
