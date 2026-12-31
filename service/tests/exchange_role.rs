@@ -101,9 +101,9 @@ async fn the_exchange_login_must_be_beside_the_runtime_one_and_hold_no_more() {
     runtime.drop().await;
 }
 
-/// The runtime role's start warns of a role that can insert a consumed
-/// assertion unless it is the exchange role the server connects as; the
-/// schema is compared unquoted.
+/// The runtime role's start and grants step warn of a role that can insert a
+/// consumed assertion unless it is the exchange role they know of, whether
+/// or not the sessions quote every identifier.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn only_the_known_exchange_role_is_an_expected_writer() {
@@ -111,11 +111,28 @@ async fn only_the_known_exchange_role_is_an_expected_writer() {
     let exchange = runtime.exchange_url().await;
     let ours = login_of(&exchange).await;
     let former = login_of(&runtime.exchange_url().await).await;
-    let quoting = format!("ALTER ROLE {ours} SET quote_all_identifiers = on");
+    // For every session opened from here on: runtime, exchange and migrate.
+    let database: String = sqlx::query_scalar("SELECT current_database()::text")
+        .fetch_one(&runtime.pool)
+        .await
+        .unwrap();
+    let quoting = format!("ALTER DATABASE \"{database}\" SET quote_all_identifiers = on");
     sqlx::query(AssertSqlSafe(quoting))
         .execute(&runtime.pool)
         .await
         .unwrap();
+    let migrating = runtime.db.pool().await;
+    let report = persistence::apply_runtime_privileges_beside(
+        &migrating,
+        &runtime.runtime_role,
+        Some(&ours),
+    )
+    .await
+    .unwrap();
+    let warnings = format!("{:?}", report.notices);
+    assert!(warnings.contains(&former), "{warnings}");
+    assert!(!warnings.contains(&ours), "{warnings}");
+    migrating.close().await;
     let mut command = server_command(Some(&runtime.url));
     command
         .env(DIR_VAR, "/nonexistent/keys")

@@ -22,6 +22,7 @@
 //! schema) cannot make them compare nothing.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt,
     sync::{Arc, OnceLock},
@@ -1002,18 +1003,31 @@ pub(super) fn for_exchange_role(text: &str) -> String {
 }
 
 /// Whether `warning` is the insert the exchange matrix lists, held by one of
-/// `intended` (quoted role names): the exchange role the caller knows of.
+/// `intended` (role names, unquoted): the exchange role the caller knows of.
 /// Any other role that can insert a consumed assertion, such as a former
 /// exchange role, stays a warning.
 pub fn is_intended_writer(warning: &RoleWarning, intended: &[String]) -> bool {
     matches!(
         warning,
         RoleWarning::OtherWriter { grantee, table, privileges }
-            if table == "consumed_assertion"
+            if unquoted(table) == "consumed_assertion"
                 && privileges.len() == 1
                 && privileges[0] == "INSERT"
-                && intended.contains(grantee)
+                && intended.iter().any(|name| *name == unquoted(grantee))
     )
+}
+
+/// The name that `format('%I')` wrote as `identifier`. Which names it quotes
+/// depends on the session's `quote_all_identifiers`; a name that holds a
+/// quote is always quoted.
+fn unquoted(identifier: &str) -> Cow<'_, str> {
+    match identifier
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        Some(inner) => inner.replace("\"\"", "\"").into(),
+        None => identifier.into(),
+    }
 }
 
 /// [`check_role`], against the privilege table of `privileges`.
@@ -1695,7 +1709,7 @@ impl RuntimePool {
     /// cluster, and the cluster's identifier and the database's OID a clone
     /// of it: instead the runtime connection takes an advisory lock of a
     /// random key in a transaction, and this pool's connection must see it
-    /// held. Returns the roles this login is a member of, quoted, itself
+    /// held. Returns the roles this login is a member of, itself
     /// included ([`is_intended_writer`]). Bounded by the acquire timeout and
     /// cancel-safe, as [`RuntimePool::check`] is.
     pub async fn check_beside(&self, runtime: &PgPool) -> Result<Vec<String>, BesideError> {
@@ -1736,12 +1750,6 @@ impl RuntimePool {
                 .await?;
         let roles: Vec<String> = sqlx::query_scalar(MEMBER_ROLES)
             .fetch_all(&mut *theirs.conn)
-            .await?;
-        // Quoted as the runtime role's check quotes its warnings: the two
-        // sessions may differ in `quote_all_identifiers`.
-        let roles: Vec<String> = sqlx::query_scalar(QUOTE_ROLES)
-            .bind(roles)
-            .fetch_all(&mut *held)
             .await?;
         held.rollback().await?;
         ours.kept = true;
@@ -1904,10 +1912,6 @@ const SEE_PROBE_LOCK: &str = "SELECT pg_catalog.pg_is_in_recovery(), \
 /// The roles `current_user` is a member of, itself included.
 const MEMBER_ROLES: &str = "SELECT r.rolname::text FROM pg_catalog.pg_roles AS r \
     WHERE pg_catalog.pg_has_role(current_user, r.oid, 'MEMBER')";
-
-/// The names `$1`, quoted as identifiers where needed.
-const QUOTE_ROLES: &str =
-    "SELECT pg_catalog.format('%I', name) FROM pg_catalog.unnest($1::text[]) AS name";
 
 /// The session the start checks run in, `found`, read as their transaction
 /// begins: it must be the pinned one ([`pin_session`], which pins it when

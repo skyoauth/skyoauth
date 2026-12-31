@@ -110,7 +110,7 @@ pub(crate) use config::MAX_CONNECTIONS;
 pub use runtime_privileges::{
     ExchangeRoleError, GrantsStepError, RuntimeRoleError, apply_exchange_privileges,
     apply_runtime_privileges, apply_runtime_privileges_beside, apply_runtime_privileges_within,
-    check_exchange_role, check_runtime_role, quoted_role,
+    check_exchange_role, check_runtime_role,
 };
 pub use sqlx::{PgPool, migrate::MigrateError};
 pub use start_checks::{
