@@ -159,9 +159,13 @@ pub enum ExchangeRoleError {
     /// The exchange role is the runtime role, or one is a member of the
     /// other.
     NotSeparate,
-    /// The exchange role is the migrate role or a member of it, a superuser
-    /// included.
+    /// The exchange role is the migrate role or a member of it.
     MemberOfMigrateRole,
+    /// The exchange role is a superuser, or a member of one.
+    Superuser,
+    /// The exchange role has `CREATEROLE`, or is a member of a role that
+    /// has it.
+    CreateRole,
     /// The check itself failed.
     Database(sqlx::Error),
 }
@@ -177,6 +181,8 @@ impl fmt::Display for ExchangeRoleError {
                  of the other; the exchange role must be separate"
             }
             Self::MemberOfMigrateRole => "names the migrate URL's role or a member of it",
+            Self::Superuser => "names a superuser or a member of one",
+            Self::CreateRole => "names a role with CREATEROLE or a member of one",
             Self::Database(err) => {
                 return write!(f, "cannot check {EXCHANGE_ROLE_VAR}: {err}");
             }
@@ -202,30 +208,38 @@ impl From<sqlx::Error> for ExchangeRoleError {
 
 const CHECK_EXCHANGE_ROLE: &str = "\
     SELECT pg_catalog.pg_has_role(e.oid, r.oid, 'MEMBER') \
-            OR pg_catalog.pg_has_role(r.oid, e.oid, 'MEMBER') AS shared, \
-        pg_catalog.pg_has_role(e.oid, current_user, 'MEMBER') AS member_of_migrate_role \
+            OR pg_catalog.pg_has_role(r.oid, e.oid, 'MEMBER') AS shared \
     FROM pg_catalog.pg_roles AS e, pg_catalog.pg_roles AS r \
     WHERE e.rolname = $1 AND r.rolname = $2";
 
-/// Refuses an exchange role that does not exist, is not separate from
-/// `runtime_role` (which [`check_runtime_role`] accepted) or is a member of
-/// the role `pool` connects as. `migrate` calls it before migrating; the
-/// exchange grants step asks the same again.
+/// Refuses an exchange role that [`check_runtime_role`] would refuse as the
+/// runtime role, or that is not separate from `runtime_role` (which it
+/// accepted). `migrate` calls it before migrating.
 pub async fn check_exchange_role(
     pool: &PgPool,
     exchange_role: &str,
     runtime_role: &str,
 ) -> Result<(), ExchangeRoleError> {
-    let row: Option<(bool, bool)> = sqlx::query_as(CHECK_EXCHANGE_ROLE)
+    check_runtime_role(pool, exchange_role)
+        .await
+        .map_err(|err| match err {
+            RuntimeRoleError::NotFound => ExchangeRoleError::NotFound,
+            RuntimeRoleError::IsMigrateRole | RuntimeRoleError::MemberOfMigrateRole => {
+                ExchangeRoleError::MemberOfMigrateRole
+            }
+            RuntimeRoleError::Superuser => ExchangeRoleError::Superuser,
+            RuntimeRoleError::CreateRole => ExchangeRoleError::CreateRole,
+            RuntimeRoleError::Database(err) => ExchangeRoleError::Database(err),
+        })?;
+    let shared: Option<bool> = sqlx::query_scalar(CHECK_EXCHANGE_ROLE)
         .bind(exchange_role)
         .bind(runtime_role)
         .fetch_optional(pool)
         .await?;
-    match row {
+    match shared {
         None => Err(ExchangeRoleError::NotFound),
-        Some((true, _)) => Err(ExchangeRoleError::NotSeparate),
-        Some((_, true)) => Err(ExchangeRoleError::MemberOfMigrateRole),
-        Some(_) => Ok(()),
+        Some(true) => Err(ExchangeRoleError::NotSeparate),
+        Some(false) => Ok(()),
     }
 }
 

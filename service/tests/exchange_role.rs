@@ -196,6 +196,39 @@ async fn login_of(url: &str) -> String {
     login
 }
 
+/// `migrate` refuses an exchange role that could grant itself more before it
+/// touches the schema.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn migrate_refuses_an_exchange_role_before_it_migrates() {
+    let mut db = common::TestDb::create().await;
+    // Not `runtime_role`, which grants and so needs a migrated database.
+    let runtime_role = db.create_role("NOLOGIN").await;
+    let exchange = db.create_role("NOLOGIN CREATEROLE").await;
+    let output = server_command(None)
+        .arg("migrate")
+        .env("SKYOAUTH_DATABASE_MIGRATE_URL", db.database_url())
+        .env("SKYOAUTH_DATABASE_RUNTIME_ROLE", &runtime_role)
+        .env("SKYOAUTH_DATABASE_EXCHANGE_ROLE", &exchange)
+        .output()
+        .unwrap();
+    let text = runtime_server::all_output(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains("SKYOAUTH_DATABASE_EXCHANGE_ROLE names a role with CREATEROLE")
+            && text.contains("nothing was migrated"),
+        "{text}"
+    );
+    let pool = db.pool().await;
+    let tables: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(tables, 0);
+    db.drop([pool]).await;
+}
+
 /// The exchange role inserts a consumed assertion and reads authority rows;
 /// it reads no consumed assertion and changes nothing. The grants step
 /// refuses the runtime role, a member of it and a missing role, and leaves
