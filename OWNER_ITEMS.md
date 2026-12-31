@@ -1,6 +1,6 @@
 # Owner items (open only)
 
-Kept by the lead session. Resolved items are not listed here. Last updated 2026-12-30.
+Kept by the lead session. Resolved items are not listed here. Last updated 2026-12-31.
 
 Later in M2 you will also need to make `verus-proof` a required check in the branch ruleset.
 
@@ -25,3 +25,7 @@ Every issued token has to be logged to an external log server (the "sink"). Deta
 - **L. No sink configured.** Default: issue no tokens. A sink that is configured but not yet validated counts as an outage (item H).
 - **M. Live check.** Default: in v0.1 the live check does not look up a token's record. The option is to deny and alert on any validly signed token that has no record.
 - **N. Compromised token server.** Default: accept that a compromised token-issuing server could get tokens signed with no record. The alternative is a separately deployed signer that writes the record itself.
+
+## Exchange database role (PR 4b)
+
+- **O. Row locks for the token-issuing login.** You ruled (2026-11-27, Q-roles) that this login gets no lock-only grant. Issuing a token now has to lock the registry rows it read, so that an admin change cannot slip in mid-issue, and PostgreSQL requires some `UPDATE` privilege for that. Default: grant `UPDATE (id)` on the 10 locked tables and `policy_revision`, and amend the ruling. The login still cannot change any registry value, but a compromised token server could hold the locks and stall admin writes. The alternative keeps your ruling: database functions that lock on the login's behalf (more SQL to write and review, and the first functions in the schema that run with their owner's rights).
