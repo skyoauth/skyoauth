@@ -689,11 +689,10 @@ pub(super) fn dimensions(value: &Value) -> Option<Vec<Dimension>> {
         .as_object()?
         .iter()
         .map(|(name, values)| {
-            let values = values
-                .as_array()?
-                .iter()
-                .map(|value| value.as_str().map(opaque))
-                .collect::<Option<Vec<_>>>()?;
+            let values = constraint_schema::string_list(values)?
+                .into_iter()
+                .map(opaque)
+                .collect();
             Some(Dimension {
                 name: opaque(name),
                 values,

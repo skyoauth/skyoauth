@@ -11,10 +11,12 @@
 //! object moved since the request, 409 `not_approvable`) against a stored
 //! object unequal at its revision (`PlanIntegrity`); a tenant disabled at
 //! the approve (409 `tenant_disabled`, still pending); a delete whose grant
-//! was enabled since; the refused approvers; cancel and reject; a fraction
-//! in `resource_constraints`, and its depth at the plan reader's limit
-//! (127 levels queued and applied, 128 refused before anything is
-//! written); a delegation whose target's stored `max_resource_constraints`
+//! was enabled since; the refused approvers; cancel and reject;
+//! `resource_constraints` as text in the plan (a fraction refused before
+//! anything is written, as every member that is not a list of strings),
+//! and their depth at the plan reader's limit (128 levels refused before
+//! anything is written, and 127 too, by the constraint value check); a
+//! delegation whose target's stored `max_resource_constraints`
 //! cannot be decoded; the policy's arms (the gate off,
 //! `single_actor_mode`); a pending request refused in a disabled tenant,
 //! and a pending create refused by its own reads (a binding of another
@@ -224,7 +226,7 @@ fn seed_grant(id: &str, status: Status) -> NewServiceGrant {
         mode: GrantMode::Direct,
         scopes: strings(&["read"]),
         default_scopes: Some(strings(&["read"])),
-        resource_constraints: object(json!({"version": 1})),
+        resource_constraints: object(json!({"version": ["1"]})),
         max_ttl: 300,
         valid_until: Some(stored(1_000_000)),
         status,
@@ -393,7 +395,7 @@ async fn seeded() -> (TestDb, PgPool) {
             tenant_id: "ten_a".into(),
             name: "service-svc_1".into(),
             max_scopes: strings(&["read"]),
-            max_resource_constraints: object(json!({"version": 1})),
+            max_resource_constraints: object(json!({"version": ["1"]})),
             resource_server_ids: strings(&["rs_1"]),
             status: Status::Enabled,
         },
@@ -524,7 +526,7 @@ fn direct(name: &str) -> GrantCreate {
         mode: GrantMode::Direct,
         scopes: strings(&["read"]),
         default_scopes: Some(strings(&["read"])),
-        resource_constraints: object(json!({"version": 1})),
+        resource_constraints: object(json!({"version": ["1"]})),
         max_ttl: 300,
         valid_until: Some(stored(2_000_000)),
         status: Status::Enabled,
@@ -952,7 +954,7 @@ async fn another_security_admin_applies_each_grant_plan() {
             Write::Create(new) => {
                 assert_eq!(plan["name"], json!(new.name));
                 assert_eq!(plan["allowed_binding_ids"], json!(["bnd_1"]));
-                assert_eq!(plan["resource_constraints"], json!(r#"{"version":1}"#));
+                assert_eq!(plan["resource_constraints"], json!(r#"{"version":["1"]}"#));
                 assert_eq!(plan["valid_until"], json!(micros(2_000_000)));
                 assert_eq!(plan["bindings"][0]["id"], json!("bnd_1"));
                 assert_eq!(plan["bindings"][0]["revision"], json!(1));
@@ -987,7 +989,10 @@ async fn another_security_admin_applies_each_grant_plan() {
                     (&json!(id), &json!("disabled"), &json!(1))
                 );
                 assert_eq!(stored["allowed_binding_ids"], json!(["bnd_1"]));
-                assert_eq!(stored["resource_constraints"], json!(r#"{"version":1}"#));
+                assert_eq!(
+                    stored["resource_constraints"],
+                    json!(r#"{"version":["1"]}"#)
+                );
             }
         }
         let digest = DigestEnvelope {
@@ -1543,21 +1548,49 @@ async fn the_approver_is_another_security_admin_and_the_requester_cancels() {
     db.drop([pool]).await;
 }
 
-/// A fraction in `resource_constraints` (which the plan's digest could not
-/// take as a number) is stored in the plan as compact JSON text, digests,
-/// and round-trips: the approved create and update store exactly the
-/// requested object.
+/// `resource_constraints` are stored in the plan as compact JSON text
+/// (its members sorted, its strings escaped), digest, and round-trip: the
+/// approved create and update store exactly the requested object. A
+/// fraction, which the plan's digest could not take as a number, is no
+/// longer a constraint value (every member is a list of strings): the
+/// request refuses it before anything is written.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
-async fn a_fraction_in_resource_constraints_round_trips_as_text() {
+async fn resource_constraints_round_trip_as_text() {
     let (db, pool) = seeded().await;
     let ids = SequentialIds::with_seed(7);
-    let constraints = object(json!({"version": 1, "ratio": 0.25, "nested": {"weight": 1.5}}));
+    let stored_grant = grant(&pool, "grt_1").await.unwrap();
+    let fraction = object(json!({"version": ["1"], "ratio": 0.25}));
+    let before = snapshot(&pool).await;
+    for write in [
+        Write::Create(GrantCreate {
+            resource_constraints: fraction.clone(),
+            ..direct("grant-fraction")
+        }),
+        Write::Update(
+            "grt_1",
+            ServiceGrantChanges {
+                resource_constraints: fraction,
+                ..changes(&stored_grant)
+            },
+        ),
+    ] {
+        refused(
+            submit(&pool, KEY_TRUST_A, &ids, &write, true).await,
+            "Registry(Invariant { kind: Check, constraint: None })",
+        );
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    let constraints = object(json!({
+        "version": ["1"],
+        "ratio": ["0.25"],
+        "nested": ["weight \"1.5\"", "a\\b", "\u{1}", "\u{e9}", ""],
+        "": [],
+    }));
     let create = Write::Create(GrantCreate {
         resource_constraints: constraints.clone(),
-        ..direct("grant-fraction")
+        ..direct("grant-text")
     });
-    let stored_grant = grant(&pool, "grt_1").await.unwrap();
     let update = Write::Update(
         "grt_1",
         ServiceGrantChanges {
@@ -1565,7 +1598,11 @@ async fn a_fraction_in_resource_constraints_round_trips_as_text() {
             ..changes(&stored_grant)
         },
     );
-    let text = r#"{"nested":{"weight":1.5},"ratio":0.25,"version":1}"#;
+    let text = concat!(
+        r#"{"":[],"nested":["weight \"1.5\"","a\\b","\u0001","#,
+        "\"\u{e9}\",\"\"],",
+        r#""ratio":["0.25"],"version":["1"]}"#
+    );
     for write in [create, update] {
         let pending = pending(&pool, &ids, &write).await;
         let plan = operation(&pool, &pending.id).await.immutable_plan;
@@ -1574,7 +1611,7 @@ async fn a_fraction_in_resource_constraints_round_trips_as_text() {
             assert_eq!(plan["changed"], json!(["resource_constraints"]));
             assert_eq!(
                 plan["prior"],
-                json!({"resource_constraints": r#"{"version":1}"#})
+                json!({"resource_constraints": r#"{"version":["1"]}"#})
             );
         }
         let row = applied_grant(prepare_and_approve(&pool, &pending).await);
@@ -1603,71 +1640,51 @@ fn nested(levels: usize) -> JsonObject {
 /// or applied at once (the gate off), with the registry's check refusal
 /// (`Invariant { kind: Check, constraint: None }`, 400 `invalid_request`),
 /// so no operation exists whose own plan its approve could not read.
-/// Nested 127 levels: the pending create and update are queued, approved
-/// and stored, and read back strictly.
+/// Nested 127 levels is refused the same way now, by the constraint value
+/// check (a member that is not a list of strings): every constraint value
+/// is two levels deep at most, so no value the writes take nears the limit.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn resource_constraints_past_the_plan_readers_limit_are_refused() {
     let (db, pool) = seeded().await;
     let ids = SequentialIds::with_seed(40);
-    let deep = nested(128);
     let stored = grant(&pool, "grt_1").await.unwrap();
-    let writes = [
-        Write::Create(GrantCreate {
-            resource_constraints: deep.clone(),
-            ..direct("grant-z1")
-        }),
-        Write::Update(
-            "grt_1",
-            ServiceGrantChanges {
-                resource_constraints: deep,
-                ..changes(&stored)
-            },
-        ),
-    ];
-    for widening in [true, false] {
-        set_policy(&pool, widening, false).await;
-        for write in &writes {
-            let before = snapshot(&pool).await;
-            let result = submit(&pool, KEY_TRUST_A, &ids, write, true).await;
-            let case = format!("{widening} {:?}", write.kind());
-            assert_eq!(
-                wire(&from_admin_write(result.as_ref().unwrap_err())),
-                (400, "invalid_request"),
-                "{case}"
-            );
-            refused(
-                result,
-                "Registry(Invariant { kind: Check, constraint: None })",
-            );
-            assert_eq!(snapshot(&pool).await, before, "{case}");
+    for levels in [128, 127] {
+        let deep = nested(levels);
+        let writes = [
+            Write::Create(GrantCreate {
+                resource_constraints: deep.clone(),
+                ..direct("grant-z1")
+            }),
+            Write::Update(
+                "grt_1",
+                ServiceGrantChanges {
+                    resource_constraints: deep,
+                    ..changes(&stored)
+                },
+            ),
+        ];
+        for widening in [true, false] {
+            set_policy(&pool, widening, false).await;
+            for write in &writes {
+                let before = snapshot(&pool).await;
+                let result = submit(&pool, KEY_TRUST_A, &ids, write, true).await;
+                let case = format!("{levels} {widening} {:?}", write.kind());
+                assert_eq!(
+                    wire(&from_admin_write(result.as_ref().unwrap_err())),
+                    (400, "invalid_request"),
+                    "{case}"
+                );
+                refused(
+                    result,
+                    "Registry(Invariant { kind: Check, constraint: None })",
+                );
+                assert_eq!(snapshot(&pool).await, before, "{case}");
+            }
         }
     }
     assert_eq!(operations(&pool).await, 0);
-
-    set_policy(&pool, true, false).await;
-    let limit = nested(127);
-    let create = Write::Create(GrantCreate {
-        resource_constraints: limit.clone(),
-        ..direct("grant-z2")
-    });
-    let create = pending(&pool, &ids, &create).await;
-    let created = applied_grant(prepare_and_approve(&pool, &create).await);
-    assert_eq!(created.resource_constraints, limit);
-    let update = Write::Update(
-        "grt_1",
-        ServiceGrantChanges {
-            resource_constraints: limit.clone(),
-            ..changes(&stored)
-        },
-    );
-    let update = pending(&pool, &ids, &update).await;
-    let updated = applied_grant(prepare_and_approve(&pool, &update).await);
-    assert_eq!(updated.resource_constraints, limit);
-    assert_eq!(
-        grant(&pool, "grt_1").await.unwrap().resource_constraints,
-        limit
-    );
+    assert_eq!(grant(&pool, "grt_1").await.unwrap(), stored);
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
@@ -2446,10 +2463,11 @@ async fn approved_over_http(router: &Router, body: &[u8]) -> (StatusCode, Vec<u8
 }
 
 /// A direct grant create of `name` whose `resource_constraints` holds a
-/// string of `pad` `x` characters, each one byte of the rendered operation.
+/// list of one string of `pad` `x` characters, each one byte of the
+/// rendered operation.
 fn padded(name: &str, pad: usize) -> Write {
     Write::Create(GrantCreate {
-        resource_constraints: object(json!({"pad": "x".repeat(pad)})),
+        resource_constraints: object(json!({"pad": ["x".repeat(pad)]})),
         ..direct(name)
     })
 }
@@ -2525,7 +2543,7 @@ async fn a_grant_create_at_the_operation_bound_is_queued_and_one_byte_more_is_re
     .await;
     refused_by_the_bound(&pool, result, &before).await;
     // The escaping counts: the plan's text is well under the limit.
-    let constraints = object(json!({"pad": "\"".repeat(150_000)}));
+    let constraints = object(json!({"pad": ["\"".repeat(150_000)]}));
     let member = serde_json::to_string(&constraints).unwrap();
     let plan_text = serde_json::to_string(&Value::String(member)).unwrap();
     assert!(plan_text.len() < LIMIT * 3 / 5, "{}", plan_text.len());
@@ -2554,10 +2572,11 @@ async fn a_grant_create_at_the_operation_bound_is_queued_and_one_byte_more_is_re
     db.drop([pool]).await;
 }
 
-/// Sets the stored `resource_constraints` of the grant `id` to a string of
-/// `pad` `x` characters, as a write would (the revision advancing).
+/// Sets the stored `resource_constraints` of the grant `id` to a list of
+/// one string of `pad` `x` characters, as a write would (the revision
+/// advancing).
 async fn set_constraints(pool: &PgPool, id: &str, pad: usize) {
-    let constraints = json!({"pad": "x".repeat(pad)});
+    let constraints = json!({"pad": ["x".repeat(pad)]});
     sqlx::query(
         "UPDATE service_grant SET resource_constraints = $2, revision = revision + 1 \
          WHERE id = $1",
@@ -2584,7 +2603,7 @@ async fn a_grant_update_and_delete_at_the_operation_bound() {
         Write::Update(
             "grt_1",
             ServiceGrantChanges {
-                resource_constraints: object(json!({"pad": "x".repeat(pad)})),
+                resource_constraints: object(json!({"pad": ["x".repeat(pad)]})),
                 ..changes(&stored_grant)
             },
         )
@@ -2688,7 +2707,7 @@ async fn a_grant_update_whose_answer_passes_the_bound_is_refused() {
         Write::Update(
             id,
             ServiceGrantChanges {
-                resource_constraints: object(json!({"pad": "x".repeat(pad)})),
+                resource_constraints: object(json!({"pad": ["x".repeat(pad)]})),
                 ..changes(&stored)
             },
         )
@@ -2841,7 +2860,7 @@ async fn maximal_grant(pool: &PgPool) -> &'static str {
         &NewServiceGrant {
             id: id.into(),
             name: "\"".repeat(2048),
-            resource_constraints: object(json!({"pad": "\"".repeat(30_000)})),
+            resource_constraints: object(json!({"pad": ["\"".repeat(30_000)]})),
             status: Status::Disabled,
             allowed_binding_ids: bindings,
             resource_server_ids: servers,

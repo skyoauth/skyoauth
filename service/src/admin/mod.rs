@@ -821,6 +821,29 @@
 //! and take no lock of the server. Each refusal writes nothing and appends
 //! no event.
 //!
+//! # Constraint values
+//!
+//! Every member of a grant's `resource_constraints` and of a service
+//! identity's `max_resource_constraints` is a list of strings, the empty
+//! list included: the exchange's authority read refuses a row with another
+//! member. These writers check it; the registry writers, the database and
+//! the request layer do not. Member names are not checked against a schema.
+//!
+//! The refusal is [`RegistryError::Invariant`] with
+//! [`InvariantKind::Check`](crate::persistence::registry::InvariantKind::Check)
+//! and no constraint, 400 `invalid_request`, and
+//! writes nothing: for a create ([`workload::create_service_principal`],
+//! [`workload::create_service_grant`]) and an update
+//! ([`workload::update_service_identity`],
+//! [`workload::update_service_grant`]), applied or pending; the approve of a
+//! grant create or update and the pilot's approval check it again before
+//! the write. An update that changes only the status, to `disabled`, does
+//! not check, and neither do the short disables
+//! ([`workload::disable_service_identity`],
+//! [`workload::disable_service_grant`]): a row stored before this check can
+//! always be disabled. Any other update of such a row, an enable included,
+//! is refused until the same update gives lists of strings.
+//!
 //! # A tenant's `secret_namespace`
 //!
 //! - IR-034 requires a server-generated
