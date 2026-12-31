@@ -3614,10 +3614,9 @@ keys are reference targets: `human_authentication_principal_key`
 The `PolicyRevision` of tasks section 3 ("Policy revisions"; M2 WP1):
 `policy_revision`, the immutable snapshot of one issuance decision, whose
 ID a credential signs as `skyoauth_policy_revision` (TP-035; design
-section 6). The table and its grants only: no route, ID kind or command
-writes it yet; the issuance adapter's writer, which writes or resolves a
-row in its finalize transaction (`docs/proposals/m2-decision-record.md`),
-has no caller yet ("The writer" below).
+section 6). The table and its grants only: no writer, route, ID kind or
+command writes it yet; the issuance adapter will write or resolve a row in
+its finalize transaction (`docs/proposals/m2-decision-record.md`).
 
 | Table | Columns |
 | --- | --- |
@@ -3675,24 +3674,6 @@ has no caller yet ("The writer" below).
   foreign-key check of their deletes.
 - **Runtime grants:** `SELECT` and `INSERT`; no `UPDATE`, not even of
   `invalidated_at`, until a writer invalidates rows; no `DELETE`.
-- **Exchange grants** (`service/src/persistence/exchange_privileges.sql`):
-  `SELECT`, `INSERT` and the lock-only `UPDATE (id)`, which the finalize
-  transaction's `FOR SHARE` lock of the row it resolves needs
-  (`persistence::registry::resolve_policy_revision`). `id` is immutable
-  (`policy_revision_immutable`), so an `UPDATE` the role can write changes
-  no value: `UPDATE policy_revision SET id = id` succeeds and changes
-  nothing, as the table has no revision to refuse it; never
-  `invalidated_at`, never `DELETE`. The same lock-only `UPDATE (id)` is
-  granted on every table whose rows the exchange's authority read locks
-  (`persistence::registry::read_authority`); there an `UPDATE` the role
-  can write also fails the revision check (`SK001`).
-- **The writer** (`persistence::registry::resolve_policy_revision`, no
-  caller yet): a `wif` row, its `dependency_revisions` one
-  `{"role","kind","id","revision"}` object per dependency of the core's
-  `Dependencies`, its `snapshot_digest` a SHA-256 of a length-prefixed
-  encoding of the whole snapshot; it inserts with `ON CONFLICT` on the
-  reuse index `DO NOTHING`, then takes the live row, and reads the row back
-  by its ID `FOR SHARE`, so an invalidation waits for the signing.
 - **Inferred, beyond the sources:** `snapshot_digest` and its partial
   unique key; the 32-byte length; `created_at` by `statement_timestamp()`;
   `invalidated_at` not before `created_at`; no assignment guard and no

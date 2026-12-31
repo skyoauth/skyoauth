@@ -10,25 +10,8 @@
 -- Unlike the runtime file, a table with no entry here is one the exchange
 -- role holds nothing on. The reads are those the Q-roles matrix expects of
 -- the exchange, some before the code that reads them; a later privilege is
--- added by the change that needs it.
---
--- Lock-only `UPDATE (id)`: the finalize transaction locks the rows of its
--- authority and its policy snapshot `FOR SHARE`
--- (`persistence::registry::read_authority`, `resolve_policy_revision`),
--- and PostgreSQL asks `UPDATE` on at least one column of a table for any
--- row lock. `id` is the column granted, and no other: it is immutable on
--- every table listed with it (`skyoauth_reject_immutable_change`, SK001),
--- and every one of those but `policy_revision` also refuses an `UPDATE`
--- that does not advance `revision` by one (`skyoauth_check_revision`,
--- SK001), which the role cannot write; so no `UPDATE` the role can write
--- changes a value. On `policy_revision`, which has no revision,
--- `UPDATE ... SET id = id` succeeds and changes nothing. What the grant
--- adds beyond `FOR SHARE` is `FOR NO KEY UPDATE` and `FOR UPDATE` locks
--- and such no-op updates: they make writers wait, as `FOR SHARE` does,
--- and change no row (the migrations README, "What 0010 adds", grants the
--- same `UPDATE (id)` for the same reason).
--- `policy_revision`: `SELECT` and `INSERT`, for the snapshot the finalize
--- transaction resolves or writes; never its `invalidated_at`.
+-- added by the change that needs it. `update` stays empty until the
+-- exchange takes row locks.
 -- The role check refuses any privilege beyond the table, a `SELECT` too.
 -- The runtime role keeps its own `INSERT` on `consumed_assertion` for now:
 -- older binaries expect it.
@@ -44,28 +27,26 @@ DECLARE
     expected CONSTANT jsonb := $expected$
 {
   "_sqlx_migrations":                 {"select": true,  "insert": false, "delete": false, "update": []},
-  "tenant":                           {"select": true,  "insert": false, "delete": false, "update": ["id"]},
-  "principal":                        {"select": true,  "insert": false, "delete": false, "update": ["id"]},
+  "tenant":                           {"select": true,  "insert": false, "delete": false, "update": []},
+  "principal":                        {"select": true,  "insert": false, "delete": false, "update": []},
   "egress_allowlist_entry":           {"select": true,  "insert": false, "delete": false, "update": []},
-  "resource_server":                  {"select": true,  "insert": false, "delete": false, "update": ["id"]},
-  "audience_tenant_assignment":       {"select": true,  "insert": false, "delete": false, "update": ["id"]},
+  "resource_server":                  {"select": true,  "insert": false, "delete": false, "update": []},
+  "audience_tenant_assignment":       {"select": true,  "insert": false, "delete": false, "update": []},
   "resource_action":                  {"select": true,  "insert": false, "delete": false, "update": []},
-  "trust_keyset":                     {"select": true,  "insert": false, "delete": false, "update": ["id"]},
-  "trust_keyset_version":             {"select": true,  "insert": false, "delete": false, "update": ["id"]},
-  "trust_source":                     {"select": true,  "insert": false, "delete": false, "update": ["id"]},
-  "principal_binding":                {"select": true,  "insert": false, "delete": false, "update": ["id"]},
-  "service_identity":                 {"select": true,  "insert": false, "delete": false, "update": ["id"]},
+  "trust_keyset":                     {"select": true,  "insert": false, "delete": false, "update": []},
+  "trust_keyset_version":             {"select": true,  "insert": false, "delete": false, "update": []},
+  "trust_source":                     {"select": true,  "insert": false, "delete": false, "update": []},
+  "principal_binding":                {"select": true,  "insert": false, "delete": false, "update": []},
+  "service_identity":                 {"select": true,  "insert": false, "delete": false, "update": []},
   "service_identity_resource_server": {"select": true,  "insert": false, "delete": false, "update": []},
-  "service_grant":                    {"select": true,  "insert": false, "delete": false, "update": ["id"]},
+  "service_grant":                    {"select": true,  "insert": false, "delete": false, "update": []},
   "service_grant_binding":            {"select": true,  "insert": false, "delete": false, "update": []},
   "service_grant_resource_server":    {"select": true,  "insert": false, "delete": false, "update": []},
-  "consumed_assertion":               {"select": false, "insert": true,  "delete": false, "update": []},
-  "policy_revision":                  {"select": true,  "insert": true,  "delete": false, "update": ["id"]}
+  "consumed_assertion":               {"select": false, "insert": true,  "delete": false, "update": []}
 }
 $expected$;
     entry_table text;
     entry jsonb;
-    updates text;
 BEGIN
     IF schema_oid IS NULL THEN
         RAISE EXCEPTION 'exchange grants step: no schema is selected';
@@ -92,13 +73,6 @@ BEGIN
         END IF;
         IF (entry ->> 'insert')::boolean THEN
             EXECUTE format('GRANT INSERT ON TABLE %I.%I TO %I', schema_name, entry_table, exchange_role);
-        END IF;
-        -- Column-level only: never `UPDATE` on a whole table.
-        SELECT string_agg(format('%I', listed_columns.name), ', ') INTO updates
-            FROM jsonb_array_elements_text(entry -> 'update') AS listed_columns(name);
-        IF updates IS NOT NULL THEN
-            EXECUTE format('GRANT UPDATE (%s) ON TABLE %I.%I TO %I',
-                updates, schema_name, entry_table, exchange_role);
         END IF;
     END LOOP;
     -- The role check asks it of every role, as of the runtime role.

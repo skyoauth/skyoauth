@@ -340,7 +340,7 @@ pub async fn apply_runtime_privileges_within(
 }
 
 /// [`apply_runtime_privileges`] beside the exchange role `exchange_role`,
-/// whose writes that the exchange grants file lists are then not a warning
+/// whose insert of consumed assertions is then not a warning
 /// ([`is_intended_writer`]).
 pub async fn apply_runtime_privileges_beside(
     pool: &PgPool,
@@ -522,41 +522,19 @@ mod tests {
         "trust_source",
     ];
 
-    /// The tables whose rows the exchange's finalize transaction locks
-    /// `FOR SHARE`: the authority's and the policy snapshot's.
-    const EXCHANGE_LOCKED: [&str; 11] = [
-        "audience_tenant_assignment",
-        "policy_revision",
-        "principal",
-        "principal_binding",
-        "resource_server",
-        "service_grant",
-        "service_identity",
-        "tenant",
-        "trust_keyset",
-        "trust_keyset_version",
-        "trust_source",
-    ];
-
     /// Q-roles: the exchange role reads authority rows, inserts consumed
-    /// assertions, which it cannot read, and policy snapshots, and nothing
-    /// else; its only `UPDATE` is the lock-only `UPDATE (id)` on the rows
-    /// it locks.
+    /// assertions, which it cannot read, and nothing else.
     #[test]
-    fn the_exchange_matrix_writes_only_assertions_and_snapshots() {
+    fn the_exchange_matrix_writes_only_consumed_assertions() {
         let entries: BTreeMap<String, Entry> =
             serde_json::from_str(expected_exchange_privileges_json()).expect("JSON");
         for (name, entry) in &entries {
             assert!(CLASSIFIED.contains(&name.as_str()), "{name}");
-            assert!(!entry.delete, "{name}");
-            let locked = EXCHANGE_LOCKED.contains(&name.as_str());
-            let expected_update: &[&str] = if locked { &["id"] } else { &[] };
-            assert_eq!(entry.update, expected_update, "{name}");
+            assert!(!entry.delete && entry.update.is_empty(), "{name}");
             let consumed = name == "consumed_assertion";
-            let snapshot = name == "policy_revision";
             assert_eq!(
                 (entry.select, entry.insert),
-                (!consumed, consumed || snapshot),
+                (!consumed, consumed),
                 "{name}"
             );
         }
@@ -568,7 +546,6 @@ mod tests {
                 "audience_tenant_assignment",
                 "consumed_assertion",
                 "egress_allowlist_entry",
-                "policy_revision",
                 "principal",
                 "principal_binding",
                 "resource_action",
