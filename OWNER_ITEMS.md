@@ -28,4 +28,4 @@ Every issued token has to be logged to an external log server (the "sink"). Deta
 
 ## Exchange database role (PR 4b)
 
-- **O. ON HOLD, do not answer yet.** Review of #669 showed that the lock grant proposed here lets admin changes be starved by ordinary traffic, and allows more than described. The lead is looking at a design (advisory locks) that needs no lock grant. A smaller question about letting the token-issuing login insert policy snapshot rows will follow.
+- **O (replaces the earlier O, which is withdrawn). Policy snapshot rows.** You ruled that the token-issuing login may insert only consumed proofs (Q-roles). Issuing a token also has to save a snapshot of the policy it applied. Default: let this login insert rows into `policy_revision`, limited to the columns it needs (it cannot set the creation or invalidation time). A compromised token server could add rows that cannot be deleted, and a binding or grant named by one cannot be deleted either. The alternative is a database function that writes the row on its behalf. No lock permission is needed any more: the new design uses advisory locks.
