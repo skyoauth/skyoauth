@@ -132,6 +132,17 @@ async fn seeded_on(pool: &PgPool) {
     run(pool, SEED).await;
 }
 
+/// These writers take no authority key: `0021`'s row guards would refuse
+/// them before the guard under test.
+async fn without_the_grant_row_guards(pool: &PgPool) {
+    run(
+        pool,
+        "ALTER TABLE service_grant DISABLE TRIGGER service_grant_authority_lock;
+         ALTER TABLE service_grant_binding DISABLE TRIGGER service_grant_binding_authority_lock",
+    )
+    .await;
+}
+
 async fn seeded() -> (TestDb, PgPool) {
     let db = TestDb::create().await;
     let pool = db.pool().await;
@@ -232,7 +243,7 @@ async fn trust_catalog_pins_collation_triggers_and_search_path() {
                 t.tgdeferrable AND t.tginitdeferred
          FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_proc p ON p.oid = t.tgfoid
          WHERE NOT t.tgisinternal AND c.relnamespace = to_regnamespace(quote_ident(current_schema()))
-           AND c.relname = ANY($1)",
+           AND c.relname = ANY($1) AND t.tgname !~ '_authority_(key|lock)$'",
     )
     .bind(&tables)
     .fetch_all(&pool)
@@ -2002,6 +2013,7 @@ async fn removal_after_an_immediate_check(level: &str) {
 /// `first_level` and the second, which loses, at `level`.
 async fn removal_after_an_immediate_check_at(first_level: &str, level: &str) {
     let (db, pool) = seeded().await;
+    let_two_owner_removals_overlap(&pool).await;
     let mut first = pool.acquire().await.unwrap().detach();
     let mut second = pool.acquire().await.unwrap().detach();
     let (first_pid, second_pid) = (
@@ -2041,11 +2053,23 @@ async fn removal_after_an_immediate_check_at(first_level: &str, level: &str) {
     db.drop([pool]).await;
 }
 
+/// `0021`'s guard has a second owner write wait for the instance key; a
+/// race of two removals needs both transactions open at once.
+async fn let_two_owner_removals_overlap(pool: &PgPool) {
+    run(
+        pool,
+        "ALTER TABLE service_grant_binding
+         DISABLE TRIGGER service_grant_binding_authority_key",
+    )
+    .await;
+}
+
 /// Two connections at `level` each remove one of grt_2's two bindings and
 /// then both commit, the first first. Exactly one commits; the other fails
 /// with a code of `loser_codes`, and the grant keeps one binding.
 async fn removals_committed_together(level: &str) {
     let (db, pool) = seeded().await;
+    let_two_owner_removals_overlap(&pool).await;
     let mut first = pool.acquire().await.unwrap().detach();
     let mut second = pool.acquire().await.unwrap().detach();
     let (first_pid, second_pid) = (
@@ -2158,6 +2182,7 @@ async fn concurrent_binding_removals_under_serializable() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn grant_binding_check_needs_the_callers_privileges() {
     let (mut db, pool) = seeded().await;
+    without_the_grant_row_guards(&pool).await;
     let (role, connect) = db.create_login_role().await;
     let grant = |privileges: &str| format!("GRANT {privileges} TO {role}");
     let as_admin = |sql: String| {
@@ -2277,6 +2302,7 @@ async fn grant_binding_check_ignores_the_runtime_roles_search_path() {
 /// Tries to satisfy the binding-set check with temporary tables as the
 /// login of `connect`, then deletes with an empty search_path.
 async fn grant_binding_shadow(pool: &PgPool, connect: &PgConnectOptions) {
+    without_the_grant_row_guards(pool).await;
     let mut writer = PgConnection::connect_with(connect).await.unwrap();
     run(
         &mut writer,

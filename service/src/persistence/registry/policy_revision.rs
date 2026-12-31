@@ -2,9 +2,9 @@
 //! transaction (M2 WP6; tasks section 3, "Policy revisions"; the decision
 //! record, "PolicySnapshot"; `0017`): [`resolve_policy_revision`] takes the
 //! live `policy_revision` row of a decision's snapshot, or inserts it, and
-//! reads it back by its ID as the core's [`PolicySnapshot`], locked
-//! `FOR SHARE` until the transaction ends. Nothing calls it yet: the token
-//! route is a later change.
+//! reads it back by its ID as the core's [`PolicySnapshot`], which no
+//! writer changes until the transaction ends. Nothing calls it yet: the
+//! token route is a later change.
 //!
 //! # The row
 //!
@@ -29,8 +29,10 @@
 //! # Converging
 //!
 //! The row is resolved in the transaction that read the authority
-//! ([`read_authority`](super::read_authority)), after every lock of it, at
-//! `READ COMMITTED`:
+//! ([`read_authority`](super::read_authority)), under its advisory locks, at
+//! `READ COMMITTED`. Each dependency must be the row of that authority at
+//! its revision ([`PolicyRevisionError::Moved`] otherwise): a decision made
+//! on an earlier read is taken again.
 //!
 //! 1. `INSERT ... ON CONFLICT (tenant_id, snapshot_digest) WHERE
 //!    invalidated_at IS NULL DO NOTHING`, on the partial unique index of
@@ -39,29 +41,25 @@
 //!    nothing is inserted; if it rolls back, this row is.
 //! 2. With nothing inserted, the live row of the snapshot, in a statement
 //!    of its own (so it sees the row that committed while step 1 waited),
-//!    locked `FOR SHARE`. If it was invalidated meanwhile, there is none,
-//!    and step 1 runs again; after three rounds the resolve is
-//!    [`PolicyRevisionError::Moved`].
-//! 3. The row read back by its ID, `FOR SHARE`, into the core's
-//!    [`PolicySnapshot`].
+//!    if there is none, step 1 runs again, and after three rounds the
+//!    resolve is [`PolicyRevisionError::Moved`].
+//! 3. The row read back by its ID into the core's [`PolicySnapshot`]. It
+//!    must hold what this decision would have written; a row under the
+//!    digest that holds anything else is
+//!    [`PolicyRevisionError::Unreadable`].
 //!
 //! So concurrent resolvers of one snapshot converge on one row: one
 //! inserts it, the others wait for that insert's commit and take it.
 //!
 //! # Kept valid through the signing
 //!
-//! The row is read back `FOR SHARE` and held until the transaction ends,
-//! so an invalidation (an `UPDATE` of `invalidated_at`) waits for the
-//! commit, after the signing; one that committed first is read as such
-//! (`invalidated` true), which the core's finalizer refuses. A row this
-//! transaction inserted is its own until the commit. The snapshot is read
-//! back, never rebuilt from the input: it is the row its ID names, and the
-//! finalizer compares it with the decision.
-//!
-//! The `FOR SHARE` lock is the last the exchange takes (see
-//! [`read_authority`](super::read_authority), "Locks and their order"); the
-//! insert's foreign-key checks lock the tenant, assignment, binding and
-//! grant `FOR KEY SHARE`, which the read already holds `FOR SHARE`.
+//! An invalidation (an `UPDATE` of `invalidated_at`) is a write of the
+//! tenant's rows: it takes the tenant's key exclusive (`0021` enforces it),
+//! which waits for the exchange's commit, after the signing. One that
+//! committed first is read as such (`invalidated` true), which the core's
+//! finalizer refuses. The snapshot is read back, never rebuilt from the
+//! input: it is the row its ID names, and the finalizer compares it with
+//! the decision.
 //!
 //! # Values
 //!
@@ -80,14 +78,17 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use skyoauth_core::{
     approval::ObjectKey,
-    exchange::Dependencies,
+    exchange::{Authority, Dependencies},
     finish::{PolicyProfile, PolicySnapshot},
     issuance::Allowlist,
     opaque::{Opaque, Revision, ScopeToken},
 };
 use sqlx::{Postgres, Row, Transaction, postgres::PgRow, types::Json};
 
-use super::{RegistryError, authority::dimensions};
+use super::{
+    RegistryError,
+    authority::{dimensions, retried},
+};
 
 /// The domain tag of the snapshot digest.
 const DIGEST_TAG: &[u8] = b"skyoauth policy_revision wif v1";
@@ -120,15 +121,15 @@ const INSERT: &str = "INSERT INTO policy_revision (id, tenant_id, profile, resou
      ON CONFLICT (tenant_id, snapshot_digest) WHERE invalidated_at IS NULL DO NOTHING \
      RETURNING id";
 
-/// The live row of the tenant `$1` and the digest `$2`, locked.
+/// The live row of the tenant `$1` and the digest `$2`.
 const LIVE: &str = "SELECT id FROM policy_revision \
-     WHERE tenant_id = $1 AND snapshot_digest = $2 AND invalidated_at IS NULL FOR SHARE";
+     WHERE tenant_id = $1 AND snapshot_digest = $2 AND invalidated_at IS NULL";
 
-/// The row `$1`, locked.
+/// The row `$1`.
 const READ_BACK: &str = "SELECT id, tenant_id, profile, resource_server_id, \
          dependency_revisions, selected_binding_id, grant_id, human_access_policy_id, \
          effective_scopes, effective_constraints, invalidated_at IS NOT NULL AS invalidated \
-     FROM policy_revision WHERE id = $1 FOR SHARE";
+     FROM policy_revision WHERE id = $1";
 
 /// Why [`resolve_policy_revision`] gave no snapshot. Its `Display` and
 /// `Debug` name no value.
@@ -137,8 +138,9 @@ pub enum PolicyRevisionError {
     /// A value the row cannot be written with, named (see the module docs,
     /// "Values"); no statement ran.
     Unwritable(&'static str),
-    /// The live row was invalidated each time it was found: roll the
-    /// transaction back and run it again, as for [`RegistryError::Retry`].
+    /// The decision's dependencies are not the authority's rows, or no live
+    /// row was found in three rounds: roll the transaction back and run it
+    /// again, as for [`RegistryError::Retry`].
     Moved,
     /// The row read back holds a value the core cannot hold, its column
     /// named.
@@ -151,7 +153,11 @@ pub enum PolicyRevisionError {
 impl PolicyRevisionError {
     /// Whether the caller runs the whole transaction again.
     pub fn is_retry(&self) -> bool {
-        matches!(self, Self::Moved | Self::Store(RegistryError::Retry(_)))
+        match self {
+            Self::Moved => true,
+            Self::Store(err) => retried(err),
+            _ => false,
+        }
     }
 }
 
@@ -161,7 +167,7 @@ impl fmt::Display for PolicyRevisionError {
             Self::Unwritable(field) => {
                 write!(f, "the policy snapshot's {field} cannot be stored")
             }
-            Self::Moved => f.write_str("the policy snapshot's live row was invalidated"),
+            Self::Moved => f.write_str("the policy snapshot's authority moved"),
             Self::Unreadable(column) => {
                 write!(
                     f,
@@ -202,9 +208,9 @@ struct Encoded {
 
 /// Resolves or writes the `wif` policy snapshot of a decision whose
 /// dependencies are `dependencies`, its scopes `scopes` and constraints
-/// `constraints` (the candidate's), and reads it back, locked, in
-/// `transaction` (see the module docs). `new_id` is the ID of the row if
-/// one is inserted.
+/// `constraints` (the candidate's), and reads it back, in `transaction`,
+/// which read `authority` (see the module docs). `new_id` is the ID of the
+/// row if one is inserted.
 ///
 /// # Errors
 ///
@@ -215,12 +221,16 @@ struct Encoded {
 pub async fn resolve_policy_revision(
     transaction: &mut Transaction<'_, Postgres>,
     new_id: &str,
+    authority: &Authority,
     dependencies: &Dependencies,
     scopes: &[ScopeToken],
     constraints: &Allowlist,
 ) -> Result<PolicySnapshot, PolicyRevisionError> {
     let new_id = id(new_id.as_bytes(), "id")?;
     let row = encode(dependencies, scopes, constraints)?;
+    if !current(dependencies, authority) {
+        return Err(PolicyRevisionError::Moved);
+    }
     let mut resolved = None;
     for _ in 0..ROUNDS {
         let inserted: Option<String> = sqlx::query_scalar(INSERT)
@@ -254,7 +264,102 @@ pub async fn resolve_policy_revision(
         .bind(&resolved)
         .fetch_one(&mut **transaction)
         .await?;
-    snapshot(&read)
+    let found = snapshot(&read)?;
+    if !holds(&read, &row)? {
+        return Err(PolicyRevisionError::Unreadable("snapshot_digest"));
+    }
+    Ok(found)
+}
+
+/// Whether every dependency is the row of `authority` at its revision.
+fn current(dependencies: &Dependencies, authority: &Authority) -> bool {
+    fn is<A, B>(key: &ObjectKey<A>, row: Option<(&Opaque<B>, &Revision)>) -> bool {
+        row.is_some_and(|(id, revision)| id.bytes == key.id.bytes && revision.0 == key.revision.0)
+    }
+    let service = match (&dependencies.service, &dependencies.service_principal) {
+        (Some(service), Some(principal)) => {
+            is(
+                service,
+                authority
+                    .service
+                    .as_ref()
+                    .map(|row| (&row.id, &row.revision)),
+            ) && is(
+                principal,
+                authority
+                    .service_principal
+                    .as_ref()
+                    .map(|row| (&row.id, &row.revision)),
+            )
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    service
+        && is(
+            &dependencies.tenant,
+            authority
+                .tenant
+                .as_ref()
+                .map(|row| (&row.id, &row.revision)),
+        )
+        && is(
+            &dependencies.source,
+            authority
+                .source
+                .as_ref()
+                .map(|row| (&row.id, &row.revision)),
+        )
+        && is(
+            &dependencies.grant,
+            authority.grant.as_ref().map(|row| (&row.id, &row.revision)),
+        )
+        && is(
+            &dependencies.actor,
+            authority.actor.as_ref().map(|row| (&row.id, &row.revision)),
+        )
+        && authority.bindings.iter().any(|row| {
+            is(
+                &dependencies.binding,
+                Some((&row.binding.id, &row.binding.revision)),
+            )
+        })
+        && is(
+            &dependencies.resource_server,
+            authority
+                .resource_server
+                .as_ref()
+                .map(|row| (&row.id, &row.revision)),
+        )
+        && is(
+            &dependencies.assignment,
+            authority
+                .assignment
+                .as_ref()
+                .map(|row| (&row.id, &row.revision)),
+        )
+}
+
+/// Whether the stored row `read` holds what `row` writes.
+fn holds(read: &PgRow, row: &Encoded) -> Result<bool, PolicyRevisionError> {
+    let text = |column: &'static str| {
+        read.try_get::<Option<String>, _>(column)
+            .map_err(|_| PolicyRevisionError::Unreadable(column))
+    };
+    let jsonb = |column: &'static str| {
+        read.try_get::<Json<Value>, _>(column)
+            .map(|json| json.0)
+            .map_err(|_| PolicyRevisionError::Unreadable(column))
+    };
+    Ok(text("tenant_id")?.as_deref() == Some(row.tenant.as_str())
+        && text("profile")?.as_deref() == Some("wif")
+        && text("resource_server_id")?.as_deref() == Some(row.resource_server.as_str())
+        && text("selected_binding_id")?.as_deref() == Some(row.binding.as_str())
+        && text("grant_id")?.as_deref() == Some(row.grant.as_str())
+        && text("human_access_policy_id")?.is_none()
+        && jsonb("dependency_revisions")? == row.dependencies
+        && jsonb("effective_scopes")? == json!(row.scopes)
+        && jsonb("effective_constraints")? == row.constraints)
 }
 
 /// `bytes` as text: UTF-8 without a NUL, which `text` and `jsonb` cannot

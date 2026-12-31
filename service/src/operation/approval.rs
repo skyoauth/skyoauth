@@ -56,12 +56,13 @@ use crate::algorithm_enforcement::{
 use crate::jwk::{Algorithm, ValidatedKeyset};
 use crate::persistence::registry::{
     AdminRole, AdminRoleBinding, AdministrativeOperation, ApprovalAuthority, AuditActor,
-    AuthorizedOperator, GrantMode, JsonObject, NewAdministrativeOperation, NewAuditEvent,
-    NewEgressAllowlistEntry, NewTrustKeyset, OperatorRequest, OperatorScope, RegistryError, Status,
-    TrustKeysetChanges, append_audit_event, authorize_approval_locked, authorize_operator,
-    authorize_operator_locked, consume_administrative_operation, create_trust_keyset,
-    credential_key_policy, floor_to_microsecond, insert_administrative_operation,
-    lock_administrative_operation, revoke_administrative_operation, update_trust_keyset,
+    AuthorityScope, AuthorizedOperator, GrantMode, JsonObject, NewAdministrativeOperation,
+    NewAuditEvent, NewEgressAllowlistEntry, NewTrustKeyset, OperatorRequest, OperatorScope,
+    RegistryError, Status, TrustKeysetChanges, append_audit_event, authorize_approval_locked,
+    authorize_operator, authorize_operator_locked, consume_administrative_operation,
+    create_trust_keyset, credential_key_policy, floor_to_microsecond,
+    insert_administrative_operation, lock_administrative_operation, lock_authority_write,
+    revoke_administrative_operation, update_trust_keyset,
 };
 use crate::trust::{
     KeysetWriteError, NewKeysetVersion,
@@ -301,6 +302,33 @@ impl Header {
             return Err(ApprovalError::SelfApproval);
         }
         self.kind()
+    }
+}
+
+/// Whether an approval of `kind` writes a row the exchange reads.
+fn writes_authority(kind: OperationKind) -> bool {
+    match kind {
+        OperationKind::TrustKeysetVersionCreate
+        | OperationKind::TrustKeysetVersionEnable
+        | OperationKind::TrustSourceCreate
+        | OperationKind::TrustSourceUpdate
+        | OperationKind::ServiceGrantCreate
+        | OperationKind::ServiceGrantUpdate
+        | OperationKind::ServiceGrantDelete
+        | OperationKind::ServiceGrantBindingAdd
+        | OperationKind::ServiceGrantAudienceAdd
+        | OperationKind::PrincipalBindingCreate
+        | OperationKind::PrincipalBindingUpdate
+        | OperationKind::PrincipalBindingDelete
+        | OperationKind::TrustKeysetCreate
+        | OperationKind::TrustKeysetEnable => true,
+        OperationKind::InstanceSecurityPolicyUpdate
+        | OperationKind::OperatorEnroll
+        | OperationKind::OperatorCredentialAdd
+        | OperationKind::OperatorRoleBindingCreate
+        | OperationKind::OperatorRoleBindingEnable
+        | OperationKind::EgressAllowlistEntryCreate
+        | OperationKind::EgressAllowlistEntryEnable => false,
     }
 }
 
@@ -747,6 +775,13 @@ async fn approve_steps(
             }
             CredentialKey::Unavailable => true,
         };
+    // Step 3, a kind that writes rows of the exchange's authority: the
+    // tenant's authority key, before any row of those tables is locked.
+    if let Some(tenant_id) = &header.tenant_id
+        && writes_authority(kind)
+    {
+        lock_authority_write(transaction, AuthorityScope::Tenant(tenant_id)).await?;
+    }
     // Step 3, a binding enable only: the binding it updates FOR NO KEY
     // UPDATE, before the operation row, in the `0005` order of the tables
     // (`admin_role_binding` before `administrative_operation`). The ID is

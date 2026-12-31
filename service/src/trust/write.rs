@@ -27,6 +27,7 @@ use crate::persistence::registry::{
     append_audit_event, authorize_operator_locked, authorize_roles_locked,
     lock_instance_security_policy_shared, share_available_signature_algorithm_policy,
 };
+use crate::persistence::registry::{AuthorityScope, lock_authority_write};
 
 /// Step 0: the transaction's isolation level.
 const TRANSACTION_ISOLATION: &str = "SELECT current_setting('transaction_isolation')";
@@ -93,13 +94,15 @@ pub(super) async fn authorize_trust_admin<E: WriteError>(
         scope: OperatorScope::Tenant(tenant_id),
         role: AdminRole::TrustAdmin,
     };
-    match authorize_operator_locked(transaction, &request).await? {
-        Some(operator) => Ok(Requester {
-            admin_id: operator.admin_id,
-            credential_id: operator.credential_id,
-        }),
-        None => Err(E::UNAUTHORIZED),
-    }
+    let Some(operator) = authorize_operator_locked(transaction, &request).await? else {
+        return Err(E::UNAUTHORIZED);
+    };
+    // Every write that follows is of the tenant's rows.
+    lock_authority_write(transaction, AuthorityScope::Tenant(tenant_id)).await?;
+    Ok(Requester {
+        admin_id: operator.admin_id,
+        credential_id: operator.credential_id,
+    })
 }
 
 /// The requester of a gated trust write as request step 1 authorized it:
@@ -155,6 +158,7 @@ pub(crate) async fn authorize_gated_identity<E: WriteError>(
         .await?
         .filter(|held| held.holds(0))
         .ok_or(E::UNAUTHORIZED)?;
+    lock_authority_write(transaction, AuthorityScope::Tenant(tenant_id)).await?;
     Ok(GatedRequester {
         security_admin: held.holds(1),
         requester: Requester {

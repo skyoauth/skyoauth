@@ -608,7 +608,8 @@ async fn no_snapshot_is_ever_deleted_or_truncated() {
     // Every guard fires in replica mode too.
     let triggers: Vec<(String, String)> = sqlx::query_as(
         "SELECT tgname::text, tgenabled::text FROM pg_trigger \
-         WHERE tgrelid = 'policy_revision'::regclass AND NOT tgisinternal ORDER BY tgname",
+         WHERE tgrelid = 'policy_revision'::regclass AND NOT tgisinternal \
+             AND tgname !~ '_authority_(key|lock)$' ORDER BY tgname",
     )
     .fetch_all(&pool)
     .await
@@ -718,10 +719,12 @@ async fn the_runtime_role_selects_and_inserts_snapshots_only() {
         assert_eq!(refusal(&runtime, sql).await.0, "42501", "{sql}");
     }
     // A referenced grant's delete fails on the foreign key, not a privilege:
-    // the check runs as the table's owner.
+    // the check runs as the table's owner. The deletes hold the tenant's
+    // authority key, as `0021` asks of the runtime role.
     refused(
         &runtime,
-        "DELETE FROM service_grant_binding WHERE grant_id = 'grt_off'; \
+        "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_a')); \
+         DELETE FROM service_grant_binding WHERE grant_id = 'grt_off'; \
          DELETE FROM service_grant_resource_server WHERE grant_id = 'grt_off'; \
          DELETE FROM service_grant WHERE id = 'grt_off'",
         "23503",

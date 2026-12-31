@@ -308,6 +308,7 @@ async fn finalize(
     resolve_policy_revision(
         transaction,
         new_id,
+        &authority,
         &dependencies(&authority),
         &scopes(&["read"]),
         &project(&["p1"]),
@@ -595,61 +596,72 @@ async fn a_value_the_core_cannot_hold_refuses_the_read() {
 }
 
 /// The writers of the rows of the authority and of the snapshot, each as
-/// the statements of its place in the gated order: the tenant row
-/// `FOR SHARE` where the writer takes it, then its row.
+/// the statements of its place in the gated order: its authority key
+/// (`ten_a`'s, or the instance's), the tenant row `FOR SHARE` where the
+/// writer takes it, then its row.
 const WRITERS: [(&str, &str); 10] = [
     (
         "grant",
-        "SELECT 1 FROM tenant WHERE id = 'ten_a' FOR SHARE; \
+        "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_a')); \
+         SELECT 1 FROM tenant WHERE id = 'ten_a' FOR SHARE; \
          UPDATE service_grant SET max_ttl = max_ttl - 1, revision = revision + 1 \
          WHERE id = 'grt_deleg'",
     ),
     (
         "binding",
-        "SELECT 1 FROM tenant WHERE id = 'ten_a' FOR SHARE; \
+        "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_a')); \
+         SELECT 1 FROM tenant WHERE id = 'ten_a' FOR SHARE; \
          UPDATE principal_binding SET status = 'disabled', revision = revision + 1 \
          WHERE id = 'bnd_1'",
     ),
     (
         "source",
-        "SELECT 1 FROM tenant WHERE id = 'ten_a' FOR SHARE; \
+        "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_a')); \
+         SELECT 1 FROM tenant WHERE id = 'ten_a' FOR SHARE; \
          SELECT 1 FROM trust_source WHERE id = 'src_up' FOR NO KEY UPDATE; \
          UPDATE trust_source SET status = 'disabled', revision = revision + 1 \
          WHERE id = 'src_up'",
     ),
     (
         "keyset version disable",
-        "SELECT 1 FROM trust_keyset WHERE id = 'ks_a' FOR NO KEY UPDATE; \
+        "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_a')); \
+         SELECT 1 FROM trust_keyset WHERE id = 'ks_a' FOR NO KEY UPDATE; \
          UPDATE trust_keyset_version SET status = 'disabled', revision = revision + 1 \
          WHERE id = 'ksv_1'",
     ),
     (
         "tenant status",
-        "UPDATE tenant SET status = 'disabled', revision = revision + 1 WHERE id = 'ten_a'",
+        "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_a')); \
+         UPDATE tenant SET status = 'disabled', revision = revision + 1 WHERE id = 'ten_a'",
     ),
     (
         "assignment",
-        "UPDATE audience_tenant_assignment SET status = 'disabled', revision = revision + 1 \
+        "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_a')); \
+         UPDATE audience_tenant_assignment SET status = 'disabled', revision = revision + 1 \
          WHERE id = 'ata_1'",
     ),
     (
         "resource server",
-        "UPDATE resource_server SET status = 'disabled', revision = revision + 1 \
+        "SELECT pg_advisory_xact_lock(1397446985, 0); \
+         UPDATE resource_server SET status = 'disabled', revision = revision + 1 \
          WHERE id = 'rs_1'",
     ),
     (
         "service identity",
-        "SELECT 1 FROM tenant WHERE id = 'ten_a' FOR SHARE; \
+        "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_a')); \
+         SELECT 1 FROM tenant WHERE id = 'ten_a' FOR SHARE; \
          UPDATE service_identity SET status = 'disabled', revision = revision + 1 \
          WHERE id = 'svc_1'",
     ),
     (
         "principal",
-        "UPDATE principal SET status = 'disabled', revision = revision + 1 WHERE id = 'wld_a'",
+        "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_a')); \
+         UPDATE principal SET status = 'disabled', revision = revision + 1 WHERE id = 'wld_a'",
     ),
     (
         "snapshot invalidation",
-        "UPDATE policy_revision SET invalidated_at = statement_timestamp() \
+        "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_a')); \
+         UPDATE policy_revision SET invalidated_at = statement_timestamp() \
          WHERE invalidated_at IS NULL",
     ),
 ];
@@ -714,9 +726,8 @@ async fn a_writer_waits_for_the_finalize_transaction_until_it_ends() {
 }
 
 /// A write committed before the read is read; one the read waited for is
-/// read as it committed (`READ COMMITTED`); a grant whose allowed bindings
-/// changed while the read waited is `Moved`, a retry, and the read run
-/// again sees the new list.
+/// read as it committed (`READ COMMITTED`), a grant's changed list of
+/// allowed bindings included.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_read_sees_every_write_committed_before_its_locks() {
@@ -740,8 +751,8 @@ async fn the_read_sees_every_write_committed_before_its_locks() {
     assert!(!enabled(&first.status) && first.binding.revision.0 == 2);
     tx.rollback().await.unwrap();
 
-    // Waited for: the read blocks at the grant row, then reads the grant as
-    // the writer committed it.
+    // Waited for: the read blocks at the writer's key, then reads the grant
+    // as the writer committed it.
     let mut writer = db.owner.begin().await.unwrap();
     let writer_pid = backend_pid(&mut writer).await;
     sqlx::raw_sql(
@@ -779,16 +790,7 @@ async fn the_read_sees_every_write_committed_before_its_locks() {
         wait_until_blocked(&db.owner, exchange_pid, writer_pid).await;
         writer.commit().await.unwrap();
     });
-    let err = read.err().unwrap();
-    assert!(
-        matches!(err, AuthorityError::Moved) && err.is_retry(),
-        "{err}"
-    );
-    tx.rollback().await.unwrap();
-    let mut tx = db.exchange.begin().await.unwrap();
-    let authority = read_authority(&mut tx, &keys("src_ci", "grt_direct", "api-1"))
-        .await
-        .unwrap();
+    let authority = read.unwrap();
     assert_eq!(authority.bindings.len(), 5);
     assert_eq!(
         texts(&authority.grant.unwrap().allowed_binding_ids),
@@ -798,10 +800,10 @@ async fn the_read_sees_every_write_committed_before_its_locks() {
     db.drop().await;
 }
 
-/// The writers of the gated order that hold a row the read locks, each
-/// started first and holding its rows (the keyset version disable both of
-/// its rows, the keyset before the version), and each started after the
-/// read holds every lock: in every case one waits for the other and both
+/// The writers of the gated order, each started first and holding its key
+/// and its rows (the keyset version disable both of its rows, the keyset
+/// before the version), and each started after the read holds its keys: in
+/// every case one waits for the other and both
 /// finish, with no deadlock (`40P01`) detected.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
@@ -943,6 +945,7 @@ async fn concurrent_resolvers_of_one_snapshot_converge() {
     resolve_policy_revision(
         &mut first,
         "pr_3",
+        &authority,
         &dependencies(&authority),
         &scopes(&["read"]),
         &project(&["p2"]),
@@ -958,7 +961,7 @@ async fn concurrent_resolvers_of_one_snapshot_converge() {
         project(&["p2"]),
     );
     let (taken, ()) = tokio::join!(
-        resolve_policy_revision(&mut second, "pr_4", &named, &read, &constraints),
+        resolve_policy_revision(&mut second, "pr_4", &authority, &named, &read, &constraints),
         async {
             wait_until_blocked(&db.owner, second_pid, first_pid).await;
             first.rollback().await.unwrap();
@@ -977,6 +980,7 @@ async fn concurrent_resolvers_of_one_snapshot_converge() {
             let snapshot = resolve_policy_revision(
                 &mut tx,
                 &format!("pr_many_{resolver}"),
+                &authority,
                 &dependencies(&authority),
                 &scopes(&["read"]),
                 &project(&["p1", "p2"]),
@@ -1032,6 +1036,280 @@ async fn concurrent_resolvers_of_one_snapshot_converge() {
     db.drop().await;
 }
 
+/// Every table the finalize transaction reads or writes carries both
+/// triggers of `0021`, enabled always. The tables are the ones the backend
+/// holds a lock on, so a read added later is checked too.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn every_table_of_the_finalize_transaction_is_guarded() {
+    let db = Db::seeded().await;
+    let mut tx = db.exchange.begin().await.unwrap();
+    finalize(&mut tx, "pr_1").await.unwrap();
+    let pid = backend_pid(&mut tx).await;
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT c.relname::text FROM pg_locks l \
+         JOIN pg_class c ON c.oid = l.relation \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE l.pid = $1 AND l.locktype = 'relation' AND c.relkind = 'r' \
+             AND n.nspname = 'public' ORDER BY 1",
+    )
+    .bind(pid)
+    .fetch_all(&db.owner)
+    .await
+    .unwrap();
+    // The thirteen the read takes rows of, and `policy_revision`.
+    assert!(tables.len() >= 14, "{tables:?}");
+    for table in &tables {
+        let triggers: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_trigger WHERE tgrelid = $1::regclass \
+             AND tgenabled = 'A' AND tgname IN ($1 || '_authority_key', $1 || '_authority_lock')",
+        )
+        .bind(table)
+        .fetch_one(&db.owner)
+        .await
+        .unwrap();
+        assert_eq!(triggers, 2, "{table} is not guarded");
+    }
+    tx.rollback().await.unwrap();
+    db.drop().await;
+}
+
+/// A role that does not own the tables writes a row only holding its key:
+/// its tenant's or the instance's, and for a resource server the
+/// instance's.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_write_without_its_key_is_refused() {
+    let mut db = Db::seeded().await;
+    let runtime = db.db.runtime_pool().await;
+    const TENANT: &str =
+        "UPDATE tenant SET status = 'disabled', revision = revision + 1 WHERE id = 'ten_a'";
+    const SERVER: &str = "UPDATE resource_server SET status = 'disabled', revision = revision + 1 \
+         WHERE id = 'rs_1'";
+    const OWN: &str = "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_a'))";
+    const OTHER: &str = "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_b'))";
+    const SHARED: &str = "SELECT pg_advisory_xact_lock_shared(1397446996, hashtext('ten_a'))";
+    const INSTANCE: &str = "SELECT pg_advisory_xact_lock(1397446985, 0)";
+    for (held, write, allowed) in [
+        (None, TENANT, false),
+        (Some(OTHER), TENANT, false),
+        (Some(SHARED), TENANT, false),
+        (Some(OWN), TENANT, true),
+        (Some(INSTANCE), TENANT, true),
+        (None, SERVER, false),
+        (Some(OWN), SERVER, false),
+        (Some(INSTANCE), SERVER, true),
+    ] {
+        let mut tx = runtime.begin().await.unwrap();
+        if let Some(held) = held {
+            sqlx::query(held).execute(&mut *tx).await.unwrap();
+        }
+        let written = sqlx::query(write).execute(&mut *tx).await;
+        match written {
+            Ok(done) => assert!(allowed && done.rows_affected() == 1, "{held:?} {write}"),
+            Err(err) => {
+                let code = err.as_database_error().and_then(|err| err.code());
+                assert!(
+                    !allowed && code.as_deref() == Some("SK001"),
+                    "{held:?} {write}: {err}"
+                );
+            }
+        }
+        tx.rollback().await.unwrap();
+    }
+    runtime.close().await;
+    db.drop().await;
+}
+
+/// A queued writer is served before a later exchange, so overlapping
+/// exchanges cannot hold it off; and an exchange gives up on a key it
+/// cannot get, as a retry.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_later_exchange_waits_behind_a_queued_writer() {
+    let db = Db::seeded().await;
+    let (_, disable) = WRITERS[4];
+    let mut first = db.exchange.begin().await.unwrap();
+    let first_pid = backend_pid(&mut first).await;
+    finalize(&mut first, "pr_1").await.unwrap();
+    let mut writer = db.owner.acquire().await.unwrap();
+    let writer_pid = backend_pid(&mut writer).await;
+    let mut second = db.exchange.begin().await.unwrap();
+    let second_pid = backend_pid(&mut second).await;
+    let keys = every_row();
+    let (written, read) = tokio::join!(sqlx::raw_sql(disable).execute(&mut *writer), async {
+        wait_until_blocked(&db.owner, writer_pid, first_pid).await;
+        let (read, ()) = tokio::join!(read_authority(&mut second, &keys), async {
+            wait_until_blocked(&db.owner, second_pid, writer_pid).await;
+            first.commit().await.unwrap();
+        });
+        read
+    });
+    written.unwrap();
+    assert!(!enabled(&read.unwrap().tenant.unwrap().status));
+    second.rollback().await.unwrap();
+
+    // A writer that does not finish: the exchange's lock timeout ends it.
+    let mut holding = db.owner.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_a'))")
+        .execute(&mut *holding)
+        .await
+        .unwrap();
+    let mut tx = db.exchange.begin().await.unwrap();
+    let err = read_authority(&mut tx, &keys).await.err().unwrap();
+    assert!(err.is_retry(), "{err}");
+    tx.rollback().await.unwrap();
+    holding.rollback().await.unwrap();
+    drop(writer);
+    db.drop().await;
+}
+
+/// The read takes only the keyset of its own source, and reads nothing for
+/// an identifier no column can hold.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_read_takes_no_other_keyset_and_no_unstorable_identifier() {
+    let db = Db::seeded().await;
+    sqlx::raw_sql(
+        "INSERT INTO trust_keyset VALUES ('ks_other', 'ten_a', 'keys-other', 'enabled'); \
+         INSERT INTO trust_keyset_version \
+             (id, tenant_id, keyset_id, public_jwks, fingerprint, effective_at, expires_at, \
+              status, provenance) \
+         SELECT 'ksv_other', tenant_id, 'ks_other', public_jwks, 'fp-other', effective_at, \
+             expires_at, status, provenance FROM trust_keyset_version WHERE id = 'ksv_1'",
+    )
+    .execute(&db.owner)
+    .await
+    .unwrap();
+    let mut tx = db.exchange.begin().await.unwrap();
+    let other = AuthorityKeys {
+        uploaded_key: Some(UploadedKey {
+            keyset_id: "ks_other",
+            version_id: "ksv_other",
+        }),
+        ..every_row()
+    };
+    let authority = read_authority(&mut tx, &other).await.unwrap();
+    assert!(authority.source.is_some());
+    assert!(authority.keyset.is_none() && authority.key_version.is_none());
+    let authority = read_authority(&mut tx, &keys("src_ci\0", "grt_direct", "api-1"))
+        .await
+        .unwrap();
+    assert!(authority.tenant.is_none() && authority.source.is_none());
+    tx.rollback().await.unwrap();
+    db.drop().await;
+}
+
+/// A decision on rows the authority does not hold at their revisions is
+/// `Moved`, and a stored row that differs from the decision's under its
+/// digest is unreadable.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_stale_decision_and_an_altered_row_are_refused() {
+    let db = Db::seeded().await;
+    let mut tx = db.exchange.begin().await.unwrap();
+    let authority = read_authority(&mut tx, &every_row()).await.unwrap();
+    let mut stale = dependencies(&authority);
+    stale.grant.revision = Revision(stale.grant.revision.0 + 1);
+    let err = resolve_policy_revision(
+        &mut tx,
+        "pr_stale",
+        &authority,
+        &stale,
+        &scopes(&["read"]),
+        &project(&["p1"]),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(err, PolicyRevisionError::Moved) && err.is_retry());
+    finalize(&mut tx, "pr_1").await.unwrap();
+    tx.commit().await.unwrap();
+
+    sqlx::raw_sql(
+        "ALTER TABLE policy_revision DISABLE TRIGGER USER; \
+         UPDATE policy_revision SET effective_scopes = '[\"write\"]' WHERE id = 'pr_1'",
+    )
+    .execute(&db.owner)
+    .await
+    .unwrap();
+    let mut tx = db.exchange.begin().await.unwrap();
+    let err = finalize(&mut tx, "pr_2").await.err().unwrap();
+    assert!(
+        matches!(err, PolicyRevisionError::Unreadable("snapshot_digest")),
+        "{err}"
+    );
+    tx.rollback().await.unwrap();
+    db.drop().await;
+}
+
+/// The files of `service/src` with a statement that writes a table of the
+/// authority. A new one takes the key of what it writes
+/// (`lock_authority_write`) before its first row lock, and a test drives it
+/// as the runtime role, which `0021` refuses without the key.
+#[test]
+fn the_files_that_write_the_authority_are_reviewed() {
+    const REVIEWED: [&str; 7] = [
+        "admin/workload.rs",
+        "persistence/registry/audience.rs",
+        "persistence/registry/grant.rs",
+        "persistence/registry/policy_revision.rs",
+        "persistence/registry/tenant.rs",
+        "persistence/registry/trust.rs",
+        "trust/source.rs",
+    ];
+    const TABLES: [&str; 14] = [
+        "tenant",
+        "resource_server",
+        "audience_tenant_assignment",
+        "principal",
+        "principal_binding",
+        "service_grant",
+        "service_grant_binding",
+        "service_grant_resource_server",
+        "service_identity",
+        "service_identity_resource_server",
+        "trust_keyset",
+        "trust_keyset_version",
+        "trust_source",
+        "policy_revision",
+    ];
+    fn writes(source: &str) -> bool {
+        // Test modules seed rows as the owner.
+        let source = source.split("\n#[cfg(test)]\nmod ").next().unwrap();
+        let words: Vec<&str> = source
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|word| !word.is_empty())
+            .collect();
+        words.windows(3).any(|three| {
+            let table = match three {
+                ["INSERT", "INTO", table] | ["DELETE", "FROM", table] => table,
+                ["UPDATE", table, "SET"] => table,
+                _ => return false,
+            };
+            TABLES.contains(table)
+        })
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found = Vec::new();
+    let mut directories = vec![root.clone()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs")
+                && writes(&std::fs::read_to_string(&path).unwrap())
+            {
+                let name = path.strip_prefix(&root).unwrap();
+                found.push(name.to_str().unwrap().to_owned());
+            }
+        }
+    }
+    found.sort();
+    assert_eq!(found, REVIEWED);
+}
+
 /// The values a snapshot row cannot hold refuse before any statement, and
 /// the transaction stays usable.
 #[tokio::test]
@@ -1050,6 +1328,7 @@ async fn a_snapshot_the_row_cannot_hold_refuses_before_writing() {
     let err = resolve_policy_revision(
         &mut tx,
         "pr_x",
+        &authority,
         &dependencies(&authority),
         &scopes(&["read"]),
         &reserved,
@@ -1061,6 +1340,7 @@ async fn a_snapshot_the_row_cannot_hold_refuses_before_writing() {
     let err = resolve_policy_revision(
         &mut tx,
         "",
+        &authority,
         &dependencies(&authority),
         &scopes(&["read"]),
         &project(&["p1"]),

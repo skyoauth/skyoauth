@@ -127,7 +127,7 @@ async fn resource_server_catalog_pins_collation_triggers_and_search_path() {
                 coalesce(array_to_string(p.proconfig, ',') ~ '^search_path=pg_catalog, (.*, )?pg_temp$', false)
          FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_proc p ON p.oid = t.tgfoid
          WHERE NOT t.tgisinternal AND c.relnamespace = to_regnamespace(current_schema())
-           AND c.relname = ANY($1)",
+           AND c.relname = ANY($1) AND t.tgname !~ '_authority_(key|lock)$'",
     )
     .bind(&tables)
     .fetch_all(&pool)

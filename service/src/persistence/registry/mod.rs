@@ -475,6 +475,7 @@
 mod assertion;
 mod audience;
 mod authority;
+mod authority_lock;
 mod bootstrap;
 mod ceilings;
 mod error;
@@ -648,6 +649,7 @@ use operator::insert_admin_credential;
 // creates, and `crate::admin::operator` calls them all from its audited,
 // authorized writes (S5b); tests reach them through `test_support`.
 pub use authority::{AuthorityError, AuthorityKeys, UploadedKey, read_authority};
+pub(crate) use authority_lock::{AuthorityScope, lock_authority_write};
 pub(crate) use grant::binding_profiles_of_source;
 pub(crate) use operator::{
     create_admin_credential, create_admin_identity, create_admin_role_binding,

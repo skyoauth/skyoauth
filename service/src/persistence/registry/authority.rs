@@ -1,10 +1,10 @@
-//! The exchange's authority, read under row locks in the finalize
+//! The exchange's authority, read under its advisory locks in the finalize
 //! transaction (M2 WP6; the decision record, V2 and V3, "Outside"; T12.6,
 //! T21.4): [`read_authority`] reads every row the request and the grant
 //! name, and every row of the grant's allowed bindings, of one tenant, into
-//! the core's [`Authority`], each locked `FOR SHARE` in one fixed order, so
-//! that no admin write can change a row between the read and the signing
-//! of the token. The policy snapshot is resolved after it
+//! the core's [`Authority`], holding the locks every writer of those rows
+//! takes, so that no admin write can change a row between the read and the
+//! signing of the token. The policy snapshot is resolved after it
 //! ([`resolve_policy_revision`](super::resolve_policy_revision)). Nothing
 //! calls either yet: the token route is a later change.
 //!
@@ -32,101 +32,32 @@
 //! - the resource server of the audience and its assignment to the tenant;
 //! - the keyset and the key version, when the caller names them.
 //!
+//! A keyset other than the source's own (`jwks_keyset_id`) is not the
+//! source's to verify with: the keyset and the version read as absent. A
+//! key that holds a NUL names no row.
+//!
 //! A source that does not exist names no tenant, so nothing else is read:
 //! every row is `None`, and the decision refuses the source (its rule 2)
 //! before it reads another row.
 //!
-//! # Locks and their order
+//! # Locks
 //!
-//! The read runs in the caller's transaction and takes, in this order, one
-//! statement each:
+//! The read runs in the caller's transaction, which must use
+//! `READ COMMITTED`. It first bounds the transaction (`lock_timeout` 2s,
+//! `statement_timeout` and `idle_in_transaction_session_timeout` 5s, for
+//! the rest of it), reads the source's tenant, which never changes (`0004`),
+//! and takes the instance key and the tenant's key shared (the module
+//! `authority_lock`). It locks no row.
 //!
-//! 1. the `tenant` row `FOR SHARE`;
-//! 2. the `0002` to `0004` rows `FOR SHARE`, tables by name ascending
-//!    byte-wise and the rows of a table by ID ascending
-//!    (`ORDER BY id COLLATE "C"`, the order `FOR SHARE` locks them in):
-//!    `audience_tenant_assignment` (the audience's, of the tenant),
-//!    `principal` (the grant's actor and target), `principal_binding`
-//!    (the grant's allowed bindings), `resource_server` (the audience's),
-//!    `service_grant`, `service_identity` (the grant's target),
-//!    `trust_keyset`, `trust_keyset_version`, `trust_source`;
-//! 3. then, unlocked, the list rows of the grant and of the service
-//!    identity (see "How the read is made");
-//! 4. and last, by [`resolve_policy_revision`](super::resolve_policy_revision),
-//!    the `policy_revision` row: its insert, whose foreign-key checks take
-//!    `FOR KEY SHARE` on rows already held `FOR SHARE`, and the row
-//!    `FOR SHARE`.
+//! Every writer of a row read here takes one of those keys exclusive before
+//! it writes, which `0021`'s triggers enforce, so no row changes while the
+//! transaction is open, and each statement after the keys, reading with a
+//! new snapshot, sees every write committed before them. The keys are
+//! queued: a writer that waits is served before an exchange that asks
+//! later, so overlapping exchanges cannot hold a disable off.
 //!
-//! This is the order of the gated tenant writes (migrations README, "The
-//! order of the gated tenant writes", items 4 and 5): the tenant row first
-//! and `FOR SHARE`, never again in a stronger mode, then the domain rows by
-//! table name. It cannot deadlock against the registry's writers:
-//!
-//! - A deadlock is a cycle of waits. The read takes only `FOR SHARE`
-//!   (and `FOR KEY SHARE`, which a `FOR SHARE` it holds covers), which
-//!   conflicts only with `FOR NO KEY UPDATE` and `FOR UPDATE`: a writer's
-//!   `UPDATE`, compare-and-set or `DELETE`, or its explicit lock. So the
-//!   read waits only at a row a writer holds in one of those modes, and a
-//!   writer waits for the read only to take such a lock on a row the read
-//!   holds. A cycle needs a writer that holds one row in such a mode and
-//!   then waits for another the read holds, which the read locks before
-//!   the first: a writer with two such locks, in the other order.
-//! - Every writer of these tables takes at most one such row, after its
-//!   own `tenant` row `FOR SHARE`, which does not conflict with the read's:
-//!   a grant update, delete or list-set change (the grant), a binding
-//!   update or delete (the binding), a source update (the source, then
-//!   egress allowlist entries `FOR SHARE`, which the read does not lock),
-//!   a resource server or action write (the server), an assignment, a
-//!   principal or a service identity write, a keyset write (the keyset).
-//!   The one writer with two is a keyset version write (an enable or a
-//!   disable, at once or at its approve): `trust_keyset`
-//!   `FOR NO KEY UPDATE`, then the `trust_keyset_version` row, the order
-//!   the read takes them in.
-//! - A tenant status write locks the `tenant` row in such a mode: it waits
-//!   for the read's `FOR SHARE`, or the read for it, before the read holds
-//!   any other row.
-//! - The foreign-key checks of every insert and the audit append take
-//!   `FOR KEY SHARE`, and the `0010` assignment guard `FOR SHARE`; neither
-//!   conflicts with the read's locks. A grant delete deletes its list rows,
-//!   which the read does not lock.
-//! - Two reads never wait for each other: `FOR SHARE` does not conflict
-//!   with itself. Two exchanges wait for each other only at the insert of
-//!   one policy snapshot, where the later waits for the earlier's
-//!   transaction, which holds only shared locks.
-//! - A future writer that invalidates policy snapshots must lock the
-//!   dependency row it changes, or the tenant row, before the
-//!   `policy_revision` rows, and no domain row after one, since the read
-//!   locks the snapshot last.
-//!
-//! Every lock is held until the transaction ends, so a writer of any row
-//! read waits for the commit or the rollback, after the signing. A writer
-//! that committed before a lock is seen: under `READ COMMITTED`, which the
-//! transaction must use, each statement reads with a new snapshot, and a
-//! row locked after a wait is read as the write committed it. Under
-//! `REPEATABLE READ` or `SERIALIZABLE` such a row fails the statement with
-//! `40001`, [`RegistryError::Retry`].
-//!
-//! # How the read is made
-//!
-//! The rows to lock depend on rows read later in the order (the grant names
-//! its actor and bindings), so a first statement finds them without a lock:
-//! the source's tenant, the grant of that tenant (its actor, its target and
-//! its allowed bindings) and the resource server of the audience. The
-//! locks follow, in the order above, and the list rows (the grant's
-//! bindings and audiences, the service identity's audiences) are read in a
-//! statement after them: a list row changes only with its owner's
-//! revision, in the same statement as the owner's `UPDATE`, which the
-//! owner's `FOR SHARE` blocks, and a later statement sees every list change
-//! committed before the lock. A list is never read in the statement that
-//! locks its owner, whose subqueries would read the statement's snapshot,
-//! not the row as locked.
-//!
-//! If the locked rows are not those the first statement named (a grant that
-//! appeared or went, another actor, target or set of allowed bindings, a
-//! server of another audience), the read is [`AuthorityError::Moved`]: the
-//! rows it holds are not the rows to hold, and locking more out of order
-//! could deadlock. The caller rolls the transaction back and runs it again
-//! from its start, as for [`RegistryError::Retry`].
+//! A statement that waits or runs longer than its bound fails, and
+//! [`AuthorityError::is_retry`] says to run the transaction again.
 //!
 //! # Values
 //!
@@ -172,7 +103,8 @@ use crate::admin::constraint_schema;
 
 use super::{
     ActivationState, AssertionProfile, BindingProfile, GrantMode, PrincipalKind, Profile,
-    RegistryError, ReplayMode, Status, TrustSourceKind, UNREADABLE_MICROSECONDS, micros,
+    RegistryError, ReplayMode, Status, TrustSourceKind, UNREADABLE_MICROSECONDS,
+    authority_lock::lock_authority_read, micros,
 };
 
 /// What the request and the verified evidence name, by which
@@ -201,10 +133,6 @@ pub struct UploadedKey<'a> {
 /// name no value of a row or of the request.
 #[derive(Debug)]
 pub enum AuthorityError {
-    /// A row moved between the statement that found the rows to lock and
-    /// the locks (see the module docs, "How the read is made"): roll the
-    /// transaction back and run it again, as for [`RegistryError::Retry`].
-    Moved,
     /// A stored value the core cannot hold (see the module docs, "Values").
     Unreadable {
         table: &'static str,
@@ -216,19 +144,17 @@ pub enum AuthorityError {
 }
 
 impl AuthorityError {
-    /// Whether the caller runs the whole transaction again: [`Self::Moved`],
-    /// or a statement that failed with [`RegistryError::Retry`].
+    /// Whether the caller runs the whole transaction again: a statement
+    /// that failed with [`RegistryError::Retry`], or ran into one of the
+    /// transaction's time bounds (see the module docs, "Locks").
     pub fn is_retry(&self) -> bool {
-        matches!(self, Self::Moved | Self::Store(RegistryError::Retry(_)))
+        matches!(self, Self::Store(err) if retried(err))
     }
 }
 
 impl fmt::Display for AuthorityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Moved => {
-                f.write_str("a row of the exchange's authority moved while it was locked")
-            }
             Self::Unreadable { table, column } => {
                 write!(f, "{table}.{column} holds a value the decision cannot take")
             }
@@ -241,7 +167,7 @@ impl std::error::Error for AuthorityError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Store(err) => Some(err),
-            Self::Moved | Self::Unreadable { .. } => None,
+            Self::Unreadable { .. } => None,
         }
     }
 }
@@ -252,9 +178,33 @@ impl From<sqlx::Error> for AuthorityError {
     }
 }
 
-/// The rows to lock, found without a lock. `$1` is the source, `$2` the
-/// grant and `$3` the audience. One row when the source exists.
-const DISCOVER: &str = "SELECT s.tenant_id, g.id IS NOT NULL AS grant_found, \
+/// Whether `err` is one to run the whole transaction again for: a
+/// serialization failure or a deadlock, or a time bound of [`BOUNDS`]
+/// (`lock_not_available`, `query_canceled`).
+pub(super) fn retried(err: &RegistryError) -> bool {
+    match err {
+        RegistryError::Retry(_) => true,
+        RegistryError::Other(err) => err
+            .as_database_error()
+            .and_then(|err| err.code())
+            .is_some_and(|code| matches!(code.as_ref(), "55P03" | "57014")),
+        _ => false,
+    }
+}
+
+/// The finalize transaction's time bounds, for the rest of it: the wait for
+/// a lock, one statement, and a pause between statements.
+const BOUNDS: &str = "SELECT set_config('lock_timeout', '2s', true), \
+     set_config('statement_timeout', '5s', true), \
+     set_config('idle_in_transaction_session_timeout', '5s', true)";
+
+/// `$1` the source: the tenant whose key to take. A source's tenant never
+/// changes.
+const SOURCE_TENANT: &str = "SELECT tenant_id FROM trust_source WHERE id = $1";
+
+/// The rows to read. `$1` is the source, `$2` the grant and `$3` the
+/// audience. One row when the source exists.
+const DISCOVER: &str = "SELECT s.tenant_id, s.jwks_keyset_id, \
          g.actor_principal_id, g.target_service_id, \
          ARRAY(SELECT l.binding_id FROM service_grant_binding l \
              WHERE l.tenant_id = s.tenant_id AND l.grant_id = $2 \
@@ -265,65 +215,63 @@ const DISCOVER: &str = "SELECT s.tenant_id, g.id IS NOT NULL AS grant_found, \
      WHERE s.id = $1";
 
 /// `$1` the tenant.
-const LOCK_TENANT: &str = "SELECT id, status, revision FROM tenant WHERE id = $1 FOR SHARE";
+const READ_TENANT: &str = "SELECT id, status, revision FROM tenant WHERE id = $1";
 
 /// `$1` the tenant, `$2` the resource server.
-const LOCK_ASSIGNMENT: &str = "SELECT id, resource_server_id, tenant_id, allowed_profiles, \
+const READ_ASSIGNMENT: &str = "SELECT id, resource_server_id, tenant_id, allowed_profiles, \
          allowed_scopes, constraint_versions, status, revision \
-     FROM audience_tenant_assignment WHERE tenant_id = $1 AND resource_server_id = $2 \
-     FOR SHARE";
+     FROM audience_tenant_assignment WHERE tenant_id = $1 AND resource_server_id = $2";
 
 /// `$1` the tenant, `$2` the principals' IDs.
-const LOCK_PRINCIPALS: &str = "SELECT id, tenant_id, kind, status, revision FROM principal \
-     WHERE tenant_id = $1 AND id = ANY($2) ORDER BY id COLLATE \"C\" FOR SHARE";
+const READ_PRINCIPALS: &str = "SELECT id, tenant_id, kind, status, revision FROM principal \
+     WHERE tenant_id = $1 AND id = ANY($2) ORDER BY id COLLATE \"C\"";
 
 /// `$1` the tenant, `$2` the bindings' IDs.
-const LOCK_BINDINGS: &str = "SELECT id, tenant_id, trust_source_id, profile, \
+const READ_BINDINGS: &str = "SELECT id, tenant_id, trust_source_id, profile, \
          claim_match_policy, workload_principal_id, status, revision \
      FROM principal_binding WHERE tenant_id = $1 AND id = ANY($2) \
-     ORDER BY id COLLATE \"C\" FOR SHARE";
+     ORDER BY id COLLATE \"C\"";
 
 /// `$1` the resource server.
-const LOCK_SERVER: &str = "SELECT id, audience, allowed_profiles, scopes, constraint_versions, \
+const READ_SERVER: &str = "SELECT id, audience, allowed_profiles, scopes, constraint_versions, \
          status, revision \
-     FROM resource_server WHERE id = $1 FOR SHARE";
+     FROM resource_server WHERE id = $1";
 
-/// `$1` the tenant, `$2` the grant. Its lists are read after the locks.
-const LOCK_GRANT: &str = concat!(
+/// `$1` the tenant, `$2` the grant.
+const READ_GRANT: &str = concat!(
     "SELECT id, tenant_id, actor_principal_id, target_service_id, mode, scopes, \
          default_scopes, resource_constraints, max_ttl, ",
     micros!("valid_until"),
     ", status, activation_state, revision \
-     FROM service_grant WHERE tenant_id = $1 AND id = $2 FOR SHARE"
+     FROM service_grant WHERE tenant_id = $1 AND id = $2"
 );
 
-/// `$1` the tenant, `$2` the service identity. Its list is read after the
-/// locks.
-const LOCK_SERVICE: &str = "SELECT id, tenant_id, max_scopes, max_resource_constraints, \
+/// `$1` the tenant, `$2` the service identity.
+const READ_SERVICE: &str = "SELECT id, tenant_id, max_scopes, max_resource_constraints, \
          status, revision \
-     FROM service_identity WHERE tenant_id = $1 AND id = $2 FOR SHARE";
+     FROM service_identity WHERE tenant_id = $1 AND id = $2";
 
 /// `$1` the tenant, `$2` the keyset.
-const LOCK_KEYSET: &str = "SELECT id, tenant_id, status, revision FROM trust_keyset \
-     WHERE tenant_id = $1 AND id = $2 FOR SHARE";
+const READ_KEYSET: &str = "SELECT id, tenant_id, status, revision FROM trust_keyset \
+     WHERE tenant_id = $1 AND id = $2";
 
 /// `$1` the tenant, `$2` the key version.
-const LOCK_VERSION: &str = concat!(
+const READ_VERSION: &str = concat!(
     "SELECT id, tenant_id, keyset_id, fingerprint, ",
     micros!("effective_at"),
     ", ",
     micros!("expires_at"),
     ", status, revision FROM trust_keyset_version \
-     WHERE tenant_id = $1 AND id = $2 FOR SHARE"
+     WHERE tenant_id = $1 AND id = $2"
 );
 
 /// `$1` the tenant, `$2` the source.
-const LOCK_SOURCE: &str = "SELECT id, tenant_id, kind, exact_issuer, assertion_profile, \
+const READ_SOURCE: &str = "SELECT id, tenant_id, kind, exact_issuer, assertion_profile, \
          replay_mode, status, revision \
-     FROM trust_source WHERE tenant_id = $1 AND id = $2 FOR SHARE";
+     FROM trust_source WHERE tenant_id = $1 AND id = $2";
 
 /// The list rows of the grant `$2` and of the service identity `$3`, of
-/// the tenant `$1`, after their owners' locks: `list` 0 the grant's
+/// the tenant `$1`: `list` 0 the grant's
 /// bindings, 1 its audiences, 2 the service identity's audiences, each
 /// sorted byte-wise (every member column is `COLLATE "C"`).
 const READ_LISTS: &str = "SELECT 0 AS list, binding_id AS member FROM service_grant_binding \
@@ -334,21 +282,41 @@ const READ_LISTS: &str = "SELECT 0 AS list, binding_id AS member FROM service_gr
          WHERE tenant_id = $1 AND service_id = $3 \
      ORDER BY list, member";
 
-/// Reads and locks the exchange's authority for `keys` in `transaction`
-/// (see the module docs for what is read, the locks and their order, and
-/// the values).
+/// Takes the authority locks of the source's tenant and reads the
+/// exchange's authority for `keys` in `transaction` (see the module docs
+/// for what is read, the locks and the values).
 ///
 /// # Errors
 ///
-/// [`AuthorityError::Moved`] and [`AuthorityError::Store`] with
-/// [`RegistryError::Retry`]: run the transaction again
-/// ([`AuthorityError::is_retry`]). [`AuthorityError::Unreadable`]: a stored
-/// value the core cannot hold. Any other [`AuthorityError::Store`]: a
-/// statement failed. A failed statement aborts the transaction.
+/// [`AuthorityError::Store`] that [`AuthorityError::is_retry`] accepts: run
+/// the transaction again. [`AuthorityError::Unreadable`]: a stored value
+/// the core cannot hold. Any other [`AuthorityError::Store`]: a statement
+/// failed. A failed statement aborts the transaction.
 pub async fn read_authority(
     transaction: &mut Transaction<'_, Postgres>,
     keys: &AuthorityKeys<'_>,
 ) -> Result<Authority, AuthorityError> {
+    sqlx::query(BOUNDS).execute(&mut **transaction).await?;
+    let uploaded = keys.uploaded_key.as_ref();
+    if [keys.source_id, keys.grant_id, keys.audience]
+        .into_iter()
+        .chain(
+            uploaded
+                .into_iter()
+                .flat_map(|key| [key.keyset_id, key.version_id]),
+        )
+        .any(|key| key.contains('\0'))
+    {
+        return Ok(empty());
+    }
+    let Some(tenant_id) = sqlx::query_scalar::<_, String>(SOURCE_TENANT)
+        .bind(keys.source_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+    else {
+        return Ok(empty());
+    };
+    lock_authority_read(transaction, &tenant_id).await?;
     let Some(found) = sqlx::query(DISCOVER)
         .bind(keys.source_id)
         .bind(keys.grant_id)
@@ -359,16 +327,14 @@ pub async fn read_authority(
         return Ok(empty());
     };
     let found = Discovered::from_row(&found)?;
-    let tenant_id = found.tenant_id.as_str();
+    let tenant_id = tenant_id.as_str();
 
-    // 1. The tenant row.
-    let tenant = lock_one(transaction, LOCK_TENANT, &[tenant_id])
+    let tenant = read_one(transaction, READ_TENANT, &[tenant_id])
         .await?
         .map(|row| tenant_row(&row))
         .transpose()?;
-    // 2. The domain rows, tables by name.
     let assignment = match &found.resource_server_id {
-        Some(server) => lock_one(transaction, LOCK_ASSIGNMENT, &[tenant_id, server.as_str()])
+        Some(server) => read_one(transaction, READ_ASSIGNMENT, &[tenant_id, server.as_str()])
             .await?
             .map(|row| assignment_row(&row))
             .transpose()?,
@@ -380,39 +346,43 @@ pub async fn read_authority(
         .chain(found.target_id.iter())
         .map(String::as_str)
         .collect();
-    let principals = lock_many(transaction, LOCK_PRINCIPALS, tenant_id, &principal_ids).await?;
+    let principals = read_many(transaction, READ_PRINCIPALS, tenant_id, &principal_ids).await?;
     let binding_ids: Vec<&str> = found.binding_ids.iter().map(String::as_str).collect();
-    let bindings = lock_many(transaction, LOCK_BINDINGS, tenant_id, &binding_ids).await?;
+    let bindings = read_many(transaction, READ_BINDINGS, tenant_id, &binding_ids).await?;
     let resource_server = match &found.resource_server_id {
-        Some(server) => lock_one(transaction, LOCK_SERVER, &[server.as_str()])
+        Some(server) => read_one(transaction, READ_SERVER, &[server.as_str()])
             .await?
             .map(|row| server_row(&row))
             .transpose()?,
         None => None,
     };
-    let grant = lock_one(transaction, LOCK_GRANT, &[tenant_id, keys.grant_id]).await?;
+    let grant = read_one(transaction, READ_GRANT, &[tenant_id, keys.grant_id]).await?;
     let service = match &found.target_id {
-        Some(target) => lock_one(transaction, LOCK_SERVICE, &[tenant_id, target.as_str()]).await?,
+        Some(target) => read_one(transaction, READ_SERVICE, &[tenant_id, target.as_str()]).await?,
         None => None,
     };
-    let (keyset, key_version) = match &keys.uploaded_key {
+    // Only the source's own keyset verifies its tokens.
+    let own_key = keys
+        .uploaded_key
+        .as_ref()
+        .filter(|key| found.keyset_id.as_deref() == Some(key.keyset_id));
+    let (keyset, key_version) = match own_key {
         Some(key) => (
-            lock_one(transaction, LOCK_KEYSET, &[tenant_id, key.keyset_id])
+            read_one(transaction, READ_KEYSET, &[tenant_id, key.keyset_id])
                 .await?
                 .map(|row| keyset_row(&row))
                 .transpose()?,
-            lock_one(transaction, LOCK_VERSION, &[tenant_id, key.version_id])
+            read_one(transaction, READ_VERSION, &[tenant_id, key.version_id])
                 .await?
                 .map(|row| key_version_row(&row))
                 .transpose()?,
         ),
         None => (None, None),
     };
-    let source = lock_one(transaction, LOCK_SOURCE, &[tenant_id, keys.source_id])
+    let source = read_one(transaction, READ_SOURCE, &[tenant_id, keys.source_id])
         .await?
         .map(|row| source_row(&row))
         .transpose()?;
-    // 3. The list rows, after their owners' locks.
     let lists = Lists::read(
         transaction,
         tenant_id,
@@ -420,26 +390,6 @@ pub async fn read_authority(
         found.target_id.as_deref().unwrap_or_default(),
     )
     .await?;
-
-    // The rows held are the rows the first statement named.
-    if let Some(row) = &grant {
-        let fields = Fields::new(row, "service_grant");
-        if !found.grant_found
-            || Some(fields.get::<String>("actor_principal_id")?) != found.actor_id
-            || fields.get::<Option<String>>("target_service_id")? != found.target_id
-            || lists.grant_bindings != found.binding_ids
-        {
-            return Err(AuthorityError::Moved);
-        }
-    } else if found.grant_found {
-        return Err(AuthorityError::Moved);
-    }
-    if resource_server
-        .as_ref()
-        .is_some_and(|server| server.audience.bytes != keys.audience.as_bytes())
-    {
-        return Err(AuthorityError::Moved);
-    }
 
     let grant = grant.map(|row| grant_row(&row, &lists)).transpose()?;
     let service = service.map(|row| service_row(&row, &lists)).transpose()?;
@@ -492,8 +442,8 @@ fn empty() -> Authority {
 
 /// What [`DISCOVER`] found.
 struct Discovered {
-    tenant_id: String,
-    grant_found: bool,
+    /// The source's `jwks_keyset_id`.
+    keyset_id: Option<String>,
     actor_id: Option<String>,
     target_id: Option<String>,
     binding_ids: Vec<String>,
@@ -505,8 +455,7 @@ impl Discovered {
         let source = Fields::new(row, "trust_source");
         let grant = Fields::new(row, "service_grant");
         Ok(Self {
-            tenant_id: source.get("tenant_id")?,
-            grant_found: grant.get("grant_found")?,
+            keyset_id: source.get("jwks_keyset_id")?,
             actor_id: grant.get("actor_principal_id")?,
             target_id: grant.get("target_service_id")?,
             binding_ids: Fields::new(row, "service_grant_binding").get("binding_ids")?,
@@ -553,8 +502,8 @@ impl Lists {
     }
 }
 
-/// The row of `sql`, its parameters `binds`, locked, if any.
-async fn lock_one(
+/// The row of `sql`, its parameters `binds`, if any.
+async fn read_one(
     transaction: &mut Transaction<'_, Postgres>,
     sql: &'static str,
     binds: &[&str],
@@ -566,9 +515,9 @@ async fn lock_one(
     Ok(query.fetch_optional(&mut **transaction).await?)
 }
 
-/// The rows of `sql` of the tenant `tenant_id` and the IDs `ids`, locked;
-/// no statement when there is no ID.
-async fn lock_many(
+/// The rows of `sql` of the tenant `tenant_id` and the IDs `ids`; no
+/// statement when there is no ID.
+async fn read_many(
     transaction: &mut Transaction<'_, Postgres>,
     sql: &'static str,
     tenant_id: &str,
@@ -1016,7 +965,6 @@ mod tests {
             "service_grant.resource_constraints holds a value the decision cannot take"
         );
         assert!(!unreadable.is_retry());
-        assert!(AuthorityError::Moved.is_retry());
         assert!(!AuthorityError::from(sqlx::Error::RowNotFound).is_retry());
     }
 }

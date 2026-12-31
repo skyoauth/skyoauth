@@ -1725,7 +1725,9 @@ The database does not enforce these rules; the service must:
   bindings that target a tenant carry none, `tenant_id` `None`, and take
   no event tenant row; then the audit head), and no
   other tenant row; an instance kind (the toggle, the egress and the instance
-  operator kinds) takes no tenant row.
+  operator kinds) takes no tenant row. Since `0021`, a write of a table the
+  exchange reads also takes its authority key, after its authorization and
+  before the first row lock of such a table ("What 0021 adds").
 
   1. the operator rows `FOR SHARE`, in the `0005` order (`admin_identity`,
      `admin_credential`, `admin_role_binding`, each by ID): the
@@ -3738,6 +3740,35 @@ A row that was already retired is stamped by the migration, with its revision
 advanced: its real time is unknown, and a later one only keeps it published
 longer. A restore of a `pg_dump` loads the stamps before it creates the
 triggers, so it keeps them.
+
+## What 0021 adds
+
+`0021_authority_write_guard.sql` enforces the writers' side of the
+exchange's authority locks (`persistence::registry::authority_lock`;
+`docs/proposals/m2-decision-record.md`, "Authority locks"). The exchange
+holds advisory locks, shared, while it reads and signs, and locks no row, so
+a write of a table it reads must hold the matching lock exclusive:
+
+- the instance key, `(1397446985, 0)`, for a resource server or a new
+  tenant;
+- the tenant's key, `(1397446996, hashtext(tenant_id))`, for a row of that
+  tenant.
+
+On each such table, and on `policy_revision` for `UPDATE` and `DELETE`, two
+`ENABLE ALWAYS` triggers:
+
+- `<table>_authority_key`, per statement: for the table's owner (manual
+  statements, migrations), takes the instance key unless the session holds
+  one of the keys already;
+- `<table>_authority_lock`, per row: for any other role, refuses the write
+  (`SK001`) unless the session holds the instance key or the row's tenant's
+  key exclusive.
+
+A release older than this migration writes without the keys, so on a
+migrated database its admin writes in these tables fail (`SK001`) until it
+is upgraded. The keys are ordinary advisory locks, which any login of the
+database can take: a session that holds one stalls issuance or admin
+writes until it ends (`pg_terminate_backend`).
 
 ## Limits
 

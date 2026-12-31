@@ -94,6 +94,38 @@ holds the question is updated by the work package that implements the answer.
 | Standby key at a live check | A token verifying under a `standby` key is denied and alerted (TP-082). | WP13 |
 | Test pins | Envoy Gateway v1.10.x, as design §13 cites, with its Envoy; a pinned k3s. | T1 |
 
+## Authority locks
+
+Lead decision (WP6). Overlapping `FOR SHARE` row locks can hold a writer off
+without end, so continuous exchanges could delay a disable indefinitely
+(A21). The finalize transaction therefore takes transaction-level advisory
+locks and locks no row:
+
+- an exchange takes the instance key and then its tenant's key, shared,
+  before it reads its authority;
+- a write of a tenant's rows takes that tenant's key exclusive, and a write
+  of a resource server or a new tenant the instance key exclusive, before
+  its first row lock on a table the exchange reads;
+- PostgreSQL queues a later shared request behind a waiting exclusive one,
+  so a writer waits only for the exchanges already admitted;
+- the finalize transaction sets its own bounds: `lock_timeout` 2 s,
+  `statement_timeout` 5 s and `idle_in_transaction_session_timeout` 5 s, and
+  a timeout is a retry.
+
+The exchange role needs no `UPDATE` privilege. Migration `0021` enforces the
+writers' side with triggers (migrations README, "What 0021 adds").
+
+What this costs, accepted:
+
+1. The protection is cooperative: it holds because every writer takes the
+   key, which the triggers enforce, not because PostgreSQL locks the rows.
+2. Any database login, a compromised exchange replica included, can take a
+   key and so stall issuance or admin writes, as `FOR UPDATE` did with the
+   lock-only grants; the remedy is `pg_terminate_backend`.
+3. Admin writes within one tenant run one at a time.
+4. A queued writer of an instance row holds every new exchange behind it
+   until it gets the key or gives up.
+
 ## Processes, keys and channels
 
 Lead decisions on the audit issues
