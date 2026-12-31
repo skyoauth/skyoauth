@@ -29,6 +29,8 @@
 //! `assertion_profile` (ADR-016 item 4; [`template_fits`]) stops that
 //! downgrade. The admin writers run it, on a binding's write and on a
 //! source's that changes either; the writers here and the database do not.
+//! Grant selection (`select_grant`) loads no binding that does not fit, so
+//! a misfit stored without the check is never used at the exchange.
 
 use std::collections::BTreeMap;
 

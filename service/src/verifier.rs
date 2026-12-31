@@ -25,6 +25,16 @@
 //!   again (the core's `finish` module). A key in several active versions is
 //!   reported under the version that expires last (one that never expires
 //!   first), then the lowest ID.
+//! - **The core's evidence.** [`SourceEvidence::to_core`] is the evidence
+//!   as the core's decision takes it, the source's tenant with it (the
+//!   decision refuses evidence whose tenant is not the source row's). A
+//!   value with no value of the core's type refuses
+//!   ([`CoreEvidenceError`]): an empty ID or fingerprint, which no stored
+//!   row has, or a time outside the core's `i64`. A key's window may start
+//!   before the Unix epoch, and keeps its negative value. The claims are
+//!   the proof's top-level claims whose value is a JSON string; a binding's
+//!   predicates are strings (ADR-016 item 1), so a claim of another type is
+//!   left out and a predicate naming it does not match.
 //!
 //! Not checked here: the tenant's status and the grant (the decision core,
 //! WP4), replay (WP6, WP9), and keys the signature algorithm policy blocks
@@ -44,6 +54,11 @@ use std::{
 };
 
 use serde_json::Value;
+use skyoauth_core::{
+    binding::Claim,
+    exchange::{KeyVersion, Proof, VerifiedEvidence, VerifiedToken},
+    opaque::{Microseconds, Opaque, Revision, Seconds},
+};
 use tokio::sync::OnceCell;
 
 use crate::{
@@ -55,6 +70,7 @@ use crate::{
         self, ClockSkew, JwsError, MAX_TOKEN_BYTES, MaxProofLifetime, Part, ProofRules,
         VerifiedProof,
     },
+    operation::microseconds_since_epoch,
     persistence::{
         PgPool,
         registry::{
@@ -213,6 +229,110 @@ impl SourceEvidence {
     pub fn proof(&self) -> &VerifiedProof {
         &self.proof
     }
+
+    /// The evidence as the core's decision takes it (see the module docs,
+    /// "The core's evidence"): the source, its tenant and revision, the
+    /// string claims, and a token with its `exp`, its `jti` and the key
+    /// version that verified it.
+    ///
+    /// # Errors
+    ///
+    /// The first value of `tenant`, `source`, `keyset`, `version`,
+    /// `fingerprint`, `exp`, `effective_at` and `expires_at`, in this order,
+    /// that has no value of the core's type.
+    pub fn to_core(&self) -> Result<VerifiedEvidence, CoreEvidenceError> {
+        let tenant = id(&self.tenant_id, "tenant")?;
+        let source = id(&self.source_id, "source")?;
+        let keyset = id(&self.keyset_id, "keyset")?;
+        let version = id(&self.version_id, "version")?;
+        let fingerprint = id(&self.version_fingerprint, "fingerprint")?;
+        let exp = seconds(self.proof.expires_at(), "exp")?;
+        let effective_at = microseconds(self.version_effective_at, "effective_at")?;
+        let expires_at = self
+            .version_expires_at
+            .map(|end| microseconds(end, "expires_at"))
+            .transpose()?;
+        let claims = self
+            .proof
+            .claims()
+            .iter()
+            .filter_map(|(name, value)| {
+                value.as_str().map(|value| Claim {
+                    name: Opaque::new(name.as_bytes().to_vec()),
+                    value: Opaque::new(value.as_bytes().to_vec()),
+                })
+            })
+            .collect();
+        Ok(VerifiedEvidence {
+            source,
+            tenant,
+            source_revision: Revision(self.source_revision),
+            claims,
+            proof: Proof::Token(VerifiedToken {
+                exp,
+                jti: self
+                    .proof
+                    .jti()
+                    .map(|jti| Opaque::new(jti.as_bytes().to_vec())),
+                key_version: Some(KeyVersion {
+                    keyset,
+                    keyset_revision: Revision(self.keyset_revision),
+                    id: version,
+                    revision: Revision(self.version_revision),
+                    fingerprint,
+                    effective_at,
+                    expires_at,
+                }),
+            }),
+        })
+    }
+}
+
+/// Why [`SourceEvidence::to_core`] made no evidence: a value, named, that
+/// has no value of the core's type. It holds no value of the evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreEvidenceError {
+    /// An ID or the fingerprint is empty, as no stored row's is.
+    Empty(&'static str),
+    /// A time is outside the core's `i64` of its unit.
+    Time(&'static str),
+}
+
+impl fmt::Display for CoreEvidenceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty(name) => write!(f, "the evidence's {name} is empty"),
+            Self::Time(name) => write!(f, "the evidence's {name} is outside the core's times"),
+        }
+    }
+}
+
+impl std::error::Error for CoreEvidenceError {}
+
+/// `text`, an ID named `name`, as the core's string of its kind; an empty
+/// one refuses.
+fn id<Kind>(text: &str, name: &'static str) -> Result<Opaque<Kind>, CoreEvidenceError> {
+    if text.is_empty() {
+        return Err(CoreEvidenceError::Empty(name));
+    }
+    Ok(Opaque::new(text.as_bytes().to_vec()))
+}
+
+/// `seconds` since the Unix epoch, the time named `name`, as the core's;
+/// past `i64` refuses.
+fn seconds(seconds: u64, name: &'static str) -> Result<Seconds, CoreEvidenceError> {
+    i64::try_from(seconds)
+        .map(Seconds)
+        .map_err(|_| CoreEvidenceError::Time(name))
+}
+
+/// `time`, named `name`, in whole microseconds since the Unix epoch
+/// (floored, as the registry stores a time; negative before the epoch, which
+/// a key's window may be); outside `i64` refuses.
+fn microseconds(time: SystemTime, name: &'static str) -> Result<Microseconds, CoreEvidenceError> {
+    microseconds_since_epoch(time)
+        .map(Microseconds)
+        .ok_or(CoreEvidenceError::Time(name))
 }
 
 /// The rows of one snapshot.
@@ -490,6 +610,8 @@ fn max_lifetime(proof_bounds: &str) -> Result<MaxProofLifetime, VerifyError> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use serde_json::json;
+
     use super::*;
 
     /// Calls that miss together share one parse, a refusal is kept, and a
@@ -518,6 +640,242 @@ mod tests {
         assert_eq!(PARSES.load(Ordering::SeqCst), 1);
         assert!(cache.keys("v", "b", slow).await.is_none());
         assert_eq!(PARSES.load(Ordering::SeqCst), 2);
+    }
+
+    /// The verification time: 2027-01-15T08:00:00Z.
+    const NOW: u64 = 1_800_000_000;
+
+    /// A proof that `jws::verify_proof` accepted, with `claims` besides
+    /// `iss`, `aud`, `iat` and `exp`; `exp` is `NOW` plus 300.
+    fn verified(claims: &[(&str, Value)]) -> VerifiedProof {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+
+        use crate::jwk::base64url::encode;
+
+        let pair = Ed25519KeyPair::generate().unwrap();
+        let set = json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "k1",
+                                   "x": encode(pair.public_key().as_ref())}]});
+        let keys = parse_jwk_set(&set, &KNOWN_ALGORITHMS).unwrap();
+        let mut payload = json!({"iss": "https://issuer.example", "aud": "https://skyoauth.example",
+                                 "iat": NOW, "exp": NOW + 300});
+        for (name, value) in claims {
+            payload[*name] = value.clone();
+        }
+        let header = json!({"alg": "EdDSA", "kid": "k1"}).to_string();
+        let input = format!(
+            "{}.{}",
+            encode(header.as_bytes()),
+            encode(payload.to_string().as_bytes())
+        );
+        let token = format!("{input}.{}", encode(pair.sign(input.as_bytes()).as_ref()));
+        let audiences = ["https://skyoauth.example".to_owned()];
+        let rules = ProofRules {
+            issuer: "https://issuer.example",
+            audiences: &audiences,
+            algorithms: &KNOWN_ALGORITHMS,
+            skew: ClockSkew::DEFAULT,
+            max_lifetime: MaxProofLifetime::from_seconds(3600).unwrap(),
+        };
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(NOW);
+        jws::verify_proof(&token, keys.keys(), &rules, now).unwrap()
+    }
+
+    /// Evidence of tenant `ten_a`'s source `src_1` at revision 3, verified
+    /// by version `ver_1` (revision 5, fingerprint `fp_1`) of keyset `ks_1`
+    /// (revision 4), whose window is `[1_700_000_000.000_001 s, 1_900_000_000
+    /// s)`.
+    fn source_evidence(proof: VerifiedProof) -> SourceEvidence {
+        let at = |micros| std::time::UNIX_EPOCH + std::time::Duration::from_micros(micros);
+        SourceEvidence {
+            tenant_id: "ten_a".into(),
+            source_id: "src_1".into(),
+            source_revision: 3,
+            keyset_id: "ks_1".into(),
+            keyset_revision: 4,
+            version_id: "ver_1".into(),
+            version_revision: 5,
+            version_fingerprint: "fp_1".into(),
+            version_effective_at: at(1_700_000_000_000_001),
+            version_expires_at: Some(at(1_900_000_000_000_000)),
+            replay_mode: ReplayMode::Reusable,
+            assertion_profile: AssertionProfile::ReusableJwt,
+            proof,
+        }
+    }
+
+    /// The claims as name and value text, sorted by name.
+    fn claim_texts(evidence: &VerifiedEvidence) -> Vec<(String, String)> {
+        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+        let mut claims: Vec<_> = evidence
+            .claims
+            .iter()
+            .map(|claim| (text(&claim.name.bytes), text(&claim.value.bytes)))
+            .collect();
+        claims.sort();
+        claims
+    }
+
+    /// Every member reaches the core: the tenant, the source and its
+    /// revision, the string claims alone, and a token with its `exp`, its
+    /// `jti` and the key version, its window in microseconds.
+    #[test]
+    fn the_core_evidence_holds_the_tenant_source_claims_and_key_version() {
+        let core = source_evidence(verified(&[
+            ("sub", json!("repo:acme/app")),
+            ("jti", json!("tok_1")),
+            ("repository_id", json!("123456")),
+            ("run_number", json!(7)),
+            ("environment", json!({"name": "production"})),
+            ("groups", json!(["a"])),
+            ("actor", Value::Null),
+        ]))
+        .to_core()
+        .unwrap();
+        assert_eq!(core.tenant.bytes, b"ten_a");
+        assert_eq!(core.source.bytes, b"src_1");
+        assert_eq!(core.source_revision.0, 3);
+        let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            claim_texts(&core),
+            pairs(&[
+                ("aud", "https://skyoauth.example"),
+                ("iss", "https://issuer.example"),
+                ("jti", "tok_1"),
+                ("repository_id", "123456"),
+                ("sub", "repo:acme/app"),
+            ])
+        );
+        let Proof::Token(token) = &core.proof else {
+            panic!("an uploaded key's evidence is a token");
+        };
+        assert_eq!(token.exp.0, 1_800_000_300);
+        assert_eq!(
+            token.jti.as_ref().map(|jti| jti.bytes.clone()),
+            Some(b"tok_1".to_vec())
+        );
+        let version = token.key_version.as_ref().unwrap();
+        assert_eq!(
+            (
+                version.keyset.bytes.as_slice(),
+                version.keyset_revision.0,
+                version.id.bytes.as_slice(),
+                version.revision.0,
+                version.fingerprint.bytes.as_slice(),
+                version.effective_at.0,
+                version.expires_at.as_ref().map(|end| end.0),
+            ),
+            (
+                &b"ks_1"[..],
+                4,
+                &b"ver_1"[..],
+                5,
+                &b"fp_1"[..],
+                1_700_000_000_000_001,
+                Some(1_900_000_000_000_000),
+            )
+        );
+
+        // No `jti`, and a version that never expires.
+        let mut never = source_evidence(verified(&[]));
+        never.version_expires_at = None;
+        let core = never.to_core().unwrap();
+        let Proof::Token(token) = &core.proof else {
+            panic!("an uploaded key's evidence is a token");
+        };
+        assert!(token.jti.is_none());
+        assert!(token.key_version.as_ref().unwrap().expires_at.is_none());
+        // The epoch itself is a time of the core.
+        let mut epoch = source_evidence(verified(&[]));
+        epoch.version_effective_at = std::time::UNIX_EPOCH;
+        let core = epoch.to_core().unwrap();
+        let Proof::Token(token) = &core.proof else {
+            panic!("an uploaded key's evidence is a token");
+        };
+        assert_eq!(token.key_version.as_ref().unwrap().effective_at.0, 0);
+    }
+
+    /// A value with no value of the core's type refuses, naming it: an
+    /// empty ID or fingerprint, and a time past the core's `i64`. A time
+    /// before the epoch keeps its sign.
+    #[test]
+    fn evidence_the_core_cannot_hold_refuses() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        /// A change to the evidence.
+        type Change = fn(&mut SourceEvidence);
+
+        let proof = verified(&[]);
+        let refused: [(Change, CoreEvidenceError); 7] = [
+            (|e| e.tenant_id.clear(), CoreEvidenceError::Empty("tenant")),
+            (|e| e.source_id.clear(), CoreEvidenceError::Empty("source")),
+            (|e| e.keyset_id.clear(), CoreEvidenceError::Empty("keyset")),
+            (
+                |e| e.version_id.clear(),
+                CoreEvidenceError::Empty("version"),
+            ),
+            (
+                |e| e.version_fingerprint.clear(),
+                CoreEvidenceError::Empty("fingerprint"),
+            ),
+            (
+                // Past `i64::MAX` microseconds.
+                |e| e.version_effective_at = UNIX_EPOCH + Duration::from_secs(9_300_000_000_000),
+                CoreEvidenceError::Time("effective_at"),
+            ),
+            (
+                |e| {
+                    e.version_expires_at =
+                        Some(UNIX_EPOCH + Duration::from_secs(9_300_000_000_000));
+                },
+                CoreEvidenceError::Time("expires_at"),
+            ),
+        ];
+        for (at, (change, expected)) in refused.into_iter().enumerate() {
+            let mut evidence = source_evidence(proof.clone());
+            change(&mut evidence);
+            let err = evidence.to_core().err();
+            assert_eq!(err, Some(expected), "change {at}");
+        }
+        // A window from before the epoch keeps its signed start.
+        let mut early = source_evidence(proof.clone());
+        early.version_effective_at = UNIX_EPOCH - Duration::from_micros(1);
+        early.version_expires_at = None;
+        let core = early.to_core().unwrap();
+        let Proof::Token(token) = core.proof else {
+            panic!("a token");
+        };
+        let version = token.key_version.unwrap();
+        assert_eq!(version.effective_at.0, -1);
+        assert!(version.expires_at.is_none());
+        // The first value refuses: the tenant before the times.
+        let mut both = source_evidence(proof);
+        both.tenant_id.clear();
+        both.version_effective_at = UNIX_EPOCH + Duration::from_secs(9_300_000_000_000);
+        assert_eq!(
+            both.to_core().err(),
+            Some(CoreEvidenceError::Empty("tenant"))
+        );
+        // An `exp` past `i64`, which the verifier never accepts.
+        assert_eq!(
+            seconds(1_800_000_300, "exp").map(|exp| exp.0),
+            Ok(1_800_000_300)
+        );
+        assert_eq!(
+            seconds(u64::MAX, "exp").err(),
+            Some(CoreEvidenceError::Time("exp"))
+        );
+        assert_eq!(
+            CoreEvidenceError::Time("exp").to_string(),
+            "the evidence's exp is outside the core's times"
+        );
+        assert_eq!(
+            CoreEvidenceError::Empty("tenant").to_string(),
+            "the evidence's tenant is empty"
+        );
     }
 
     #[test]

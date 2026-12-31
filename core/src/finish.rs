@@ -32,8 +32,8 @@
 //!    window `[effective_at, expires_at)` holds the time.
 //! 6. `Grant(Replay)`: the source is `reusable`.
 //! 7. `Grant(Binding)`: the grant allows the selected binding's ID, and
-//!    each row of it is of the grant's tenant and actor, on the source and
-//!    enabled.
+//!    each row of it is of the grant's tenant and actor, on the source,
+//!    enabled and of a template that fits the source.
 //! 8. `Target`: the decision's rule 12 holds again.
 //! 9. `Expired`: the proposed token's `exp` is in a later second than the
 //!    time.
@@ -54,13 +54,15 @@
 //! The decision's binding match against the evidence and its scope and
 //! constraint rules are not repeated: they rest on the unchanged revisions.
 //!
+//! That the evidence was verified for the decision's tenant is the
+//! decision's: [`crate::exchange::VerifiedEvidence`] carries the tenant the
+//! verifier read with the source (the service's `SourceEvidence::tenant_id`),
+//! and [`crate::exchange::decide_exchange`] refuses evidence whose tenant is
+//! not the source row's (its rule 8) before either path, so no candidate
+//! of a reusable or a single-use decision has one.
+//!
 //! What the finalizer leaves to its callers:
 //!
-//! - that the evidence was verified for the decision's tenant: the core's
-//!   [`crate::exchange::VerifiedEvidence`] names its source and no tenant,
-//!   so the caller refuses, before the decision and on either path,
-//!   evidence whose verifying tenant (the service's
-//!   `SourceEvidence::tenant_id`) is not the source row's;
 //! - that a row at an unchanged revision has unchanged contents;
 //! - the issuer comes from the configuration and the algorithm from the
 //!   active signing key, never from the request; the signer signs with the

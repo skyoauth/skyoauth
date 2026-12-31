@@ -18,13 +18,14 @@
 //! and the source of that tenant and enabled. Its eligible bindings are the
 //! rows of its allowed bindings (`service_grant_binding`) whose binding is
 //! of the grant's tenant, verifies at the selected source, maps to the
-//! grant's actor and is enabled, sorted by ID byte-wise. Bindings of other
-//! actors, of other sources, disabled ones and ones the grant does not list
-//! are never loaded. The `0004` foreign keys already keep a listed binding
-//! in the grant's tenant and on the grant's actor (ADR-022 item 13), and a
-//! binding's source in the binding's tenant; the statement checks the
-//! tenant of the grant, the source and the binding, and the actor, again
-//! rather than rely on them.
+//! grant's actor, is enabled and has a profile that fits the source (see
+//! "Template fit"), sorted by ID byte-wise. Bindings of other actors, of
+//! other sources, disabled ones, ones that do not fit and ones the grant
+//! does not list are never loaded. The `0004` foreign keys already keep a
+//! listed binding in the grant's tenant and on the grant's actor (ADR-022
+//! item 13), and a binding's source in the binding's tenant; the statement
+//! checks the tenant of the grant, the source and the binding, and the
+//! actor, again rather than rely on them.
 //!
 //! The grant and source are enabled at selection time; step 5 re-checks
 //! their current status later (see "Not done here"). They are filtered
@@ -50,11 +51,33 @@
 //! `invalid_grant`), or a variant of [`select_grant`] that takes the tenant
 //! from the source.
 //!
+//! # Template fit
+//!
+//! A binding's profile template must fit its source (ADR-016 item 4;
+//! T12.2, #588): on a GitHub source, by its exact issuer, only
+//! `github_production`; on a source of Kubernetes service accounts
+//! (`kubernetes_token_review`, or `projected_service_account`) only
+//! `kubernetes_production`; on any other source every template. The admin
+//! binding and source writes refuse a misfit ([`template_fits`]), but the
+//! registry's own writers and the database do not, so a binding stored
+//! before that check, or by those writers, may not fit. Selection never
+//! loads one: the statement filters each binding on the fit, so a grant
+//! whose listed bindings on the source all misfit is a miss like any other
+//! (see "One outcome for every miss"), and a misfit with a lower ID is
+//! never chosen over a binding that fits. The statement states the GitHub
+//! issuers again, in SQL, as
+//! [`is_github_issuer`](crate::policy::is_github_issuer) does
+//! (`tests/registry_selection.rs` compares the two on each kind of issuer
+//! and on near misses); each loaded binding is then checked with
+//! [`template_fits`] itself, so a statement that let a misfit through
+//! would still not select it, though that miss would decode its rows.
+//!
 //! # One outcome for every miss
 //!
 //! A wrong tenant, an unknown grant, a disabled grant, a mode mismatch, an
 //! unknown source, a disabled source or one of another tenant, and a grant
-//! with no eligible binding for the source all give the same value,
+//! with no eligible binding for the source (none enabled, or none whose
+//! profile fits it) all give the same value,
 //! [`SelectionError::NotSelectable`], which carries no detail (ERR-020;
 //! design section 5.7 step 1). Every miss runs the same statement, which
 //! then returns no row, and the same Rust path after it.
@@ -98,11 +121,6 @@
 //!   policy revision with the selected binding and the other decision
 //!   dependencies (T12.6). Wiring all of it into the exchange is M2's
 //!   (T21.4, T21.5).
-//! - Whether the binding's profile template fits the source (ADR-016
-//!   item 4). The binding and source writes refuse a misfit, but a binding
-//!   stored before that check may not fit: the exchange adapter work (M2,
-//!   T12.2) must make selection refuse it, reading the binding's profile
-//!   with the source, before the exchange issues through it.
 //! - Audit (T20.6) and the mapping of a miss to `invalid_grant` (ERR-020,
 //!   the token endpoint's).
 
@@ -113,15 +131,19 @@ use sqlx::{FromRow, PgExecutor, Row, types::Json};
 use crate::policy::{EligibleBinding, EligibleBindings};
 
 use super::{
-    GrantMode, RegistryError, ServiceGrant, TrustSource,
+    BindingProfile, GrantMode, RegistryError, ServiceGrant, TrustSource,
     grant::{grant_base_columns, grant_columns},
     micros,
+    model::text,
+    template_fits,
     trust::source_columns,
 };
 
 /// The selection statement. `$1` is the tenant, `$2` the grant, `$3` the
-/// source and `$4` the expected mode. It returns the grant (`row_kind` 0),
-/// the source (1) and each eligible binding (2) as rows of one shape, the
+/// source and `$4` the expected mode. A binding is eligible only when its
+/// profile fits the source (see the module docs, "Template fit"). It
+/// returns the grant (`row_kind` 0), the source (1) and each eligible
+/// binding (2), with its profile, as rows of one shape, the
 /// columns of the other kinds `NULL`, so the grant and source rows decode
 /// with the same code as [`get_service_grant`](super::get_service_grant)
 /// and [`get_trust_source`](super::get_trust_source). The grant and the
@@ -136,14 +158,22 @@ const SELECT_GRANT: &str = concat!(
      source_row AS (SELECT ",
     source_columns!(),
     " FROM trust_source WHERE tenant_id = $1 AND id = $3 AND status = 'enabled'), \
-     eligible AS (SELECT b.id, b.claim_match_policy, b.revision \
+     eligible AS (SELECT b.id, b.claim_match_policy, b.revision, b.profile \
          FROM grant_row g \
          JOIN service_grant_binding l ON l.grant_id = g.id AND l.tenant_id = g.tenant_id \
          JOIN principal_binding b ON b.id = l.binding_id \
          JOIN source_row s ON s.id = b.trust_source_id \
          WHERE b.tenant_id = g.tenant_id \
            AND b.workload_principal_id = g.actor_principal_id \
-           AND b.status = 'enabled'), \
+           AND b.status = 'enabled' \
+           AND (b.profile = 'github_production' OR NOT (\
+               s.exact_issuer = 'https://token.actions.githubusercontent.com' \
+               OR starts_with(s.exact_issuer, 'https://token.actions.githubusercontent.com/') \
+               OR s.exact_issuer ~ '^https://token[.]actions[.][^/]+[.]ghe[.]com(/|$)' \
+               OR right(s.exact_issuer, 16) = '/_services/token')) \
+           AND (b.profile = 'kubernetes_production' OR NOT (\
+               s.kind = 'kubernetes_token_review' \
+               OR s.assertion_profile = 'projected_service_account'))), \
      selected AS (\
          SELECT 0 AS row_kind, id, tenant_id, name, status, revision, \
              actor_principal_id, target_service_id, mode, scopes, default_scopes, \
@@ -156,7 +186,8 @@ const SELECT_GRANT: &str = concat!(
              NULL::integer AS review_timeout_ms, NULL::jsonb AS audiences, \
              NULL::jsonb AS algorithms, NULL::jsonb AS proof_bounds, \
              NULL::text AS assertion_profile, NULL::boolean AS stale_revocation_acknowledged, \
-             NULL::text AS replay_mode, NULL::jsonb AS claim_match_policy \
+             NULL::text AS replay_mode, NULL::jsonb AS claim_match_policy, \
+             NULL::text AS profile \
          FROM grant_row \
          UNION ALL \
          SELECT 1, id, tenant_id, name, status, revision, \
@@ -166,7 +197,8 @@ const SELECT_GRANT: &str = concat!(
              kind, exact_issuer, discovery_url, jwks_keyset_id, cluster_id, \
              token_review_endpoint, ca_bundle_ref, ca_fingerprint, reviewer_credential_ref, \
              review_timeout_ms, audiences, algorithms, proof_bounds, \
-             assertion_profile, stale_revocation_acknowledged, replay_mode, NULL::jsonb \
+             assertion_profile, stale_revocation_acknowledged, replay_mode, NULL::jsonb, \
+             NULL::text \
          FROM source_row \
          UNION ALL \
          SELECT 2, id, NULL::text, NULL::text, NULL::text, revision, \
@@ -176,7 +208,7 @@ const SELECT_GRANT: &str = concat!(
              NULL::text, NULL::text, NULL::text, NULL::text, NULL::text, \
              NULL::text, NULL::text, NULL::text, NULL::text, \
              NULL::integer, NULL::jsonb, NULL::jsonb, NULL::jsonb, \
-             NULL::text, NULL::boolean, NULL::text, claim_match_policy \
+             NULL::text, NULL::boolean, NULL::text, claim_match_policy, profile \
          FROM eligible) \
      SELECT * FROM selected WHERE EXISTS (SELECT FROM eligible) \
      ORDER BY row_kind, id COLLATE \"C\""
@@ -274,32 +306,59 @@ pub async fn select_grant<'e>(
         match row.try_get::<i32, _>("row_kind")? {
             0 => grant = Some(ServiceGrant::from_row(row)?),
             1 => source = Some(TrustSource::from_row(row)?),
-            _ => eligible_bindings.push(EligibleBinding {
-                id: row.try_get("id")?,
-                claim_match_policy: row
-                    .try_get::<Json<BTreeMap<String, String>>, _>("claim_match_policy")?
-                    .0,
-                revision: row.try_get("revision")?,
-            }),
+            _ => eligible_bindings.push((
+                text::<BindingProfile>(row, "profile")?,
+                EligibleBinding {
+                    id: row.try_get("id")?,
+                    claim_match_policy: row
+                        .try_get::<Json<BTreeMap<String, String>>, _>("claim_match_policy")?
+                        .0,
+                    revision: row.try_get("revision")?,
+                },
+            )),
         }
     }
-    // The statement's `WHERE EXISTS` gate already returns no row unless a
-    // binding is eligible, and it is the required check (a miss must decode
-    // nothing). This guard is defense in depth: the one to drop if either
-    // ever goes.
-    match (grant, source) {
-        (Some(grant), Some(source)) if !eligible_bindings.is_empty() => Ok(Selection {
-            eligible_bindings: EligibleBindings::on_source(&source.exact_issuer, eligible_bindings),
-            grant,
-            source,
-        }),
-        _ => Err(SelectionError::NotSelectable),
+    let (Some(grant), Some(source)) = (grant, source) else {
+        return Err(SelectionError::NotSelectable);
+    };
+    // The statement keeps only bindings whose profile fits the source, and
+    // its `WHERE EXISTS` gate returns no row unless one is eligible: those
+    // are the required checks (a miss must decode nothing). This filter,
+    // the writes' own `template_fits`, and the guard after it are defense
+    // in depth: the ones to drop, never the statement's, if a check ever
+    // has to go.
+    let eligible_bindings: Vec<EligibleBinding> = eligible_bindings
+        .into_iter()
+        .filter(|(profile, _)| {
+            template_fits(
+                *profile,
+                &source.exact_issuer,
+                source.kind,
+                source.assertion_profile,
+            )
+        })
+        .map(|(_, binding)| binding)
+        .collect();
+    if eligible_bindings.is_empty() {
+        return Err(SelectionError::NotSelectable);
     }
+    Ok(Selection {
+        eligible_bindings: EligibleBindings::on_source(&source.exact_issuer, eligible_bindings),
+        grant,
+        source,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A backslash in a literal means what `standard_conforming_strings`
+    /// says it means; the statement writes a literal dot as `[.]` instead.
+    #[test]
+    fn the_statement_holds_no_backslash() {
+        assert!(!SELECT_GRANT.contains('\\'));
+    }
 
     #[test]
     fn not_selectable_has_one_text_and_equals_only_itself() {

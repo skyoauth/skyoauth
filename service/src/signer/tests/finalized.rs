@@ -6,9 +6,10 @@
 use skyoauth_core::approval::{ActivationState, GrantMode, ObjectKey, Status};
 use skyoauth_core::binding::{Binding, Claim};
 use skyoauth_core::exchange::{
-    AssertionProfile, AssignmentRow, Authority, BindingRow, Candidate, Decision, ExchangeRequest,
-    GrantRow, PrincipalRow, PrincipalType, Proof, ReplayFacts, ReplayMode, ResourceServerRow,
-    ServiceRow, SourceRow, SourceType, TenantRow, VerifiedEvidence, VerifiedToken, decide_exchange,
+    AssertionProfile, AssignmentRow, Authority, BindingProfile, BindingRow, Candidate, Decision,
+    ExchangeRequest, GrantRow, PrincipalRow, PrincipalType, Proof, ReplayFacts, ReplayMode,
+    ResourceServerRow, ServiceRow, SourceRow, SourceType, TenantRow, VerifiedEvidence,
+    VerifiedToken, decide_exchange,
 };
 use skyoauth_core::finish::{PolicyProfile, PolicySnapshot, finish_reusable};
 use skyoauth_core::issuance::{SigningAlgorithm, SigningRules, check_signable};
@@ -96,6 +97,7 @@ fn authority(mode: &ExchangeMode) -> Authority {
                 policy: vec![claim()],
                 revision: Revision(7),
             },
+            profile: BindingProfile::GenericProduction,
             tenant: text("ten_1"),
             source: text("src_1"),
             workload: text("wld_1"),
@@ -136,6 +138,7 @@ fn candidate(mode: ExchangeMode) -> Candidate {
     };
     let evidence = VerifiedEvidence {
         source: text("src_1"),
+        tenant: text("ten_1"),
         source_revision: Revision(2),
         claims: vec![claim()],
         proof: Proof::Token(VerifiedToken {
