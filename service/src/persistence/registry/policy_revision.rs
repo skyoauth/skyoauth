@@ -56,10 +56,10 @@
 //! An invalidation (an `UPDATE` of `invalidated_at`) is a write of the
 //! tenant's rows: it takes the tenant's key exclusive (`0021` enforces it),
 //! which waits for the exchange's commit, after the signing. One that
-//! committed first is read as such (`invalidated` true), which the core's
-//! finalizer refuses. The snapshot is read back, never rebuilt from the
-//! input: it is the row its ID names, and the finalizer compares it with
-//! the decision.
+//! committed first leaves no live row of the snapshot, so the resolve writes
+//! a new one under the caller's ID: the steps above match live rows only.
+//! The snapshot is read back, never rebuilt from the input: it is the row
+//! its ID names, and the finalizer compares it with the decision.
 //!
 //! # Values
 //!

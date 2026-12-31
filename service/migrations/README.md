@@ -3762,15 +3762,19 @@ On each such table, and on `policy_revision` for `UPDATE` and `DELETE`, two
   one of the keys already;
 - `<table>_authority_lock`, per row: for every role, refuses the write
   (`SK001`) unless the session holds the instance key or the row's tenant's
-  key exclusive. An owner's session that holds a shared key, or another
-  tenant's, is refused too.
+  key exclusive; a new tenant's row takes the instance key only. An owner's
+  session that holds a shared key, or another tenant's, is refused too. The
+  trigger takes the key it finds for the transaction, so releasing a
+  session's lock before the commit does not shorten it.
 
 A release older than this migration writes without the keys, so on a
 migrated database its admin writes in these tables fail (`SK001`) until it
 is upgraded, and it refuses to start against a database that holds a
-migration it does not know. Stop the old admin writers before migrating. The keys are ordinary advisory locks, which any login of the
-database can take: a session that holds one stalls issuance or admin
-writes until it ends (`pg_terminate_backend`).
+migration it does not know. Stop the old admin writers before migrating.
+
+The keys are ordinary advisory locks, which any login of the database can
+take: a session that holds one stalls issuance or admin writes until it
+ends (`pg_terminate_backend`).
 
 ## Limits
 

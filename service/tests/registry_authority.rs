@@ -760,12 +760,15 @@ async fn the_read_sees_every_write_committed_before_its_locks() {
     tx.rollback().await.unwrap();
 
     // Waited for: the read blocks at the writer's key, then reads the grant
-    // as the writer committed it.
+    // as the writer committed it, also a writer that held the key for its
+    // session and released it before committing.
     let mut writer = db.owner.begin().await.unwrap();
     let writer_pid = backend_pid(&mut writer).await;
     sqlx::raw_sql(
-        "SELECT 1 FROM tenant WHERE id = 'ten_a' FOR SHARE; \
-         UPDATE service_grant SET max_ttl = 60, revision = revision + 1 WHERE id = 'grt_direct'",
+        "SELECT pg_advisory_lock(1397446996, hashtext('ten_a')); \
+         SELECT 1 FROM tenant WHERE id = 'ten_a' FOR SHARE; \
+         UPDATE service_grant SET max_ttl = 60, revision = revision + 1 WHERE id = 'grt_direct'; \
+         SELECT pg_advisory_unlock(1397446996, hashtext('ten_a'))",
     )
     .execute(&mut *writer)
     .await
@@ -1099,7 +1102,12 @@ async fn a_write_without_its_key_is_refused() {
     const OTHER: &str = "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_b'))";
     const SHARED: &str = "SELECT pg_advisory_xact_lock_shared(1397446996, hashtext('ten_a'))";
     const INSTANCE: &str = "SELECT pg_advisory_xact_lock(1397446985, 0)";
+    const NEW_TENANT: &str = "INSERT INTO tenant VALUES ('ten_c', 'c', 'ns_c', 'enabled')";
+    const ITS_OWN: &str = "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_c'))";
     for (held, write, allowed) in [
+        (None, NEW_TENANT, false),
+        (Some(ITS_OWN), NEW_TENANT, false),
+        (Some(INSTANCE), NEW_TENANT, true),
         (None, TENANT, false),
         (Some(OTHER), TENANT, false),
         (Some(SHARED), TENANT, false),
