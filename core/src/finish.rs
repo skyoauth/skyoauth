@@ -32,8 +32,8 @@
 //!    window `[effective_at, expires_at)` holds the time.
 //! 6. `Grant(Replay)`: the source is `reusable`.
 //! 7. `Grant(Binding)`: the grant allows the selected binding's ID, and
-//!    each row of it is of the grant's tenant and actor, on the source and
-//!    enabled.
+//!    each row of it is of the grant's tenant and actor, on the source,
+//!    enabled and of a template that fits the source.
 //! 8. `Target`: the decision's rule 12 holds again.
 //! 9. `Expired`: the proposed token's `exp` is in a later second than the
 //!    time.

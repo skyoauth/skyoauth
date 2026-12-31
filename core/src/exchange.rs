@@ -36,8 +36,11 @@
 //!     rows repeat one or hold one the grant does not allow, or the
 //!     evidence or a row's policy names a claim twice.
 //! 11. `Binding`: a binding row is usable when it is of the grant's tenant
-//!     and actor, on the source, enabled, matches the evidence and, on a
-//!     GitHub source (`binding::github_issuer`), meets the GitHub rule
+//!     and actor, on the source, enabled, of a template that fits the source
+//!     (on a GitHub source only `github_production`, on a source of
+//!     Kubernetes service accounts only `kubernetes_production`; ADR-016
+//!     item 4), matches the evidence and, on a GitHub source
+//!     (`binding::github_issuer`), meets the GitHub rule
 //!     (`binding::github_rule`); none is.
 //!     The selected binding is the usable one with the byte-wise least ID.
 //! 12. `Target`: the audience is an enabled resource server's that allows
@@ -75,8 +78,8 @@
 //!   the evidence's claims are its verified claims, and its tenant the one
 //!   the verifier read with the source;
 //! - that the authority was read completely, by one tenant: the rows the
-//!   request and the grant name, and every row of the grant's allowed
-//!   bindings;
+//!   request and the grant name, the grant with all its allowed binding IDs,
+//!   and every row of those bindings at the selected source;
 //! - which `GrantRefusal` the response names: none;
 //! - consuming a single-use proof (V1) and the finalize transaction, whose
 //!   decision is V3's ([`crate::finish`]).
@@ -271,9 +274,17 @@ pub struct ServiceRow {
     pub revision: Revision,
 }
 
+/// `principal_binding.profile`, the binding's template.
+pub enum BindingProfile {
+    GithubProduction,
+    KubernetesProduction,
+    GenericProduction,
+}
+
 /// A row of the grant's allowed bindings.
 pub struct BindingRow {
     pub binding: Binding,
+    pub profile: BindingProfile,
     pub tenant: TenantId,
     pub source: SourceId,
     pub workload: PrincipalId,
@@ -709,8 +720,21 @@ pub open spec fn rows_hold(grant: GrantRow, rows: Seq<BindingRow>, evidence: Seq
     crate::binding::well_formed(grant.allowed_binding_ids@, bindings_of(rows), evidence)
 }
 
-/// A row of the grant's tenant and actor, on the source and enabled.
+/// Whether a binding of this template fits the source (ADR-016 item 4): on a
+/// GitHub source only `github_production`, and on a source of Kubernetes
+/// service accounts only `kubernetes_production`.
+pub open spec fn template_fits(profile: BindingProfile, source: SourceRow) -> bool {
+    &&& (crate::binding::github_issuer(source.exact_issuer.bytes@)
+        ==> profile is GithubProduction)
+    &&& ((source.kind is KubernetesTokenReview
+        || source.assertion_profile is ProjectedServiceAccount)
+        ==> profile is KubernetesProduction)
+}
+
+/// A row of the grant's tenant and actor, on the source, enabled and of a
+/// template that fits it.
 pub open spec fn eligible(row: BindingRow, grant: GrantRow, source: SourceRow) -> bool {
+    &&& template_fits(row.profile, source)
     &&& row.tenant.bytes@ == grant.tenant.bytes@
     &&& row.source.bytes@ == source.id.bytes@
     &&& row.workload.bytes@ == grant.actor.bytes@
@@ -1679,14 +1703,33 @@ fn select_row(
     }
 }
 
-/// Whether the row is of the grant's tenant and actor, on the source and
-/// enabled.
+/// Whether a binding of this template fits the source.
+fn check_fits(profile: &BindingProfile, source: &SourceRow) -> (holds: bool)
+    ensures
+        holds == template_fits(*profile, *source),
+{
+    let github = is_github_issuer(source.exact_issuer.bytes.as_slice());
+    let accounts = matches!(source.kind, SourceType::KubernetesTokenReview) || matches!(
+        source.assertion_profile,
+        AssertionProfile::ProjectedServiceAccount
+    );
+    (!github || matches!(profile, BindingProfile::GithubProduction)) && (!accounts || matches!(
+        profile,
+        BindingProfile::KubernetesProduction
+    ))
+}
+
+/// Whether the row is of the grant's tenant and actor, on the source,
+/// enabled and of a template that fits it.
 pub(crate) fn check_eligible(row: &BindingRow, grant: &GrantRow, source: &SourceRow) -> (holds:
     bool)
     ensures
         holds == eligible(*row, *grant, *source),
 {
-    equal(row.tenant.bytes.as_slice(), grant.tenant.bytes.as_slice()) && equal(
+    check_fits(&row.profile, source) && equal(
+        row.tenant.bytes.as_slice(),
+        grant.tenant.bytes.as_slice(),
+    ) && equal(
         row.source.bytes.as_slice(),
         source.id.bytes.as_slice(),
     ) && equal(row.workload.bytes.as_slice(), grant.actor.bytes.as_slice()) && enabled(

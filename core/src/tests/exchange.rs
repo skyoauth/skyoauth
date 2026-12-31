@@ -4,10 +4,11 @@
 use crate::approval::{ActivationState, GrantMode, Status};
 use crate::binding::{Binding, Claim, is_github_issuer};
 use crate::exchange::{
-    AssertionProfile, AssignmentRow, Authority, BindingRow, Candidate, Decision, ExchangeRequest,
-    GrantRefusal, GrantRow, KeyVersion, KeyVersionRow, KeysetRow, PrincipalRow, PrincipalType,
-    Proof, Refusal, ReplayFacts, ReplayMode, ResourceServerRow, ReviewResult, SchemaDimension,
-    ServiceRow, SourceRow, SourceType, TenantRow, VerifiedEvidence, VerifiedToken, decide_exchange,
+    AssertionProfile, AssignmentRow, Authority, BindingProfile, BindingRow, Candidate, Decision,
+    ExchangeRequest, GrantRefusal, GrantRow, KeyVersion, KeyVersionRow, KeysetRow, PrincipalRow,
+    PrincipalType, Proof, Refusal, ReplayFacts, ReplayMode, ResourceServerRow, ReviewResult,
+    SchemaDimension, ServiceRow, SourceRow, SourceType, TenantRow, VerifiedEvidence, VerifiedToken,
+    decide_exchange,
 };
 use crate::issuance::{Dimension, ExchangeMode};
 use crate::opaque::{Microseconds, Opaque, Revision, Seconds};
@@ -44,10 +45,20 @@ pub(super) fn binding_row(id: &str, policy: Vec<Claim>, revision: i64) -> Bindin
             policy,
             revision: Revision(revision),
         },
+        // Fits a GitHub source and a generic one.
+        profile: BindingProfile::GithubProduction,
         tenant: text("ten_1"),
         source: text("src_1"),
         workload: text("wl_1"),
         status: Status::Enabled,
+    }
+}
+
+/// Makes the case's source one of Kubernetes service accounts, its bindings
+/// with it.
+pub(super) fn kubernetes_profiles(case: &mut Case) {
+    for row in &mut case.authority.bindings {
+        row.profile = BindingProfile::KubernetesProduction;
     }
 }
 
@@ -444,6 +455,7 @@ fn a_single_use_source_needs_the_proof_consumed() {
 #[test]
 fn a_token_review_source_takes_a_fresh_review() {
     let mut case = direct();
+    kubernetes_profiles(&mut case);
     source(&mut case).kind = SourceType::KubernetesTokenReview;
     source(&mut case).assertion_profile = AssertionProfile::ProjectedServiceAccount;
     case.evidence.proof = Proof::Review(ReviewResult {
@@ -579,6 +591,7 @@ fn a_single_use_token_review_source_is_refused() {
     refused(
         || {
             let mut case = direct();
+            kubernetes_profiles(&mut case);
             source(&mut case).kind = SourceType::KubernetesTokenReview;
             source(&mut case).assertion_profile = AssertionProfile::ProjectedServiceAccount;
             source(&mut case).replay_mode = ReplayMode::SingleUse;
@@ -840,6 +853,7 @@ fn evidence_of_another_tenant_is_refused_before_either_path() {
     }
     fn review() -> Case {
         let mut case = direct();
+        kubernetes_profiles(&mut case);
         source(&mut case).kind = SourceType::KubernetesTokenReview;
         source(&mut case).assertion_profile = AssertionProfile::ProjectedServiceAccount;
         case.evidence.proof = Proof::Review(ReviewResult {
@@ -997,6 +1011,49 @@ fn the_selected_binding_is_the_usable_one_with_the_least_id() {
             },
         ],
     );
+}
+
+#[test]
+fn a_binding_whose_template_does_not_fit_the_source_is_not_selected() {
+    let selected = |case: Case| {
+        reusable(case).map(|candidate| candidate.dependencies().binding.id.bytes.clone())
+    };
+    // A token review source, and a source of projected tokens.
+    let sources: [fn(&mut Case); 2] = [
+        |case| {
+            source(case).kind = SourceType::KubernetesTokenReview;
+            case.evidence.proof = Proof::Review(ReviewResult {
+                reviewed_at: Microseconds(990_500_000),
+            });
+        },
+        |case| source(case).assertion_profile = AssertionProfile::ProjectedServiceAccount,
+    ];
+    for (at, change) in sources.into_iter().enumerate() {
+        // Neither binding of a template that fits: none is selected.
+        let mut case = direct();
+        change(&mut case);
+        assert_eq!(
+            refusal(case).map(|refusal| names(&refusal)),
+            Some("grant binding".to_owned()),
+            "source {at}"
+        );
+        // `bind_2` fits and `bind_1`, the lower ID, does not.
+        let mut case = direct();
+        change(&mut case);
+        case.authority.bindings[0].profile = BindingProfile::KubernetesProduction;
+        assert_eq!(selected(case), Some(b"bind_2".to_vec()), "source {at}");
+    }
+    // On a GitHub source, as a whole decision.
+    let mut case = github();
+    case.authority
+        .bindings
+        .push(binding_row("bind_0", vec![claim("repository", "o/r")], 1));
+    grant(&mut case).allowed_binding_ids = texts(&["bind_0", "bind_1"]);
+    case.authority.bindings[1].profile = BindingProfile::GenericProduction;
+    assert_eq!(selected(case), Some(b"bind_1".to_vec()));
+    let mut case = github();
+    case.authority.bindings[0].profile = BindingProfile::KubernetesProduction;
+    assert!(reusable(case).is_none());
 }
 
 /// A GitHub source whose evidence is an ordinary job's.

@@ -17,10 +17,10 @@ use skyoauth_core::binding::{
     Binding, Claim, is_github_issuer as core_is_github_issuer, select_binding,
 };
 use skyoauth_core::exchange::{
-    AssertionProfile, AssignmentRow, Authority, BindingRow, Decision, ExchangeRequest,
-    GrantRefusal, GrantRow, PrincipalRow, PrincipalType, Proof, Refusal, ReplayFacts, ReplayMode,
-    ResourceServerRow, SchemaDimension, ServiceRow, SourceRow, SourceType, TenantRow,
-    VerifiedEvidence, VerifiedToken, decide_exchange,
+    AssertionProfile, AssignmentRow, Authority, BindingProfile as CoreBindingProfile, BindingRow,
+    Decision, ExchangeRequest, GrantRefusal, GrantRow, PrincipalRow, PrincipalType, Proof, Refusal,
+    ReplayFacts, ReplayMode, ResourceServerRow, SchemaDimension, ServiceRow, SourceRow, SourceType,
+    TenantRow, VerifiedEvidence, VerifiedToken, decide_exchange,
 };
 use skyoauth_core::issuance::{Dimension, ExchangeMode};
 use skyoauth_core::opaque::{BindingId, Microseconds, Opaque, Revision, ScopeToken, Seconds};
@@ -676,6 +676,9 @@ fn exchange(
                     policy: claim_list(policy),
                     revision: Revision(10 + at as i64),
                 },
+                // Fits both of the issuers compared here, so the two
+                // selections face the same bindings.
+                profile: CoreBindingProfile::GithubProduction,
                 tenant: opaque("ten"),
                 source: opaque("src"),
                 workload: opaque("workload"),

@@ -30,11 +30,11 @@
 //!   decision refuses evidence whose tenant is not the source row's). A
 //!   value with no value of the core's type refuses
 //!   ([`CoreEvidenceError`]): an empty ID or fingerprint, which no stored
-//!   row has, a time before the Unix epoch, or one past the core's `i64`.
-//!   The claims are the proof's top-level claims whose value is a JSON
-//!   string; a binding's predicates are strings (ADR-016 item 1), so a
-//!   claim of another type is left out and a predicate naming it does not
-//!   match.
+//!   row has, or a time outside the core's `i64`. A key's window may start
+//!   before the Unix epoch, and keeps its negative value. The claims are
+//!   the proof's top-level claims whose value is a JSON string; a binding's
+//!   predicates are strings (ADR-016 item 1), so a claim of another type is
+//!   left out and a predicate naming it does not match.
 //!
 //! Not checked here: the tenant's status and the grant (the decision core,
 //! WP4), replay (WP6, WP9), and keys the signature algorithm policy blocks
@@ -294,8 +294,7 @@ impl SourceEvidence {
 pub enum CoreEvidenceError {
     /// An ID or the fingerprint is empty, as no stored row's is.
     Empty(&'static str),
-    /// A time is before the Unix epoch, or past the core's `i64` of its
-    /// unit.
+    /// A time is outside the core's `i64` of its unit.
     Time(&'static str),
 }
 
@@ -328,11 +327,10 @@ fn seconds(seconds: u64, name: &'static str) -> Result<Seconds, CoreEvidenceErro
 }
 
 /// `time`, named `name`, in whole microseconds since the Unix epoch
-/// (floored, as the registry stores a time); before the epoch or past
-/// `i64` refuses.
+/// (floored, as the registry stores a time; negative before the epoch, which
+/// a key's window may be); outside `i64` refuses.
 fn microseconds(time: SystemTime, name: &'static str) -> Result<Microseconds, CoreEvidenceError> {
     microseconds_since_epoch(time)
-        .filter(|micros| *micros >= 0)
         .map(Microseconds)
         .ok_or(CoreEvidenceError::Time(name))
 }
@@ -801,8 +799,8 @@ mod tests {
     }
 
     /// A value with no value of the core's type refuses, naming it: an
-    /// empty ID or fingerprint, a time before the epoch, and one past the
-    /// core's `i64`.
+    /// empty ID or fingerprint, and a time past the core's `i64`. A time
+    /// before the epoch keeps its sign.
     #[test]
     fn evidence_the_core_cannot_hold_refuses() {
         use std::time::{Duration, UNIX_EPOCH};
@@ -811,7 +809,7 @@ mod tests {
         type Change = fn(&mut SourceEvidence);
 
         let proof = verified(&[]);
-        let refused: [(Change, CoreEvidenceError); 9] = [
+        let refused: [(Change, CoreEvidenceError); 7] = [
             (|e| e.tenant_id.clear(), CoreEvidenceError::Empty("tenant")),
             (|e| e.source_id.clear(), CoreEvidenceError::Empty("source")),
             (|e| e.keyset_id.clear(), CoreEvidenceError::Empty("keyset")),
@@ -822,14 +820,6 @@ mod tests {
             (
                 |e| e.version_fingerprint.clear(),
                 CoreEvidenceError::Empty("fingerprint"),
-            ),
-            (
-                |e| e.version_effective_at = UNIX_EPOCH - Duration::from_micros(1),
-                CoreEvidenceError::Time("effective_at"),
-            ),
-            (
-                |e| e.version_expires_at = Some(UNIX_EPOCH - Duration::from_secs(1)),
-                CoreEvidenceError::Time("expires_at"),
             ),
             (
                 // Past `i64::MAX` microseconds.
@@ -850,10 +840,21 @@ mod tests {
             let err = evidence.to_core().err();
             assert_eq!(err, Some(expected), "change {at}");
         }
+        // A window from before the epoch keeps its signed start.
+        let mut early = source_evidence(proof.clone());
+        early.version_effective_at = UNIX_EPOCH - Duration::from_micros(1);
+        early.version_expires_at = None;
+        let core = early.to_core().unwrap();
+        let Proof::Token(token) = core.proof else {
+            panic!("a token");
+        };
+        let version = token.key_version.unwrap();
+        assert_eq!(version.effective_at.0, -1);
+        assert!(version.expires_at.is_none());
         // The first value refuses: the tenant before the times.
         let mut both = source_evidence(proof);
         both.tenant_id.clear();
-        both.version_effective_at = UNIX_EPOCH - Duration::from_secs(1);
+        both.version_effective_at = UNIX_EPOCH + Duration::from_secs(9_300_000_000_000);
         assert_eq!(
             both.to_core().err(),
             Some(CoreEvidenceError::Empty("tenant"))

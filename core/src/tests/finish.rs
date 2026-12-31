@@ -3,13 +3,13 @@
 //! `check_signable` then takes.
 
 use super::exchange::{
-    Case, binding_row, delegation, dimension, direct, grant, reusable, source, text, texts,
-    uploaded,
+    Case, binding_row, delegation, dimension, direct, grant, kubernetes_profiles, reusable, source,
+    text, texts, uploaded,
 };
 use crate::approval::{ActivationState, ObjectKey, Status};
 use crate::exchange::{
-    Authority, Candidate, Dependencies, GrantRefusal, Proof, ReplayMode, ReviewResult, SourceType,
-    VerifiedToken,
+    Authority, BindingProfile, Candidate, Dependencies, GrantRefusal, Proof, ReplayMode,
+    ReviewResult, SourceType, VerifiedToken,
 };
 use crate::finish::{FinishRefusal, PolicyProfile, PolicySnapshot, finish_reusable};
 use crate::issuance::{
@@ -324,6 +324,7 @@ fn an_uploaded_key_finishes_in_its_window() {
 fn a_token_review_finishes_while_at_most_10_seconds_old() {
     fn review() -> Case {
         let mut case = direct();
+        kubernetes_profiles(&mut case);
         source(&mut case).kind = SourceType::KubernetesTokenReview;
         source(&mut case).assertion_profile =
             crate::exchange::AssertionProfile::ProjectedServiceAccount;
@@ -341,6 +342,12 @@ fn a_token_review_finishes_while_at_most_10_seconds_old() {
             |f| f.now = Microseconds(1_000_500_000),
             |f| f.now = Microseconds(1_010_500_000),
         ],
+    );
+    // The selected binding's template no longer fits the source.
+    refused(
+        at_review,
+        "grant binding",
+        &[|f| f.current.bindings[1].profile = BindingProfile::GenericProduction],
     );
     refused(
         at_review,

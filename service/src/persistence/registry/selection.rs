@@ -169,7 +169,7 @@ const SELECT_GRANT: &str = concat!(
            AND (b.profile = 'github_production' OR NOT (\
                s.exact_issuer = 'https://token.actions.githubusercontent.com' \
                OR starts_with(s.exact_issuer, 'https://token.actions.githubusercontent.com/') \
-               OR s.exact_issuer ~ '^https://token\\.actions\\.[^/]+\\.ghe\\.com(/|$)' \
+               OR s.exact_issuer ~ '^https://token[.]actions[.][^/]+[.]ghe[.]com(/|$)' \
                OR right(s.exact_issuer, 16) = '/_services/token')) \
            AND (b.profile = 'kubernetes_production' OR NOT (\
                s.kind = 'kubernetes_token_review' \
@@ -352,6 +352,13 @@ pub async fn select_grant<'e>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A backslash in a literal means what `standard_conforming_strings`
+    /// says it means; the statement writes a literal dot as `[.]` instead.
+    #[test]
+    fn the_statement_holds_no_backslash() {
+        assert!(!SELECT_GRANT.contains('\\'));
+    }
 
     #[test]
     fn not_selectable_has_one_text_and_equals_only_itself() {

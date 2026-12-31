@@ -342,7 +342,8 @@ claims name is V2's and V3's.
 | An accepted decision names the tenant of the source and grant, both of it, and of the evidence, and takes no tenant, subject or mode from the request; evidence of another tenant than the source's is a proof refusal | IR-033, ADR-015 items 4 and 6 |
 | Tenant, source, grant, actor, selected binding and, for delegation, service are enabled; the binding belongs to the source; the grant's mode matches the request's profile, its activation state is `not_required` and, where it has a `valid_until`, the second of `now` is before its second, so its last second already refuses; an impersonation grant never issues | T12.6, T12.7, IR-045, A25, A38 |
 | The claims' `sub` is the grant's actor (direct) or its service (delegation), `act.sub` is the actor, and `jti` is `output_jti` | TP-043, T20.3, T21.4 |
-| The selected binding is the least by ID of the grant's allowed bindings of its actor that match the evidence; none matching refuses | ADR-015 items 3 and 4, A50 |
+| The selected binding is the least by ID of the grant's allowed bindings of its actor whose template fits the source and that match the evidence; none matching refuses | ADR-015 items 3 and 4, A50 |
+| A binding's template fits the source: on a GitHub source only `github_production`, and on a `kubernetes_token_review` source or a `projected_service_account` assertion only `kubernetes_production`; the finalizer asks the same of the selected binding's rows | ADR-016 item 4, T12.2 |
 | On a GitHub source a binding matches only evidence that carries `job_workflow_ref`, and, when that differs from `workflow_ref`, only if the binding pins it; whether the source is GitHub's is an input of the matcher, taken from its exact issuer; the rule applies to each binding before the least ID is chosen | ADR-016 items 3 and 4, T22.2 |
 | The audience resolves to one enabled resource server with an active assignment to the tenant, in the grant's set and, for delegation, in the service's | IR-083, A43 |
 | Scopes are exactly `resolve_scopes` of the request, the defaults and all ceilings | IR-062, IR-063, A26 |
@@ -408,6 +409,11 @@ refuses evidence of another tenant before the reusable and the single-use
 path part, and an accepted decision names the evidence's tenant; the core's
 `evidence_of_another_tenant_is_refused_before_either_path` tests it. The
 caller's duty stated in `skyoauth_core::finish` is gone.
+
+No Kubernetes source can issue until its evidence is normalized to the claims
+a `kubernetes_production` binding names (T23.3 for TokenReview, T23.6 for
+projected service account tokens): the core holds such a source to that
+template, and no adapter makes those claims yet.
 
 Follow-up, for the work package that adds the first production caller of the
 service's `match_binding`: tighten `EligibleBindings`
