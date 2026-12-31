@@ -410,10 +410,12 @@ path part, and an accepted decision names the evidence's tenant; the core's
 `evidence_of_another_tenant_is_refused_before_either_path` tests it. The
 caller's duty stated in `skyoauth_core::finish` is gone.
 
-No Kubernetes source can issue until its evidence is normalized to the claims
-a `kubernetes_production` binding names (T23.3 for TokenReview, T23.6 for
-projected service account tokens): the core holds such a source to that
-template, and no adapter makes those claims yet.
+The core holds a Kubernetes source to the `kubernetes_production` template,
+but template fit and matching do not show how a claim's value was produced,
+and `to_core` passes every top-level string claim through. Normalizing a
+Kubernetes source's evidence to the claims that template names is its
+adapter's job (T23.3 for TokenReview, T23.6 for projected service account
+tokens), and no such source may issue before that.
 
 Follow-up, for the work package that adds the first production caller of the
 service's `match_binding`: tighten `EligibleBindings`

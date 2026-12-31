@@ -40,8 +40,10 @@ pub(super) fn is_server_schema(versions: &[Value]) -> bool {
 }
 
 /// Whether `versions` is an assignment's `constraint_versions` in the form
-/// of the module docs.
-pub(super) fn is_assignment_versions(versions: &[Value]) -> bool {
+/// of the module docs. Also read by the exchange's authority read
+/// (`persistence::registry`'s `authority` module), which takes a value of
+/// another form for one the core cannot hold.
+pub(crate) fn is_assignment_versions(versions: &[Value]) -> bool {
     let Some(numbers) = versions.iter().map(positive).collect::<Option<Vec<u64>>>() else {
         return false;
     };
@@ -63,6 +65,24 @@ pub(super) fn version_one_names(versions: &[Value]) -> Option<BTreeSet<&str>> {
     // `is_versions` holds: the first schema is version 1.
     let (_, dimensions) = schemas.first()?;
     Some(dimensions.keys().map(String::as_str).collect())
+}
+
+/// The dimensions version 1 of the resource server schema `versions`
+/// defines, each with whether it is required, sorted by name byte-wise, or
+/// `None` when `versions` is not in the form of the module docs. Read by
+/// the exchange's authority read, as [`is_assignment_versions`] is.
+pub(crate) fn version_one_dimensions(versions: &[Value]) -> Option<Vec<(&str, bool)>> {
+    let names = version_one_names(versions)?;
+    // `version_one_names` holds: the first element is a schema of the form,
+    // each of its rules exactly `{"required":<bool>}`.
+    let dimensions = versions.first()?.get("dimensions")?;
+    names
+        .into_iter()
+        .map(|name| {
+            let required = dimensions.get(name)?.get("required")?.as_bool()?;
+            Some((name, required))
+        })
+        .collect()
 }
 
 /// Whether version 1 of the stored resource server schema whose `jsonb`
@@ -279,6 +299,33 @@ mod tests {
             {"version": 2, "dimensions": {"team": {"required": true}}},
         ]));
         assert!(version_one_names(&only_later).unwrap().is_empty());
+    }
+
+    #[test]
+    fn version_one_gives_its_dimensions_with_their_rules() {
+        let versions = list(json!([
+            {"version": 1, "dimensions": {"project": {"required": true}, "env": {"required": false}}},
+            {"version": 2, "dimensions": {"team": {"required": true}}},
+        ]));
+        assert_eq!(
+            version_one_dimensions(&versions).unwrap(),
+            [("env", false), ("project", true)]
+        );
+        let empty = list(json!([{"version": 1, "dimensions": {}}]));
+        assert_eq!(version_one_dimensions(&empty).unwrap(), []);
+        for refused in [
+            json!([]),
+            json!([1]),
+            json!([{"version": 2, "dimensions": {}}]),
+            json!([{"version": 1, "dimensions": {"project": {"required": "yes"}}}]),
+            json!([{"version": 1, "dimensions": {"version": {"required": true}}}]),
+        ] {
+            assert_eq!(
+                version_one_dimensions(&list(refused.clone())),
+                None,
+                "{refused}"
+            );
+        }
     }
 
     #[test]
