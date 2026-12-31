@@ -27,6 +27,7 @@ use aws_lc_rs::{
 use runtime_server::{RuntimeDb, server_command, spawn_until_listening};
 
 const DIR_VAR: &str = "SKYOAUTH_SIGNING_KEY_DIR";
+const EXCHANGE_VAR: &str = "SKYOAUTH_DATABASE_EXCHANGE_URL";
 const ALERT: &str = "alert=\"issuer_key.signing_key_unavailable\"";
 
 /// A directory of its own, removed when dropped.
@@ -115,9 +116,9 @@ async fn register(runtime: &RuntimeDb, spki: &[u8]) {
 
 /// The server's output up to `listening`, with `dir` as the signing key
 /// directory.
-fn start(runtime: &RuntimeDb, dir: &KeyDir) -> String {
+fn start(runtime: &RuntimeDb, exchange: &str, dir: &KeyDir) -> String {
     let mut command = server_command(Some(&runtime.url));
-    command.env(DIR_VAR, &dir.0);
+    command.env(DIR_VAR, &dir.0).env(EXCHANGE_VAR, exchange);
     // Dropping the server kills it.
     let (_server, lines) = spawn_until_listening(command);
     lines
@@ -143,12 +144,13 @@ fn a_relative_signing_key_directory_refuses_the_start() {
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_active_key_loads_and_a_standbys_file_is_not_needed() {
-    let runtime = RuntimeDb::create().await;
+    let mut runtime = RuntimeDb::create().await;
+    let exchange = runtime.exchange_url().await;
     let dir = KeyDir::new();
     let (pem, spki) = generate();
     std::fs::write(dir.0.join("active.pem"), pem).unwrap();
     register(&runtime, &spki).await;
-    let lines = start(&runtime, &dir);
+    let lines = start(&runtime, &exchange, &dir);
     let loaded = lines
         .lines()
         .find(|line| line.contains("signing key loaded"))
@@ -163,14 +165,15 @@ async fn the_active_key_loads_and_a_standbys_file_is_not_needed() {
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn an_active_key_that_does_not_load_is_an_alert() {
-    let runtime = RuntimeDb::create().await;
+    let mut runtime = RuntimeDb::create().await;
+    let exchange = runtime.exchange_url().await;
     let dir = KeyDir::new();
     register(&runtime, &generate().1).await;
     for (file, reason) in [(None, "cannot be read"), (Some(generate().0), "public key")] {
         if let Some(pem) = file {
             std::fs::write(dir.0.join("active.pem"), pem).unwrap();
         }
-        let lines = start(&runtime, &dir);
+        let lines = start(&runtime, &exchange, &dir);
         let alert = lines
             .lines()
             .find(|line| line.contains(ALERT))
@@ -191,9 +194,10 @@ async fn an_active_key_that_does_not_load_is_an_alert() {
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn no_active_key_is_a_warning_and_no_directory_reads_none() {
-    let runtime = RuntimeDb::create().await;
+    let mut runtime = RuntimeDb::create().await;
+    let exchange = runtime.exchange_url().await;
     let dir = KeyDir::new();
-    let lines = start(&runtime, &dir);
+    let lines = start(&runtime, &exchange, &dir);
     assert!(lines.contains("no enabled issuer key is active"), "{lines}");
     assert!(!lines.contains(ALERT), "{lines}");
     let (_server, lines) = spawn_until_listening(server_command(Some(&runtime.url)));

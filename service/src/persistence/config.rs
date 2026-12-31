@@ -23,6 +23,16 @@ pub const MIGRATE_URL_VAR: &str = "SKYOAUTH_DATABASE_MIGRATE_URL";
 pub const RUNTIME_ROLE_VAR: &str = "SKYOAUTH_DATABASE_RUNTIME_ROLE";
 /// Environment variable holding the maximum pool size (default 10).
 pub const MAX_CONNECTIONS_VAR: &str = "SKYOAUTH_DATABASE_MAX_CONNECTIONS";
+/// Environment variable holding the connection URL of the exchange role,
+/// which a token-issuing replica connects with besides the runtime URL.
+pub const EXCHANGE_URL_VAR: &str = "SKYOAUTH_DATABASE_EXCHANGE_URL";
+/// Environment variable naming the exchange group role that `migrate`
+/// grants the exchange privileges to. Read by `migrate` only, when
+/// [`MIGRATE_URL_VAR`] is set; unset, no exchange role is granted anything.
+pub const EXCHANGE_ROLE_VAR: &str = "SKYOAUTH_DATABASE_EXCHANGE_ROLE";
+/// Environment variable holding the maximum size of the exchange pool
+/// (default 10).
+pub const EXCHANGE_MAX_CONNECTIONS_VAR: &str = "SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS";
 /// Environment variable holding the connection acquire timeout in seconds
 /// (default 10).
 pub const ACQUIRE_TIMEOUT_VAR: &str = "SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS";
@@ -165,14 +175,17 @@ pub enum Purpose {
     /// The server and the other commands: the runtime URL,
     /// [`DATABASE_URL_VAR`].
     Runtime,
+    /// The server's exchange pool, [`EXCHANGE_URL_VAR`].
+    Exchange,
 }
 
 impl Purpose {
-    /// `migrate` or `runtime`.
+    /// `migrate`, `runtime` or `exchange`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Migrate => "migrate",
             Self::Runtime => "runtime",
+            Self::Exchange => "exchange",
         }
     }
 }
@@ -217,6 +230,8 @@ pub enum ConfigError {
     /// `PGHOSTADDR` is set while both [`MIGRATE_URL_VAR`] and
     /// [`DATABASE_URL_VAR`] are: it would redirect both connections.
     AmbientHostaddrWithTwoUrls,
+    /// `PGHOSTADDR` is set and the server is to open its exchange pool.
+    AmbientHostaddrWithExchangeUrl,
 }
 
 impl fmt::Display for ConfigError {
@@ -269,6 +284,12 @@ impl fmt::Display for ConfigError {
                 "PGHOSTADDR is set while both {MIGRATE_URL_VAR} and \
                  {DATABASE_URL_VAR} are set; it would redirect both connections, \
                  so unset it and put hostaddr in each URL that needs one"
+            ),
+            Self::AmbientHostaddrWithExchangeUrl => write!(
+                f,
+                "PGHOSTADDR is set while {EXCHANGE_URL_VAR} is used; it would redirect \
+                 the runtime and exchange connections alike, so unset it and put \
+                 hostaddr in each URL that needs one"
             ),
             Self::OutOfRange { var, bounds } => write!(
                 f,
@@ -401,6 +422,18 @@ impl DatabaseConfig {
         Self::from_lookup_with_ambient_hostaddr(url_var, purpose, lookup, env_hostaddr())
     }
 
+    /// The exchange pool's configuration, from [`EXCHANGE_URL_VAR`]. A
+    /// `PGHOSTADDR` in the process environment is refused: it would redirect
+    /// this connection and the runtime one alike.
+    pub fn exchange_from_env() -> Result<Self, ConfigError> {
+        if std::env::var_os("PGHOSTADDR").is_some_and(|value| !value.is_empty()) {
+            return Err(ConfigError::AmbientHostaddrWithExchangeUrl);
+        }
+        Self::from_lookup(EXCHANGE_URL_VAR, Purpose::Exchange, |var| {
+            std::env::var(var).ok()
+        })
+    }
+
     /// [`DatabaseConfig::from_lookup`] with the `PGHOSTADDR` value passed in,
     /// so tests do not depend on the environment.
     fn from_lookup_with_ambient_hostaddr(
@@ -445,7 +478,11 @@ impl DatabaseConfig {
             None => Ok(default),
             Some(value) => value.parse().map_err(|_| out_of_range(var, bounds)),
         };
-        let max_connections = number(MAX_CONNECTIONS_VAR, 10, MAX_CONNECTIONS)?;
+        let pool_size_var = match purpose {
+            Purpose::Migrate | Purpose::Runtime => MAX_CONNECTIONS_VAR,
+            Purpose::Exchange => EXCHANGE_MAX_CONNECTIONS_VAR,
+        };
+        let max_connections = number(pool_size_var, 10, MAX_CONNECTIONS)?;
         let acquire_timeout = number(ACQUIRE_TIMEOUT_VAR, 10, ACQUIRE_TIMEOUT_SECS)?;
         Self::build(
             purpose,
@@ -510,6 +547,7 @@ impl fmt::Debug for DatabaseConfig {
 pub struct MigrateConfig {
     database: DatabaseConfig,
     runtime_role: Option<String>,
+    exchange_role: Option<String>,
 }
 
 impl MigrateConfig {
@@ -547,6 +585,7 @@ impl MigrateConfig {
             return Ok(Self {
                 database,
                 runtime_role: None,
+                exchange_role: None,
             });
         }
         let runtime_role = get(RUNTIME_ROLE_VAR).ok_or(ConfigError::RuntimeRoleMissing)?;
@@ -564,6 +603,7 @@ impl MigrateConfig {
         Ok(Self {
             database,
             runtime_role: Some(runtime_role),
+            exchange_role: get(EXCHANGE_ROLE_VAR),
         })
     }
 
@@ -577,6 +617,12 @@ impl MigrateConfig {
     /// single-role fallback, which grants nothing.
     pub fn runtime_role(&self) -> Option<&str> {
         self.runtime_role.as_deref()
+    }
+
+    /// The exchange group role to grant the exchange privileges to:
+    /// [`EXCHANGE_ROLE_VAR`], read only when [`MIGRATE_URL_VAR`] is set.
+    pub fn exchange_role(&self) -> Option<&str> {
+        self.exchange_role.as_deref()
     }
 }
 

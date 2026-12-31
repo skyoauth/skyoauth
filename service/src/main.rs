@@ -109,12 +109,17 @@ const USAGE: &str = "usage: skyoauth-service [migrate]
                 the replay digest keys from that JSON file before it
                 connects and refuses to start when the file or a key file
                 it names is invalid; with $SKYOAUTH_SIGNING_KEY_DIR set (an
-                absolute path), loads the active issuer key from that
-                directory and alerts when it cannot
+                absolute path), requires the exchange role's
+                $SKYOAUTH_DATABASE_EXCHANGE_URL
+                ($SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS, default 10),
+                loads the active issuer key from that directory and alerts
+                when it cannot
   migrate       apply pending database migrations, then exit: with
                 $SKYOAUTH_DATABASE_MIGRATE_URL, and then grant the runtime
-                role $SKYOAUTH_DATABASE_RUNTIME_ROLE its privileges; without
-                it, with $SKYOAUTH_DATABASE_URL, granting nothing";
+                role $SKYOAUTH_DATABASE_RUNTIME_ROLE its privileges, and
+                $SKYOAUTH_DATABASE_EXCHANGE_ROLE, when set, the exchange
+                privileges; without it, with $SKYOAUTH_DATABASE_URL,
+                granting nothing";
 
 /// Runs [`run`] on the server runtime ([`server_runtime`], which pins its
 /// blocking pool; `docs/proposals/s7-admin-listener.md`, section 2(a)). A
@@ -286,6 +291,14 @@ async fn serve() -> Result<(), String> {
     // (M2 WP9 will digest under them).
     let _replay_keys = replay_keys().await?;
     let signing_key_dir = signing_key_dir()?;
+    // A token-issuing replica also connects as the exchange role.
+    let exchange = match signing_key_dir {
+        None => None,
+        Some(_) => Some(
+            DatabaseConfig::exchange_from_env()
+                .map_err(|err| format!("the server refuses to start: {err}"))?,
+        ),
+    };
     tracing::info!(database = ?config, "connecting");
     let refused = |err: persistence::StartError| format!("the server refuses to start: {err}");
     let runtime = tokio::select! {
@@ -320,6 +333,28 @@ async fn serve() -> Result<(), String> {
     // audit sink.
     let jwks_pool = runtime.side_pool(skyoauth_service::JWKS_POOL_SIZE);
     let pool = runtime.into_pool();
+    // Held while the server runs; no route exchanges yet (M2 WP6).
+    let _exchange_pool = match exchange {
+        None => None,
+        Some(exchange) => {
+            let opened = tokio::select! {
+                opened = open_exchange_pool(&exchange, &pool, &start.schema) => Some(opened),
+                () = &mut shutdown => None,
+            };
+            match opened {
+                Some(Ok(opened)) => Some(opened),
+                Some(Err(err)) => {
+                    pool.close().await;
+                    return Err(err);
+                }
+                None => {
+                    tracing::info!("stop signal received on the exchange pool; not serving");
+                    pool.close().await;
+                    return Ok(());
+                }
+            }
+        }
+    };
     // Both listeners are bound before the mirror and served only after it
     // and the sink task's start: a start that cannot bind either writes
     // nothing to the policy row. The socket first, after the checks, so no
@@ -789,6 +824,50 @@ async fn replay_keys() -> Result<Option<ReplayKeys>, String> {
         "replay digest keys read from {REPLAY_KEYS_FILE_VAR}"
     );
     Ok(Some(keys))
+}
+
+/// The pool of the exchange role, after R8's start checks against the
+/// exchange matrix. Refused unless it reaches the database and schema that
+/// `runtime`, the checked runtime pool, does (`schema`, quoted): the
+/// exchange must read the authority the admin paths write.
+#[cfg(unix)]
+async fn open_exchange_pool(
+    config: &DatabaseConfig,
+    runtime: &PgPool,
+    schema: &str,
+) -> Result<PgPool, String> {
+    let refused = |err: persistence::StartError| {
+        let err = persistence::StartError::Exchange(Box::new(err));
+        format!("the server refuses to start: {err}")
+    };
+    let exchange = persistence::open_exchange(config).await.map_err(refused)?;
+    let report = match exchange.check().await {
+        Ok(report) => report,
+        Err(err) => {
+            exchange.pool().close().await;
+            return Err(refused(err));
+        }
+    };
+    for notice in &report.notices {
+        tracing::warn!("exchange role: {notice}");
+    }
+    const DATABASE: &str = "SELECT pg_catalog.current_database()::text";
+    let exchange = exchange.into_pool();
+    let names = async {
+        let ours: String = sqlx::query_scalar(DATABASE).fetch_one(runtime).await?;
+        let theirs: String = sqlx::query_scalar(DATABASE).fetch_one(&exchange).await?;
+        Ok::<_, sqlx::Error>(ours == theirs)
+    };
+    let same = names.await;
+    if !matches!(same, Ok(true)) || report.schema != schema {
+        exchange.close().await;
+        return Err(
+            "the server refuses to start: SKYOAUTH_DATABASE_EXCHANGE_URL and \
+             SKYOAUTH_DATABASE_URL must reach the same database and schema"
+                .to_owned(),
+        );
+    }
+    Ok(exchange)
 }
 
 /// The signing key directory (`SKYOAUTH_SIGNING_KEY_DIR`; U3): set, this
@@ -1313,7 +1392,7 @@ async fn migrate() -> Result<(), String> {
     let pool = persistence::connect(config.database())
         .await
         .map_err(|err| format!("cannot connect to the database: {err}"))?;
-    let result = migrate_and_grant(&pool, runtime_role).await;
+    let result = migrate_and_grant(&pool, runtime_role, config.exchange_role()).await;
     pool.close().await;
     result?;
     let version = persistence::MIGRATOR.iter().map(|m| m.version).max();
@@ -1324,6 +1403,7 @@ async fn migrate() -> Result<(), String> {
 async fn migrate_and_grant(
     pool: &persistence::PgPool,
     runtime_role: Option<&str>,
+    exchange_role: Option<&str>,
 ) -> Result<(), String> {
     if let Some(role) = runtime_role {
         persistence::check_runtime_role(pool, role)
@@ -1338,6 +1418,14 @@ async fn migrate_and_grant(
             .await
             .map_err(|err| format!("granting the runtime role its privileges failed: {err}"))?;
         tracing::info!(runtime_role = role, "runtime role privileges applied");
+        if let Some(exchange) = exchange_role {
+            persistence::apply_exchange_privileges(pool, exchange, role)
+                .await
+                .map_err(|err| {
+                    format!("granting the exchange role its privileges failed: {err}")
+                })?;
+            tracing::info!(exchange_role = exchange, "exchange role privileges applied");
+        }
     }
     Ok(())
 }

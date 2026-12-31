@@ -1,0 +1,80 @@
+-- The exchange role's privileges: the matrix of Q-roles (ruled by the user,
+-- 2026-11-27; docs/proposals/runtime-role-split.md, section 4).
+--
+-- Run by `migrate` after runtime_privileges.sql, when
+-- SKYOAUTH_DATABASE_EXCHANGE_ROLE is set, in one transaction, on every run.
+-- The caller has set the transaction-local `skyoauth.exchange_role` and
+-- `skyoauth.runtime_role`. The role check of the server's start
+-- (`persistence::start_checks`) reads the table below as its expectation.
+--
+-- Unlike the runtime file, a table with no entry here is one the exchange
+-- role holds nothing on. A privilege is added by the change that adds the
+-- code using it. `update` stays empty until the exchange takes row locks.
+
+SELECT pg_advisory_xact_lock(8316874656153171048);
+
+DO $grants$
+DECLARE
+    exchange_role CONSTANT text := current_setting('skyoauth.exchange_role');
+    runtime_role CONSTANT text := current_setting('skyoauth.runtime_role');
+    schema_name CONSTANT text := current_schema();
+    schema_oid CONSTANT oid := to_regnamespace(current_schema());
+    expected CONSTANT jsonb := $expected$
+{
+  "_sqlx_migrations":                 {"select": true,  "insert": false, "delete": false, "update": []},
+  "tenant":                           {"select": true,  "insert": false, "delete": false, "update": []},
+  "principal":                        {"select": true,  "insert": false, "delete": false, "update": []},
+  "egress_allowlist_entry":           {"select": true,  "insert": false, "delete": false, "update": []},
+  "resource_server":                  {"select": true,  "insert": false, "delete": false, "update": []},
+  "audience_tenant_assignment":       {"select": true,  "insert": false, "delete": false, "update": []},
+  "resource_action":                  {"select": true,  "insert": false, "delete": false, "update": []},
+  "trust_keyset":                     {"select": true,  "insert": false, "delete": false, "update": []},
+  "trust_keyset_version":             {"select": true,  "insert": false, "delete": false, "update": []},
+  "trust_source":                     {"select": true,  "insert": false, "delete": false, "update": []},
+  "principal_binding":                {"select": true,  "insert": false, "delete": false, "update": []},
+  "service_identity":                 {"select": true,  "insert": false, "delete": false, "update": []},
+  "service_identity_resource_server": {"select": true,  "insert": false, "delete": false, "update": []},
+  "service_grant":                    {"select": true,  "insert": false, "delete": false, "update": []},
+  "service_grant_binding":            {"select": true,  "insert": false, "delete": false, "update": []},
+  "service_grant_resource_server":    {"select": true,  "insert": false, "delete": false, "update": []},
+  "consumed_assertion":               {"select": false, "insert": true,  "delete": false, "update": []}
+}
+$expected$;
+    entry_table text;
+    entry jsonb;
+BEGIN
+    IF schema_oid IS NULL THEN
+        RAISE EXCEPTION 'exchange grants step: no schema is selected';
+    END IF;
+    -- Refused before anything is revoked: the runtime role's own grants must
+    -- not be replaced by these.
+    IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = exchange_role) THEN
+        RAISE EXCEPTION 'SKYOAUTH_DATABASE_EXCHANGE_ROLE names a role that does not exist; create it first (a NOLOGIN group role)';
+    END IF;
+    IF pg_catalog.pg_has_role(exchange_role::name, runtime_role::name, 'MEMBER')
+        OR pg_catalog.pg_has_role(runtime_role::name, exchange_role::name, 'MEMBER')
+    THEN
+        RAISE EXCEPTION 'SKYOAUTH_DATABASE_EXCHANGE_ROLE and SKYOAUTH_DATABASE_RUNTIME_ROLE name the same role, or one is a member of the other; the exchange role must be separate';
+    END IF;
+    IF pg_catalog.pg_has_role(exchange_role::name, current_user, 'MEMBER') THEN
+        RAISE EXCEPTION 'SKYOAUTH_DATABASE_EXCHANGE_ROLE names the migrate role or a member of it';
+    END IF;
+
+    EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM %I', schema_name, exchange_role);
+    EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM %I', schema_name, exchange_role);
+    FOR entry_table, entry IN SELECT * FROM jsonb_each(expected) LOOP
+        IF (entry ->> 'select')::boolean THEN
+            EXECUTE format('GRANT SELECT ON TABLE %I.%I TO %I', schema_name, entry_table, exchange_role);
+        END IF;
+        IF (entry ->> 'insert')::boolean THEN
+            EXECUTE format('GRANT INSERT ON TABLE %I.%I TO %I', schema_name, entry_table, exchange_role);
+        END IF;
+    END LOOP;
+    -- The role check asks it of every role, as of the runtime role.
+    EXECUTE format('GRANT EXECUTE ON FUNCTION %I.skyoauth_is_signature_algorithm_policy(text) TO %I',
+        schema_name, exchange_role);
+    IF pg_catalog.has_schema_privilege(current_user, schema_oid, 'USAGE WITH GRANT OPTION') THEN
+        EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', schema_name, exchange_role);
+    END IF;
+END
+$grants$;

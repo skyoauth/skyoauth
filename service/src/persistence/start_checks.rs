@@ -33,8 +33,8 @@ use sqlx::{
 };
 
 use super::{
-    ACQUIRE_TIMEOUT_VAR, DATABASE_URL_VAR, DatabaseConfig, MIGRATOR,
-    runtime_privileges::expected_privileges_json,
+    ACQUIRE_TIMEOUT_VAR, DATABASE_URL_VAR, DatabaseConfig, EXCHANGE_URL_VAR, MIGRATOR,
+    runtime_privileges::{expected_exchange_privileges_json, expected_privileges_json},
 };
 
 // ---------------------------------------------------------------------------
@@ -966,6 +966,50 @@ pub async fn check_role(
     conn: &mut PgConnection,
     subject: RoleSubject<'_>,
 ) -> Result<RoleReport, RoleCheckError> {
+    check_role_against(conn, subject, Privileges::Runtime).await
+}
+
+/// Which grants file a role is checked against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Privileges {
+    /// `runtime_privileges.sql`.
+    Runtime,
+    /// `exchange_privileges.sql`.
+    Exchange,
+}
+
+impl Privileges {
+    fn expected_json(self) -> &'static str {
+        match self {
+            Self::Runtime => expected_privileges_json(),
+            Self::Exchange => expected_exchange_privileges_json(),
+        }
+    }
+}
+
+/// Whether an "other writer" `row` is worth a warning. The runtime role
+/// writes most tables, so the exchange role's check reports none (the runtime
+/// role's check covers them), and the runtime role's check expects the
+/// inserts the exchange matrix lists.
+fn reports_writer(row: &CheckRow, privileges: Privileges) -> bool {
+    let (kind, _, _, object, privilege, ..) = row;
+    if kind != "other_writer" {
+        return true;
+    }
+    if privileges == Privileges::Exchange {
+        return false;
+    }
+    let expected =
+        privilege.as_deref() == Some("INSERT") && object.as_deref() == Some("consumed_assertion");
+    !expected
+}
+
+/// [`check_role`], against the privilege table of `privileges`.
+pub(super) async fn check_role_against(
+    conn: &mut PgConnection,
+    subject: RoleSubject<'_>,
+    privileges: Privileges,
+) -> Result<RoleReport, RoleCheckError> {
     let version = match conn.server_version_num() {
         Some(version) => version,
         None => {
@@ -981,12 +1025,13 @@ pub async fn check_role(
         RoleSubject::Named(name) => Some(name),
     };
     let mut tx = conn.begin().await?;
-    let rows: Vec<CheckRow> = sqlx::query_as(ROLE_CHECK)
+    let mut rows: Vec<CheckRow> = sqlx::query_as(ROLE_CHECK)
         .bind(name)
-        .bind(expected_privileges_json())
+        .bind(privileges.expected_json())
         .bind(maintain_exists(version))
         .fetch_all(&mut *tx)
         .await?;
+    rows.retain(|row| reports_writer(row, privileges));
     let probed = if subject == RoleSubject::CurrentUser {
         match sqlx::query(REPLICA_PROBE).execute(&mut *tx).await {
             Ok(_) => Some(true),
@@ -1325,41 +1370,49 @@ pub enum StartError {
     /// The checks did not finish within this time, the configured acquire
     /// timeout ([`DatabaseConfig::acquire_timeout`]).
     Timeout(Duration),
+    /// Any of the above, on the exchange pool
+    /// (`SKYOAUTH_DATABASE_EXCHANGE_URL`).
+    Exchange(Box<StartError>),
 }
 
 /// Writes which schema the checks compared, so that a refusal caused by a
 /// `search_path` that selects another schema than `migrate` ran on is not
 /// mistaken for one that `migrate` fixes.
-fn write_checked_schema(f: &mut fmt::Formatter<'_>, schema: Option<&str>) -> fmt::Result {
+fn write_checked_schema(
+    f: &mut fmt::Formatter<'_>,
+    schema: Option<&str>,
+    url_var: &str,
+) -> fmt::Result {
     match schema {
         Some(schema) => write!(
             f,
             " (checked in schema {schema}, the current schema of the sessions of \
-             {DATABASE_URL_VAR}; if migrate ran on another schema, fix the login's \
+             {url_var}; if migrate ran on another schema, fix the login's \
              search_path instead)"
         ),
         None => write!(
             f,
-            " (the sessions of {DATABASE_URL_VAR} select no schema; fix the login's \
+            " (the sessions of {url_var} select no schema; fix the login's \
              search_path)"
         ),
     }
 }
 
-impl fmt::Display for StartError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl StartError {
+    /// The message, naming `url_var` as the variable of the refused pool.
+    fn write(&self, f: &mut fmt::Formatter<'_>, url_var: &str) -> fmt::Result {
         match self {
-            Self::Connect(err) => write!(
-                f,
-                "cannot connect to the database of {DATABASE_URL_VAR}: {err}"
-            ),
+            Self::Exchange(error) => error.write(f, EXCHANGE_URL_VAR),
+            Self::Connect(err) => {
+                write!(f, "cannot connect to the database of {url_var}: {err}")
+            }
             Self::Schema { schema, error } => {
                 write!(f, "{error}")?;
-                write_checked_schema(f, schema.as_deref())
+                write_checked_schema(f, schema.as_deref(), url_var)
             }
             Self::Role { schema, error } => {
                 write!(f, "{error}")?;
-                write_checked_schema(f, schema.as_deref())
+                write_checked_schema(f, schema.as_deref(), url_var)
             }
             Self::Database(err) => write!(f, "cannot run the start checks: {err}"),
             Self::SessionMoved(err) => write!(f, "{err}"),
@@ -1379,6 +1432,12 @@ impl fmt::Display for StartError {
     }
 }
 
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(f, DATABASE_URL_VAR)
+    }
+}
+
 impl std::error::Error for StartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -1386,6 +1445,7 @@ impl std::error::Error for StartError {
             Self::Schema { error, .. } => Some(error),
             Self::Role { error, .. } => Some(error),
             Self::SessionMoved(err) => Some(err),
+            Self::Exchange(error) => error.source(),
             Self::NoSchema | Self::Timeout(_) => None,
         }
     }
@@ -1524,11 +1584,25 @@ pub struct RuntimePool {
     pool: PgPool,
     pinned: PinnedSession,
     deadline: Duration,
+    privileges: Privileges,
+}
+
+/// Opens the server's exchange pool, a [`RuntimePool`] whose check holds
+/// the login to the exchange matrix (`exchange_privileges.sql`), unchecked.
+pub async fn open_exchange(config: &DatabaseConfig) -> Result<RuntimePool, StartError> {
+    open_pool(config, Privileges::Exchange).await
 }
 
 /// Opens the server's runtime pool ([`RuntimePool`]), unchecked. The
 /// pool's first connection is opened here, and its session pinned.
 pub async fn open_runtime(config: &DatabaseConfig) -> Result<RuntimePool, StartError> {
+    open_pool(config, Privileges::Runtime).await
+}
+
+async fn open_pool(
+    config: &DatabaseConfig,
+    privileges: Privileges,
+) -> Result<RuntimePool, StartError> {
     let pinned = PinnedSession::default();
     let pool = pinned_options(
         config.max_connections(),
@@ -1542,6 +1616,7 @@ pub async fn open_runtime(config: &DatabaseConfig) -> Result<RuntimePool, StartE
         pool,
         pinned,
         deadline: config.acquire_timeout(),
+        privileges,
     })
 }
 
@@ -1617,7 +1692,7 @@ impl RuntimePool {
             conn: self.pool.acquire().await.map_err(StartError::Connect)?,
             kept: false,
         };
-        let report = check_session(&mut guard.conn, &self.pinned).await?;
+        let report = check_session(&mut guard.conn, &self.pinned, self.privileges).await?;
         guard.kept = true;
         Ok(report)
     }
@@ -1668,6 +1743,7 @@ fn checked_session(pinned: &OnceLock<Session>, found: Session) -> Result<&Sessio
 async fn check_session(
     conn: &mut PgConnection,
     pinned: &OnceLock<Session>,
+    privileges: Privileges,
 ) -> Result<StartReport, StartError> {
     let mut tx = conn.begin().await.map_err(StartError::Database)?;
     let found = read_session(&mut tx).await.map_err(StartError::Database)?;
@@ -1678,7 +1754,7 @@ async fn check_session(
     // In a savepoint, so that a check that fails in the database does not
     // abort the transaction before the session is read again.
     let mut savepoint = tx.begin().await.map_err(StartError::Database)?;
-    let checked = run_checks(&mut savepoint, &schema).await;
+    let checked = run_checks(&mut savepoint, &schema, privileges).await;
     savepoint.rollback().await.map_err(StartError::Database)?;
     let found = read_session_again(&mut tx)
         .await
@@ -1694,6 +1770,7 @@ async fn check_session(
 async fn run_checks(
     conn: &mut PgConnection,
     schema: &Option<String>,
+    privileges: Privileges,
 ) -> Result<StartReport, StartError> {
     if let Err(error) = check_schema(&mut *conn).await {
         return Err(StartError::Schema {
@@ -1701,7 +1778,8 @@ async fn run_checks(
             error,
         });
     }
-    let report = match check_role(&mut *conn, RoleSubject::CurrentUser).await {
+    let checked = check_role_against(&mut *conn, RoleSubject::CurrentUser, privileges).await;
+    let report = match checked {
         Ok(report) => report,
         Err(error) => {
             return Err(StartError::Role {

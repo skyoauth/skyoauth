@@ -76,6 +76,16 @@ A standby's file need not be mounted. When the active key does not load, the
 server logs the alert `issuer_key.signing_key_unavailable` and serves all the
 same. No route signs a token yet (M2 WP6).
 
+A token-issuing replica also connects as a separate **exchange role**, with
+`SKYOAUTH_DATABASE_EXCHANGE_URL` (its pool size is
+`SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS`, default 10), and refuses to
+start without it. Create a `NOLOGIN` group role for it, separate from the
+runtime role, and a login that is its member; `migrate` grants it its
+privileges when `SKYOAUTH_DATABASE_EXCHANGE_ROLE` names it. The start checks
+hold the login to those privileges
+(`service/src/persistence/exchange_privileges.sql`), and require the same
+database and schema as `SKYOAUTH_DATABASE_URL`.
+
 `cargo coverage` is an alias (in `.cargo/config.toml`) for `cargo llvm-cov`
 that fails if line coverage is below 85%. It needs `cargo install
 cargo-llvm-cov` and `rustup component add llvm-tools-preview`. Plain
