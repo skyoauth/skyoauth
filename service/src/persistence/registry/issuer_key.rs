@@ -172,6 +172,28 @@ pub async fn get_active_issuer_key<'e>(
     .await?)
 }
 
+/// [`get_active_issuer_key`] for the start of a token-issuing replica.
+/// Bounded, cancel-safe and read only as [`any_published_issuer_key`].
+///
+/// # Errors
+///
+/// [`RegistryError`] of the read, a timeout among them.
+pub async fn read_active_issuer_key(
+    pool: &PgPool,
+    bound: Duration,
+) -> Result<Option<IssuerKeyVersion>, RegistryError> {
+    let mut guard = CloseUnlessKept::acquire(pool).await?;
+    let mut transaction = guard.connection().begin_with(COUNT_BEGIN).await?;
+    sqlx::query(SET_TIMEOUTS)
+        .bind(format!("{}ms", bound.as_millis().max(1)))
+        .execute(&mut *transaction)
+        .await?;
+    let key = get_active_issuer_key(&mut *transaction).await?;
+    transaction.commit().await?;
+    guard.keep();
+    Ok(key)
+}
+
 /// The rows the JWKS publishes, by the database's clock: enabled, and
 /// neither retired (`0020`'s `retired_at`) nor past `valid_until` by 420
 /// seconds or more, the longest access token lifetime (300 s) and the clock

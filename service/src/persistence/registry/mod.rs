@@ -577,7 +577,7 @@ pub(crate) use instance::{create_egress_allowlist_entry, update_egress_allowlist
 pub(crate) use instance::get_tenant_policy_mirrors;
 pub use issuer_key::{
     IssuerKeyVersion, any_published_issuer_key, get_active_issuer_key, get_issuer_key,
-    list_issuer_keys,
+    list_issuer_keys, read_active_issuer_key,
 };
 pub(crate) use issuer_key::{
     NewIssuerKey, create_issuer_key, list_published_issuer_keys, lock_unretired_issuer_keys,
