@@ -496,6 +496,43 @@ async fn the_authority_is_every_row_the_request_names_in_one_tenant() {
     db.drop().await;
 }
 
+/// A key version's times keep their sign, as the registry reads them: a
+/// time before the Unix epoch is a value, not an unreadable one.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_key_version_time_before_the_unix_epoch_is_read_with_its_sign() {
+    let db = Db::seeded().await;
+    sqlx::query(
+        "INSERT INTO trust_keyset_version \
+         (id, tenant_id, keyset_id, public_jwks, fingerprint, effective_at, expires_at, status, \
+          provenance) \
+         SELECT 'ksv_old', tenant_id, keyset_id, public_jwks, 'fp-old', \
+                timestamptz '1969-12-31 23:59:59.999998+00', \
+                timestamptz '1969-12-31 23:59:59.999999+00', status, provenance \
+         FROM trust_keyset_version WHERE id = 'ksv_1'",
+    )
+    .execute(&db.owner)
+    .await
+    .unwrap();
+    let mut tx = db.exchange.begin().await.unwrap();
+    let old = AuthorityKeys {
+        uploaded_key: Some(UploadedKey {
+            keyset_id: "ks_a",
+            version_id: "ksv_old",
+        }),
+        ..every_row()
+    };
+    let version = read_authority(&mut tx, &old)
+        .await
+        .unwrap()
+        .key_version
+        .unwrap();
+    assert_eq!(version.effective_at.0, -2);
+    assert_eq!(version.expires_at.map(|at| at.0), Some(-1));
+    tx.rollback().await.unwrap();
+    db.drop().await;
+}
+
 /// A stored value the core cannot hold refuses the read, naming its table
 /// and column and no value; it is no reason to retry.
 #[tokio::test]

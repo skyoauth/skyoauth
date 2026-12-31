@@ -711,6 +711,21 @@ impl<'r> Fields<'r> {
             Some(micros) => Ok(Some(Microseconds(micros))),
         }
     }
+
+    /// The time `column`, read as [`Fields::time`] reads one, but with its
+    /// sign: a key version's times may be before the Unix epoch, as the
+    /// registry reads them.
+    fn signed_time(
+        &self,
+        column: &'static str,
+        index: &'static str,
+    ) -> Result<Option<Microseconds>, AuthorityError> {
+        match self.get::<Option<i64>>(index)? {
+            None => Ok(None),
+            Some(UNREADABLE_MICROSECONDS) => Err(self.unreadable(column)),
+            Some(micros) => Ok(Some(Microseconds(micros))),
+        }
+    }
 }
 
 /// `text` as the core's string of a kind.
@@ -936,9 +951,9 @@ fn key_version_row(row: &PgRow) -> Result<KeyVersionRow, AuthorityError> {
         keyset: fields.id("keyset_id")?,
         fingerprint: fields.id("fingerprint")?,
         effective_at: fields
-            .time("effective_at", "effective_at_us")?
+            .signed_time("effective_at", "effective_at_us")?
             .ok_or_else(|| fields.unreadable("effective_at"))?,
-        expires_at: fields.time("expires_at", "expires_at_us")?,
+        expires_at: fields.signed_time("expires_at", "expires_at_us")?,
         status: fields.status()?,
         revision: fields.revision()?,
     })
