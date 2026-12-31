@@ -402,6 +402,23 @@ confirmed: the M2 rows, and whether the exchange handler will call
 anything beyond `select_grant`, `load_scope_ceilings`, `consume_assertion`
 and `consume_assertion_set`.
 
+M2 WP6 (the finalize transaction; not yet confirmed against this ruling):
+the "no lock-only grant" of the "never" row rested on the exchange taking no
+row lock, which no longer holds. The finalize transaction reads its
+authority under `FOR SHARE` locks (`persistence::registry::read_authority`)
+and resolves its policy snapshot, inserting it if needed and locking it
+(`resolve_policy_revision`). `exchange_privileges.sql` therefore grants the
+exchange role `UPDATE (id)` only, the lock-only grant of `0010` and `0011`,
+on `tenant`, `principal`, `principal_binding`, `resource_server`,
+`audience_tenant_assignment`, `service_grant`, `service_identity`,
+`trust_keyset`, `trust_keyset_version`, `trust_source` and
+`policy_revision`, and `SELECT` and `INSERT` on `policy_revision`. `id` is
+immutable on each of those tables, and each but `policy_revision` refuses an
+update that does not advance `revision`, so the role still changes no
+registry value. `UPDATE policy_revision SET id = id` is a no-op that
+succeeds. The grant also allows `FOR NO KEY UPDATE` and `FOR UPDATE` locks,
+which can only make writers wait.
+
 ## 5. The guard functions' `search_path`
 
 - **R10 (lead pick): no SQL change.** Every function the migrations create

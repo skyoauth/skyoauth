@@ -29,8 +29,8 @@ pub const EXCHANGE_URL_VAR: &str = "SKYOAUTH_DATABASE_EXCHANGE_URL";
 /// Environment variable naming the exchange group role that `migrate`
 /// grants the exchange privileges to, when [`MIGRATE_URL_VAR`] is set; unset,
 /// no exchange role is granted anything. The server reads it too: the role's
-/// insert of consumed assertions is then an expected writer, on a replica
-/// that issues no token as well.
+/// writes that the exchange grants file lists (its inserts and lock-only
+/// updates) are then expected, on a replica that issues no token as well.
 pub const EXCHANGE_ROLE_VAR: &str = "SKYOAUTH_DATABASE_EXCHANGE_ROLE";
 /// Environment variable holding the maximum size of the exchange pool
 /// (default 10).

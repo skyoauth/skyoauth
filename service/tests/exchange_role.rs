@@ -340,8 +340,200 @@ async fn the_exchange_grants_are_the_matrix_and_separate_from_the_runtime_role()
     runtime.drop().await;
 }
 
+/// One row of each table whose rows the finalize transaction locks
+/// (`persistence::registry::read_authority`), in one tenant.
+const LOCK_SEED: &str = r#"
+    INSERT INTO tenant VALUES ('ten_a', 'a', 'ns_a', 'enabled');
+    INSERT INTO principal VALUES
+        ('wld_a', 'ten_a', 'workload', 'deployer', 'enabled'),
+        ('svc_1', 'ten_a', 'service', 'deploy-api', 'enabled');
+    INSERT INTO resource_server VALUES
+        ('rs_1', 'api-1', 'API 1', '["wif"]', '["read"]', '[{"version": 1, "dimensions": {}}]',
+         'enabled');
+    INSERT INTO audience_tenant_assignment VALUES
+        ('ata_1', 'rs_1', 'ten_a', '["wif"]', '["read"]', '[1]', 'enabled');
+    INSERT INTO service_identity VALUES
+        ('svc_1', 'ten_a', 'deploy-api', '["read"]', '{}', 'enabled');
+    INSERT INTO trust_keyset VALUES ('ks_a', 'ten_a', 'keys-a', 'enabled');
+    INSERT INTO trust_keyset_version
+        (id, tenant_id, keyset_id, public_jwks, fingerprint, effective_at, expires_at, status,
+         provenance)
+        VALUES ('ksv_1', 'ten_a', 'ks_a',
+            '{"keys": [{"kty": "OKP", "crv": "Ed25519", "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}',
+            'fp-1', timestamptz '2026-01-01 00:00:00+00', NULL, 'enabled', '{}');
+    INSERT INTO trust_source VALUES
+        ('src_up', 'ten_a', 'uploaded', 'uploaded_jwks', 'https://jobs.example.com',
+         NULL, 'ks_a', NULL, NULL, NULL, NULL, NULL, NULL,
+         '["https://identity.example.com"]', '["RS256"]', '{}', 'on_demand_jwt', NULL, 'single_use',
+         'enabled');
+    INSERT INTO principal_binding VALUES
+        ('bnd_1', 'ten_a', 'one', 'src_up', 'generic_production', '{"sub": "job"}', 'wld_a', 'enabled');
+    INSERT INTO service_grant VALUES
+        ('grt_1', 'ten_a', 'one', 'wld_a', NULL, 'direct', '["read"]', NULL, '{}', 300, NULL,
+         'enabled', 'not_required');
+    INSERT INTO service_grant_binding VALUES ('grt_1', 'bnd_1', 'ten_a', 'wld_a');
+"#;
+
+/// The rows of [`LOCK_SEED`], each with its table, in the finalize
+/// transaction's lock order.
+const LOCKED: [(&str, &str); 10] = [
+    ("tenant", "ten_a"),
+    ("audience_tenant_assignment", "ata_1"),
+    ("principal", "wld_a"),
+    ("principal_binding", "bnd_1"),
+    ("resource_server", "rs_1"),
+    ("service_grant", "grt_1"),
+    ("service_identity", "svc_1"),
+    ("trust_keyset", "ks_a"),
+    ("trust_keyset_version", "ksv_1"),
+    ("trust_source", "src_up"),
+];
+
+/// The revisions of the rows of [`LOCKED`], in its order.
+async fn revisions(pool: &sqlx::PgPool) -> Vec<i64> {
+    let mut revisions = Vec::new();
+    for (table, id) in LOCKED {
+        let sql = format!("SELECT revision FROM {table} WHERE id = '{id}'");
+        let revision: i64 = sqlx::query_scalar(AssertSqlSafe(sql))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        revisions.push(revision);
+    }
+    revisions
+}
+
+/// The SQLSTATE `sql` fails with on `connection`.
+async fn failure(connection: &mut PgConnection, sql: String) -> String {
+    let error = sqlx::query(AssertSqlSafe(sql.clone()))
+        .execute(connection)
+        .await
+        .expect_err(&sql);
+    let code = error.as_database_error().and_then(|err| err.code());
+    code.map(|code| code.into_owned()).unwrap_or_default()
+}
+
+/// The finalize transaction's privileges (M2 WP6): the exchange role locks
+/// the authority's rows `FOR SHARE`, inserts a policy snapshot and reads it
+/// back locked. Its lock-only `UPDATE (id)` changes no value: an update of
+/// `id`, to itself or not, fails the tables' revision or immutability
+/// check (`SK001`), any other column is refused (`42501`), as is a delete,
+/// and a lock of a list table, where it holds no `UPDATE`. On
+/// `policy_revision`, which has no revision, `SET id = id` is a no-op that
+/// succeeds; `invalidated_at` is refused. `FOR UPDATE`, which the grant
+/// also allows, only makes writers wait.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_exchange_role_locks_rows_and_writes_snapshots_but_changes_no_value() {
+    let mut runtime = RuntimeDb::create().await;
+    sqlx::raw_sql(LOCK_SEED)
+        .execute(&runtime.pool)
+        .await
+        .unwrap();
+    let exchange = runtime.exchange_url().await;
+    let mut connection = PgConnection::connect(&exchange).await.unwrap();
+
+    let mut tx = connection.begin().await.unwrap();
+    for (table, id) in LOCKED {
+        let sql = format!("SELECT id FROM {table} WHERE id = '{id}' FOR SHARE");
+        let locked: Option<String> = sqlx::query_scalar(AssertSqlSafe(sql))
+            .fetch_optional(&mut *tx)
+            .await
+            .unwrap_or_else(|err| panic!("{table}: {err}"));
+        assert_eq!(locked.as_deref(), Some(id), "{table}");
+    }
+    let inserted: String = sqlx::query_scalar(
+        "INSERT INTO policy_revision (id, tenant_id, profile, resource_server_id, \
+             dependency_revisions, selected_binding_id, grant_id, effective_scopes, \
+             effective_constraints, snapshot_digest) \
+         VALUES ('pr_1', 'ten_a', 'wif', 'rs_1', '[{\"role\": \"tenant\"}]', 'bnd_1', 'grt_1', \
+             '[\"read\"]', '{\"version\": 1, \"authorization\": \"allowlist\"}', sha256('pr_1')) \
+         ON CONFLICT (tenant_id, snapshot_digest) WHERE invalidated_at IS NULL DO NOTHING \
+         RETURNING id",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(inserted, "pr_1");
+    let invalidated: bool = sqlx::query_scalar(
+        "SELECT invalidated_at IS NOT NULL FROM policy_revision WHERE id = 'pr_1' FOR SHARE",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(!invalidated);
+    tx.commit().await.unwrap();
+
+    let before = revisions(&runtime.pool).await;
+    for (table, id) in LOCKED {
+        for (sql, code) in [
+            (
+                format!("UPDATE {table} SET id = id WHERE id = '{id}'"),
+                "SK001",
+            ),
+            (
+                format!("UPDATE {table} SET id = 'moved' WHERE id = '{id}'"),
+                "SK001",
+            ),
+            (
+                format!("UPDATE {table} SET revision = revision + 1 WHERE id = '{id}'"),
+                "42501",
+            ),
+            (
+                format!("UPDATE {table} SET status = 'disabled' WHERE id = '{id}'"),
+                "42501",
+            ),
+            (format!("DELETE FROM {table} WHERE id = '{id}'"), "42501"),
+        ] {
+            let found = failure(&mut connection, sql.clone()).await;
+            assert_eq!(found, code, "{sql}");
+        }
+    }
+    assert_eq!(revisions(&runtime.pool).await, before);
+    for sql in [
+        "SELECT 1 FROM service_grant_binding FOR SHARE",
+        "SELECT 1 FROM service_grant_resource_server FOR SHARE",
+        "SELECT 1 FROM service_identity_resource_server FOR SHARE",
+        "SELECT 1 FROM egress_allowlist_entry FOR SHARE",
+        "SELECT 1 FROM resource_action FOR SHARE",
+        "UPDATE policy_revision SET invalidated_at = statement_timestamp()",
+        "DELETE FROM policy_revision",
+    ] {
+        assert_eq!(
+            failure(&mut connection, sql.to_owned()).await,
+            "42501",
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        failure(
+            &mut connection,
+            "UPDATE policy_revision SET id = 'moved'".to_owned()
+        )
+        .await,
+        "SK001"
+    );
+    let unchanged = sqlx::query("UPDATE policy_revision SET id = id WHERE id = 'pr_1'")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(unchanged.rows_affected(), 1);
+    sqlx::query("SELECT 1 FROM tenant FOR UPDATE")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    let stored: (String, bool) =
+        sqlx::query_as("SELECT id, invalidated_at IS NULL FROM policy_revision")
+            .fetch_one(&runtime.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, ("pr_1".to_owned(), true));
+    connection.close().await.unwrap();
+    runtime.drop().await;
+}
+
 /// `migrate` grants the exchange role it is given, without warning of that
-/// role's insert when it runs again, and refuses a missing one before it
+/// role's writes when it runs again, and refuses a missing one before it
 /// migrates.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]

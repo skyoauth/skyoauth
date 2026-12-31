@@ -216,7 +216,9 @@ select only `id`, `issued_at` and `delivered_at`, for the bound. Its
 `FOR SHARE` locks, on the issuer key row and on every other authority row of
 finalization, need `UPDATE` on at least one column of each table: it gets it
 on a column that cannot change, as for the list rows of `0010` (migrations
-README), an exception Q-roles has to state. The runtime
+README), an exception Q-roles has to state. The authority rows already
+have it: `UPDATE (id)` in `exchange_privileges.sql` (M2 WP6; noted under
+Q-roles). The issuer key row does not yet. The runtime
 role, in which the sealing loop and the forwarder run, may select records and
 update `seal_sequence` and `delivered_at`. A trigger lets `seal_sequence` be
 set where it is null, and cleared again only while `delivered_at` is null

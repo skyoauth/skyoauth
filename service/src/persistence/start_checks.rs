@@ -996,19 +996,43 @@ fn keeps_row(row: &CheckRow, privileges: Privileges) -> bool {
     privileges == Privileges::Runtime || row.0 != "other_writer"
 }
 
-/// Whether `warning` is the insert the exchange matrix lists, held by one of
-/// `intended` (role names, unquoted): the exchange role the caller knows of.
-/// Any other role that can insert a consumed assertion, such as a former
-/// exchange role, stays a warning.
+/// Whether `warning` names only writes the exchange matrix lists on its
+/// table (its `INSERT`s, and the lock-only `UPDATE (id)` of the rows the
+/// exchange locks), held by one of `intended` (role names, unquoted): the
+/// exchange role the caller knows of. Any other role that can write those
+/// tables, such as a former exchange role, stays a warning. Which columns an
+/// `UPDATE` covers is the exchange role's own check's to refuse: it holds
+/// exactly its matrix.
 pub fn is_intended_writer(warning: &RoleWarning, intended: &[String]) -> bool {
-    matches!(
-        warning,
-        RoleWarning::OtherWriter { grantee, table, privileges }
-            if unquoted(table) == "consumed_assertion"
-                && privileges.len() == 1
-                && privileges[0] == "INSERT"
-                && intended.iter().any(|name| *name == unquoted(grantee))
-    )
+    let RoleWarning::OtherWriter {
+        grantee,
+        table,
+        privileges,
+    } = warning
+    else {
+        return false;
+    };
+    if !intended.iter().any(|name| *name == unquoted(grantee)) {
+        return false;
+    }
+    let Ok(matrix) = serde_json::from_str::<serde_json::Value>(expected_exchange_privileges_json())
+    else {
+        return false;
+    };
+    let table = unquoted(table);
+    let Some(entry) = matrix.get(&*table) else {
+        return false;
+    };
+    let listed = |privilege: &str| match privilege {
+        "INSERT" => entry.get("insert").and_then(serde_json::Value::as_bool) == Some(true),
+        "DELETE" => entry.get("delete").and_then(serde_json::Value::as_bool) == Some(true),
+        "UPDATE" => entry
+            .get("update")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|columns| !columns.is_empty()),
+        _ => false,
+    };
+    !privileges.is_empty() && privileges.iter().all(|privilege| listed(privilege))
 }
 
 /// The name that `format('%I')` wrote as `identifier`. Which names it quotes
@@ -2117,6 +2141,49 @@ mod tests {
             None,
             column.map_or(0, |(_, ord)| ord),
         )
+    }
+
+    /// The exchange role's writes are those its matrix lists, and only
+    /// that role's; any other write stays a warning.
+    #[test]
+    fn only_the_exchange_matrix_writes_of_the_exchange_role_are_intended() {
+        let intended = ["exchange".to_owned()];
+        let writer = |grantee: &str, table: &str, privileges: &[&str]| RoleWarning::OtherWriter {
+            grantee: grantee.into(),
+            table: table.into(),
+            privileges: privileges
+                .iter()
+                .map(|&privilege| privilege.into())
+                .collect(),
+        };
+        for (table, privileges) in [
+            ("consumed_assertion", &["INSERT"][..]),
+            ("policy_revision", &["INSERT", "UPDATE"][..]),
+            ("tenant", &["UPDATE"][..]),
+            ("trust_keyset_version", &["UPDATE"][..]),
+        ] {
+            let warning = writer("exchange", table, privileges);
+            assert!(is_intended_writer(&warning, &intended), "{warning}");
+            let warning = writer("former_exchange", table, privileges);
+            assert!(!is_intended_writer(&warning, &intended), "{warning}");
+        }
+        for (table, privileges) in [
+            ("consumed_assertion", &["UPDATE"][..]),
+            ("policy_revision", &["DELETE"][..]),
+            ("tenant", &["INSERT", "UPDATE"][..]),
+            ("service_grant_binding", &["UPDATE"][..]),
+            ("audit_event", &["INSERT"][..]),
+            ("tenant", &[][..]),
+        ] {
+            let warning = writer("exchange", table, privileges);
+            assert!(!is_intended_writer(&warning, &intended), "{warning}");
+        }
+        let select = RoleWarning::ExtraSelect {
+            role: "exchange".into(),
+            table: "tenant".into(),
+            columns: vec!["id".into()],
+        };
+        assert!(!is_intended_writer(&select, &intended));
     }
 
     /// Rows group into one violation per role and table, columns in table
