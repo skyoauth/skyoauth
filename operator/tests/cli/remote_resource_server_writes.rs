@@ -192,8 +192,8 @@ fn the_help_shows_the_resource_server_writes() {
         "A 202, whole or failed after its status\nline, contradicts the service: exit 5.",
         "a resource\nserver, tenant assignment, action, checker, tenant, principal or service\nwrite: \
          applied;",
-        "a credential add, a\nresource server, tenant assignment, action, checker, tenant, \
-         principal\nor service write)\nis unknown",
+        "a credential add, an issuer key write, a\nresource server, tenant assignment, action, \
+         checker, tenant, principal\nor service write)\nis unknown",
         "with --json to\ncompare an update's members with the body as JSON values",
         "any other unknown outcome of it, whose message asks for the file to be\nchecked",
     ] {

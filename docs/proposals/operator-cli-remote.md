@@ -511,7 +511,11 @@ acceptor and its chain check (S6, folded into S7b) were not built either
   `create` and `update` send them. The instance egress allowlist routes (`/admin/v1/egress-allowlist`
   and its `{entry}`) are served, and since T11.2 so is the tenant view
   of the entries (`/admin/v1/tenants/{tenant}/egress-allowlist`), which
-  `remote egress-allowlist list --tenant` sends.
+  `remote egress-allowlist list --tenant` sends. The issuer key routes
+  (`/admin/v1/issuer-keys` and its `{kid}`, WP5 of the
+  [M2 decision record](m2-decision-record.md)) are served, and `remote
+  issuer-keys list`, `get`, `enroll`, `promote`, `retire` and `disable`
+  send them; none of their writes is gated.
 
 ## Design
 

@@ -790,3 +790,56 @@ fn a_create_of_two_objects_answers_both_in_order() {
         SHAPE
     );
 }
+
+// Mutants: the leading change required, or taken without one expected;
+// taken after the path's change, twice, or of the path's own key; its ID
+// unchecked or empty; the path's change no longer checked once it leads.
+#[test]
+fn a_promotion_may_show_the_retired_key_first() {
+    let kid = value("ikey_new");
+    let promotion = Expected::update("issuer_key_version", &kid)
+        .maybe_first(Change::Update("issuer_key_version", Id::Other(&kid)));
+    let own = r#"{"after":{"revision":2,"signing_state":"active"},"before":{"revision":1,"signing_state":"standby"},"id":"ikey_new","kind":"issuer_key_version"}"#;
+    let retired = r#"{"after":{"revision":4,"signing_state":"retired"},"before":{"revision":3,"signing_state":"active"},"id":"ikey_old","kind":"issuer_key_version"}"#;
+    let preview = |changes: &[&str]| {
+        format!(
+            r#"{{"dry_run":true,"mode":"success","acknowledgement_required":false,"events":["issuer_key.retire","issuer_key.promote"],"changes":[{}],"not_shown":[],"generated":[]}}"#,
+            changes.join(",")
+        )
+    };
+    // With an active key, and without one.
+    assert!(check(&promotion, 200, &preview(&[retired, own])).is_ok());
+    assert!(check(&promotion, 200, &preview(&[own])).is_ok());
+    let of_own_key = with(retired, r#""id":"ikey_old""#, r#""id":"ikey_new""#);
+    let empty = with(retired, r#""id":"ikey_old""#, r#""id":"""#);
+    let null = with(retired, r#""id":"ikey_old""#, r#""id":null"#);
+    let other_kind = with(retired, r#""kind":"issuer_key_version""#, r#""kind":"x""#);
+    let not_own = with(own, r#""id":"ikey_new""#, r#""id":"ikey_x""#);
+    for (case, changes) in [
+        ("after the path's", vec![own, retired]),
+        ("twice", vec![retired, retired, own]),
+        ("of the path's own key", vec![&of_own_key, own]),
+        ("an empty ID", vec![&empty, own]),
+        ("a null ID", vec![&null, own]),
+        ("of another kind", vec![&other_kind, own]),
+        ("the path's change of another key", vec![retired, &not_own]),
+        ("the path's change alone missing", vec![retired]),
+        ("no change", vec![]),
+    ] {
+        assert_eq!(
+            check(&promotion, 200, &preview(&changes)).unwrap_err(),
+            SHAPE,
+            "{case}"
+        );
+    }
+    // A write that expects no leading change takes none.
+    assert_eq!(
+        check(
+            &Expected::update("issuer_key_version", &kid),
+            200,
+            &preview(&[retired, own])
+        )
+        .unwrap_err(),
+        SHAPE
+    );
+}

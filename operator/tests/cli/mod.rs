@@ -36,8 +36,10 @@
 //! [`remote_binding_writes`] (S10b-8); the service grant reads in
 //! [`remote_grants`] (S10b-9) and writes in [`remote_grant_writes`]
 //! (S10b-10); the trust keyset reads and writes in [`remote_keysets`] and
-//! [`remote_keyset_parent_writes`] (IR-052); `--dry-run` of every remote
-//! write in [`remote_dry_run`] (T13.3).
+//! [`remote_keyset_parent_writes`] (IR-052); the issuer key reads and
+//! writes in [`remote_issuer_keys`] and [`remote_issuer_key_writes`] (the
+//! M2 decision record); `--dry-run` of every remote write in
+//! [`remote_dry_run`] (T13.3).
 //!
 //! Every run is checked for what it must never do: end in another exit
 //! code than 0 to 4 (0 to 6 for the online commands; a panic is 101),
@@ -70,6 +72,8 @@ mod remote_egress_writes;
 mod remote_enroll_writes;
 mod remote_grant_writes;
 mod remote_grants;
+mod remote_issuer_key_writes;
+mod remote_issuer_keys;
 mod remote_keyset_parent_writes;
 mod remote_keyset_writes;
 mod remote_keysets;

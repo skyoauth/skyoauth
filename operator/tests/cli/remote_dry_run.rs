@@ -38,7 +38,7 @@ const AT_7: [&str; 2] = ["--expected-revision", "7"];
 
 /// Every remote write that has a dry run, with flags that parse: each
 /// takes `--dry-run`.
-const WRITES: [Command; 50] = [
+const WRITES: [Command; 54] = [
     (
         &["trust-sources", "create"],
         &["--tenant", "ten_a", "--body", NONE],
@@ -403,6 +403,29 @@ const WRITES: [Command; 50] = [
         &["grants", "delete"],
         &["--tenant", "ten_a", "--grant", "grnt_1", AT_7[0], AT_7[1]],
     ),
+    (
+        &["issuer-keys", "enroll"],
+        &[
+            "--algorithm",
+            "ES256",
+            "--public-key",
+            NONE,
+            "--signing-key-reference",
+            "issuer-2.pem",
+        ],
+    ),
+    (
+        &["issuer-keys", "promote"],
+        &["--kid", "isk_1", AT_7[0], AT_7[1]],
+    ),
+    (
+        &["issuer-keys", "retire"],
+        &["--kid", "isk_1", AT_7[0], AT_7[1]],
+    ),
+    (
+        &["issuer-keys", "disable"],
+        &["--kid", "isk_1", AT_7[0], AT_7[1]],
+    ),
 ];
 
 /// The grants' list-set writes, with flags that parse: each takes
@@ -505,8 +528,14 @@ const OTHERS: [&[&str]; 37] = [
     &["bindings", "get"],
 ];
 
-/// The reads of the grants (kept apart from [`OTHERS`] for its length).
-const GRANT_READS: [&[&str]; 2] = [&["grants", "list"], &["grants", "get"]];
+/// The reads of the grants and of the issuer keys (kept apart from
+/// [`OTHERS`] for its length).
+const GRANT_READS: [&[&str]; 4] = [
+    &["grants", "list"],
+    &["grants", "get"],
+    &["issuer-keys", "list"],
+    &["issuer-keys", "get"],
+];
 
 /// Every write: [`WRITES`] and [`SET_WRITES`].
 fn writes() -> impl Iterator<Item = Command> {
@@ -1112,10 +1141,10 @@ mod unix {
         }
     }
 
-    /// One write of each of the 17 families (each a runner of its own in
+    /// One write of each of the 18 families (each a runner of its own in
     /// the binary): the kind of the object it changes and its ID, `None`
     /// for the credential it creates.
-    const FAMILIES: [(&[&str], &str, Option<&str>); 17] = [
+    const FAMILIES: [(&[&str], &str, Option<&str>); 18] = [
         (
             &["trust-sources", "disable"],
             "trust_source",
@@ -1165,6 +1194,11 @@ mod unix {
         (&["services", "disable"], "service_identity", Some("svc_1")),
         (&["bindings", "disable"], "principal_binding", Some("bnd_1")),
         (&["grants", "disable"], "service_grant", Some("grnt_1")),
+        (
+            &["issuer-keys", "disable"],
+            "issuer_key_version",
+            Some("isk_1"),
+        ),
     ];
 
     /// The service's applied preview of a write that changes the object

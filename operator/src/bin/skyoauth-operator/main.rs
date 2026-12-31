@@ -554,6 +554,14 @@ fn run(command: Command) -> Outcome {
             flags.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteIssuerKeyWrite(flags) => cmd_remote_status::run_issuer_key_write(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteIssuerKeyWrite(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.write.name()
+        ))
+        .into(),
     }
 }
 
@@ -770,6 +778,22 @@ const fn committed(command: &Command) -> Option<&'static str> {
             "the keyset update applied, but its output cannot be written: do not run it again; \
              read the keyset (remote keysets get --json, the same --tenant and --keyset) before \
              writing again",
+        ),
+        // Never pending, as a resource server write. A public key is
+        // enrolled once for good, so a repeated enrollment is refused
+        // (`conflict`); the key's kid is found by its key.
+        Command::RemoteIssuerKeyWrite(args::RemoteIssuerKeyWrite {
+            write: args::IssuerKeyWriteFlags::Enroll { .. },
+            ..
+        }) => Some(
+            "the issuer key enrollment applied, but its output cannot be written: do not run it \
+             again (a repeat is refused, conflict: the public key is enrolled); find its kid with \
+             remote issuer-keys list --json: the key whose public_key_der is the --public-key \
+             file's key as unpadded base64url",
+        ),
+        Command::RemoteIssuerKeyWrite(_) => Some(
+            "the server answered the issuer key write, but its output cannot be written: read the \
+             key (remote issuer-keys get --json, the same --kid) before writing again",
         ),
         Command::Help
         | Command::VerifyChallenge(_)

@@ -303,6 +303,15 @@ fn each_read_sends_the_instance_read_then_its_request() {
             Request::keyset(&id("ten_1"), &id("kset_1")),
             "/admin/v1/tenants/ten_1/keysets/kset_1",
         ),
+        (Request::issuer_keys_list(None), "/admin/v1/issuer-keys"),
+        (
+            Request::issuer_keys_list(Some(&id("isk_9"))),
+            "/admin/v1/issuer-keys?after=isk_9",
+        ),
+        (
+            Request::issuer_key(&id("isk_1")),
+            "/admin/v1/issuer-keys/isk_1",
+        ),
     ];
     for (request, target) in &cases {
         let run = read(
@@ -1581,4 +1590,119 @@ fn the_services_keyset_bodies_are_read() {
         assert_eq!(*member(&read, "plan"), text(plan), "{name}");
         assert!(Object::operation(body.as_bytes(), None, &operation).is_err());
     }
+}
+
+// Mutants: an issuer key's shape drifting from the service's (a member
+// given another name, reordered, missing, one more or `null` where the
+// service never writes it; a signing state or a status the service never
+// writes taken); its `id` not compared with the one asked for; a key the
+// table never stores taken (an `activate_after` less than 420 seconds
+// after its `published_at`, a `valid_until` not after its
+// `activate_after`); a page not read under `issuer_keys`, or one that does
+// not advance past `--after` taken.
+#[test]
+fn the_services_issuer_key_bodies_are_read() {
+    let kid = id("isk_1");
+    for name in ["issuer_key", "issuer_key_active"] {
+        let body = received(&Request::issuer_key(&kid), name);
+        let object = Object::issuer_key(body.as_bytes(), &kid).unwrap();
+        assert_eq!(
+            names(&object),
+            [
+                "id",
+                "algorithm",
+                "public_key_der",
+                "signing_key_reference",
+                "published_at",
+                "activate_after",
+                "valid_until",
+                "signing_state",
+                "status",
+                "revision",
+            ],
+            "{name}"
+        );
+        assert!(Object::issuer_key(body.as_bytes(), &id("isk_2")).is_err());
+        let page = format!(r#"{{"issuer_keys":[{body}],"next":null}}"#);
+        let read = Page::issuer_keys(page.as_bytes(), None).unwrap();
+        assert_eq!(read.name(), "issuer_keys");
+        assert_eq!(read.objects().len(), 1);
+        assert!(Page::issuer_keys(page.as_bytes(), Some(&id("isk_1"))).is_err());
+        let other = format!(r#"{{"keysets":[{body}],"next":null}}"#);
+        assert!(Page::issuer_keys(other.as_bytes(), None).is_err());
+    }
+    let body = shared_body("issuer_key");
+    let standby = Object::issuer_key(body.as_bytes(), &kid).unwrap();
+    assert_eq!(*member(&standby, "algorithm"), text("ES256"));
+    assert_eq!(
+        *member(&standby, "signing_key_reference"),
+        text("issuer-2.pem")
+    );
+    assert_eq!(
+        *member(&standby, "valid_until"),
+        Value::Number("1797776000123456".to_owned())
+    );
+    assert_eq!(*member(&standby, "signing_state"), text("standby"));
+    assert_eq!(*member(&standby, "status"), text("enabled"));
+    assert_eq!(*member(&standby, "revision"), Value::Number("1".to_owned()));
+    let active_body = shared_body("issuer_key_active");
+    let active = Object::issuer_key(active_body.as_bytes(), &kid).unwrap();
+    assert_eq!(*member(&active, "valid_until"), Value::Null);
+    assert_eq!(*member(&active, "signing_state"), text("active"));
+    assert_eq!(*member(&active, "revision"), Value::Number("2".to_owned()));
+    // What the table stores: the publication wait to the microsecond, an
+    // end after the activation; every other change refused.
+    let activate = r#""activate_after":1790000450123456"#;
+    let end = r#""valid_until":1797776000123456"#;
+    for (changed, taken) in [
+        (
+            body.replace(activate, r#""activate_after":1790000420123456"#),
+            true,
+        ),
+        (
+            body.replace(activate, r#""activate_after":1790000420123455"#),
+            false,
+        ),
+        (body.replace(end, r#""valid_until":1790000450123457"#), true),
+        (
+            body.replace(end, r#""valid_until":1790000450123456"#),
+            false,
+        ),
+        (
+            body.replace(end, r#""valid_until":"1797776000123456""#),
+            false,
+        ),
+        (body.replace(r#""standby""#, r#""pending""#), false),
+        (body.replace(r#""enabled""#, r#""revoked""#), false),
+        (body.replace(r#""ES256""#, "null"), false),
+        (body.replace(r#""issuer-2.pem""#, r#""""#), false),
+        (body.replace(r#""revision":1"#, r#""revision":0"#), false),
+        (body.replace(r#","revision":1"#, ""), false),
+        (
+            body.replace(r#""revision":1"#, r#""revision":1,"x":1"#),
+            false,
+        ),
+        (
+            body.replace(
+                r#""signing_state":"standby","status":"enabled""#,
+                r#""status":"enabled","signing_state":"standby""#,
+            ),
+            false,
+        ),
+    ] {
+        assert_ne!(changed, body);
+        assert_eq!(
+            Object::issuer_key(changed.as_bytes(), &kid).is_ok(),
+            taken,
+            "{changed}"
+        );
+    }
+    // A page of two, in the service's order and with its cursor.
+    let second = active_body.replace(r#""id":"isk_1""#, r#""id":"isk_2""#);
+    let both = format!(r#"{{"issuer_keys":[{body},{second}],"next":"isk_2"}}"#);
+    let page = Page::issuer_keys(both.as_bytes(), None).unwrap();
+    assert_eq!(page.objects().len(), 2);
+    assert!(Page::issuer_keys(both.as_bytes(), Some(&id("isk_1"))).is_err());
+    let reversed = format!(r#"{{"issuer_keys":[{second},{body}],"next":"isk_1"}}"#);
+    assert!(Page::issuer_keys(reversed.as_bytes(), None).is_err());
 }

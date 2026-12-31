@@ -126,7 +126,9 @@ Lead decisions on the audit issues
   the enabled resource servers that allow `wif`, read from the registry
   independently of the permit. Signing keys are PKCS#8 files in one
   configured directory, and `signing_key_reference` is a plain file name in
-  it. Operator CLI commands for issuer keys are a later pull request. The
+  it. Operator CLI commands for issuer keys are a later pull request (built
+  since: `remote issuer-keys list`, `get`, `enroll`, `promote`, `retire`
+  and `disable`, [the remote CLI proposal](operator-cli-remote.md)). The
   signer library takes no `SigningRules`: WP6, its first caller, reads the
   audiences from the registry. The algorithm registry's issuer signing
   surface is added with issuer keys' `blocked` state (WP17).
