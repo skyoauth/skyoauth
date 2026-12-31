@@ -508,10 +508,11 @@ const REMOTE_SIGNER_NAMES: [&str; 7] = [
 /// The one member of the admin API whose name holds a signer name: an
 /// issuer key's reference to its key file on the service's host
 /// (`service/src/admin_http/issuer_keys.rs`), which a remote source may
-/// name as this exact JSON string, its quotes included, and in no other
-/// form: not bare (an identifier, a comment), not escaped within another
-/// string, not as the start of a longer name (the lead's ruling of
-/// 2026-12-31). The binary's scan
+/// name as these exact characters, both quotes included (the lead's ruling
+/// of 2026-12-31). The scan matches the source text, so the quoted name
+/// passes wherever it stands, a comment or a raw string included; without
+/// its quotes, with an escaped quote (`\"`) or as the start of a longer
+/// name it is refused. The binary's scan
 /// ([`the_binary_signs_and_writes_only_in_sign`]) has no such exemption.
 const REMOTE_REFERENCE_MEMBER: &str = "\"signing_key_reference\"";
 

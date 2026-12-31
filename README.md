@@ -917,7 +917,7 @@ first `--cert` certificate's included), for another instance or for an
 error of the admin catalogue; 6 only for a failure of the exchange (the
 connection, the handshake, the client's checks, a wait run out, a
 malformed or uncatalogued response). Nothing is changed; it never exits
-5. Thirty-four remote reads (Unix only), `remote operations list` and `get`,
+5. Thirty-six remote reads (Unix only), `remote operations list` and `get`,
 `remote tenants list` and `get` (the instance's tenants, each one's name,
 `secret_namespace`, status and the instance policy's two mirrors; a get's
 `--tenant`), `remote principals list` and `get` (the workload and service
