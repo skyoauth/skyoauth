@@ -1537,7 +1537,7 @@ impl Object {
 
     /// The issuer key `kid`, from the body of
     /// `GET /admin/v1/issuer-keys/{kid}`: one the table stores
-    /// ([`is_stored_issuer_key`]).
+    /// (`is_stored_issuer_key`).
     ///
     /// # Errors
     ///
@@ -2103,7 +2103,7 @@ impl Page {
 
     /// A page of the instance's issuer keys, from the body of
     /// `GET /admin/v1/issuer-keys`, each one the table stores
-    /// ([`is_stored_issuer_key`]), with a resource servers page's rule
+    /// (`is_stored_issuer_key`), with a resource servers page's rule
     /// (`advances`: the service lists `kid > after` by `kid`, byte-wise,
     /// retired and disabled keys alike, and sets `next` to the last `kid`
     /// exactly when a key follows it).
