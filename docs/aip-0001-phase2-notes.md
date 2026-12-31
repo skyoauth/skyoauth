@@ -152,3 +152,4 @@ Nothing was built. Not checked: hosted-runner feasibility of the Envoy/k3s leg, 
 - 12-31 ~01:35 merged: #664 (WP21 binding fit). Carry: selection refuses stored misfit bindings (PR 4); #588 open (runner_environment, negatives). #665 in fix round (start read bounded, read failure refuses start, expired key alerts); PR 3 pushed on claude/exchange-db-role, opens after #665.
 - 12-31 ~02:05 merged: #665 (WP20 signer key load). Next: PR 3 (exchange DB role/pool), then PR 4 adapters.
 - 12-31 ~03:55 merged: #666 (6a /oauth/token shapes, unrouted; route obligations under T21). #667 (exchange role) in fix round.
+- 12-31 ~07:05 merged: #667 (exchange DB role/pool). Next: PR 4 adapters (tenant in VerifiedEvidence; selection refuses stored misfit bindings; lock order). PR 5 needs owner items H-N.
