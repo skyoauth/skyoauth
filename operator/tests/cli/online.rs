@@ -440,7 +440,8 @@ fn the_help_names_the_online_commands() {
          a remote trust source, trust keyset, keyset version,\npolicy, egress\nallowlist, \
          role binding, \
          principal binding or service grant write, an\noperator disable or a credential \
-         revocation, an enrollment or\na credential add, a\nresource server, tenant assignment, \
+         revocation, an enrollment or\na credential add, an issuer key write, a\nresource \
+         server, tenant assignment, \
          action, checker, tenant, \
          principal\nor service write)\nis unknown: do not repeat a bootstrap, a restore or a remote write,\nreconcile \
          first as the message says; an issue-challenge cannot be\nreconciled: issue again;",

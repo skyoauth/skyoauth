@@ -959,7 +959,8 @@ mod tests {
     /// and an impersonation that waits for reapproval, a pending service
     /// grant create and audience addition, and a trust keyset as a create
     /// and as an update to disabled answer it, with a pending keyset create
-    /// and re-enable (`operator/tests/remote/reads.rs` parses the same
+    /// and re-enable, and an issuer key as an enrollment and as a promotion
+    /// answer it (`operator/tests/remote/reads.rs` parses the same
     /// text). Byte for
     /// byte, so a change of the member order fails here before every client
     /// read of the object does.
@@ -1877,6 +1878,34 @@ mod tests {
                 .to_plan(),
             ),
         );
+        // An issuer key (API-153) as an enrollment answers it, RFC 6979's
+        // P-256 key (appendix A.2.5) an enabled standby with an end, and
+        // the same key as a promotion answers a key enrolled without one.
+        let issuer_row = crate::persistence::registry::IssuerKeyVersion {
+            kid: "isk_1".into(),
+            algorithm: "ES256".into(),
+            public_key: crate::jwk::base64url::decode(
+                "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEYP7UuiVanTHJYet0xjVtaMBJuJI7Yfps5mliLmDyn7Z5A_\
+                 4QCLi8maQa6elWKLxk8vGyDC1-n1F3o8KU1EYimQ",
+            )
+            .unwrap(),
+            signing_key_reference: "issuer-2.pem".into(),
+            published_at: UNIX_EPOCH + Duration::from_micros(1_790_000_000_123_456),
+            activate_after: UNIX_EPOCH + Duration::from_micros(1_790_000_450_123_456),
+            signing_state: crate::persistence::registry::SigningState::Standby,
+            valid_until: Some(UNIX_EPOCH + Duration::from_micros(1_797_776_000_123_456)),
+            status: Status::Enabled,
+            revision: 1,
+        };
+        let issuer_active = crate::persistence::registry::IssuerKeyVersion {
+            signing_state: crate::persistence::registry::SigningState::Active,
+            valid_until: None,
+            revision: 2,
+            ..issuer_row.clone()
+        };
+        let issuer_key = crate::admin_http::objects::IssuerKeyObject::try_from(issuer_row).unwrap();
+        let issuer_key_active =
+            crate::admin_http::objects::IssuerKeyObject::try_from(issuer_active).unwrap();
         for (name, written) in [
             ("operation_enroll", serde_json::to_string(&enroll)),
             (
@@ -1981,6 +2010,11 @@ mod tests {
             (
                 "operation_keyset_enable",
                 serde_json::to_string(&keyset_enable),
+            ),
+            ("issuer_key", serde_json::to_string(&issuer_key)),
+            (
+                "issuer_key_active",
+                serde_json::to_string(&issuer_key_active),
             ),
         ] {
             assert_eq!(written.unwrap(), shared_body(name), "{name}");

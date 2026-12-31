@@ -30,12 +30,12 @@
 //! tenant-assignments list` and `get`, `remote actions list` and `get`,
 //! `remote checkers list` and `get`, `remote tenants list` and `get`,
 //! `remote principals list` and `get`, `remote services list` and `get`,
-//! `remote bindings list` and `get` and `remote grants list` and `get`)
-//! take CONN and their IDs
+//! `remote bindings list` and `get`, `remote grants list` and `get` and
+//! `remote issuer-keys list` and `get`) take CONN and their IDs
 //! (`--tenant`, `--operation`, `--source`, `--keyset`, `--version`,
 //! `--entry`, `--operator`, `--credential`, `--binding`,
 //! `--resource-server`, `--assignment`, `--action`, `--checker`,
-//! `--principal`, `--service`, `--grant`, `--after`), each a path value (`PathValue`), refused
+//! `--principal`, `--service`, `--grant`, `--kid`, `--after`), each a path value (`PathValue`), refused
 //! here when it is not one. The decisions (`remote operations approve`, `cancel` and
 //! `reject`) take CONN, `--tenant` and `--operation`, approve also
 //! `--request-digest` and `--expected-revision`, each refused here when it
@@ -125,7 +125,15 @@
 //! update; the file is read by the command, not here), `--binding` or
 //! `--resource-server` (a list write), `--expected-revision` (but a
 //! create) and the switch `--acknowledge-widening` (but a disable and a
-//! removal), with the write class's waits.
+//! removal), with the write class's waits. The issuer key writes (`remote
+//! issuer-keys enroll`, `promote`, `retire` and `disable`, the instance's,
+//! of no tenant) take CONN, for an enrollment `--algorithm` (`ES256` or
+//! `ES384` exactly, else a usage error), `--public-key` (a file, read by
+//! the command), `--signing-key-reference` (a plain file name,
+//! `KeyReference`: else a usage error, never echoed) and an optional
+//! `--valid-until` (an integer), for every other `--kid` and
+//! `--expected-revision`, and no switch of their own, none being gated,
+//! with the write class's waits.
 //!
 //! Every remote write above but a decision also takes the switch
 //! `--dry-run` (T13.3, public-api API-164: `Conn::dry_run`), given at most
@@ -144,9 +152,9 @@ use std::{ffi::OsString, path::PathBuf, time::Duration};
 use skyoauth_operator::recovery::RecoveryPublicKey;
 use skyoauth_operator::remote::{
     APPROVE_IDLE_WAIT, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint, ExpectedRevision, InstanceId,
-    KEYSET_CREATE_IDLE_WAIT, KeysetName, MAX_WAIT, MIN_APPROVE_WAIT, MIN_KEYSET_CREATE_WAIT,
-    MIN_READ_WAIT, MIN_WRITE_WAIT, OperatorRole, PathValue, PrincipalName, READ_IDLE_WAIT,
-    RequestDigest, ServerName, TrustAnchorRef, WRITE_IDLE_WAIT,
+    IssuerAlgorithm, KEYSET_CREATE_IDLE_WAIT, KeyReference, KeysetName, MAX_WAIT, MIN_APPROVE_WAIT,
+    MIN_KEYSET_CREATE_WAIT, MIN_READ_WAIT, MIN_WRITE_WAIT, OperatorRole, PathValue, PrincipalName,
+    READ_IDLE_WAIT, RequestDigest, ServerName, TrustAnchorRef, WRITE_IDLE_WAIT,
 };
 
 use super::Failure;
@@ -539,6 +547,13 @@ Usage:
       [--acknowledge-widening]                                     (Unix only)
   skyoauth-operator remote grants audiences remove CONN --tenant ID
       --grant ID --resource-server ID --expected-revision N        (Unix only)
+  skyoauth-operator remote issuer-keys list CONN [--after ID]      (Unix only)
+  skyoauth-operator remote issuer-keys get CONN --kid ID           (Unix only)
+  skyoauth-operator remote issuer-keys enroll CONN
+      --algorithm ES256|ES384 --public-key FILE
+      --signing-key-reference NAME [--valid-until MICROS]          (Unix only)
+  skyoauth-operator remote issuer-keys promote|retire|disable CONN
+      --kid ID --expected-revision N                               (Unix only)
   skyoauth-operator --help
 
   SOCKET is: [--socket PATH] --service-uid UID
@@ -741,8 +756,9 @@ get, remote tenant-assignments list and get, remote actions list and get,
 remote checkers list and get, remote tenants list and get, remote
 principals list and get, remote services list and get, remote bindings
 list and get and remote grants list and get are reads of the admin
-API: each makes one connection as remote status does, reads and
-compares the instance identity on it, then sends its one GET on the
+API, as are remote issuer-keys list and get: each makes one connection
+as remote status does, reads and compares the instance identity on it,
+then sends its one GET on the
 same connection, after the identity's response. remote operations reads
 the instance's operations, or with --tenant the tenant's;
 remote trust-sources reads a tenant's trust sources, so --tenant is
@@ -806,12 +822,18 @@ the service cannot render), max_ttl (in seconds), valid_until
 (microseconds since the Unix epoch, or null), status, activation_state,
 allowed_binding_ids, resource_server_ids (its audiences) and revision,
 and get takes its ID as --grant (an ID as --after is).
+remote issuer-keys reads the instance's issuer keys, the keys that sign
+its access tokens (no --tenant; retired and disabled keys too), each
+one's id (its kid), algorithm, public_key_der, the name of its private
+key's file, published_at, activate_after, valid_until (microseconds
+since the Unix epoch, or null), signing_state, status and revision, and
+get takes its ID as --kid (an ID as --after is).
 --tenant, --operation, --source, --keyset, --version, --entry,
 --operator, --credential, --binding and --after are IDs: 1 to 128
 bytes of 0-9, a-z, _ and -, else a usage error (exit 2) before any file is
 read. A list prints one page and sends no limit, the server's page size
 its own: operations: N (sources: N, keysets: N, versions: N,
-egress_allowlist: N,
+egress_allowlist: N, issuer_keys: N,
 operators: N, credentials: N, operator_roles: N, resource_servers: N,
 tenant_assignments: N, actions: N, checker_identities: N, tenants: N,
 principals: N, services: N, bindings: N, grants: N),
@@ -824,7 +846,7 @@ an empty page of operations or sources too; an empty page of versions,
 keysets,
 entries, operators, credentials, role bindings, resource servers, tenant
 assignments, actions, checkers, tenants, principals, services, bindings
-or grants carries null). A get
+or grants carries null, as does an empty page of issuer keys). A get
 prints the object asked
 for, NAME: each. The members are in the response's order, one per line,
 strings quoted, an array or an object on one line, then result: ok; with
@@ -836,7 +858,7 @@ above --after, so that paging advances; a keysets, entries, operators,
 credentials, role bindings, resource servers, tenant assignments,
 actions, checkers, tenants, principals, services, bindings or grants
 page's the same; a grants page's names each different, as a keysets
-page's are), and
+page's are; an issuer keys page's IDs as a keysets page's), and
 a get's object the one asked
 for, of the --tenant (and the --keyset), a credential of the --operator,
 a tenant assignment, an action or a checker of the --resource-server (its
@@ -896,7 +918,12 @@ resource_constraints an object without a NUL or null, its max_ttl 1 to
 requires_reapproval for an impersonation grant, which is disabled, and
 not_required for the others, its allowed_binding_ids not empty and with
 its resource_server_ids each 1 to 255 bytes without a NUL, in strictly
-increasing byte order.
+increasing byte order; an issuer key's id 1 to 255 bytes, its algorithm,
+public_key_der and private key's file name not empty, its published_at
+and activate_after in that range, activate_after at least 420 seconds
+after published_at, its valid_until null or in that range and after
+activate_after, its signing_state active, standby or retired, no other
+member null.
 The exit codes are those of remote status: for the exchange, 1 for an error
 of the server's catalogue or another instance ID, 6 for every other
 failure, never 5; a usage error or a local credential failure has its own
@@ -1797,6 +1824,61 @@ grant or a pending operation found by the name or the members sent is
 only a candidate, so a create is run again only with independent
 confirmation outside this command that it neither applied nor queued.
 
+remote issuer-keys enroll, promote, retire and disable write one of the
+instance's issuer keys, the keys that sign its access tokens (no
+--tenant), over one connection, as checker writes do, each body the
+command's own. enroll sends {\"algorithm\":A,\"public_key_der\":K,REF:R}
+(POST to the issuer keys), with ,\"valid_until\":T before its } when
+--valid-until is given: A the --algorithm (ES256 or ES384 exactly, else
+exit 2), K the --public-key file's DER as unpadded base64url, read as a
+checker's, R the --signing-key-reference as a JSON string under REF, the
+member the flag names (its hyphens underscores), T the --valid-until
+(whole microseconds since the Unix epoch, an integer in its shortest
+form, else exit 2); the kid is the server's, never sent. The key is
+enrolled as an enabled standby, published at once and promotable 450
+seconds later. --signing-key-reference is the plain name of the private
+key's file on the service's host: 1 to 255 bytes, neither . nor .., with
+no /, \\ or NUL (else exit 2, before any file is read; the refusal does
+not echo it).
+promote sends {\"signing_state\":\"active\",\"expected_revision\":N} to
+--kid (PATCH): the key becomes the active one, and the key that was
+active is retired. retire sends
+{\"signing_state\":\"retired\",\"expected_revision\":N}, of a standby key,
+and disable {\"status\":\"disabled\",\"expected_revision\":N}, of a key in
+any state (the service enables no key again). --kid is an ID as --after
+is; --expected-revision is from 1 (0: exit 2, before any connection).
+None is ever gated, and none takes --acknowledge-widening. The answer
+must be 201 (enroll) or 200 (the others) applied, the key printed as get
+prints it, then result: applied: an enrolled one with the algorithm, the
+key, the file name and the valid_until sent (null without
+--valid-until), an enabled standby at revision 1; a changed one the
+--kid at the revision after --expected-revision, a promoted one active
+and enabled, a retired one retired, a disabled one disabled; else exit
+5. The server takes a key only as the 91 bytes of a P-256
+SubjectPublicKeyInfo for ES256 or the 120 of a P-384 one for ES384, the
+named curve, its point uncompressed and on the curve, and a valid_until
+in its range of times only; a key or a time it does not take is sent all
+the same, and a 2xx to it is exit 5, as is any other unknown outcome of
+it (check the flags and the --public-key file before writing again).
+The exit codes are those of the checker writes (invalid_request: a key,
+a file name or a valid_until the server does not take, a valid_until not
+after the key's activation included; not_found: no key of that kid;
+stale_revision: read it again with remote issuer-keys get --json;
+conflict: for enroll, one of three causes the server does not tell
+apart, so the message names each: the instance has no audit sink set and
+validated, the service's audit forwarder failed to start, or an issuer
+key holds this public key already, in any state; for promote, the key is
+not an enabled standby inside its window, from its activate_after until
+before its valid_until; for retire, the key is not a standby). Exit 5:
+wait until the request has settled (a minimum, not proof), then read the
+key (remote issuer-keys get --json, to compare its revision and state
+with what was sent as JSON values) or, after enroll, look for the key
+among the instance's issuer keys (remote issuer-keys list --json, every
+page), comparing each public_key_der with the --public-key file's DER as
+unpadded base64url: a public key is held by at most one issuer key,
+never changed and never deleted, so a key holding it means an enrollment
+of it committed, and none means none did.
+
 --dry-run, a switch of every remote write above but approve, cancel and
 reject (which refuse it, as do the reads and remote status): the same
 checks and the same request, sent to the write's dry run
@@ -1808,8 +1890,10 @@ after result: dry run, not applied: nothing was changed, then the write
 would apply now or would be left pending: mode, acknowledgement_required,
 events (its audit actions), changes (each change's kind, id, before and
 after: what a create makes, what an update changes, what a delete
-removes), not_shown (request members no object shows) and generated (the
-paths of IDs the write would generate, null here); or, when pending, the
+removes; a promote's lists the retirement of the key that was active, if
+any, before the --kid's change), not_shown (request members no object
+shows) and generated (the paths of IDs the write would generate, null
+here); or, when pending, the
 operation it would store (tenant_id, kind, expected_revision, expires_at,
 plan); with --json, one object of the answer and \"result\":\"dry_run\".
 Exit 0 either way; 1 refused, as the write would be (auth_unavailable:
@@ -1823,7 +1907,8 @@ Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
 answered; remote status: the instance ID read is --instance-id; a remote
-read: also its response of its shape; a remote decision: applied; a
+read: also its response of its shape; a remote decision or an issuer
+key write: applied; a
 remote trust source write: applied, or pending and not applied; a remote
 keyset version, policy, egress allowlist, role binding or principal
 binding write, an enrollment or a credential add: the same; a service
@@ -1848,7 +1933,7 @@ a remote decision, a remote trust source, trust keyset, keyset version,
 policy, egress
 allowlist, role binding, principal binding or service grant write, an
 operator disable or a credential revocation, an enrollment or
-a credential add, a
+a credential add, an issuer key write, a
 resource server, tenant assignment, action, checker, tenant, principal
 or service write)
 is unknown: do not repeat a bootstrap, a restore or a remote write,
@@ -1858,7 +1943,8 @@ reconciled: issue again;
 decision was not sent; a remote trust source, trust keyset, keyset
 version, policy,
 egress allowlist, role binding or principal binding write, an operator
-disable or a credential revocation, an enrollment or a credential add, a
+disable or a credential revocation, an enrollment or a credential add,
+an issuer key write, a
 resource server, tenant assignment, action, checker, tenant, principal
 or service write: the write was not sent; a service grant write: the
 same), or the reply of
@@ -1977,6 +2063,10 @@ pub enum Command {
     /// only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemoteKeysetParentWrite(RemoteKeysetParentWrite),
+    /// `remote issuer-keys enroll`, `promote`, `retire` or `disable` (their
+    /// flags are read on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemoteIssuerKeyWrite(RemoteIssuerKeyWrite),
 }
 
 /// A recovery public key as the command line gives it: its HEX (Ed25519,
@@ -2393,6 +2483,11 @@ pub enum Read {
         tenant: PathValue,
         keyset: PathValue,
     },
+    /// `remote issuer-keys list`: the instance's issuer keys, the page
+    /// after `--after`.
+    IssuerKeys { after: Option<PathValue> },
+    /// `remote issuer-keys get`: `--kid`.
+    IssuerKey { kid: PathValue },
 }
 
 impl Read {
@@ -2435,6 +2530,8 @@ impl Read {
             Self::Grant { .. } => "remote grants get",
             Self::Keysets { .. } => "remote keysets list",
             Self::Keyset { .. } => "remote keysets get",
+            Self::IssuerKeys { .. } => "remote issuer-keys list",
+            Self::IssuerKey { .. } => "remote issuer-keys get",
         }
     }
 }
@@ -3215,6 +3312,71 @@ impl RemoteKeysetParentWrite {
     }
 }
 
+/// The flags of `remote issuer-keys enroll`, `promote`, `retire` or
+/// `disable`: a write of one of the instance's issuer keys (no `--tenant`).
+/// None is gated, so none takes `--acknowledge-widening`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteIssuerKeyWrite {
+    pub conn: Conn,
+    pub write: IssuerKeyWriteFlags,
+}
+
+/// Which issuer key write, with its flags. The `--public-key` file is read
+/// by the command, not here.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum IssuerKeyWriteFlags {
+    /// `enroll`: `--algorithm`, `--public-key`, `--signing-key-reference`
+    /// and, optionally, `--valid-until` (whole microseconds since the Unix
+    /// epoch, its range the service's to check).
+    Enroll {
+        algorithm: IssuerAlgorithm,
+        public_key: PathBuf,
+        reference: KeyReference,
+        valid_until: Option<i64>,
+    },
+    /// `promote`, `retire` or `disable` (`change`): `--kid`,
+    /// `--expected-revision`.
+    Change {
+        change: IssuerKeyChange,
+        kid: PathValue,
+        expected_revision: ExpectedRevision,
+    },
+}
+
+/// The change of an issuer key's state a `PATCH` sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum IssuerKeyChange {
+    /// `promote`: the key becomes the active one, the active one retired.
+    Promote,
+    /// `retire`: a standby key is retired.
+    Retire,
+    /// `disable`: the key is disabled, whatever its state.
+    Disable,
+}
+
+impl IssuerKeyWriteFlags {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Enroll { .. } => "remote issuer-keys enroll",
+            Self::Change {
+                change: IssuerKeyChange::Promote,
+                ..
+            } => "remote issuer-keys promote",
+            Self::Change {
+                change: IssuerKeyChange::Retire,
+                ..
+            } => "remote issuer-keys retire",
+            Self::Change {
+                change: IssuerKeyChange::Disable,
+                ..
+            } => "remote issuer-keys disable",
+        }
+    }
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -3249,7 +3411,8 @@ impl Command {
             | Self::RemoteServiceWrite(_)
             | Self::RemoteBindingWrite(_)
             | Self::RemoteGrantWrite(_)
-            | Self::RemoteKeysetParentWrite(_) => None,
+            | Self::RemoteKeysetParentWrite(_)
+            | Self::RemoteIssuerKeyWrite(_) => None,
         }
     }
 
@@ -3275,6 +3438,7 @@ impl Command {
             Self::RemoteBindingWrite(flags) => &flags.conn,
             Self::RemoteGrantWrite(flags) => &flags.conn,
             Self::RemoteKeysetParentWrite(flags) => &flags.conn,
+            Self::RemoteIssuerKeyWrite(flags) => &flags.conn,
             Self::Help
             | Self::VerifyChallenge(_)
             | Self::Sign(_)
@@ -3329,6 +3493,7 @@ const AUDIENCES: &str = "audiences";
 const BINDINGS: &str = "bindings";
 const GRANTS: &str = "grants";
 const KEYSETS: &str = "keysets";
+const ISSUER_KEYS: &str = "issuer-keys";
 const LIST: &str = "list";
 const GET: &str = "get";
 const APPROVE: &str = "approve";
@@ -3343,6 +3508,8 @@ const ENROLL: &str = "enroll";
 const ADD: &str = "add";
 const REMOVE: &str = "remove";
 const DELETE: &str = "delete";
+const PROMOTE: &str = "promote";
+const RETIRE: &str = "retire";
 
 const CHALLENGE: &str = "--challenge";
 const INSTANCE_ID: &str = "--instance-id";
@@ -3413,6 +3580,10 @@ const NAME_FLAG: &str = "--name";
 const ROLE: &str = "--role";
 const PUBLIC_KEY: &str = "--public-key";
 const TRUST_ANCHOR_REF: &str = "--trust-anchor-ref";
+const KID: &str = "--kid";
+const ALGORITHM: &str = "--algorithm";
+const KEY_REFERENCE: &str = "--signing-key-reference";
+const VALID_UNTIL: &str = "--valid-until";
 
 /// The defaults of `--total-wait` and `--idle-wait`, in seconds: the
 /// library's `DEFAULT_TOTAL_WAIT` and `DEFAULT_IDLE_WAIT`, which are Unix
@@ -3754,6 +3925,7 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
         Some(BINDINGS) => remote_read(BINDINGS, flags),
         Some(GRANTS) => remote_read(GRANTS, flags),
         Some(KEYSETS) => remote_read(KEYSETS, flags),
+        Some(ISSUER_KEYS) => remote_read(ISSUER_KEYS, flags),
         _ => Err(usage("unknown remote command (argument 2)")),
     }
 }
@@ -3762,8 +3934,8 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
 /// `keyset-versions`, `instance-security-policy`, whose `get` takes no
 /// ID, `egress-allowlist`, `operators`, `credentials`, `operator-roles`,
 /// `resource-servers`, `tenant-assignments`, `actions`, `checkers`,
-/// `tenants`, `principals`, `services`, `bindings`, `grants` or
-/// `keysets`), from the arguments after the family: its
+/// `tenants`, `principals`, `services`, `bindings`, `grants`, `keysets`
+/// or `issuer-keys`), from the arguments after the family: its
 /// command, `list` or `get` (where the help may also be asked for), then
 /// its flags, the connection flags first and the IDs after them, each a
 /// path value.
@@ -3855,6 +4027,11 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
     if let (KEYSETS, Some(write @ (CREATE | UPDATE))) = (family, command.to_str()) {
         return remote_keyset_parent_write(write, flags);
     }
+    if let (ISSUER_KEYS, Some(write @ (ENROLL | PROMOTE | RETIRE | DISABLE))) =
+        (family, command.to_str())
+    {
+        return remote_issuer_key_write(write, flags);
+    }
     let verb = command.to_str();
     let (name, ids): (&str, &[&'static str]) = match (family, verb) {
         (OPERATIONS, Some(LIST)) => ("remote operations list", &[TENANT, AFTER]),
@@ -3897,6 +4074,8 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (GRANTS, Some(GET)) => ("remote grants get", &[TENANT, GRANT]),
         (KEYSETS, Some(LIST)) => ("remote keysets list", &[TENANT, AFTER]),
         (KEYSETS, Some(GET)) => ("remote keysets get", &[TENANT, KEYSET]),
+        (ISSUER_KEYS, Some(LIST)) => ("remote issuer-keys list", &[AFTER]),
+        (ISSUER_KEYS, Some(GET)) => ("remote issuer-keys get", &[KID]),
         _ => {
             return Err(usage(format!(
                 "unknown remote {family} command (argument 3)"
@@ -4037,6 +4216,12 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         (KEYSETS, false) => Read::Keyset {
             tenant: given.required_path_value(TENANT)?,
             keyset: given.required_path_value(KEYSET)?,
+        },
+        (ISSUER_KEYS, true) => Read::IssuerKeys {
+            after: given.path_value(AFTER)?,
+        },
+        (ISSUER_KEYS, false) => Read::IssuerKey {
+            kid: given.required_path_value(KID)?,
         },
         (_, true) => Read::KeysetVersions {
             tenant: given.required_path_value(TENANT)?,
@@ -4912,6 +5097,72 @@ fn remote_keyset_parent_write(write: &str, arguments: &[OsString]) -> Result<Com
         enabled,
         keyset,
         acknowledge_widening: given.take(ACKNOWLEDGE_WIDENING).is_some(),
+    }))
+}
+
+/// An issuer key write (`enroll`, `promote`, `retire` or `disable`,
+/// `write`), from its flags: CONN; for an enrollment `--algorithm`
+/// (`ES256` or `ES384` exactly, else exit 2), `--public-key` (a file, read
+/// by the command, not here), `--signing-key-reference` (a plain file
+/// name, [`KeyReference`]: else exit 2, the value never echoed) and an
+/// optional `--valid-until` (an integer in its shortest decimal form, its
+/// range the service's to check); for every other `--kid` and
+/// `--expected-revision` (from 1: [`Given::stored_revision`]). No switch
+/// of its own: none is gated. Its waits are the write class's.
+fn remote_issuer_key_write(write: &str, arguments: &[OsString]) -> Result<Command, Failure> {
+    let (name, ids): (&str, &[&'static str]) = match write {
+        ENROLL => (
+            "remote issuer-keys enroll",
+            &[ALGORITHM, PUBLIC_KEY, KEY_REFERENCE, VALID_UNTIL],
+        ),
+        PROMOTE => ("remote issuer-keys promote", &[KID, EXPECTED_REVISION]),
+        RETIRE => ("remote issuer-keys retire", &[KID, EXPECTED_REVISION]),
+        _ => ("remote issuer-keys disable", &[KID, EXPECTED_REVISION]),
+    };
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
+    let Some(mut given) = Given::read_at(
+        name,
+        &allowed,
+        &WRITE_SWITCHES,
+        arguments,
+        REMOTE_READ_FIRST_POSITION,
+    )?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = given.conn(WRITE_IDLE_WAIT, MIN_WRITE_WAIT)?;
+    // Each field in the order of its flag's check: `--algorithm`,
+    // `--public-key`, `--signing-key-reference`, `--valid-until`; `--kid`,
+    // `--expected-revision`.
+    let change = match write {
+        ENROLL => None,
+        PROMOTE => Some(IssuerKeyChange::Promote),
+        RETIRE => Some(IssuerKeyChange::Retire),
+        _ => Some(IssuerKeyChange::Disable),
+    };
+    let write = match change {
+        None => {
+            let algorithm = IssuerAlgorithm::parse(&given.required_text(ALGORITHM)?)
+                .ok_or_else(|| usage(format!("{ALGORITHM} must be ES256 or ES384")))?;
+            let public_key = given.required_text(PUBLIC_KEY)?.into();
+            let reference = KeyReference::parse(&given.required_text(KEY_REFERENCE)?)
+                .map_err(|err| usage(format!("{KEY_REFERENCE} is refused: {err}")))?;
+            IssuerKeyWriteFlags::Enroll {
+                algorithm,
+                public_key,
+                reference,
+                valid_until: given.integer(VALID_UNTIL)?,
+            }
+        }
+        Some(change) => IssuerKeyWriteFlags::Change {
+            change,
+            kid: given.required_path_value(KID)?,
+            expected_revision: given.stored_revision()?,
+        },
+    };
+    Ok(Command::RemoteIssuerKeyWrite(RemoteIssuerKeyWrite {
+        conn,
+        write,
     }))
 }
 

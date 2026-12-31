@@ -269,6 +269,19 @@
 //!   keyset or the pending operation of [`KEYSET_PARENT_CREATE_KIND`] or
 //!   [`KEYSET_PARENT_ENABLE_KIND`] ([`TRUST_KEYSET_KINDS`]), whose approve
 //!   answers the keyset of its plan.
+//! - The instance's issuer keys, the public access-token signer's (the M2
+//!   decision record, "Operator CLI commands for issuer keys"): their
+//!   routes ([`Request::issuer_keys_list`], [`Request::issuer_key`]) and
+//!   their shapes ([`Object::issuer_key`], [`Page::issuer_keys`]: the key's
+//!   ten members, published at least 420 seconds before it may sign, its
+//!   end after that; a page as a resource servers page), read by
+//!   [`read_route`] as the others; and their writes, [`write_issuer_key`]
+//!   (`remote issuer-keys enroll`, `promote`, `retire` and `disable`, an
+//!   [`IssuerKeyWrite`]), one connection and one rule as
+//!   [`write_checker`]'s, each body the client's own: an enrollment's key
+//!   the `--public-key` file read as an operator enrollment's
+//!   ([`read_public_key`]). Never gated: the answer is the applied key
+//!   ([`Written::Applied`]) only, a 202 a contradiction (exit 5).
 //! - T13.3, the dry runs (public-api API-164): each write above but a
 //!   decision has a `dry_run` method (`--dry-run`), which sends the same
 //!   request at its path under `/admin/v1/dry-run` (its 2xx at most
@@ -311,6 +324,8 @@ mod enroll_write;
 mod grant_write;
 #[cfg(unix)]
 pub mod http;
+#[cfg(unix)]
+mod issuer_key_write;
 #[cfg(unix)]
 mod json;
 #[cfg(unix)]
@@ -367,8 +382,9 @@ pub use client::{
 };
 pub use config::{
     APPROVE_IDLE_WAIT, APPROVE_REQUEST_DEADLINE, DEFAULT_TOTAL_WAIT, EgressPurpose, Endpoint,
-    ExpectedRevision, Host, InstanceId, KEYSET_CREATE_IDLE_WAIT, KEYSET_CREATE_REQUEST_DEADLINE,
-    KeysetName, MAX_KEYSET_NAME_BYTES, MAX_PATH_VALUE_BYTES, MAX_PRINCIPAL_NAME_BYTES,
+    ExpectedRevision, Host, InstanceId, IssuerAlgorithm, KEYSET_CREATE_IDLE_WAIT,
+    KEYSET_CREATE_REQUEST_DEADLINE, KeyReference, KeysetName, MAX_KEY_REFERENCE_BYTES,
+    MAX_KEYSET_NAME_BYTES, MAX_PATH_VALUE_BYTES, MAX_PRINCIPAL_NAME_BYTES,
     MAX_TRUST_ANCHOR_REF_BYTES, MAX_WAIT, MIN_APPROVE_WAIT, MIN_KEYSET_CREATE_WAIT, MIN_READ_WAIT,
     MIN_WRITE_WAIT, OperatorRole, PathValue, PrincipalName, READ_IDLE_WAIT, READ_REQUEST_DEADLINE,
     RequestDigest, ServerName, TrustAnchorRef, ValueError, WRITE_IDLE_WAIT, WRITE_REQUEST_DEADLINE,
@@ -405,6 +421,8 @@ pub use http::{
     MAX_DRY_RUN_BODY_BYTES, MAX_INSTANCE_IDENTITY_BODY_BYTES, MAX_OBJECT_BODY_BYTES,
     MAX_PAGE_BODY_BYTES, MAX_WRITE_BODY_BYTES, Malformed, Method, Request,
 };
+#[cfg(unix)]
+pub use issuer_key_write::{IssuerKeyVerb, IssuerKeyWrite, write_issuer_key};
 #[cfg(unix)]
 pub use json::{MAX_DEPTH, Value};
 #[cfg(unix)]

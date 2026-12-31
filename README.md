@@ -922,7 +922,7 @@ first `--cert` certificate's included), for another instance or for an
 error of the admin catalogue; 6 only for a failure of the exchange (the
 connection, the handshake, the client's checks, a wait run out, a
 malformed or uncatalogued response). Nothing is changed; it never exits
-5. Thirty-two remote reads (Unix only), `remote operations list` and `get`,
+5. Thirty-six remote reads (Unix only), `remote operations list` and `get`,
 `remote tenants list` and `get` (the instance's tenants, each one's name,
 `secret_namespace`, status and the instance policy's two mirrors; a get's
 `--tenant`), `remote principals list` and `get` (the workload and service
@@ -937,6 +937,10 @@ principal and status; a get's `--binding`),
 one's name, actor, target service, mode, scopes, default scopes, resource
 constraints, `max_ttl`, `valid_until`, status, activation state, bindings,
 audiences and revision; a get's `--grant`),
+`remote issuer-keys list` and `get` (the instance's issuer keys, the keys
+that sign its access tokens, retired and disabled ones too, each one's
+algorithm, public key, the name of its private key's file, times,
+signing state, status and revision; a get's `--kid`),
 `remote resource-servers list` and `get` (the instance's resource servers;
 a get's `--resource-server`), `remote tenant-assignments list` and `get`
 (the tenant assignments of a `--resource-server`; a get's
@@ -1155,7 +1159,25 @@ disable and a removal are applied at once and take no flag. A body the
 service refuses is still sent, and a success to it is exit 5. After an
 unknown create, a grant of that name is only a candidate: its actor,
 target and mode, both lists and every other member sent are compared,
-and it is run again only with independent confirmation. Two narrowings (Unix
+and it is run again only with independent confirmation. Four issuer key
+writes (Unix only), `remote issuer-keys enroll`, `promote`, `retire` and
+`disable`, write the instance's issuer keys with no `--tenant` and no
+body file, each body the command's own, with the same exit codes; none
+is gated or takes `--acknowledge-widening`. An enrollment sends
+`--algorithm` (`ES256` or `ES384`), the `--public-key` file's key (read
+as a checker's), `--signing-key-reference` (the plain file name of the
+private key on the service's host; a refused value is not echoed) and an optional
+`--valid-until`, and makes an enabled standby key (its kid is the
+service's); a promote, a retire and a disable of a `--kid` at an
+`--expected-revision` make it the active key (retiring the key that
+was), retire a standby key, or disable it. A key or a time the service
+never takes is still sent, and a success to it is exit 5. The service
+answers an enrollment's `conflict` for three causes it does not tell
+apart (no audit sink set and validated, a failed audit forwarder, or the
+public key held by a key already), so the message names each. After an
+unknown enrollment, a key holding the public key means an enrollment of
+it committed, since a public key is held by one key at most and never
+changed or deleted. Two narrowings (Unix
 only), `remote operators disable` (an `--operator`) and `remote
 credentials revoke` (a `--credential` of an `--operator`), send exactly
 `{"status":"disabled"}` the same way, with the same exit codes; neither

@@ -139,6 +139,14 @@
 //!   stores one, [`KeysetName`]), `status` and `revision` (an integer of at
 //!   least 1). No member is ever `null`. No two keysets of a page share a
 //!   name.
+//! - An issuer key: `id` (the `kid`, 1 to [`MAX_ID_BYTES`] bytes),
+//!   `algorithm`, `public_key_der` and `"signing_key_reference"` (each a
+//!   non-empty string), `published_at` and `activate_after` (stored
+//!   times, the second at least 420 seconds after the first),
+//!   `valid_until` (a stored time after `activate_after`, or `null`),
+//!   `signing_state` (`active`, `standby` or `retired`), `status` and
+//!   `revision` (an integer of at least 1). No tenant: a key is the
+//!   instance's.
 //! - A page: `{"operations":[...],"next":...}`,
 //!   `{"sources":[...],"next":...}`, `{"versions":[...],"next":...}`,
 //!   `{"egress_allowlist":[...],"next":...}` (the instance's, or the
@@ -153,8 +161,9 @@
 //!   `{"principals":[...],"next":...}`,
 //!   `{"services":[...],"next":...}`,
 //!   `{"bindings":[...],"next":...}`,
-//!   `{"grants":[...],"next":...}` or
-//!   `{"keysets":[...],"next":...}`,
+//!   `{"grants":[...],"next":...}`,
+//!   `{"keysets":[...],"next":...}` or
+//!   `{"issuer_keys":[...],"next":...}`,
 //!   each element as above, `next` `null` or an ID the client can send
 //!   back as `--after` (a [`PathValue`] that does not start with `--`: such
 //!   a `next` is refused for now, though `--after=<cursor>` could send it
@@ -565,6 +574,56 @@ const KEYSET: [(&str, Kind); 5] = [
     ("status", Kind::OneOf(&["enabled", "disabled"])),
     ("revision", Kind::Positive),
 ];
+
+/// The issuer key object's members (`service/src/admin_http/objects.rs`,
+/// `IssuerKeyObject`; `service/migrations/0013_issuer_key_version.sql`
+/// and `0019_issuer_key_rules.sql`, the `issuer_key_version` table): no
+/// tenant. Its `id` (the `kid`) non-empty and at most [`MAX_ID_BYTES`]
+/// bytes; its `algorithm`, `public_key_der` (the stored key as unpadded
+/// base64url) and `"signing_key_reference"` non-empty; its three times
+/// stored times, `valid_until` `null` for a key with no end; its
+/// `signing_state` and `status` their columns' names. The checks across
+/// its members are [`is_stored_issuer_key`]'s.
+const ISSUER_KEY: [(&str, Kind); 10] = [
+    ("id", Kind::NonEmptyUpTo(MAX_ID_BYTES)),
+    ("algorithm", Kind::NonEmptyUpTo(usize::MAX)),
+    ("public_key_der", Kind::NonEmptyUpTo(usize::MAX)),
+    ("signing_key_reference", Kind::NonEmptyUpTo(usize::MAX)),
+    ("published_at", Kind::Time),
+    ("activate_after", Kind::Time),
+    ("valid_until", Kind::TimeOrNull),
+    (
+        "signing_state",
+        Kind::OneOf(&["active", "standby", "retired"]),
+    ),
+    ("status", Kind::OneOf(&["enabled", "disabled"])),
+    ("revision", Kind::Positive),
+];
+
+/// The shortest time an issuer key is published before it may sign, in
+/// microseconds: the JWKS cache time and the clock skew's ceiling, 420
+/// seconds (`issuer_key_version_publication_wait_check`,
+/// `service/migrations/0019_issuer_key_rules.sql`).
+const PUBLICATION_WAIT_MICROSECONDS: i128 = 420_000_000;
+
+/// Whether the issuer key of `members` (of [`ISSUER_KEY`]'s shape) is one
+/// the `issuer_key_version` table stores: its `activate_after` at least
+/// [`PUBLICATION_WAIT_MICROSECONDS`] after its `published_at`, and its
+/// `valid_until`, when set, after its `activate_after`.
+fn is_stored_issuer_key(members: &[(String, Value)]) -> bool {
+    let at = |name: &str| json::member_in(members, name).and_then(time);
+    let (Some(published_at), Some(activate_after)) = (at("published_at"), at("activate_after"))
+    else {
+        return false;
+    };
+    let ends_after = match json::member_in(members, "valid_until") {
+        Some(Value::Null) => true,
+        Some(end) => time(end).is_some_and(|end| end > activate_after),
+        None => false,
+    };
+    i128::from(activate_after) - i128::from(published_at) >= PUBLICATION_WAIT_MICROSECONDS
+        && ends_after
+}
 
 /// The service identity object's members (`service/src/admin_http/objects.rs`,
 /// `ServiceObject`; `service/migrations/0004_trust_binding_grant.sql`, the
@@ -1032,14 +1091,16 @@ pub(super) fn is_stored_micros(micros: i64) -> bool {
     (EARLIEST_MICROSECONDS..=LATEST_MICROSECONDS).contains(&micros)
 }
 
-/// Whether no two grants (or keysets) of `page` share a name: each table's
-/// `UNIQUE (tenant_id, name)`, and a page reads one snapshot of one tenant.
-fn has_distinct_names(page: &Page) -> bool {
-    let mut names = std::collections::BTreeSet::new();
+/// Whether no two objects of `page` hold the same string in `member`, each
+/// holding one: a grant's or a keyset's `name` (each table's
+/// `UNIQUE (tenant_id, name)`, a page reading one snapshot of one tenant)
+/// and an issuer key's `public_key_der` (unique across the table).
+fn has_distinct(page: &Page, member: &str) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
     page.objects.iter().all(|object| {
-        json::member_in(object.members(), "name")
+        json::member_in(object.members(), member)
             .and_then(Value::as_str)
-            .is_some_and(|name| names.insert(name))
+            .is_some_and(|value| seen.insert(value))
     })
 }
 
@@ -1168,6 +1229,8 @@ const BINDINGS: &str = "bindings";
 const GRANTS: &str = "grants";
 /// The name of a tenant's trust keysets page's array.
 const KEYSETS: &str = "keysets";
+/// The name of the instance's issuer keys page's array.
+const ISSUER_KEYS: &str = "issuer_keys";
 /// The member that names a tenant assignment's, an action's or a checker's
 /// resource server.
 const RESOURCE_SERVER_ID: &str = "resource_server_id";
@@ -1474,6 +1537,18 @@ impl Object {
         one(body, &KEYSET, &pinned, keyset, |_| true)
     }
 
+    /// The issuer key `kid`, from the body of
+    /// `GET /admin/v1/issuer-keys/{kid}`: one the table stores
+    /// (`is_stored_issuer_key`).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not that issuer key's object.
+    pub fn issuer_key(body: &[u8], kid: &PathValue) -> Result<Self, RemoteError> {
+        one(body, &ISSUER_KEY, &[], kid, is_stored_issuer_key)
+    }
+
     /// The object's members, in the service's order.
     #[must_use]
     pub fn members(&self) -> &[(String, Value)] {
@@ -1651,6 +1726,14 @@ impl Object {
     pub(crate) fn is_keyset(value: &Value, tenant: &PathValue) -> bool {
         let pinned = [(TENANT_ID, &text(tenant))];
         matches!(value, Value::Object(members) if fits(members, &KEYSET, &pinned))
+    }
+
+    /// Whether `value` is an issuer key object, as a `get` reads one (an
+    /// issuer key write's applied `object`, [`super::issuer_key_write`]);
+    /// checked borrowed.
+    pub(crate) fn is_issuer_key(value: &Value) -> bool {
+        matches!(value, Value::Object(members)
+            if fits(members, &ISSUER_KEY, &[]) && is_stored_issuer_key(members))
     }
 
     /// The object's `id`, its first member.
@@ -1987,7 +2070,7 @@ impl Page {
     ) -> Result<Self, RemoteError> {
         let pinned = [(TENANT_ID, &text(tenant))];
         let page = advancing(body, GRANTS, &GRANT, &pinned, after, is_stored_grant)?;
-        if has_distinct_names(&page) {
+        if has_distinct(&page, "name") {
             Ok(page)
         } else {
             Err(SHAPE)
@@ -2013,7 +2096,40 @@ impl Page {
     ) -> Result<Self, RemoteError> {
         let pinned = [(TENANT_ID, &text(tenant))];
         let page = advancing(body, KEYSETS, &KEYSET, &pinned, after, |_| true)?;
-        if has_distinct_names(&page) {
+        if has_distinct(&page, "name") {
+            Ok(page)
+        } else {
+            Err(SHAPE)
+        }
+    }
+
+    /// A page of the instance's issuer keys, from the body of
+    /// `GET /admin/v1/issuer-keys`, each one the table stores
+    /// (`is_stored_issuer_key`), with a resource servers page's rule
+    /// (`advances`: the service lists `kid > after` by `kid`, byte-wise,
+    /// retired and disabled keys alike, and sets `next` to the last `kid`
+    /// exactly when a key follows it), no two keys with the same
+    /// `public_key_der` and at most one of them active (the table's two
+    /// unique indexes, `service/migrations/0019_issuer_key_rules.sql`).
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::RequestFailed`] with [`ReadFailure::Shape`]: the body
+    /// is not such a page.
+    pub fn issuer_keys(body: &[u8], after: Option<&PathValue>) -> Result<Self, RemoteError> {
+        let page = advancing(
+            body,
+            ISSUER_KEYS,
+            &ISSUER_KEY,
+            &[],
+            after,
+            is_stored_issuer_key,
+        )?;
+        let active = page.objects.iter().filter(|object| {
+            json::member_in(object.members(), "signing_state").and_then(Value::as_str)
+                == Some("active")
+        });
+        if has_distinct(&page, "public_key_der") && active.count() <= 1 {
             Ok(page)
         } else {
             Err(SHAPE)
@@ -2024,7 +2140,7 @@ impl Page {
     /// `egress_allowlist`, `operators`, `credentials`, `operator_roles`,
     /// `resource_servers`, `tenant_assignments`, `actions`,
     /// `checker_identities`, `tenants`, `principals`, `services`,
-    /// `bindings`, `grants` or `keysets`.
+    /// `bindings`, `grants`, `keysets` or `issuer_keys`.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         self.name
