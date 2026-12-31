@@ -156,3 +156,5 @@ Nothing was built. Not checked: hosted-runner feasibility of the Envoy/k3s leg, 
 - 12-31 ~09:30 merged: #668 (4a adapters; template fit in core). 4b: registry -> Authority + policy snapshot; carries two doc P3s from Astra on #668; held until owner item O (lock-only grants vs Q-roles ruling).
 - 12-31 ~10:30: #669 review found FOR SHARE starves disables (H1). Ruling: advisory xact locks (exchange shared I,T; writers exclusive; migration 0021 triggers enforce; issuance record -> 0022); no UPDATE grants. Held for re-review + owner item O (INSERT on policy_revision).
 - #670 merged (operator issuer-keys CLI).
+- #669 at f9279b84: CI and both reviews clean; merges once the owner approves item O. M4 (validate constraint values on write) starts stacked on it.
+  Follow-ups after merge: PG15 job runs the writer-queue test (TEST, .github); one pg_locks read per row in the 0021 guard; duplicate binding-id query; timeout wording ("lock and statement timeouts"); shared race-test helper in service/tests/common (TEST); wiring PR bounds the whole finalize under 5 s.
