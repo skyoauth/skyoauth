@@ -28,4 +28,4 @@ Every issued token has to be logged to an external log server (the "sink"). Deta
 
 ## Exchange database role (PR 4b)
 
-- **O. Row locks for the token-issuing login.** You ruled (2026-11-27, Q-roles) that this login gets no lock-only grant. Issuing a token now has to lock the registry rows it read, so that an admin change cannot slip in mid-issue, and PostgreSQL requires some `UPDATE` privilege for that. Default: grant `UPDATE (id)` on the 10 locked tables and `policy_revision`, and amend the ruling. The login still cannot change any registry value, but a compromised token server could hold the locks and stall admin writes. The alternative keeps your ruling: database functions that lock on the login's behalf (more SQL to write and review, and the first functions in the schema that run with their owner's rights).
+- **O. ON HOLD, do not answer yet.** Review of #669 showed that the lock grant proposed here lets admin changes be starved by ordinary traffic, and allows more than described. The lead is looking at a design (advisory locks) that needs no lock grant. A smaller question about letting the token-issuing login insert policy snapshot rows will follow.
