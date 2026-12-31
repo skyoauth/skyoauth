@@ -583,6 +583,8 @@ Only confirmed old-UID absence permits retired and exception removal; transport 
 - [ ] **T21.8** Consumption survives digest-key rotation, provider switch/rollback, failover/restore and all grant choices until proof exp plus skew. Replay checks still apply on retry. Test digest-key rotation, failover/restore and all grant choices in M2. Run the switch and rollback cases with T51.7–T51.8 using the T13.9 provider transition.
 - [ ] **T21.9** Add clients/rust Cargo library with typed exchange/profile/selector config, redacted credentials, memory cache and bounded/cancellable transport. No service/DB dependency, off-origin credential forwarding or mutation replay. Package/test independently of reference CLI.
 
+Carried to the `/oauth/token` route (M2 WP6; lead review, 2026-12-31). The verifier's and the store's waits stay well under the listener's 30 s handler timeout. The RFC 8414 metadata publishes `token_endpoint_auth_methods_supported` `["none"]`. The parsed request is never logged, not even its `Debug`, which prints the selectors. `expires_in` is the signed token's `exp` less its `iat`. A value taken from the token is refused if it holds a NUL before it reaches SQL. The form parser is a fuzz target (T21.7).
+
 ### T22 — Mandatory GitHub Actions
 
 - [ ] **T22.1** Tenant-owned GitHub discovery source with explicit audience/algorithms/assertion profile/replay capability; instance audience assignment governs output separately from proof audience.

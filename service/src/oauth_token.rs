@@ -10,15 +10,18 @@
 //!
 //! 1. A request carrying `resource`, in its body or its query, under any
 //!    spelling that decodes to that name, with any value or none, repeated
-//!    or not, is `invalid_target` ([`ShapeError::Resource`]). Only a body
-//!    that is not form-encoded at all ([`ShapeError::ContentType`]) or over
-//!    [`MAX_BODY_BYTES`] ([`ShapeError::BodyTooLarge`]) is refused before
-//!    it, as neither can be read for parameters.
+//!    or not, is `invalid_target` ([`ShapeError::Resource`]). A body that is
+//!    not form-encoded at all ([`ShapeError::ContentType`]) or over
+//!    [`MAX_BODY_BYTES`] ([`ShapeError::BodyTooLarge`]) cannot be read for
+//!    parameters, so only the query's `resource` is found then. ERR-024 is
+//!    for the workload profiles: a body naming one `grant_type` of neither
+//!    is `unsupported_grant_type`, `resource` or not.
 //! 2. Any other fault of the request's shape is `invalid_request`, except
-//!    a `grant_type` of neither profile, `unsupported_grant_type`: it is
-//!    decided once the body is read as distinct, well-formed parameters, and
-//!    before the parameters of the profile are checked (see
-//!    [`parse_exchange_request`] for the order within this step).
+//!    a `grant_type` of neither profile, `unsupported_grant_type`: without
+//!    `resource` it is decided once the body is read as distinct,
+//!    well-formed parameters, and before the parameters of the profile are
+//!    checked (see [`parse_exchange_request`] for the order within this
+//!    step).
 //!
 //! The parser covers these two steps; what follows needs the store, and is
 //! its caller's:
@@ -49,22 +52,24 @@
 //! `error_description`, no `error_uri`, no source or grant. All are 400
 //! but the 503 and the 429, which carry `Retry-After`.
 //!
-//! # Readings where the contracts leave a point open
+//! # Readings of the request's shape
 //!
-//! Each is this module's choice, the strictest reading found:
+//! Recorded in public-api §2.1:
 //!
 //! - The parameters a profile takes are exactly those of public-api §2.1
 //!   and API-010, with `requested_token_type` optional; any other, a client
-//!   credential included, is `invalid_request`, not ignored (RFC 6749 §3.1
+//!   credential included, is `invalid_request`, not ignored (RFC 6749 §3.2
 //!   would ignore it). The other profile's proof parameter and its type are
 //!   a profile mismatch.
 //! - A parameter with an empty value is present: an empty required one is
 //!   missing, an empty rejected one is still rejected, an empty
 //!   `requested_token_type` is unsupported, and an empty `scope` is the
-//!   explicit empty scope (`invalid_scope` at step 4, not here).
+//!   explicit empty scope (`invalid_scope` at step 4, not here). RFC 6749
+//!   §3.2 would treat it as omitted.
 //! - `scope` is split on each space as it is: its tokens are checked with
-//!   the scopes at step 4 (IR-066), so a malformed scope is `invalid_scope`,
-//!   never `invalid_request`.
+//!   the scopes at step 4 (IR-066), so a malformed scope token is
+//!   `invalid_scope`. A `scope` that is not a readable form value, or that
+//!   makes the body too large, is `invalid_request` like any other.
 //! - Sizes: the proof at most [`MAX_PROOF_BYTES`] (the JWS parser's bound),
 //!   each selector 1 to [`MAX_SELECTOR_BYTES`] bytes without NUL (the ID
 //!   columns' bound; PostgreSQL holds no NUL), the audience 1 to
@@ -73,7 +78,8 @@
 //!   `scope` has no bound of its own beyond the body's.
 //! - The body: the `Content-Type` is one header,
 //!   `application/x-www-form-urlencoded`, its only parameter, if any,
-//!   `charset=utf-8`. Its raw bytes are `0x21` to `0x7E`; pairs are split
+//!   `charset=utf-8`; empty parameters (a trailing `;`) are skipped. Its
+//!   raw bytes are `0x21` to `0x7E`; pairs are split
 //!   on `&` and each holds a `=`, no pair is empty, `%` is followed by two
 //!   hex digits, `+` is a space, and every decoded name and value is UTF-8.
 //!   A name appears once, whatever its values.
@@ -375,10 +381,12 @@ impl From<ShapeError> for TokenError {
 ///
 /// # Errors
 ///
-/// The first fault, in this order: the `Content-Type`
-/// ([`ShapeError::ContentType`]) and the body's size, which must allow the
-/// body to be read for parameters; `resource` anywhere; a query; an
-/// `Authorization` header; the body's syntax, encoding and repeats; a
+/// The first fault, in this order: `resource` in the query, when the body
+/// cannot be read for parameters; the `Content-Type`
+/// ([`ShapeError::ContentType`]) and the body's size; `resource` anywhere
+/// ([`ShapeError::UnsupportedGrantType`] instead when the body names one
+/// `grant_type` of neither profile); a query; an `Authorization` header;
+/// the body's syntax, encoding and repeats; a
 /// missing `grant_type` ([`ShapeError::Missing`]) or one of no profile
 /// ([`ShapeError::UnsupportedGrantType`]); then the profile's parameters:
 /// one it does not take, a missing one, the proof's type, the requested
@@ -388,20 +396,32 @@ pub fn parse_exchange_request(
     query: Option<&str>,
     body: &[u8],
 ) -> Result<ExchangeRequest, ShapeError> {
-    if !is_form_content_type(headers) {
-        return Err(ShapeError::ContentType);
-    }
-    if body.len() > MAX_BODY_BYTES {
-        return Err(ShapeError::BodyTooLarge);
+    let query_has_resource = query.is_some_and(|query| {
+        pairs(query.as_bytes())
+            .iter()
+            .any(|pair| names_resource(pair))
+    });
+    let unreadable = if !is_form_content_type(headers) {
+        Some(ShapeError::ContentType)
+    } else if body.len() > MAX_BODY_BYTES {
+        Some(ShapeError::BodyTooLarge)
+    } else {
+        None
+    };
+    if let Some(fault) = unreadable {
+        return Err(if query_has_resource {
+            ShapeError::Resource
+        } else {
+            fault
+        });
     }
     let body_pairs = pairs(body);
-    let query_pairs = query.map(|query| pairs(query.as_bytes()));
-    if body_pairs
-        .iter()
-        .chain(query_pairs.iter().flatten())
-        .any(|pair| names_resource(pair))
-    {
-        return Err(ShapeError::Resource);
+    if query_has_resource || body_pairs.iter().any(|pair| names_resource(pair)) {
+        return Err(if names_another_grant_type(&body_pairs) {
+            ShapeError::UnsupportedGrantType
+        } else {
+            ShapeError::Resource
+        });
     }
     if query.is_some() {
         return Err(ShapeError::Query);
@@ -497,6 +517,9 @@ fn is_form_content_type(headers: &HeaderMap) -> bool {
     }
     let mut charset = false;
     for parameter in parts {
+        if parameter.trim().is_empty() {
+            continue;
+        }
         let Some((name, value)) = parameter.split_once('=') else {
             return false;
         };
@@ -531,6 +554,26 @@ fn pairs(form: &[u8]) -> Vec<&[u8]> {
 fn names_resource(pair: &[u8]) -> bool {
     let name = pair.split(|&byte| byte == b'=').next().unwrap_or_default();
     decode(name).is_ok_and(|name| name == RESOURCE)
+}
+
+/// Whether `pairs` hold exactly one `grant_type`, with a value that reads
+/// and is neither profile's.
+fn names_another_grant_type(pairs: &[&[u8]]) -> bool {
+    let mut values = pairs.iter().filter_map(|pair| {
+        let mut parts = pair.splitn(2, |&byte| byte == b'=');
+        let name = parts.next().unwrap_or_default();
+        decode(name)
+            .is_ok_and(|name| name == GRANT_TYPE)
+            .then(|| parts.next().unwrap_or_default())
+    });
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    decode(value).is_ok_and(|value| {
+        !value.is_empty()
+            && value != GRANT_TYPE_TOKEN_EXCHANGE
+            && value != GRANT_TYPE_SERVICE_DELEGATION
+    })
 }
 
 /// The parameters of `body`, split into `pairs`, by name.
@@ -1016,10 +1059,6 @@ mod tests {
             body(&with(&delegation(), RESOURCE, "")),
             body(&[(RESOURCE, "x")]),
             body(&[(RESOURCE, "x"), (RESOURCE, "y")]),
-            body(&with(&direct(), GRANT_TYPE, "authorization_code"))
-                .into_iter()
-                .chain(b"&resource=x".iter().copied())
-                .collect(),
         ];
         for raw in [
             "resource",
@@ -1028,6 +1067,9 @@ mod tests {
             "resource=%zz",
             "resource=%FF",
             "grant_type=a&grant_type=b&resource=x",
+            "grant_type=&resource=x",
+            "grant_type=%zz&resource=x",
+            "grant_type&resource=x",
             "foo=1&&resource= x",
             "client_id=1&resource=x&scope=",
         ] {
@@ -1055,9 +1097,45 @@ mod tests {
                 Err(ShapeError::Resource)
             );
         }
+        // In the query of a request whose body cannot be read.
+        let mut json = HeaderMap::new();
+        json.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        assert_eq!(
+            parse_exchange_request(&json, Some("resource=x"), b"{}"),
+            Err(ShapeError::Resource)
+        );
+        assert_eq!(
+            parse_exchange_request(
+                &form_headers(),
+                Some("resource=x"),
+                &vec![b'a'; MAX_BODY_BYTES + 1]
+            ),
+            Err(ShapeError::Resource)
+        );
         // Not a name that only resembles it.
         for raw in ["Resource=x", "resources=x", "resource%00=x", "x=resource"] {
             assert_ne!(parse_raw(raw), Err(ShapeError::Resource), "{raw}");
+        }
+    }
+
+    /// ERR-024's `resource` rule is the workload profiles': another grant
+    /// type is unsupported, `resource` or not.
+    #[test]
+    fn another_grant_type_with_resource_is_unsupported() {
+        let other = body(&with(&direct(), GRANT_TYPE, "authorization_code"));
+        let with_resource: Vec<u8> = other
+            .iter()
+            .copied()
+            .chain(b"&resource=x".iter().copied())
+            .collect();
+        for (query, body) in [(None, &with_resource), (Some("resource=x"), &other)] {
+            assert_eq!(
+                parse_exchange_request(&form_headers(), query, body),
+                Err(ShapeError::UnsupportedGrantType)
+            );
         }
     }
 
@@ -1069,6 +1147,9 @@ mod tests {
             "application/x-www-form-urlencoded; charset=utf-8",
             "application/x-www-form-urlencoded;charset=UTF-8",
             "application/x-www-form-urlencoded ; charset=\"utf-8\"",
+            "application/x-www-form-urlencoded;",
+            "application/x-www-form-urlencoded; charset=utf-8; ",
+            "application/x-www-form-urlencoded;;charset=utf-8",
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(accepted));
