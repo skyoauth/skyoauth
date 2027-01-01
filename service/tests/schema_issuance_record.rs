@@ -541,7 +541,8 @@ async fn a_record_is_otherwise_fixed_and_kept_30_days_after_its_delivery() {
 
 /// The exchange role inserts the record's claims and reads the bound's
 /// columns and the sink digest, nothing more; the runtime role reads
-/// records and changes only the seal and the delivery; the role check
+/// records, changes only the seal and the delivery and deletes only as the
+/// trigger allows; the role check
 /// refuses the exchange role a column read its list does not name.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
@@ -596,11 +597,13 @@ async fn the_roles_hold_only_their_columns_of_the_record() {
     for sql in [
         format!("INSERT INTO issuance_record ({claims}) VALUES ({values})"),
         "UPDATE issuance_record SET kid = kid".to_owned(),
-        "DELETE FROM issuance_record".to_owned(),
         "TRUNCATE issuance_record".to_owned(),
     ] {
         refused(&mut conn, &sql, "42501", "permission denied").await;
     }
+    // The grant allows a delete; the trigger still keeps an undelivered row.
+    let sql = "DELETE FROM issuance_record";
+    refused(&mut conn, sql, "SK001", "30 days after its delivery").await;
     drop(conn);
 
     // A column read beyond the exchange role's list refuses it at start.
