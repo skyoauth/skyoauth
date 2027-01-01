@@ -643,7 +643,7 @@ fn opaque<Kind>(text: &str) -> Opaque<Kind> {
     }
 }
 
-/// A direct token issued `age` ago, valid for 5 minutes from now.
+/// A direct token issued `age` ago, valid for 5 minutes from its issue.
 fn proposed(jti: &str, age: Duration) -> Proposed {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let iat = i64::try_from((now - age).as_secs()).unwrap();

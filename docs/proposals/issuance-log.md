@@ -166,6 +166,11 @@ transaction checks it itself, after its insert, over the undelivered rows
 - number: the largest `id` less the smallest, plus one. Gaps count too, so it
   errs toward refusing.
 
+A refusal after the insert (part 5a) uses up an `id`: the row is rolled back
+and the sequence is not. With a gap near the bound, each such refusal widens
+it, and issuance can stay refused until every undelivered row is delivered
+(condition 9, under "Part 5a and the conditions of the later parts").
+
 Over either bound, the request is refused as unavailable (OQ-ERR-7). The
 check depends on no timer, lease or sink validation. Concurrent requests can
 each pass for the last place, so the number can exceed the bound by at most
@@ -386,3 +391,5 @@ insert returns, in a savepoint it rolls back over the bound.
    sealing loop writes the first such event.
 8. WP6 measures `min()` of the bound under a long-running snapshot, which
    keeps dead index entries the aggregate must skip.
+9. Before WP6 wires the writer in, the widening of the bound by refusals
+   after the insert ("When delivery fails") is fixed or accepted.

@@ -154,9 +154,8 @@ pub struct IssuanceBound {
 
 impl IssuanceBound {
     /// A bound of `max_rows` undelivered rows, the new one included, and of
-    /// `max_age` for the oldest. `None` for a bound that would refuse every
-    /// issuance (no row, or less than a second) or whose age is over 365
-    /// days.
+    /// `max_age` for the oldest. `None` for fewer than one row, or an age
+    /// under one second or over 365 days.
     pub fn new(max_rows: i64, max_age: Duration) -> Option<Self> {
         (max_rows >= 1 && (Duration::from_secs(1)..=MAX_BOUND_AGE).contains(&max_age))
             .then_some(Self { max_rows, max_age })
@@ -413,9 +412,16 @@ fn columns<'a>(
 ///
 /// # Errors
 ///
+/// On any `Err` the caller rolls the transaction back. The savepoint round
+/// the insert leaves the transaction usable after a refused insert, so a
+/// commit would then succeed with no record.
+///
 /// [`IssuanceRecordError::Store`] with [`RegistryError::Retry`]: run the
-/// transaction again ([`IssuanceRecordError::is_retry`]); the other
-/// variants as their docs say. A failed statement aborts the transaction.
+/// transaction again ([`IssuanceRecordError::is_retry`]). With
+/// [`RegistryError::Guard`]: the insert's trigger refused the times, which
+/// from this writer means `iat` is outside the database's 300 seconds, a
+/// skew between the application's and the database's clocks. The other
+/// variants as their docs say.
 pub async fn record_issuance(
     transaction: &mut Transaction<'_, Postgres>,
     record: &NewIssuanceRecord<'_>,
