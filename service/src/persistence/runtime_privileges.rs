@@ -532,7 +532,8 @@ mod tests {
     /// Q-roles: the exchange role reads authority rows, inserts consumed
     /// assertions, which it cannot read, policy snapshots and issuance
     /// records, column by column, reads the sink digest of the instance
-    /// policy and the bound's columns of the records, and nothing else.
+    /// policy, the bound's columns of the records and whether a signing key
+    /// may sign, and nothing else.
     #[test]
     fn the_exchange_matrix_writes_only_assertions_snapshots_and_records() {
         let entries: BTreeMap<String, Entry> =
@@ -541,8 +542,12 @@ mod tests {
             assert!(CLASSIFIED.contains(&name.as_str()), "{name}");
             assert!(!entry.delete && entry.update.is_empty(), "{name}");
             let consumed = name == "consumed_assertion";
-            let by_column =
-                ["instance_security_policy", "issuance_record"].contains(&name.as_str());
+            let by_column = [
+                "instance_security_policy",
+                "issuance_record",
+                "issuer_key_version",
+            ]
+            .contains(&name.as_str());
             assert_eq!(
                 (entry.select, entry.insert),
                 (!consumed && !by_column, consumed),
@@ -585,6 +590,7 @@ mod tests {
             let read: &[&str] = match name.as_str() {
                 "instance_security_policy" => &["audit_sink_config_digest"],
                 "issuance_record" => &["id", "issued_at", "delivered_at"],
+                "issuer_key_version" => &["kid", "signing_state", "status", "valid_until"],
                 _ => &[],
             };
             assert_eq!(entry.select_columns, read, "{name}");
@@ -599,6 +605,7 @@ mod tests {
                 "egress_allowlist_entry",
                 "instance_security_policy",
                 "issuance_record",
+                "issuer_key_version",
                 "policy_revision",
                 "principal",
                 "principal_binding",

@@ -426,6 +426,12 @@ privilege of the exchange role. The runtime role selects the records and
 updates `seal_sequence` and `delivered_at`; it inserts none and deletes
 none until the pruning writer.
 
+M2 WP6, the finalize core: before it records an issuance the exchange reads
+whether its loaded signing key may still sign. `exchange_privileges.sql`
+grants it `SELECT` on `kid`, `signing_state`, `status` and `valid_until` of
+`issuer_key_version`, so neither the public key nor
+`signing_key_reference`, and no `UPDATE`.
+
 ## 5. The guard functions' `search_path`
 
 - **R10 (lead pick): no SQL change.** Every function the migrations create

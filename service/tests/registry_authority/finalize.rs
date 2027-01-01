@@ -1,0 +1,378 @@
+//! [`finalize`], the exchange's transaction from the authority read to the
+//! signed token, on the exchange login. A part of `registry_authority.rs`,
+//! whose seed it finalizes on.
+
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use aws_lc_rs::{
+    encoding::AsDer,
+    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
+};
+use sha2::{Digest, Sha256};
+use skyoauth_core::{
+    binding::Claim,
+    exchange::{ExchangeRequest, Proof, VerifiedEvidence, VerifiedToken},
+    issuance::ExchangeMode,
+    opaque::{Revision, Seconds},
+    scope::ScopeRequest,
+};
+use skyoauth_service::{
+    finalize::{Exchange, FinalizeError, Issuance, finalize},
+    jwk::Algorithm,
+    persistence::registry::{IssuanceBound, IssuanceRecordError},
+    signer::{KeyRegistration, SignedToken, SigningKey},
+};
+
+use super::{Db, opaque};
+
+const KID: &str = "ikey_1";
+
+/// `bytes` in the standard base64 of a PEM body.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let mut group = [0; 3];
+        group[..chunk.len()].copy_from_slice(chunk);
+        let value = u32::from_be_bytes([0, group[0], group[1], group[2]]);
+        for digit in 0..4 {
+            text.push(if digit <= chunk.len() {
+                char::from(ALPHABET[(value >> (18 - 6 * digit)) as usize & 63])
+            } else {
+                '='
+            });
+        }
+    }
+    text
+}
+
+/// A new P-256 key, loaded from a file, and its public key's DER.
+fn signing_key() -> (SigningKey, Vec<u8>) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let spki = pair.public_key().as_der().unwrap().as_ref().to_vec();
+    let body = base64(pair.to_pkcs8v1().unwrap().as_ref());
+    let lines: Vec<&str> = body
+        .as_bytes()
+        .chunks(64)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect();
+    let directory: PathBuf = std::env::temp_dir().join(format!(
+        "skyoauth-finalize-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("issuer.pem");
+    std::fs::write(
+        &path,
+        format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            lines.join("\n")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let key = SigningKey::load(
+        &directory,
+        &KeyRegistration {
+            kid: KID,
+            algorithm: "ES256",
+            public_key: &spki,
+            signing_key_reference: "issuer.pem",
+        },
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
+    (key.unwrap(), spki)
+}
+
+async fn run(db: &Db, sql: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+        .execute(&db.owner)
+        .await
+        .unwrap();
+}
+
+/// The seed with a sink and a new active key, and the issuance that signs
+/// with it under `clock`.
+async fn issuance(
+    db: &Db,
+    clock: impl Fn() -> SystemTime + Send + Sync + 'static,
+) -> Arc<Issuance> {
+    let issuance = standby_issuance(db, "NULL", clock).await;
+    run(db, ACTIVATE).await;
+    issuance
+}
+
+/// Makes the registered key the active one.
+const ACTIVATE: &str = "UPDATE issuer_key_version SET signing_state = 'active', \
+     revision = revision + 1";
+
+/// [`issuance`] with its key still standby, valid until `valid_until`, an
+/// SQL value.
+async fn standby_issuance(
+    db: &Db,
+    valid_until: &str,
+    clock: impl Fn() -> SystemTime + Send + Sync + 'static,
+) -> Arc<Issuance> {
+    let (key, spki) = signing_key();
+    run(
+        db,
+        "INSERT INTO instance_security_policy (instance_id) VALUES ('inst_1'); \
+         UPDATE instance_security_policy SET audit_sink_config_digest = sha256('sink')",
+    )
+    .await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO issuer_key_version (kid, algorithm, public_key, signing_key_reference, \
+             published_at, activate_after, valid_until, signing_state, status, revision) \
+         VALUES ($1, 'ES256', $2, 'issuer.pem', now() - interval '2 days', \
+             now() - interval '1 day', {valid_until}, 'standby', 'enabled', 1)"
+    )))
+    .bind(KID)
+    .bind(spki)
+    .execute(&db.owner)
+    .await
+    .unwrap();
+    Arc::new(Issuance {
+        key,
+        issuer: "https://identity.example.com".to_owned(),
+        bound: IssuanceBound::default(),
+        clock: Box::new(clock),
+    })
+}
+
+/// The delegation of `grt_deleg` through `src_ci`, its proof good for ten
+/// minutes; `number` makes its `jti` and snapshot ID.
+fn exchange(number: u32) -> Exchange {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let now = i64::try_from(now).unwrap();
+    Exchange {
+        request: ExchangeRequest {
+            mode: ExchangeMode::Delegation,
+            source: opaque("src_ci"),
+            grant: opaque("grt_deleg"),
+            audience: opaque("api-1"),
+            scope: ScopeRequest::Omitted,
+        },
+        evidence: VerifiedEvidence {
+            source: opaque("src_ci"),
+            tenant: opaque("ten_a"),
+            source_revision: Revision(1),
+            claims: vec![Claim {
+                name: opaque("sub"),
+                value: opaque("repo:acme/one"),
+            }],
+            proof: Proof::Token(VerifiedToken {
+                exp: Seconds(now + 600),
+                jti: Some(opaque("proof_1")),
+                key_version: None,
+            }),
+        },
+        jti: opaque(&format!("jti_{number}")),
+        snapshot_id: format!("pr_{number}"),
+        skew: 60,
+        github_run: None,
+    }
+}
+
+async fn records(db: &Db) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM issuance_record")
+        .fetch_one(&db.owner)
+        .await
+        .unwrap()
+}
+
+async fn refused(db: &Db, issuance: &Arc<Issuance>, number: u32) -> FinalizeError {
+    let result: Result<SignedToken, FinalizeError> =
+        finalize(db.exchange.clone(), Arc::clone(issuance), exchange(number)).await;
+    result.expect_err("no token")
+}
+
+/// The token is the one its committed record names: the record holds the
+/// digest of its signing input and its `jti`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_token_is_given_out_with_its_record_committed() {
+    let db = Db::seeded().await;
+    let issuance = issuance(&db, SystemTime::now).await;
+    assert_eq!(issuance.key.algorithm(), Algorithm::Es256);
+    let token = finalize(db.exchange.clone(), Arc::clone(&issuance), exchange(1))
+        .await
+        .unwrap()
+        .into_string();
+    let (input, _) = token.rsplit_once('.').unwrap();
+    let (kid, jti, digest): (String, String, Vec<u8>) =
+        sqlx::query_as("SELECT kid, jti, signing_input_sha256 FROM issuance_record")
+            .fetch_one(&db.owner)
+            .await
+            .unwrap();
+    assert_eq!((kid.as_str(), jti.as_str()), (KID, "jti_1"));
+    assert_eq!(digest, Sha256::digest(input.as_bytes()).as_slice());
+    db.drop().await;
+}
+
+/// A loaded key that is not the one that may sign gives no token and no
+/// record: still standby, disabled or retired since, or past its validity.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_key_that_may_not_sign_gives_no_token() {
+    let disable = format!("{ACTIVATE}; {}", set_key("status = 'disabled'"));
+    let retire = format!("{ACTIVATE}; {}", set_key("signing_state = 'retired'"));
+    for (valid_until, then) in [
+        ("NULL", "SELECT 1"),
+        ("NULL", disable.as_str()),
+        ("NULL", retire.as_str()),
+        ("now() - interval '1 hour'", ACTIVATE),
+    ] {
+        let db = Db::seeded().await;
+        let issuance = standby_issuance(&db, valid_until, SystemTime::now).await;
+        run(&db, then).await;
+        let err = refused(&db, &issuance, 1).await;
+        assert!(
+            matches!(err, FinalizeError::KeyUnavailable),
+            "{then}: {err}"
+        );
+        assert_eq!(records(&db).await, 0);
+        db.drop().await;
+    }
+}
+
+fn set_key(change: &str) -> String {
+    format!("UPDATE issuer_key_version SET {change}, revision = revision + 1")
+}
+
+/// An instance with no sink and a refused decision
+/// give no token and leave no record.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_exchange_that_may_not_be_issued_leaves_nothing() {
+    let db = Db::seeded().await;
+    let issuance = issuance(&db, SystemTime::now).await;
+    run(
+        &db,
+        "UPDATE instance_security_policy SET audit_sink_config_digest = NULL",
+    )
+    .await;
+    let err = refused(&db, &issuance, 3).await;
+    assert!(
+        matches!(err, FinalizeError::Record(IssuanceRecordError::NoSink)),
+        "{err}"
+    );
+    run(
+        &db,
+        "UPDATE service_grant SET status = 'disabled', revision = revision + 1 \
+         WHERE id = 'grt_deleg'",
+    )
+    .await;
+    let err = refused(&db, &issuance, 4).await;
+    assert!(matches!(err, FinalizeError::Refused(_)), "{err}");
+    assert_eq!(records(&db).await, 0);
+    db.drop().await;
+}
+
+/// The final clock is read after the record: a token that has expired by
+/// then is not signed, and its record is rolled back.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_final_clock_refuses_what_expired_while_it_waited() {
+    let db = Db::seeded().await;
+    let reads = AtomicUsize::new(0);
+    let issuance = issuance(&db, move || {
+        let later = match reads.fetch_add(1, Ordering::SeqCst) {
+            0 => Duration::ZERO,
+            _ => Duration::from_secs(400),
+        };
+        SystemTime::now() + later
+    })
+    .await;
+    let err = refused(&db, &issuance, 1).await;
+    assert!(matches!(err, FinalizeError::Finish(_)), "{err}");
+    assert_eq!(records(&db).await, 0);
+    db.drop().await;
+}
+
+/// A trigger of the records that runs `body`: `deferred` at the commit,
+/// else at the insert.
+async fn slow_records(db: &Db, name: &str, deferred: bool, body: &str) {
+    let timing = if deferred {
+        format!(
+            "CREATE CONSTRAINT TRIGGER {name} AFTER INSERT ON issuance_record \
+             DEFERRABLE INITIALLY DEFERRED"
+        )
+    } else {
+        format!("CREATE TRIGGER {name} AFTER INSERT ON issuance_record")
+    };
+    run(
+        db,
+        &format!(
+            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN {body}; RETURN NEW; END $$; \
+             {timing} FOR EACH ROW EXECUTE FUNCTION {name}()"
+        ),
+    )
+    .await;
+}
+
+/// A commit that fails gives no token.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_failed_commit_gives_no_token() {
+    let db = Db::seeded().await;
+    let issuance = issuance(&db, SystemTime::now).await;
+    slow_records(&db, "refuse_commit", true, "RAISE EXCEPTION 'refused'").await;
+    let err = refused(&db, &issuance, 1).await;
+    assert!(matches!(err, FinalizeError::Commit(_)), "{err}");
+    assert_eq!(records(&db).await, 0);
+    db.drop().await;
+}
+
+/// A commit that has not answered by the client's deadline gives no token,
+/// though the server may still commit the record.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_commit_past_the_deadline_gives_no_token() {
+    let db = Db::seeded().await;
+    let issuance = issuance(&db, SystemTime::now).await;
+    // Each under the 3 s of one statement, together past the 4 s.
+    slow_records(&db, "slow_insert", false, "PERFORM pg_sleep(2)").await;
+    slow_records(&db, "slow_commit", true, "PERFORM pg_sleep(2.5)").await;
+    let err = refused(&db, &issuance, 1).await;
+    assert!(matches!(err, FinalizeError::Deadline), "{err}");
+    db.drop().await;
+}
+
+/// A caller that stops waiting does not cancel the transaction: the record
+/// of the token nobody received is committed.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_caller_that_leaves_does_not_cancel_the_transaction() {
+    let db = Db::seeded().await;
+    let issuance = issuance(&db, SystemTime::now).await;
+    slow_records(&db, "slow_insert", false, "PERFORM pg_sleep(1)").await;
+    let waited = tokio::time::timeout(
+        Duration::from_millis(500),
+        finalize(db.exchange.clone(), issuance, exchange(1)),
+    )
+    .await;
+    assert!(waited.is_err());
+    let committed = async {
+        while records(&db).await == 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), committed)
+        .await
+        .expect("the record is committed");
+    db.drop().await;
+}

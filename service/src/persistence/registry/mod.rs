@@ -598,8 +598,8 @@ pub use issuer_key::{
     list_issuer_keys, read_active_issuer_key,
 };
 pub(crate) use issuer_key::{
-    NewIssuerKey, create_issuer_key, list_published_issuer_keys, lock_unretired_issuer_keys,
-    update_issuer_key,
+    NewIssuerKey, create_issuer_key, issuer_key_may_sign, list_published_issuer_keys,
+    lock_unretired_issuer_keys, update_issuer_key,
 };
 pub use model::{
     ActivationState, AdminRole, AssertionProfile, AudienceTenantAssignment,

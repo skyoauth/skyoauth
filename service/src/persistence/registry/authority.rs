@@ -5,8 +5,9 @@
 //! the core's [`Authority`], holding the locks every writer of those rows
 //! takes, so that no admin write can change a row between the read and the
 //! signing of the token. The policy snapshot is resolved after it
-//! ([`resolve_policy_revision`](super::resolve_policy_revision)). Nothing
-//! calls either yet: the token route is a later change.
+//! ([`resolve_policy_revision`](super::resolve_policy_revision)). Both are
+//! parts of [`crate::finalize`], which nothing calls yet: the token route is
+//! a later change.
 //!
 //! The core's decision and finalizer leave to their callers that the
 //! authority was read "completely, by one tenant", and "the locks, their

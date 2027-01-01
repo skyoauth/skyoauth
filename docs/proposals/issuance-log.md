@@ -368,7 +368,7 @@ check is removed (condition 9).
 whatever the sink's configuration, on the runtime pool. It looks for
 waiting records every second, seals a full batch of 100 at once, and a
 smaller one no sooner than 10 seconds after its own last seal. A batch and
-its event are one transaction under the finalize transaction's time bounds;
+its event are one transaction under the registry's time bounds;
 a failure worth retrying is tried again after a second, and any other, or
 the fifth in a row, raises `issuance_record.seal_failed` and is tried again
 after 10 seconds. The sealer locks its records before the audit chain's
@@ -482,3 +482,11 @@ server's configured bound (condition 10).
     does not let a client's disconnect cancel the work from the insert to
     the commit, and bounds the retries of a transaction that had inserted:
     each rolled-back insert leaves a gap the bound counts.
+
+**The finalize core** (implemented, `service/src/finalize.rs`; no endpoint
+calls it) is "Issuance" for a reusable exchange: it inserts the record after
+the decision, the key check and the policy snapshot, runs in its own task so
+that a caller that leaves does not cancel it, and gives the token out only
+after a confirmed commit, within the client's 4 s deadline (conditions 11's
+first two parts). It retries nothing; the route that calls it bounds the
+retries.
