@@ -483,6 +483,22 @@ fn array_len(bytes: &[u8]) -> Option<usize> {
     }
 }
 
+/// Whether the service takes `value` as the constraint values of a grant or
+/// a service identity in a create or a full replace that sends `status`: an
+/// object whose every member is an array of strings. A replace that sends
+/// `disabled` may hold any object: the service checks no values of one that
+/// changes the status alone, which the client cannot tell from another.
+fn takes_constraints(value: &Value, create: bool, status: &str) -> bool {
+    let Value::Object(members) = value else {
+        return false;
+    };
+    (!create && status == "disabled")
+        || members.iter().all(|(_, values)| {
+            matches!(values, Value::Array(elements)
+                if elements.iter().all(|element| matches!(element, Value::String(_))))
+        })
+}
+
 /// The strings of `bytes`, a value of a file that passed the syntax check,
 /// each decoded, in order, when it is an array of strings only.
 fn string_array(bytes: &[u8]) -> Option<Vec<String>> {
@@ -820,7 +836,8 @@ pub(crate) fn service_update_body(
 /// members are `members`, which must be exactly `names` (a create's or a
 /// full replace's): `name` and `status` strings, `status` `enabled` or
 /// `disabled` (its `status` reader), `max_scopes` an array of strings,
-/// `max_resource_constraints` an object, and a create's
+/// `max_resource_constraints` an object (of arrays of strings, but in a
+/// replace that sends `disabled`: [`takes_constraints`]), and a create's
 /// `resource_server_ids` an array of strings; and each value one the
 /// service and its tables take (`service/migrations/
 /// 0004_trust_binding_grant.sql`, `service_identity` and
@@ -857,9 +874,10 @@ fn service_copied(file: &[u8], members: &Members, names: &[&'static str]) -> Opt
         bytes: value("max_resource_constraints"),
         at: 0,
     };
+    let create = members.contains_key("resource_server_ids");
     let max_resource_constraints = scanner
         .service_value(1)
-        .filter(|value| matches!(value, Value::Object(_)))?;
+        .filter(|value| takes_constraints(value, create, &status))?;
     let resource_server_ids = match members.get("resource_server_ids") {
         None => None,
         Some(range) => {
@@ -1241,8 +1259,9 @@ pub(crate) fn grant_update_body(
 /// `status`, `activation_state` and a create's `actor_principal_id` and
 /// `mode` strings, a create's `target_service_id` a string or `null`,
 /// `scopes` an array of strings, `default_scopes` one or `null`,
-/// `resource_constraints` an object, `max_ttl` an integer, `valid_until` an
-/// integer or `null`, a create's two lists arrays of strings; `mode`,
+/// `resource_constraints` an object (of arrays of strings, but in a replace
+/// that sends `disabled`: [`takes_constraints`]), `max_ttl` an integer,
+/// `valid_until` an integer or `null`, a create's two lists arrays of strings; `mode`,
 /// `status` and `activation_state` their stored names; and each value one
 /// the service and its tables take, as it checks them before it writes or
 /// queues (`check_grant_values` and `check_grant_create_values`,
@@ -1286,9 +1305,10 @@ fn grant_copied(file: &[u8], members: &Members, names: &[&'static str]) -> Optio
         bytes: value("resource_constraints"),
         at: 0,
     };
+    let create = members.contains_key("resource_server_ids");
     let resource_constraints = scanner
         .service_value(1)
-        .filter(|value| matches!(value, Value::Object(_)))?;
+        .filter(|value| takes_constraints(value, create, &status))?;
     let integer = |name: &str| {
         whole_number(str::from_utf8(value(name)).ok()?)
             .and_then(|integer| i64::try_from(integer).ok())

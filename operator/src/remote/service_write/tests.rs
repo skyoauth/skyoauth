@@ -11,13 +11,13 @@ fn revision(text: &str) -> ExpectedRevision {
 
 /// A create's `--body` file: its escapes decoded, its audiences unsorted,
 /// its constraints' members in another order than `jsonb` keeps them.
-const CREATE_FILE: &[u8] = br#"{"name":"billing","max_scopes":["read","\u0077rite"],"max_resource_constraints":{"b":[1,2.5,true,null],"a":{"x":"\u0079"}},"resource_server_ids":["rs_b","rs_a"],"status":"enabled"}"#;
+const CREATE_FILE: &[u8] = br#"{"name":"billing","max_scopes":["read","\u0077rite"],"max_resource_constraints":{"b":["1","2.5"],"a":["\u0079","z"]},"resource_server_ids":["rs_b","rs_a"],"status":"enabled"}"#;
 
 /// An update's `--body` file: the full replace, disabling.
 const UPDATE_FILE: &[u8] = br#"{"name":"billing-2","max_scopes":["read","write"],"max_resource_constraints":{"n":1e2,"m":-7},"status":"disabled"}"#;
 
 /// The constraints [`CREATE_FILE`] sends, as the service answers them.
-const CREATED: &str = r#"{"a":{"x":"y"},"b":[1,2.5,true,null]}"#;
+const CREATED: &str = r#"{"a":["y","z"],"b":["1","2.5"]}"#;
 
 /// The constraints [`UPDATE_FILE`] sends, as the service answers them.
 const UPDATED: &str = r#"{"m":-7,"n":100.0}"#;
@@ -157,27 +157,25 @@ fn an_applied_create_is_the_service_sent() {
     let audiences = r#"["rs_a","rs_b"]"#;
     let good = service("svc_9", "billing", "enabled", CREATED, audiences, 1);
     assert!(is_applied(&write, 201, &good));
-    // The constraints' members in the file's order, a binary64 written
-    // again.
-    let reordered = r#"{"b":[1,25e-1,true,null],"a":{"x":"y"}}"#;
+    // The constraints' members in the file's order.
+    let reordered = r#"{"b":["1","2.5"],"a":["y","z"]}"#;
     assert!(is_applied(
         &write,
         201,
         &service("svc_9", "billing", "enabled", reordered, audiences, 1)
     ));
     for constraints in [
-        r#"{"a":{"x":"z"},"b":[1,2.5,true,null]}"#,
-        r#"{"a":{"x":"y"},"b":[2.5,1,true,null]}"#,
-        r#"{"a":{"x":"y"},"b":[1,2.5,true]}"#,
-        r#"{"a":{"x":"y"},"b":[1,2.5,false,null]}"#,
-        r#"{"a":{"x":"y"},"b":[1,2.6,true,null]}"#,
-        r#"{"a":{"x":"y"},"b":[1,"2.5",true,null]}"#,
-        r#"{"a":{"x":"y"},"b":[1,2.5,true,{}]}"#,
-        r#"{"a":{"x":"y"},"b":[1,2.5,true,null],"c":1}"#,
-        r#"{"a":{"x":"y"}}"#,
-        r#"{"a":{"x":"y","z":1},"b":[1,2.5,true,null]}"#,
-        r#"{"A":{"x":"y"},"b":[1,2.5,true,null]}"#,
-        r#"{"a":{},"b":[1,2.5,true,null]}"#,
+        r#"{"a":["y","x"],"b":["1","2.5"]}"#,
+        r#"{"a":["y","z"],"b":["2.5","1"]}"#,
+        r#"{"a":["y","z"],"b":["1"]}"#,
+        r#"{"a":["y","z"],"b":[1,"2.5"]}"#,
+        r#"{"a":["y","z"],"b":["1","2.6"]}"#,
+        r#"{"a":["y","z"],"b":["1","2.5",null]}"#,
+        r#"{"a":["y","z"],"b":["1","2.5"],"c":[]}"#,
+        r#"{"a":["y","z"]}"#,
+        r#"{"A":["y","z"],"b":["1","2.5"]}"#,
+        r#"{"a":"y","b":["1","2.5"]}"#,
+        r#"{"a":[],"b":["1","2.5"]}"#,
         "{}",
         "null",
     ] {
@@ -211,18 +209,19 @@ fn an_applied_create_is_the_service_sent() {
 
 // Mutants: a number compared as text, or as a binary64 where the service
 // keeps an integer whole (one of 64 bits), or exactly where it reads a
-// binary64; `-0` taken for an integer.
+// binary64; `-0` taken for an integer. Only a replace that sends
+// `disabled` may still send a number.
 #[test]
 fn a_constraint_number_is_compared_as_the_service_reads_it() {
     let applied_with = |sent: &str, stored: &str| {
         let file = format!(
-            r#"{{"name":"n","max_scopes":[],"max_resource_constraints":{{"v":{sent}}},"resource_server_ids":[],"status":"enabled"}}"#
+            r#"{{"name":"n","max_scopes":[],"max_resource_constraints":{{"v":{sent}}},"status":"disabled"}}"#
         );
-        let write = create(file.as_bytes());
+        let write = update(file.as_bytes());
         let object = format!(
-            r#"{{"id":"svc_9","tenant_id":"ten_1","name":"n","max_scopes":[],"max_resource_constraints":{{"v":{stored}}},"resource_server_ids":[],"status":"enabled","revision":1}}"#
+            r#"{{"id":"svc_2","tenant_id":"ten_1","name":"n","max_scopes":[],"max_resource_constraints":{{"v":{stored}}},"resource_server_ids":[],"status":"disabled","revision":5}}"#
         );
-        is_applied(&write, 201, &object)
+        is_applied(&write, 200, &object)
     };
     for (sent, stored, same) in [
         ("5", "5", true),
@@ -426,6 +425,10 @@ fn a_success_to_a_body_the_service_refuses_is_a_contradiction() {
         create(br#"{"name":"a b","max_scopes":[],"max_resource_constraints":{},"resource_server_ids":[],"status":"enabled"}"#),
         create(br#"{"name":"n","max_scopes":[],"max_resource_constraints":{},"resource_server_ids":["rs_a","rs_a"],"status":"enabled"}"#),
         update(br#"{"status":"enabled"}"#),
+        // A number where a list of strings belongs, in a create and in a
+        // replace that sends `enabled`.
+        create(br#"{"name":"n","max_scopes":[],"max_resource_constraints":{"n":1e2},"resource_server_ids":[],"status":"disabled"}"#),
+        update(br#"{"name":"n","max_scopes":[],"max_resource_constraints":{"n":["a",1]},"status":"enabled"}"#),
         update(br#"{"name":"n","max_scopes":[],"max_resource_constraints":[],"status":"disabled"}"#),
         update(br#"{"name":"n","max_scopes":[],"max_resource_constraints":{},"resource_server_ids":[],"status":"disabled"}"#),
     ] {

@@ -3812,8 +3812,13 @@ Repair each one with an admin update of that object that gives the column as
 lists of strings (a single value becomes a one-member list; check what each
 member is meant to allow before changing it). Until then every other full
 update (`PATCH`) of the row is refused, an enable included; a disable still
-applies, and the list additions and removals and the delete do not read the
-values. An impersonation grant cannot be updated; it is stored disabled.
+applies, and the list additions and removals and the delete skip this check.
+An impersonation grant cannot be updated; it is stored disabled.
+
+An admin update reads the stored row before it writes, so it cannot repair a
+column nested too deep for the service to decode (it answers 500). Disable
+such a row with the short disable (`{"status":"disabled"}`), then repair the
+column out of band, in the database.
 
 A pending grant create or update queued before that check may hold such a
 value. Its approval is refused (409 `not_approvable`) and it stays pending:

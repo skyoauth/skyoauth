@@ -1247,7 +1247,7 @@ fn service_update(file: &str) -> ServiceBody {
 const SERVICE_MEMBERS: [&str; 5] = [
     r#""name":"bill\u0069ng""#,
     r#""max_scopes":["b","a\u0021","b"]"#,
-    r#""max_resource_constraints" : {"z":[1,-2.5e3,"\u0079",null,true],"a":{}}"#,
+    r#""max_resource_constraints" : {"z":["1","\u0079"],"a":[]}"#,
     r#""resource_server_ids":["rs_b","rs_a","rs_\u0063"]"#,
     r#""status":"enabled""#,
 ];
@@ -1264,14 +1264,11 @@ fn a_service_body_is_read_as_the_service_reads_it() {
         (
             "z".to_owned(),
             Value::Array(vec![
-                Value::Number("1".to_owned()),
-                Value::Number("-2.5e3".to_owned()),
+                Value::String("1".to_owned()),
                 Value::String("y".to_owned()),
-                Value::Null,
-                Value::Bool(true),
             ]),
         ),
-        ("a".to_owned(), Value::Object(Vec::new())),
+        ("a".to_owned(), Value::Array(Vec::new())),
     ]);
     let copied = ServiceCopied {
         name: "billing".to_owned(),
@@ -1366,26 +1363,20 @@ fn a_service_body_the_service_refuses_is_still_sent() {
         (with(2, r#""max_resource_constraints":[]"#), false),
         (with(2, r#""max_resource_constraints":null"#), false),
         (with(2, r#""max_resource_constraints":"{}""#), false),
+        // A member that is not a list of strings.
         (
-            with(
-                2,
-                r#""max_resource_constraints":{"n":1.7976931348623157e308}"#,
-            ),
+            with(2, r#""max_resource_constraints":{"n":["a"],"m":[]}"#),
             true,
         ),
-        (with(2, r#""max_resource_constraints":{"n":-1e308}"#), true),
-        (with(2, r#""max_resource_constraints":{"n":1e309}"#), false),
+        (with(2, r#""max_resource_constraints":{"n":100}"#), false),
+        (with(2, r#""max_resource_constraints":{"n":"a"}"#), false),
         (
-            with(2, r#""max_resource_constraints":{"n":[-1e400]}"#),
+            with(2, r#""max_resource_constraints":{"n":["a",1]}"#),
             false,
         ),
-        (with(2, r#""max_resource_constraints":{"n":1e-400}"#), true),
         (
-            with(
-                2,
-                r#""max_resource_constraints":{"n":18446744073709551616}"#,
-            ),
-            true,
+            with(2, r#""max_resource_constraints":{"n":[["a"]]}"#),
+            false,
         ),
         (with(3, r#""resource_server_ids":[]"#), true),
         (with(3, &long_id), true),
@@ -1420,15 +1411,49 @@ fn a_service_body_the_service_refuses_is_still_sent() {
     }
 }
 
-/// A service create's file whose constraints nest `depth` arrays and
-/// objects (the constraints object included), so `depth + 1` in all.
+// Mutants: a number the service does not read taken, or one it reads
+// refused; a replace that sends `disabled` held to lists of strings; a
+// create that sends `disabled`, or a replace that sends `enabled`, not.
+#[test]
+fn a_disabling_replace_may_hold_any_constraint_value() {
+    let update = |constraints: &str, status: &str| {
+        service_update(&format!(
+            r#"{{"name":"n","max_scopes":[],"max_resource_constraints":{constraints},"status":"{status}"}}"#
+        ))
+    };
+    for (constraints, taken) in [
+        (r#"{"n":1.7976931348623157e308}"#, true),
+        (r#"{"n":-1e308}"#, true),
+        (r#"{"n":1e309}"#, false),
+        (r#"{"n":[-1e400]}"#, false),
+        (r#"{"n":1e-400}"#, true),
+        (r#"{"n":18446744073709551616}"#, true),
+        (r#"{"n":"a","m":{"x":[null,true]}}"#, true),
+        ("[]", false),
+    ] {
+        let read = update(constraints, "disabled");
+        assert_eq!(
+            matches!(read, ServiceBody::Copied(_)),
+            taken,
+            "{constraints}: {read:?}"
+        );
+        assert_eq!(update(constraints, "enabled"), ServiceBody::Unaccepted);
+        let create = service_create(&format!(
+            r#"{{"name":"n","max_scopes":[],"max_resource_constraints":{constraints},"resource_server_ids":[],"status":"disabled"}}"#
+        ));
+        assert_eq!(create, ServiceBody::Unaccepted, "{constraints}");
+    }
+}
+
+/// A disabling service update's file whose constraints nest `depth` arrays
+/// and objects (the constraints object included), so `depth + 1` in all.
 fn service_nested(depth: usize) -> String {
     let mut constraints = "{\"a\":".to_owned();
     constraints.push_str(&"[".repeat(depth - 1));
     constraints.push_str(&"]".repeat(depth - 1));
     constraints.push('}');
     format!(
-        r#"{{"name":"n","max_scopes":[],"max_resource_constraints":{constraints},"resource_server_ids":[],"status":"enabled"}}"#
+        r#"{{"name":"n","max_scopes":[],"max_resource_constraints":{constraints},"status":"disabled"}}"#
     )
 }
 
@@ -1440,23 +1465,23 @@ fn a_service_body_127_deep_is_read_on_a_256_kib_stack() {
     let results = scanned_on_a_small_stack(|| {
         [126, 127].map(|depth| {
             let file = service_nested(depth);
-            service_create_body(file.as_bytes()).map(|(_, read)| read)
+            service_update_body(file.as_bytes(), revision("4").unwrap()).map(|(_, read)| read)
         })
     });
     let [deepest, deeper] = results;
     assert!(matches!(deepest, Ok(ServiceBody::Copied(_))), "{deepest:?}");
     assert_eq!(deeper, Ok(ServiceBody::Unaccepted));
-    // 128 nested (with the two empty arrays beside them, 130 opened) is
-    // still sent: the service's 400 is its answer.
-    assert_eq!(service_nested(127).matches(['{', '[']).count(), 130);
+    // 128 nested (with the empty array beside them, 129 opened) is still
+    // sent: the service's 400 is its answer.
+    assert_eq!(service_nested(127).matches(['{', '[']).count(), 129);
 }
 
 /// A service create's file of the scopes `["read"]`, the constraints
-/// `{"p":"<pad>"}`, no audiences and `status`, `bytes` long in all.
+/// `{"p":["<pad>"]}`, no audiences and `status`, `bytes` long in all.
 fn service_padded(bytes: usize, status: &str) -> String {
     let frame = |pad: usize| {
         format!(
-            r#"{{"name":"n","max_scopes":["read"],"max_resource_constraints":{{"p":"{}"}},"resource_server_ids":[],"status":"{status}"}}"#,
+            r#"{{"name":"n","max_scopes":["read"],"max_resource_constraints":{{"p":["{}"]}},"resource_server_ids":[],"status":"{status}"}}"#,
             "x".repeat(pad)
         )
     };

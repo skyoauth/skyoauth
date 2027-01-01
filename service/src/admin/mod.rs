@@ -846,8 +846,11 @@
 //! [`workload::disable_service_grant`]): a row stored before this check can
 //! always be disabled. Any other full update (`PATCH`) of such a row, an
 //! enable included, is refused until the same update gives lists of
-//! strings. The list additions and removals and the delete do not read the
-//! values.
+//! strings. The list additions and removals and the delete skip the check.
+//! A full update reads the stored row first, so one whose column nests too
+//! deep to decode cannot be repaired by it: disable the row, then repair the
+//! column out of band (`service/migrations/README.md`, "Stored constraint
+//! values").
 //!
 //! # A tenant's `secret_namespace`
 //!
