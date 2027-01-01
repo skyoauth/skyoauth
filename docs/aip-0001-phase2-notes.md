@@ -162,3 +162,4 @@ Nothing was built. Not checked: hosted-runner feasibility of the Envoy/k3s leg, 
 - Owner rulings 2027-01-01 (A-G): A yes (#596, CODING after PR 5); B Envoy Gateway first (#611, M3); C, D, G owner actions (OWNER_ITEMS); E minkgw 0.9+ supports tlsPolicy enforce (TEST: bump pin, add the test); F TEST may read taiki-e/install-action for the v2 commit.
 - #672 merged (PG15 writer-queue test). Optional: reuse junit-count.mjs for the PG15 summary at the next edit (TEST).
 - minkgw 0.9.1 (TEST): resolves dot segments and unreserved encodings before external auth and routing, so SkyOAuth's Check cannot refuse them there (Check and backend see the same path). The future minkgw gateway contract (WP for M2 minkgw e2e) must address GW-002.
+- #671 merged (constraint values validated on write). Follow-up: operator CLI classify a non-list success answer as unaccepted.
