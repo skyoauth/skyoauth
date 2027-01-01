@@ -173,9 +173,11 @@ the undelivered rows (partial indexes):
 - number: the largest `id` less the smallest, plus one. Gaps count too, so it
   errs toward refusing.
 
-A transaction rolled back after its insert leaves a gap, as the sequence is
-not rolled back. A refusal by the bound happens before the insert and takes
-no `id`, so refusals do not widen a gap (condition 9).
+A transaction rolled back after its insert, a refused insert included,
+leaves a gap, as the sequence is not rolled back. With gaps the number can
+pass the bound while few rows are stored, until the rows below a gap are
+delivered. A refusal by the bound, or by another check before the insert,
+takes no `id`, so such refusals do not widen a gap (condition 9).
 
 Over either bound, the request is refused as unavailable (OQ-ERR-7). The
 check depends on no timer, lease or sink validation. Concurrent requests can
@@ -476,3 +478,7 @@ server's configured bound (condition 10).
     `SKYOAUTH_ISSUANCE_MAX_BACKLOG_SECONDS` (README), which the forwarder
     and the sealing task take; the finalize transaction takes the same value
     when it is wired in.
+11. The part that wires the writer in inserts the record as late as it can,
+    does not let a client's disconnect cancel the work from the insert to
+    the commit, and bounds the retries of a transaction that had inserted:
+    each rolled-back insert leaves a gap the bound counts.

@@ -742,9 +742,16 @@ it. Nothing issues tokens yet.
 - An empty variable counts as unset. A value that is not such a number
   refuses the start, naming its variable, never the value.
 - Set both the same on every replica: each checks and alerts by its own.
+- The count is the span of the undelivered records' ids, so it includes the
+  gaps left by issuances rolled back after their insert. The alert's
+  `undelivered_records` can exceed the bound while few rows are stored; it
+  clears once the rows below the gap are delivered.
 - Replicas issuing at once can each take the last place, so the undelivered
   records can exceed the bound by fewer than the finalize transactions in
   flight. Size storage with room beyond it.
+- A very small value refuses issuance while the sink is healthy: a record
+  waits up to about 10 seconds to be sealed before it can be delivered, and
+  counts until then.
 
 ### Admin listener
 

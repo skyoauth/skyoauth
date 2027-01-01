@@ -114,6 +114,8 @@ pub fn server_command(url: Option<&str>) -> Command {
         .env_remove("SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS")
         .env_remove("SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS")
         .env_remove("SKYOAUTH_REPLAY_KEYS_FILE")
+        .env_remove("SKYOAUTH_ISSUANCE_MAX_BACKLOG_RECORDS")
+        .env_remove("SKYOAUTH_ISSUANCE_MAX_BACKLOG_SECONDS")
         // As in `cli.rs`: the child dials the URL's own host.
         .env_remove("PGHOSTADDR")
         .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "30")

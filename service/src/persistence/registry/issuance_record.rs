@@ -39,13 +39,16 @@
 //!    [`IssuanceRecordError::Backlog`]. Concurrent transactions can each
 //!    pass for the last place: there is no reservation, so the undelivered
 //!    rows can exceed the bound by fewer than the finalize transactions in
-//!    flight.
+//!    flight. The number is the span of the ids, so with gaps it can pass
+//!    the bound while few rows are stored, until the rows below a gap are
+//!    delivered.
 //! 5. The insert, which returns the row's `id`. The database refuses an
 //!    `iat` more than 300 seconds from its own time
 //!    ([`IssuanceRecordError::Store`]). The bound is not checked again: a
-//!    refusal before the insert takes no `id`, so refusals do not widen the
-//!    gaps the next check counts. A transaction rolled back after its insert
-//!    does leave one.
+//!    refusal by it, or by another check before the insert, takes no `id`,
+//!    so such refusals do not widen the gaps the next check counts. A
+//!    refused insert takes one, as does a transaction rolled back after
+//!    its insert.
 //!
 //! The exchange role may read the digest and the record's `id`,
 //! `issued_at` and `delivered_at`, and insert the record's claims, nothing

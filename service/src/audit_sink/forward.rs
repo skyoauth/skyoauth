@@ -3548,6 +3548,26 @@ mod tests {
         left
     }
 
+    /// The server's task alerts at half of the configured bound: its
+    /// forwarder carries the one [`SinkTask::spawn`] is given. Nothing is
+    /// connected.
+    #[tokio::test]
+    async fn the_sink_tasks_forwarder_takes_the_configured_bound() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let bound = IssuanceBound::new(7, Duration::from_secs(90)).unwrap();
+        let forwarder = SinkTask::forwarder(
+            pool,
+            sink(&Fixture::load(), ([127, 0, 0, 1], 1).into()),
+            None,
+            MirroredDigest::Unchanged,
+            bound,
+        )
+        .unwrap();
+        assert_eq!(forwarder.settings.bound, bound);
+    }
+
     #[tokio::test]
     #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
     async fn a_test_database_and_its_role_leave_nothing_behind() {

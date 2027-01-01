@@ -108,7 +108,11 @@ const USAGE: &str = "usage: skyoauth-service [migrate]
                 $SKYOAUTH_REPLAY_KEYS_FILE set (an absolute path), reads
                 the replay digest keys from that JSON file before it
                 connects and refuses to start when the file or a key file
-                it names is invalid; with $SKYOAUTH_SIGNING_KEY_DIR set (an
+                it names is invalid; bounds the undelivered issuance records
+                by $SKYOAUTH_ISSUANCE_MAX_BACKLOG_RECORDS (default 1000000)
+                and $SKYOAUTH_ISSUANCE_MAX_BACKLOG_SECONDS (default 86400)
+                and refuses to start on a value that is not a number in
+                range; with $SKYOAUTH_SIGNING_KEY_DIR set (an
                 absolute path), requires the exchange role's
                 $SKYOAUTH_DATABASE_EXCHANGE_URL
                 ($SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS, default 10),
@@ -257,6 +261,11 @@ async fn run() -> ExitCode {
 /// a path or key material, and a retiring key whose drain has ended is a
 /// WARN.
 ///
+/// The issuance backlog bound ([`IssuanceBound::from_lookup`]) is read
+/// before the server connects too: a value that is not a number in range
+/// refuses the start naming its variable. The sink's forwarder and the
+/// sealing task alert at half of it.
+///
 /// With `SKYOAUTH_SIGNING_KEY_DIR` set ([`signing_key_dir`]; a relative
 /// path refuses the start before the server connects), the active issuer
 /// key is loaded from it after the mirror ([`active_signing_key`]).
@@ -295,6 +304,10 @@ async fn serve() -> Result<(), String> {
     // (M2 WP9 will digest under them).
     let _replay_keys = replay_keys().await?;
     let signing_key_dir = signing_key_dir()?;
+    // Read once: the forwarder and the sealing task alert at half of the
+    // bound issuance is refused past.
+    let issuance_bound = IssuanceBound::from_lookup(|var| std::env::var_os(var))
+        .map_err(|err| format!("the server refuses to start: {err}"))?;
     // A token-issuing replica also connects as the exchange role.
     let exchange = match signing_key_dir {
         None => None,
@@ -424,15 +437,6 @@ async fn serve() -> Result<(), String> {
     };
     // Dropped together on every refusal below, which removes the socket.
     let listeners = (local, listener, admin);
-    // Read once: the forwarder and the sealing task alert at half of the
-    // bound issuance is refused past.
-    let issuance_bound = match IssuanceBound::from_lookup(|var| std::env::var_os(var)) {
-        Ok(bound) => bound,
-        Err(err) => {
-            pool.close().await;
-            return Err(format!("the server refuses to start: {err}"));
-        }
-    };
     // Read once: the mirror and the sink task see the same configuration.
     let sink_config = SinkConfig::from_env();
     let deployment = Deployment {
