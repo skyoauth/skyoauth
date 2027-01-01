@@ -165,3 +165,4 @@ Nothing was built. Not checked: hosted-runner feasibility of the Envoy/k3s leg, 
 - #671 merged (constraint values validated on write). Follow-up: operator CLI classify a non-list success answer as unaccepted.
 - #673 merged (minkgw 0.9.1, P-256 block test). TEST follow-up: offer check must assert the selected group is offered.
 - Before WP6 wiring (#674 M1): a post-insert bound refusal burns an id; with a gap near max_rows, refusals widen it and recovery can need a full drain. Fix (e.g. SECURITY DEFINER read of the sequence) or accept and size max_rows.
+- #674 merged (issuance record 5a). Next: 5b sealing, 5c forwarder, 5d prune; condition 9 before WP6 wiring. Render demo videos was still running at merge: check on main.
