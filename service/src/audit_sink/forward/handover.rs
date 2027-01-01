@@ -11,9 +11,12 @@
 //! sink, when `SKYOAUTH_AUDIT_SINK_PREVIOUS_*` configures one whose digest
 //! is the cursor's: the events after the cursor through the anchor, best
 //! effort, within 30 seconds and the cycle's deadline, with no cursor
-//! write. Then it resets the cursor to the anchor's predecessor under its
-//! own digest (a compare and set under its live lease, whatever the drain
-//! did), so the new sink's stream starts with the anchor.
+//! write; the issuance records of each batch the previous sink confirms are
+//! marked delivered at once, and the sealer takes those the reset leaves
+//! behind the cursor undelivered. Then it resets the cursor to the anchor's
+//! predecessor under its own digest (a compare and set under its live
+//! lease, whatever the drain did), so the new sink's stream starts with the
+//! anchor.
 //!
 //! The drain's failure, timeout or stall (an event it cannot frame ends
 //! the drain, not the handover) raises one `audit_sink.previous_drain_failed`
@@ -35,12 +38,13 @@ use std::sync::Arc;
 
 use tokio::time::{Instant, timeout_at};
 
-use super::{Batch, Cycle, Forwarder, Page, Previous, SinkStatus, Standing, deliver};
+use super::{Batch, Cycle, Forwarder, Page, Previous, SinkStatus, Standing, deliver, store_failed};
 use crate::audit_sink::{
     cursor::{self, Acked, Handover, HandoverLease},
     frame::FrameError,
     validate::StepKind,
 };
+use crate::persistence::registry::Delivered;
 
 /// What the drain to the previous sink did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +79,8 @@ enum DrainFailure {
     Step(StepKind),
     /// The event at this `sequence` cannot be framed.
     Stalled(i64, FrameError),
+    /// The lease was lost, or the policy row holds another digest.
+    Lease,
 }
 
 impl Forwarder {
@@ -177,6 +183,7 @@ impl Forwarder {
             DrainFailure::Read => ("read", None),
             DrainFailure::Step(step) => (step.as_str(), None),
             DrainFailure::Stalled(sequence, reason) => ("stalled", Some((sequence, reason))),
+            DrainFailure::Lease => ("lease_lost", None),
         };
         tracing::error!(
             alert = "audit_sink.previous_drain_failed",
@@ -189,6 +196,21 @@ impl Forwarder {
              the handover goes on"
         );
         Drain::Failed
+    }
+
+    /// Marks the issuance records a confirmed batch of the drain carried,
+    /// none included: every batch checks the lease and the policy row. A
+    /// failure only leaves them unmarked: behind the reset cursor they are
+    /// sealed again, for the new sink. `false` when the handover can no
+    /// longer reset (see [`cursor::confirm_drained`]): the drain stops.
+    async fn mark_drained(&self, delivered: &[Delivered]) -> bool {
+        match cursor::confirm_drained(&self.pool, &self.holder, delivered).await {
+            Ok(held) => held,
+            Err(error) => {
+                store_failed(&error, "drain_mark");
+                true
+            }
+        }
     }
 
     /// The drain's batches, each on a connection of its own, from
@@ -206,7 +228,7 @@ impl Forwarder {
                 sequence: *through,
                 hash: None,
             };
-            let Page { events, oversized } = self
+            let Page { batch, .. } = self
                 .read(acked, anchor)
                 .await
                 .map_err(|_| DrainFailure::Read)?;
@@ -214,13 +236,18 @@ impl Forwarder {
                 frames,
                 last,
                 stall,
-            } = self.frames(&events, oversized);
-            if let Some(last) = last {
+                delivered,
+                ..
+            } = batch;
+            if let Some((sequence, _)) = last {
                 let client = Arc::clone(&previous.client);
                 deliver(&previous.sink, client, &frames, &self.settings, deadline)
                     .await
                     .map_err(DrainFailure::Step)?;
-                *through = last.sequence;
+                *through = sequence;
+                if !self.mark_drained(&delivered).await {
+                    return Err(DrainFailure::Lease);
+                }
             }
             match (stall, last) {
                 (Some((sequence, reason)), _) => {
@@ -246,6 +273,7 @@ mod tests {
 
     use super::super::{
         Settings,
+        delivery_tests::{delivered, groups, insert, seal},
         tests::{
             Db, Row, append, cursor_row, forwarder, forwarder_to, frames_of, quick, run, sequences,
             sink, sink_trusting,
@@ -526,6 +554,65 @@ mod tests {
         assert_eq!(new.run_once().await, eight);
         assert_eq!(sequences(&e.report().await.data), [7, 8]);
         assert_eq!(sequences(&d.report().await.data), [1, 2, 3]);
+        db.drop().await;
+    }
+
+    /// The drain marks the records of each batch the previous sink
+    /// confirmed, and none of a batch it did not: those the reset leaves
+    /// behind the cursor are sealed again and sent to the new sink, also by
+    /// a forwarder started right after the reset.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_drain_marks_what_it_confirmed_and_the_rest_is_sealed_again() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        // The previous sink confirms the drain's first batch only.
+        let behaviours = vec![Behaviour::Clean, Behaviour::NeverReplyToClose];
+        let d = Acceptor::start(&fixture, "server_localhost", None, Behaviour::Clean).await;
+        let drain = Acceptors::start(&fixture, "server_localhost", behaviours).await;
+        let e = Acceptor::start(&fixture, "server_localhost", None, Behaviour::Clean).await;
+        let old = forwarded_under_d(pool, &fixture, d.address).await;
+        insert(pool, "a", 2, "'https://api.example'").await;
+        seal(pool).await;
+        insert(pool, "b", 2, "'https://api.example'").await;
+        seal(pool).await;
+        // E's digest is D's identity elsewhere: the drain goes to `drain`,
+        // under D's configuration.
+        let mut new = draining(
+            forwarder(pool, &fixture, e.address, quick()),
+            &fixture,
+            drain.address,
+        );
+        new.previous.as_mut().unwrap().digest = old.holder.digest;
+        // One seal's group in each batch of the drain.
+        new.settings.batch_events = 3;
+        mirror(pool, Some(new.holder.digest)).await;
+        let anchor: i64 = sqlx::query_scalar("SELECT sequence FROM audit_chain_head")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(new.run_once().await, Cycle::HandedOver { anchor });
+        assert_eq!(delivered(pool).await, ["a1", "a2"]);
+        new.release().await;
+        // The records of the unconfirmed batch are behind the cursor.
+        seal(pool).await;
+        let mut restarted = forwarder(pool, &fixture, e.address, quick());
+        let head: i64 = sqlx::query_scalar("SELECT sequence FROM audit_chain_head")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            restarted.run_once().await,
+            Cycle::Forwarded { through, caught_up: true, .. } if through == head
+        ));
+        assert_eq!(
+            groups(&e.report().await.data),
+            [(vec!["b1".to_owned(), "b2".to_owned()], true)]
+        );
+        assert_eq!(delivered(pool).await, ["a1", "a2", "b1", "b2"]);
+        let reports = drain.reports().await;
+        assert_eq!(groups(&reports[0].data)[0].0, ["a1", "a2"]);
         db.drop().await;
     }
 
@@ -913,6 +1000,42 @@ mod tests {
         assert_eq!(sequences(&reports[3].data), [4, 5]);
         assert_eq!(sequences(&reports[4].data), [6]);
         assert_eq!(sequences(&e.report().await.data), [6, 7]);
+        db.drop().await;
+    }
+
+    /// A drain whose policy row moved on stops after the batch it is
+    /// sending, one without issuance records included.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_drain_stops_when_the_policy_row_moves_on() {
+        let capture = Capture::start();
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        // D's own batch and one of the drain; a further one finds no sink.
+        let d = Acceptors::start(&fixture, "server_localhost", vec![Behaviour::Clean; 2]).await;
+        forwarded_under_d(pool, &fixture, d.address).await;
+        append(pool, "success").await;
+        append(pool, "success").await;
+        let settings = Settings {
+            batch_events: 2,
+            ..quick()
+        };
+        let new = forwarder(pool, &fixture, "127.0.0.1:9".parse().unwrap(), settings);
+        let new = draining(new, &fixture, d.address);
+        mirror(pool, Some(new.holder.digest)).await;
+        let handover = take(pool, &new).await;
+        let other = format!("\\x{}", "07".repeat(32));
+        run(
+            pool,
+            &format!("UPDATE instance_security_policy SET audit_sink_config_digest = '{other}'"),
+        )
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        assert_eq!(new.drain(&handover, deadline).await, Drain::Failed);
+        let logs = capture.logs();
+        assert!(logs.contains("step=\"lease_lost\""), "{logs}");
+        assert_eq!(sequences(&d.reports().await[1].data).len(), 2);
         db.drop().await;
     }
 

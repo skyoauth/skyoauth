@@ -152,7 +152,7 @@ pub(super) fn heartbeat(
 /// `{"batch_size":N,"record":R,"seal_sequence":S}`: `R` the record's
 /// canonical JSON (`record`, which the caller gives canonical), `S` the
 /// `sequence` of the `issuance_record.seal` event that sealed it and `N`
-/// the number of records that event seals.
+/// the number of records sent with that event, at most a seal's 100.
 ///
 /// # Errors
 ///
@@ -178,6 +178,28 @@ pub(crate) fn issuance_frame(
         return Err(FrameError::TooLarge);
     }
     Ok(frame)
+}
+
+/// The frame of a record that has no [`issuance_frame`]: MSGID `issuance`
+/// with the canonical JSON
+/// `{"batch_size":N,"id":I,"record_sha256":H,"seal_sequence":S}`, `H` the
+/// record's hash in lowercase hex, so that a receiver still checks the seal
+/// event's digest (`null` for a record without a canonical JSON), stamped
+/// with the seal event's time. It is never larger than about 300 bytes.
+pub(super) fn issuance_stub_frame(
+    id: i64,
+    record_hash: Option<&[u8; 32]>,
+    sealed_at: SystemTime,
+    seal_sequence: i64,
+    batch_size: i64,
+) -> Vec<u8> {
+    let timestamp = rfc3339_utc(sealed_at).unwrap_or_else(|_| "-".to_owned());
+    let hash = record_hash.map_or_else(|| "null".to_owned(), |hash| format!("\"{}\"", hex(hash)));
+    let message = format!(
+        "{{\"batch_size\":{batch_size},\"id\":{id},\"record_sha256\":{hash},\
+         \"seal_sequence\":{seal_sequence}}}"
+    );
+    syslog_frame(&timestamp, AFTER_ISSUANCE_TIMESTAMP, &message)
 }
 
 #[cfg(test)]

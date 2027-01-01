@@ -3791,8 +3791,9 @@ ends (`pg_terminate_backend`).
 record of M2 WP19 (`docs/proposals/issuance-log.md`, accepted by the owner on
 2027-01-01; part 5a): one row for each token the server releases, inserted
 by the exchange role in the token's finalize transaction
-(`persistence::registry::record_issuance`). Nothing writes one yet, and
-nothing seals, delivers or prunes one.
+(`persistence::registry::record_issuance`). Nothing writes one yet; the
+sealer (5b) and the forwarder (5c) seal and deliver them, and nothing prunes
+one.
 
 - **Columns.** `id` (a `bigint` identity whose sequence stops at
   `2^53 - 1`, with a `CHECK` to match), `issued_at` and `expires_at` (the
@@ -3875,8 +3876,24 @@ nothing seals, delivers or prunes one.
 - **Lock order.** The sealer locks its batch's records `FOR UPDATE`, then
   the audit chain's head (the append). So a transaction that holds the head
   must not lock an issuance record, by an `UPDATE`, a `DELETE` or a locking
-  read: the delivery stamp (part 5c) and the pruning (5d) take their records
-  first, or append nothing.
+  read: the delivery stamp (part 5c, which appends nothing) and the pruning
+  (5d) take their records first, or append nothing.
+
+## What 0023 adds
+
+`0023_issuance_record_undelivered_seal_idx.sql` adds one partial index,
+`issuance_record_undelivered_seal_idx` on `(seal_sequence)` of the
+undelivered records (M2 WP19, part 5c). The sealer also takes the records the
+sink's cursor passed without delivering them (`delivered_at IS NULL` and
+`seal_sequence <= audit_sink_cursor.acked_sequence`), and looks every second.
+The look must read neither the delivered history nor, in an outage, the
+backlog sealed above the cursor. The index holds `seal_sequence` alone:
+with `id` as a second column the planner reads `0022`'s `seal_sequence`
+index through the whole delivered history. Both of the sealer's queries
+order by `seal_sequence`: unordered, the planner, not knowing the cursor's
+value, filters another index of the backlog. This assumes custom plans: a
+generic plan does not know the queries' limit either. No table, column,
+constraint or grant changes.
 
 ## Stored constraint values
 

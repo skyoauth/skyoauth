@@ -1087,6 +1087,18 @@ open (each a **pick** unless marked as the lead's):
   previous set, with it (D drained through the change), and with a
   partial one (the alert, no drain, the handover).
 
+### Issuance records with their seal events
+
+Since M2 WP19 part 5c ([the issuance log](issuance-log.md), "Delivery and
+tamper detection"), a batch holds, before each `issuance_record.seal` event,
+the `issuance` messages of the records it sealed. They count toward the 500
+messages and 1 MiB of a batch, and a group is never split, so a batch with
+nothing yet takes one whole. The transaction that advances the cursor also
+marks those records delivered, and so does each confirmed batch of a
+handover's drain, with no cursor write; the drain stops (`lease_lost`) once
+the lease is lost or the policy row holds another digest. A receiver that keeps MSGID `audit`
+frames only keeps the chain, without the records.
+
 ## Reconciliation
 
 Wording and text that D6 changes or contradicts, to be updated with the

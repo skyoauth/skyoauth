@@ -27,7 +27,10 @@ use std::time::Duration;
 
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
-use crate::persistence::registry::mirror::{CHANGE_SINK, OUTCOME};
+use crate::persistence::registry::{
+    Delivered, RegistryError, mark_delivered,
+    mirror::{CHANGE_SINK, OUTCOME},
+};
 
 /// Every transaction of the forwarder.
 const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
@@ -74,6 +77,14 @@ const ADVANCE: &str = "UPDATE audit_sink_cursor \
      WHERE lease_owner = $1 AND lease_expires_at > now() AND acked_sequence = $4 \
        AND (config_digest IS NULL OR config_digest = $3) \
        AND $3 = (SELECT audit_sink_config_digest FROM instance_security_policy)";
+
+/// Locks the holder's live lease while the policy row holds its digest:
+/// `$1` the owner, `$2` the digest. It does not renew: a handover that can
+/// no longer reset must not keep the next sink waiting longer.
+const HOLD: &str = "SELECT FROM audit_sink_cursor \
+     WHERE lease_owner = $1 AND lease_expires_at > now() \
+       AND $2 = (SELECT audit_sink_config_digest FROM instance_security_policy) \
+     FOR UPDATE";
 
 /// Release: only the holder's own lease.
 const RELEASE: &str = "UPDATE audit_sink_cursor \
@@ -217,6 +228,14 @@ impl From<sqlx::Error> for StoreError {
     }
 }
 
+impl From<RegistryError> for StoreError {
+    fn from(error: RegistryError) -> Self {
+        Self {
+            sqlstate: error.sqlstate().map(|code| code.into_owned()),
+        }
+    }
+}
+
 fn milliseconds(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
@@ -294,14 +313,17 @@ pub(super) async fn acquire(pool: &PgPool, holder: &Holder) -> Result<Lease, Sto
 }
 
 /// Advances the cursor from `old` to `new` with `hash`, under the holder's
-/// digest, and renews the lease. `false` when no row matched: the lease was
-/// lost, the cursor moved, or a digest changed.
+/// digest, renews the lease and, in the same transaction, marks `delivered`,
+/// the issuance records the sink confirmed with that batch. `false`, with
+/// nothing marked, when no row matched: the lease was lost, the cursor
+/// moved, or a digest changed.
 pub(super) async fn advance(
     pool: &PgPool,
     holder: &Holder,
     old: i64,
     new: i64,
     hash: &[u8; 32],
+    delivered: &[Delivered],
 ) -> Result<bool, StoreError> {
     let mut transaction = begin(pool, holder.timeouts).await?;
     let updated = sqlx::query(ADVANCE)
@@ -314,8 +336,45 @@ pub(super) async fn advance(
         .execute(&mut *transaction)
         .await?
         .rows_affected();
+    if updated == 1 {
+        mark(&mut transaction, delivered).await?;
+    }
     transaction.commit().await?;
     Ok(updated == 1)
+}
+
+async fn mark(
+    transaction: &mut Transaction<'static, Postgres>,
+    delivered: &[Delivered],
+) -> Result<(), StoreError> {
+    for group in delivered {
+        mark_delivered(transaction, group)
+            .await
+            .map_err(StoreError::from)?;
+    }
+    Ok(())
+}
+
+/// Marks `delivered`, which a handover's drain confirmed to the previous
+/// sink, under the holder's live lease. `false`, with nothing marked, when
+/// the lease was lost or the policy row holds another digest.
+pub(super) async fn confirm_drained(
+    pool: &PgPool,
+    holder: &Holder,
+    delivered: &[Delivered],
+) -> Result<bool, StoreError> {
+    let mut transaction = begin(pool, holder.timeouts).await?;
+    let held = sqlx::query(HOLD)
+        .bind(&holder.owner)
+        .bind(&holder.digest[..])
+        .fetch_optional(&mut *transaction)
+        .await?
+        .is_some();
+    if held {
+        mark(&mut transaction, delivered).await?;
+    }
+    transaction.commit().await?;
+    Ok(held)
 }
 
 /// The anchor of a handover: the earliest mirror digest change after the

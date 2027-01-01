@@ -487,6 +487,7 @@ mod event_actions;
 mod events;
 mod grant;
 mod instance;
+mod issuance_delivery;
 mod issuance_record;
 mod issuance_seal;
 mod issuer_key;
@@ -665,6 +666,14 @@ pub use issuance_seal::SealError;
 // Crate-private, as the audit append it makes: `audit_sink::SealTask` is its
 // caller; tests reach it through `test_support`.
 pub(crate) use issuance_seal::seal_issuance_records;
+// The audit sink forwarder's side of delivering the records (part 5c).
+pub(crate) use issuance_delivery::{
+    Delivered, SealedRecord, Undelivered, mark_delivered, read_sealed_records, undelivered_records,
+};
+pub(crate) use issuance_seal::{batch_digest, record_hash};
+// The sealer's queries, whose plans the delivery tests read.
+#[cfg(test)]
+pub(crate) use issuance_seal::{PASSED, WAITING};
 pub(crate) use operator::{
     create_admin_credential, create_admin_identity, create_admin_role_binding,
     disable_enabled_admin_identity, lock_active_security_admin, revoke_unrevoked_admin_credential,
