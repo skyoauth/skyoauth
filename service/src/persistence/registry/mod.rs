@@ -672,6 +672,7 @@ pub(crate) use issuance_prune::{PRUNE_BATCH, prune_issuance_records};
 // The audit sink forwarder's side of delivering the records (part 5c).
 pub(crate) use issuance_delivery::{
     Delivered, SealedRecord, Undelivered, mark_delivered, read_sealed_records, undelivered_records,
+    unheld_undelivered_records,
 };
 pub(crate) use issuance_seal::{batch_digest, record_hash};
 // The sealer's and the pruning's queries, whose plans the delivery tests read.

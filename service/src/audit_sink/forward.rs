@@ -107,7 +107,7 @@
 //! undelivered records are at half the issuance bound
 //! ([`IssuanceBound`], its default until the server takes a setting for it),
 //! in number or in the oldest's age; a cycle that holds no lease raises
-//! none.
+//! none. While no lease is live, [`SealTask`](super::SealTask) raises it.
 
 use std::{
     fmt,
@@ -128,6 +128,7 @@ use super::{
     config::{SinkConfig, SinkConfigError},
     cursor::{self, Acked, Bound, Holder, Lease, StoreError, Timeouts},
     frame::{self, FrameError, hex},
+    seal::alert_half_bound,
     task::MirroredDigest,
     validate::{self, StepKind},
 };
@@ -1190,17 +1191,8 @@ impl Forwarder {
             return;
         };
         let bound = self.settings.bound;
-        if half_due && bound.half_reached(undelivered.records, undelivered.oldest) {
+        if half_due && alert_half_bound(&undelivered, &bound) {
             self.half_bound_logged = Some(now);
-            let (max_records, max_age) = bound.limits();
-            tracing::error!(
-                alert = "issuance_record.backlog_half_bound",
-                undelivered_records = undelivered.records,
-                undelivered_seconds = undelivered.oldest.as_secs(),
-                max_records,
-                max_seconds = max_age.as_secs(),
-                "the undelivered issuance records are at half the bound past which issuance is refused"
-            );
         }
         if stale_due && undelivered.oldest > self.settings.stale_after {
             self.stale_logged = Some(now);

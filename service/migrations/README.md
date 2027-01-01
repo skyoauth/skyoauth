@@ -3905,8 +3905,7 @@ the index each look would read the whole retained history. No table, column
 or constraint changes. The runtime role's new `DELETE` on `issuance_record`
 is a grant of `runtime_privileges.sql`, which `migrate` applies; `0022`'s
 delete trigger limits it. Migration before restart, as usual: a new server
-on a database without the grant raises `issuance_record.prune_failed` and
-otherwise runs.
+refuses to start on a database without `0024` or without the grant.
 
 ## Stored constraint values
 

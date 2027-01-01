@@ -12,7 +12,9 @@ use super::{
 };
 use crate::{
     audit_sink::{
+        SealTask,
         cursor::{self, Lease},
+        seal::alert_unheld_backlog,
         test_acceptor::{Acceptor, Acceptors, Behaviour, Fixture},
         test_logs::Capture,
         validate::StepKind,
@@ -514,7 +516,7 @@ async fn the_lease_holder_alerts_a_backlog_at_half_the_bound() {
     let db = Db::create().await;
     let pool = db.pool();
     let fixture = Fixture::load();
-    let behaviours = vec![Behaviour::NeverReplyToClose; 3];
+    let behaviours = vec![Behaviour::NeverReplyToClose; 4];
     let acceptors = Acceptors::start(&fixture, "server_localhost", behaviours).await;
     let mut forwarder = ready(pool, &fixture, acceptors.address).await;
     insert(pool, "a", 3, AUDIENCE).await;
@@ -538,11 +540,82 @@ async fn the_lease_holder_alerts_a_backlog_at_half_the_bound() {
     );
     drop(capture);
 
+    // Few records, and the oldest past half of the bound's age.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    forwarder.settings.bound = IssuanceBound::new(1_000, Duration::from_secs(2)).unwrap();
+    forwarder.settings.repeat = Duration::ZERO;
+    let capture = Capture::start();
+    assert_eq!(forwarder.run_once().await, failed);
+    assert_eq!(half(&capture.logs()), 1, "{}", capture.logs());
+    drop(capture);
+
     let mut other = super::tests::forwarder(pool, &fixture, acceptors.address, quick());
     other.settings.bound = bound(6);
     let capture = Capture::start();
     assert_eq!(other.run_once().await, Cycle::Busy);
     assert_eq!(half(&capture.logs()), 0, "{}", capture.logs());
+    drop(capture);
+    db.drop().await;
+}
+
+/// While no lease is live, the sealing task's look raises the half-bound
+/// alert, by number or by age; while one is, it leaves it to the holder.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_backlog_no_lease_covers_is_alerted() {
+    let db = Db::create().await;
+    let pool = db.pool();
+    let fixture = Fixture::load();
+    let acceptors = Acceptors::start(&fixture, "server_localhost", Vec::new()).await;
+    let forwarder = ready(pool, &fixture, acceptors.address).await;
+    insert(pool, "a", 3, AUDIENCE).await;
+    let half = |logs: &str| logs.matches("issuance_record.backlog_half_bound").count();
+    let bound = |rows, seconds| IssuanceBound::new(rows, Duration::from_secs(seconds)).unwrap();
+    let capture = Capture::start();
+    alert_unheld_backlog(pool, &bound(7, 3600)).await;
+    assert_eq!(half(&capture.logs()), 0, "{}", capture.logs());
+    alert_unheld_backlog(pool, &bound(6, 3600)).await;
+    assert_eq!(half(&capture.logs()), 1, "{}", capture.logs());
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    alert_unheld_backlog(pool, &bound(1_000, 2)).await;
+    assert_eq!(half(&capture.logs()), 2, "{}", capture.logs());
+
+    let Lease::Held(..) = cursor::acquire(pool, &forwarder.holder).await.unwrap() else {
+        panic!("the lease is free");
+    };
+    alert_unheld_backlog(pool, &bound(6, 3600)).await;
+    assert_eq!(half(&capture.logs()), 2, "{}", capture.logs());
+    run(
+        pool,
+        "UPDATE audit_sink_cursor SET lease_expires_at = now() - interval '1 second'",
+    )
+    .await;
+    alert_unheld_backlog(pool, &bound(6, 3600)).await;
+    assert_eq!(half(&capture.logs()), 3, "{}", capture.logs());
+    drop(capture);
+
+    // The task raises it on its own, here for a record past half of the
+    // default bound's 24 hours.
+    run(pool, "ALTER TABLE issuance_record DISABLE TRIGGER USER").await;
+    run(
+        pool,
+        "UPDATE issuance_record SET issued_at = now() - interval '13 hours'",
+    )
+    .await;
+    let capture = Capture::start();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = SealTask::spawn(pool.clone(), async {
+        let _ = stopped.await;
+    });
+    let alerted = tokio::time::timeout(Duration::from_secs(10), async {
+        while half(&capture.logs()) == 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(alerted.is_ok(), "{}", capture.logs());
+    stop.send(()).unwrap();
+    task.wait().await;
     drop(capture);
     db.drop().await;
 }
@@ -556,8 +629,9 @@ async fn the_lease_holder_alerts_a_backlog_at_half_the_bound() {
 async fn the_sealers_look_for_passed_records_uses_its_index() {
     let db = Db::create().await;
     let pool = db.pool();
-    // 20,000 delivered records and a backlog of 5,000 above the cursor,
-    // 100 to a seal, written past the triggers. With `id` as a second column
+    // 20,000 delivered records, 5,000 of them past their retention, and a
+    // backlog of 5,000 above the cursor, 100 to a seal, written past the
+    // triggers. With `id` as a second column
     // of `0023`'s index, the planner already reads the delivered history of a
     // table this small.
     insert(pool, "a", 25_000, AUDIENCE).await;
@@ -565,7 +639,8 @@ async fn the_sealers_look_for_passed_records_uses_its_index() {
     run(
         pool,
         "UPDATE issuance_record SET seal_sequence = (id - 1) / 100 + 1, \
-             delivered_at = CASE WHEN id <= 20000 THEN now() END",
+             delivered_at = CASE WHEN id <= 5000 THEN now() - interval '721 hours' \
+                 WHEN id <= 20000 THEN now() END",
     )
     .await;
     run(pool, "ALTER TABLE audit_sink_cursor DISABLE TRIGGER USER").await;

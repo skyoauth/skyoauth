@@ -412,9 +412,10 @@ take different rows (`FOR UPDATE SKIP LOCKED`). A failure raises
 the runtime role gains `DELETE`, which `0022`'s trigger limits. The
 forwarder that holds the lease raises `issuance_record.backlog_half_bound`,
 every 60 seconds while it lasts, with the undelivered rows' number and age
-and the bound's, when either is at half of it; it uses the default bound
-until WP6 gives the server a setting for it. Where no forwarder holds the
-lease (no sink, or one not validated), this alert is not raised.
+and the bound's, when either is at half of it. While no lease is live (no
+sink, none validated, a refused handover, a digest that differs), the sealing
+task of every server raises it instead, at once and every 60 seconds. Both
+use the default bound until WP6 gives the server a setting for it.
 
 **Conditions of the later parts** (lead, with the owner's acceptance):
 
@@ -449,7 +450,11 @@ lease (no sink, or one not validated), this alert is not raised.
    event, whose `object_id` is its batch's digest, is none of theirs
    (`persistence::registry::event_actions`). IR-057 was amended with the
    sealing loop (5b).
-8. WP6 measures `min()` of the bound under a long-running snapshot, which
-   keeps dead index entries the aggregate must skip.
+8. WP6 measures `min()` of the bound and the pruning (5d) under a
+   long-running snapshot, which keeps dead index entries that both must
+   skip.
 9. Before WP6 wires the writer in, the widening of the bound by refusals
    after the insert ("When delivery fails") is fixed or accepted.
+10. When WP6 gives the bound a setting, the forwarder and the sealing task,
+    which alert at half of it, get the same configured bound as the
+    finalize transaction.
