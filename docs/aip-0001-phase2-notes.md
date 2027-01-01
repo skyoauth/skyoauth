@@ -163,3 +163,4 @@ Nothing was built. Not checked: hosted-runner feasibility of the Envoy/k3s leg, 
 - #672 merged (PG15 writer-queue test). Optional: reuse junit-count.mjs for the PG15 summary at the next edit (TEST).
 - minkgw 0.9.1 (TEST): resolves dot segments and unreserved encodings before external auth and routing, so SkyOAuth's Check cannot refuse them there (Check and backend see the same path). The future minkgw gateway contract (WP for M2 minkgw e2e) must address GW-002.
 - #671 merged (constraint values validated on write). Follow-up: operator CLI classify a non-list success answer as unaccepted.
+- #673 merged (minkgw 0.9.1, P-256 block test). TEST follow-up: offer check must assert the selected group is offered.
