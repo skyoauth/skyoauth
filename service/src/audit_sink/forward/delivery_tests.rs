@@ -513,9 +513,9 @@ async fn the_sealers_look_for_passed_records_uses_its_index() {
     let db = Db::create().await;
     let pool = db.pool();
     // 20,000 delivered records and a backlog of 5,000 above the cursor,
-    // 100 to a seal, written past the triggers. With `id` after
-    // `seal_sequence` in the index and the order, the planner already reads
-    // the delivered history of a table this small.
+    // 100 to a seal, written past the triggers. With `id` added to `0023`'s
+    // index and the queries' order, the planner already reads the delivered
+    // history of a table this small.
     insert(pool, "a", 25_000, AUDIENCE).await;
     run(pool, "ALTER TABLE issuance_record DISABLE TRIGGER USER").await;
     run(

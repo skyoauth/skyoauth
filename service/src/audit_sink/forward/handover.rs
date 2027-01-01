@@ -198,14 +198,12 @@ impl Forwarder {
         Drain::Failed
     }
 
-    /// Marks the issuance records a confirmed batch of the drain carried.
-    /// A failure only leaves them unmarked: behind the reset cursor they
-    /// are sealed again, for the new sink. `false` when the handover can no
+    /// Marks the issuance records a confirmed batch of the drain carried,
+    /// none included: every batch checks the lease and the policy row. A
+    /// failure only leaves them unmarked: behind the reset cursor they are
+    /// sealed again, for the new sink. `false` when the handover can no
     /// longer reset (see [`cursor::confirm_drained`]): the drain stops.
     async fn mark_drained(&self, delivered: &[Delivered]) -> bool {
-        if delivered.is_empty() {
-            return true;
-        }
         match cursor::confirm_drained(&self.pool, &self.holder, delivered).await {
             Ok(held) => held,
             Err(error) => {
@@ -1002,6 +1000,42 @@ mod tests {
         assert_eq!(sequences(&reports[3].data), [4, 5]);
         assert_eq!(sequences(&reports[4].data), [6]);
         assert_eq!(sequences(&e.report().await.data), [6, 7]);
+        db.drop().await;
+    }
+
+    /// A drain whose policy row moved on stops after the batch it is
+    /// sending, one without issuance records included.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_drain_stops_when_the_policy_row_moves_on() {
+        let capture = Capture::start();
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        // D's own batch and one of the drain; a further one finds no sink.
+        let d = Acceptors::start(&fixture, "server_localhost", vec![Behaviour::Clean; 2]).await;
+        forwarded_under_d(pool, &fixture, d.address).await;
+        append(pool, "success").await;
+        append(pool, "success").await;
+        let settings = Settings {
+            batch_events: 2,
+            ..quick()
+        };
+        let new = forwarder(pool, &fixture, "127.0.0.1:9".parse().unwrap(), settings);
+        let new = draining(new, &fixture, d.address);
+        mirror(pool, Some(new.holder.digest)).await;
+        let handover = take(pool, &new).await;
+        let other = format!("\\x{}", "07".repeat(32));
+        run(
+            pool,
+            &format!("UPDATE instance_security_policy SET audit_sink_config_digest = '{other}'"),
+        )
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        assert_eq!(new.drain(&handover, deadline).await, Drain::Failed);
+        let logs = capture.logs();
+        assert!(logs.contains("step=\"lease_lost\""), "{logs}");
+        assert_eq!(sequences(&d.reports().await[1].data).len(), 2);
         db.drop().await;
     }
 
