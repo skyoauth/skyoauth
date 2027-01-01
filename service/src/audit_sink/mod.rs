@@ -33,6 +33,10 @@
 //! holder also sends a heartbeat frame every 60 seconds.
 //! [`Forwarder::run_once`] is the test entry point.
 //!
+//! The server also starts a [`SealTask`], whatever the sink's
+//! configuration: it seals signature issuance records into the audit chain
+//! (M2 WP19, part 5b).
+//!
 //! # Not configured is not fatal
 //!
 //! No sink variable at all means no sink is configured, which is not an
@@ -63,6 +67,7 @@ mod config;
 mod cursor;
 mod forward;
 mod frame;
+mod seal;
 mod task;
 mod validate;
 
@@ -79,6 +84,7 @@ pub(crate) use config::{PemCertificatesError, pem_certificates, pem_private_key}
 pub use forward::{Cycle, Forwarder, ForwarderInitError, SinkStatus};
 pub use frame::FrameError;
 pub(crate) use frame::{hex, issuance_frame};
+pub use seal::SealTask;
 pub use task::{MirroredDigest, SinkTask};
 pub use validate::{StepKind, ValidateError, validate};
 

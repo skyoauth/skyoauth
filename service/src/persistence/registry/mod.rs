@@ -22,7 +22,9 @@
 //! issuance record there, under the backlog bound (M2 WP19; `0022`; see its
 //! module). Like [`bootstrap_instance`] they run
 //! several statements, in a caller
-//! [`Transaction`](sqlx::Transaction). The operator identities,
+//! [`Transaction`](sqlx::Transaction); the crate-private
+//! `seal_issuance_records` seals a batch of those records into the audit
+//! chain in a transaction of its own. The operator identities,
 //! credentials and role bindings of `0005` have their own functions (the
 //! writers that add operator access, `create_admin_identity`,
 //! `create_admin_credential`, `insert_admin_credential`,
@@ -486,6 +488,7 @@ mod events;
 mod grant;
 mod instance;
 mod issuance_record;
+mod issuance_seal;
 mod issuer_key;
 pub mod mirror;
 mod model;
@@ -658,6 +661,10 @@ pub use issuance_record::{
     Backlog, GithubRun, IssuanceBound, IssuanceRecordError, NewIssuanceRecord, SEAL_BATCH,
     record_issuance,
 };
+pub use issuance_seal::SealError;
+// Crate-private, as the audit append it makes: `audit_sink::SealTask` is its
+// caller; tests reach it through `test_support`.
+pub(crate) use issuance_seal::seal_issuance_records;
 pub(crate) use operator::{
     create_admin_credential, create_admin_identity, create_admin_role_binding,
     disable_enabled_admin_identity, lock_active_security_admin, revoke_unrevoked_admin_credential,

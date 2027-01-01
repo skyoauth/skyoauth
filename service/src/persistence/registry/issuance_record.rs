@@ -1,9 +1,9 @@
 //! The signature issuance record (M2 WP19, part 5a;
 //! `docs/proposals/issuance-log.md`; `0022`): [`record_issuance`] inserts
 //! the record of one token in the finalize transaction that signs it,
-//! before the token is signed. Nothing calls it yet: the token route, the
-//! sealing loop and the forwarder's delivery are later parts, and no
-//! production record may be inserted before sealing and delivery exist.
+//! before the token is signed. Nothing calls it yet: the token route and
+//! the forwarder's delivery are later parts, and no production record may be
+//! inserted before sealing (`issuance_seal`, which exists) and delivery do.
 //!
 //! # The record
 //!

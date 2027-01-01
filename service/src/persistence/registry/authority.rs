@@ -203,7 +203,7 @@ pub(super) fn retried(err: &RegistryError) -> bool {
 /// The finalize transaction's time bounds, for the rest of it: the wait for
 /// a lock, one statement, and a pause between statements. It answers the
 /// transaction's isolation level.
-const BOUNDS: &str = "SELECT current_setting('transaction_isolation'), \
+pub(super) const BOUNDS: &str = "SELECT current_setting('transaction_isolation'), \
      set_config('lock_timeout', '2s', true), \
      set_config('statement_timeout', '5s', true), \
      set_config('idle_in_transaction_session_timeout', '5s', true)";

@@ -113,7 +113,9 @@
 
 use std::time::SystemTime;
 
-use sqlx::{PgExecutor, Postgres, Transaction};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
+
+use crate::ids::IdGenerator;
 
 use super::{
     AdminCredential, AdminIdentity, AdminRoleBinding, AdminRoleBindingChanges,
@@ -125,10 +127,10 @@ use super::{
     NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, Principal, PrincipalBinding,
     PrincipalBindingChanges, PrincipalPatch, RegistryError, ResourceAction, ResourceActionChanges,
     ResourceServer, ResourceServerChanges, ResourceServerChecker, ResourceServerCheckerChanges,
-    ServiceGrant, ServiceGrantChanges, ServiceIdentity, ServiceIdentityChanges, Status, Tenant,
-    TenantPatch, TrustKeyset, TrustKeysetChanges, TrustKeysetVersion, TrustSource,
-    TrustSourceChanges, audience, events, grant, instance, mirror, operation, operator, tenant,
-    trust,
+    SealError, ServiceGrant, ServiceGrantChanges, ServiceIdentity, ServiceIdentityChanges, Status,
+    Tenant, TenantPatch, TrustKeyset, TrustKeysetChanges, TrustKeysetVersion, TrustSource,
+    TrustSourceChanges, audience, events, grant, instance, issuance_seal, mirror, operation,
+    operator, tenant, trust,
 };
 
 /// The `pub(crate)` registry `create_trust_keyset_version`: the unchecked
@@ -281,6 +283,16 @@ pub async fn append_audit_event(
     event: &NewAuditEvent,
 ) -> Result<AuditEvent, RegistryError> {
     events::append_audit_event(transaction, event).await
+}
+
+/// The `pub(crate)` registry `seal_issuance_records`: one batch of issuance
+/// records sealed, as the server's sealing task does it. Tests only.
+pub async fn seal_issuance_records(
+    pool: &PgPool,
+    ids: &dyn IdGenerator,
+    at_least: i64,
+) -> Result<Option<i64>, SealError> {
+    issuance_seal::seal_issuance_records(pool, ids, at_least).await
 }
 
 /// The `pub(crate)` registry `insert_administrative_operation`: an

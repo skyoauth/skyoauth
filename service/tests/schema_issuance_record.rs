@@ -141,7 +141,7 @@ async fn seal_sequence(pool: &PgPool, id: i64) -> Option<i64> {
 /// one, and under `REPEATABLE READ`; never to one a rolled-back savepoint
 /// inserted, one committed before, one another transaction has not
 /// committed, or an event of another action. The runtime role seals, as
-/// the sealing loop will.
+/// the sealing loop does.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_record_is_sealed_only_by_a_seal_event_of_its_own_transaction() {
