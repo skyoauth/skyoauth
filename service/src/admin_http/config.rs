@@ -43,6 +43,11 @@ pub const LOCK_TIMEOUT_VAR: &str = "SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS";
 /// bound's default, 5000, also needs [`LOCK_TIMEOUT_VAR`], set to at most
 /// that value: the lock bound is at most the statement bound. A stricter
 /// session setting still wins, as for [`LOCK_TIMEOUT_VAR`].
+///
+/// One wait is the exception to both variables and to such a setting: an
+/// issuer key's write waits for the instance's authority key under at least
+/// [`KEY_WAIT_FLOOR`](crate::admin::issuer_key::KEY_WAIT_FLOOR) (public-api
+/// API-162).
 pub const STATEMENT_TIMEOUT_VAR: &str = "SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS";
 
 /// The bounds of [`LOCK_TIMEOUT_VAR`], in milliseconds.

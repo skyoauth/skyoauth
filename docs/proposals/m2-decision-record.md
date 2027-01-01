@@ -108,16 +108,28 @@ locks and locks no row:
 - an exchange takes the instance key and then its tenant's key, shared,
   before it reads its authority;
 - a write of a tenant's rows takes that tenant's key exclusive, and a write
-  of a resource server or a new tenant the instance key exclusive, before
-  its first row lock on a table the exchange reads;
+  of a resource server, an issuer key or a new tenant the instance key
+  exclusive, before its first row lock on a table the exchange reads (a
+  write of an issuer key stalls all issuance while it runs);
 - PostgreSQL queues a later shared request behind a waiting exclusive one,
   so a writer waits only for the exchanges already admitted;
-- the finalize transaction sets its own bounds: `lock_timeout` 2 s,
-  `statement_timeout` 5 s and `idle_in_transaction_session_timeout` 5 s, and
-  a timeout is a retry.
+- the finalize transaction sets its own bounds: a client deadline of 4 s
+  from `BEGIN` to `COMMIT`, `lock_timeout` 2 s, `statement_timeout` 3 s and
+  `idle_in_transaction_session_timeout` 3 s, and a timeout is a retry. The
+  authority read sets the three server bounds; the finalize core, a later
+  part, keeps the deadline;
+- a write of an issuer key waits for the instance key under timeouts of at
+  least 8 s (the deadline, one statement still running at it and a second's
+  margin), whatever the configured admin timeouts or a stricter role
+  setting. That covers a client that gives up at its deadline, not a hung
+  one: the write then answers 503, which is accepted, as it changes nothing.
 
 The exchange role needs no `UPDATE` privilege. Migration `0021` enforces the
-writers' side with triggers (migrations README, "What 0021 adds").
+writers' side with triggers (migrations README, "What 0021 adds"). For
+issuer keys that side is not enforced yet: it holds once every admin replica
+runs the release whose key writes take the instance key, and the database
+enforces it only with the guard of `issuer_key_version`, a later migration
+(`0025`).
 
 What this costs, accepted:
 
@@ -135,11 +147,14 @@ What this costs, accepted:
    writes fail (`SK001`), and the binary cannot be rolled back, since an
    older one refuses a database with `0021`. Drain the old admin writers
    first.
+6. Only the issuer key writes have the longer wait. Every other writer of
+   an instance or tenant row, a trust source disable included, keeps the
+   admin timeouts, and behind an exchange may answer a 503 to be retried.
 
 For the pull request that wires the exchange:
 
-- bound the whole finalize transaction, signing included, under the
-  writers' 5 s, and treat `25P03` or a lost connection as "not issued";
+- bound the whole finalize transaction, signing included, by the client
+  deadline above, and treat `25P03` or a lost connection as "not issued";
 - a policy snapshot row planted ahead of its exchange makes that exchange
   refused until one of the snapshot's dependencies changes;
 - pin the `search_path` and the timing of `0021`'s triggers and functions

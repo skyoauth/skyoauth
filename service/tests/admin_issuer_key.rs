@@ -3,7 +3,8 @@
 //! cycle (enrollment, promotion, retirement, disable) with its events and
 //! audit chain, run as the runtime role; the audit sink gate of an
 //! enrollment only (IR-053); the refusals by the request's values, by the
-//! stored state and by the time; who may write; and two promotions at once.
+//! stored state and by the time; who may write; two promotions at once; and
+//! the writes' wait for the exchanges in progress.
 //!
 //! The database tests need `SKYOAUTH_IT_DATABASE_URL` (see
 //! `common/mod.rs`); each creates and drops its own database. They are
@@ -31,8 +32,8 @@ use skyoauth_service::{
     admin::{
         AdminRequest, AdminWriteError, Audited,
         issuer_key::{
-            self, IssuerKeyEnrollment, PUBLICATION_WAIT, PromotedIssuerKey, disable_issuer_key,
-            retire_issuer_key,
+            self, IssuerKeyEnrollment, KEY_WAIT_FLOOR, PUBLICATION_WAIT, PromotedIssuerKey,
+            disable_issuer_key, retire_issuer_key,
         },
     },
     identity::IdentityError,
@@ -42,9 +43,10 @@ use skyoauth_service::{
     persistence::{
         self, PgPool,
         registry::{
-            self, AdminRole, BootstrapRequest, ChainVerdict, IssuerKeyVersion, NewAdminCredential,
-            NewAdminIdentity, NewAdminRoleBinding, Page, RegistryError, SigningState, Status,
-            bootstrap_instance, verify_audit_chain,
+            self, AdminRole, BootstrapRequest, ChainVerdict, FINALIZE_DEADLINE,
+            FINALIZE_STATEMENT_TIMEOUT, IssuerKeyVersion, NewAdminCredential, NewAdminIdentity,
+            NewAdminRoleBinding, Page, RegistryError, SigningState, Status, bootstrap_instance,
+            verify_audit_chain,
         },
     },
 };
@@ -665,6 +667,186 @@ async fn until_blocked(pool: &PgPool) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// A transaction that holds the instance's authority key shared, as an
+/// exchange does while it reads and signs.
+async fn holding_the_instance_key(pool: &PgPool) -> Transaction<'static, Postgres> {
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(1397446985, 0)")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    held
+}
+
+/// Runs `$write`, which must wait while an exchange holds the instance's
+/// authority key and succeed once it ends.
+macro_rules! waits_for_the_exchange {
+    ($pool:expr, $write:expr) => {{
+        let mut held = holding_the_instance_key(&$pool).await;
+        let waiting = async { $write };
+        let release = async {
+            until_blocked(&$pool).await;
+            // The write waits for the key before it locks a row the exchange
+            // reads: both are free to lock.
+            for rows in [
+                "SELECT 1 FROM instance_security_policy FOR UPDATE NOWAIT",
+                "SELECT 1 FROM issuer_key_version FOR UPDATE NOWAIT",
+            ] {
+                sqlx::query(rows).execute(&mut *held).await.expect(rows);
+            }
+            held.commit().await.unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(waiting, release)
+        })
+        .await
+        .unwrap();
+        result.unwrap()
+    }};
+}
+
+/// Each of the four writes of a key holds the instance's authority key, so it
+/// waits for the exchanges in progress; a caller who may not write is refused
+/// without waiting.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_write_of_a_key_waits_for_the_exchanges_in_progress() {
+    let (db, pool) = seeded().await;
+    set_sink(&pool, true, true).await;
+    let ids = SequentialIds::default();
+    let wait = PUBLICATION_WAIT.as_secs();
+    let new = enrollment(Algorithm::Es256);
+    let first = waits_for_the_exchange!(
+        pool,
+        write!(pool, &ids, KEY_SEC, 0, enroll_issuer_key(&new))
+    );
+    let new = enrollment(Algorithm::Es256);
+    let second = write!(pool, &ids, KEY_SEC, 0, enroll_issuer_key(&new)).unwrap();
+    waits_for_the_exchange!(
+        pool,
+        write!(
+            pool,
+            &ids,
+            KEY_SEC,
+            wait,
+            promote_issuer_key(&first.row.kid, 1)
+        )
+    );
+    waits_for_the_exchange!(
+        pool,
+        write!(
+            pool,
+            &ids,
+            KEY_SEC,
+            wait,
+            retire_issuer_key(&second.row.kid, 1)
+        )
+    );
+    waits_for_the_exchange!(
+        pool,
+        write!(
+            pool,
+            &ids,
+            KEY_SEC,
+            wait,
+            disable_issuer_key(&first.row.kid, 2)
+        )
+    );
+
+    let held = holding_the_instance_key(&pool).await;
+    let refused = tokio::time::timeout(Duration::from_secs(60), async {
+        write!(
+            pool,
+            &ids,
+            KEY_AUDITOR,
+            wait,
+            disable_issuer_key(&second.row.kid, 2)
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(refused, Err(AdminWriteError::Unauthorized)),
+        "{refused:?}"
+    );
+    held.commit().await.unwrap();
+    db.drop([pool]).await;
+}
+
+/// A write of a key waits for the instance's authority key under at least
+/// [`KEY_WAIT_FLOOR`]: a shorter `lock_timeout` or `statement_timeout` is
+/// raised for that wait and restored after it, a longer one stays, and an
+/// unset one is bounded.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_write_of_a_key_waits_for_the_key_under_a_floor() {
+    assert_eq!(KEY_WAIT_FLOOR, Duration::from_secs(8));
+    assert!(KEY_WAIT_FLOOR > FINALIZE_DEADLINE + FINALIZE_STATEMENT_TIMEOUT);
+    let (db, pool) = seeded().await;
+    set_sink(&pool, true, true).await;
+    let ids = SequentialIds::default();
+    // The caller's timeouts, how long the exchange holds the key once the
+    // write waits, and whether the write outlasts it.
+    let never = Duration::from_secs(30);
+    for (lock, statement, held_for, written) in [
+        ("900ms", "900ms", Duration::from_millis(1500), true),
+        ("10s", "1min", Duration::from_millis(8500), true),
+        ("0", "0", never, false),
+    ] {
+        let held = holding_the_instance_key(&pool).await;
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::query(
+            "SELECT set_config('lock_timeout', $1, true), \
+             set_config('statement_timeout', $2, true)",
+        )
+        .bind(lock)
+        .bind(statement)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        let request = AdminRequest {
+            public_identity: KEY_SEC,
+            ids: &ids,
+            now: at(0),
+        };
+        let new = enrollment(Algorithm::Es256);
+        let release = async {
+            until_blocked(&pool).await;
+            tokio::time::sleep(held_for).await;
+            held.commit().await.unwrap();
+        };
+        let waiting = enroll_issuer_key(&mut transaction, &request, &new);
+        // The write that gives up ends first, and the hold with it.
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            if written {
+                tokio::join!(waiting, release).0
+            } else {
+                waiting.await
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.is_ok(), written, "{lock} {statement}: {result:?}");
+        if let Err(err) = &result {
+            // `lock_not_available` or `query_canceled`: the floor ran out.
+            let err = format!("{err:?}");
+            assert!(err.contains("55P03") || err.contains("57014"), "{err}");
+            assert!(started.elapsed() >= KEY_WAIT_FLOOR, "{err}");
+        }
+        // Restored after the wait, and by the write's rollback when it gave up.
+        let settings: (String, String) = sqlx::query_as(
+            "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .unwrap();
+        assert_eq!(settings, (lock.to_owned(), statement.to_owned()));
+        transaction.rollback().await.unwrap();
+    }
+    db.drop([pool]).await;
 }
 
 /// An enrollment waits for a removal of the sink that has not committed, and

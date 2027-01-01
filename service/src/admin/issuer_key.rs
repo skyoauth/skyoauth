@@ -19,6 +19,16 @@
 //! key is **disabled** ([`disable_issuer_key`]) in any state, for good: a
 //! disabled active key leaves no signer until a promotion.
 //!
+//! # Against the exchange
+//!
+//! Each write, once authorized, holds the instance's authority key exclusive
+//! (the decision record, "Authority locks") before its first lock on a row
+//! the exchange reads, so it waits for the exchanges that hold the key
+//! shared, and new ones wait for it: no issuance signs with a key while a
+//! write changes it. For that wait alone its transaction's `lock_timeout` and
+//! `statement_timeout` are raised to [`KEY_WAIT_FLOOR`] where they are
+//! shorter or unset.
+//!
 //! # The audit sink (IR-053)
 //!
 //! An enrollment, which publishes the key, is refused
@@ -52,8 +62,9 @@ use crate::ids::IdKind;
 use crate::jwk::{Algorithm, EcCurve};
 use crate::operation::{Clock, OUTCOME_SUCCESS, Requester, UnstampedEvent};
 use crate::persistence::registry::{
-    self, AuditActor, IssuerKeyVersion, NewIssuerKey, RegistryError, SigningState, Status,
-    floor_to_microsecond,
+    self, AuditActor, AuthorityScope, FINALIZE_DEADLINE, FINALIZE_STATEMENT_TIMEOUT,
+    IssuerKeyVersion, NewIssuerKey, RegistryError, SigningState, Status, floor_to_microsecond,
+    lock_authority_write,
 };
 use crate::signer::is_plain_file_name;
 use crate::trust::write::in_savepoint;
@@ -70,6 +81,63 @@ use crate::trust::write::in_savepoint;
 /// bound a commit that waits for a synchronous standby. A commit later than
 /// that leaves verifiers less than the 420 s.
 pub const PUBLICATION_WAIT: Duration = Duration::from_secs(450);
+
+/// The least `lock_timeout` and `statement_timeout` under which a key's write
+/// waits for the instance's authority key, 8 s: an exchange admitted before
+/// it holds the key shared for at most its client deadline
+/// ([`FINALIZE_DEADLINE`]) and one statement still running then
+/// ([`FINALIZE_STATEMENT_TIMEOUT`]), so with a second's margin a disable or a
+/// promotion is not given up while it waits for one.
+///
+/// It covers an exchange whose client gives up at its deadline, not a hung
+/// one that goes on sending statements: a write behind that may answer 503,
+/// to be retried, and nothing is issued or changed by it. The floor also
+/// raises a stricter role or database setting, for this wait alone.
+pub const KEY_WAIT_FLOOR: Duration = FINALIZE_DEADLINE
+    .saturating_add(FINALIZE_STATEMENT_TIMEOUT)
+    .saturating_add(Duration::from_secs(1));
+
+/// Raises the transaction's `lock_timeout` and `statement_timeout` to `$1`
+/// milliseconds where they are shorter or unset (0), a longer one staying,
+/// and returns the values they had, in milliseconds. The settings are read as
+/// `admin_http::write`'s are, without a relation lock.
+const FLOOR_TIMEOUTS: &str = "SELECT l.setting, s.setting, \
+       pg_catalog.set_config('lock_timeout', \
+         greatest(l.setting::bigint, $1::bigint)::text || 'ms', true), \
+       pg_catalog.set_config('statement_timeout', \
+         greatest(s.setting::bigint, $1::bigint)::text || 'ms', true) \
+     FROM pg_catalog.pg_show_all_settings() l, pg_catalog.pg_show_all_settings() s \
+     WHERE l.name = 'lock_timeout' AND l.unit = 'ms' \
+       AND s.name = 'statement_timeout' AND s.unit = 'ms'";
+
+/// Sets the transaction's `lock_timeout` to `$1` and `statement_timeout` to
+/// `$2`, both in milliseconds.
+const RESTORE_TIMEOUTS: &str = "SELECT \
+       pg_catalog.set_config('lock_timeout', $1 || 'ms', true), \
+       pg_catalog.set_config('statement_timeout', $2 || 'ms', true)";
+
+/// Takes the instance's authority key for the rest of the transaction (see
+/// the module docs, "Against the exchange"). The timeouts are raised for that
+/// wait only: the write's later waits keep the caller's bounds.
+async fn lock_key_write(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<(), AdminWriteError> {
+    let floor = i64::try_from(KEY_WAIT_FLOOR.as_millis()).unwrap_or(i64::MAX);
+    // No row, from a setting whose unit is not `ms`, is an error here: the
+    // write never goes on to wait without a bound.
+    let (lock_timeout, statement_timeout): (String, String) = sqlx::query_as(FLOOR_TIMEOUTS)
+        .bind(floor)
+        .fetch_one(&mut **transaction)
+        .await?;
+    lock_authority_write(transaction, AuthorityScope::Instance).await?;
+    // A failed wait needs no restore: the write's savepoint rolls back.
+    sqlx::query(RESTORE_TIMEOUTS)
+        .bind(lock_timeout)
+        .bind(statement_timeout)
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
 
 const CREATE: &str = "issuer_key_version.create";
 const UPDATE: &str = "issuer_key_version.update";
@@ -235,6 +303,7 @@ pub async fn enroll_issuer_key(
         if !is_plain_file_name(&new.signing_key_reference) {
             return Err(AdminWriteError::InvalidKeyReference);
         }
+        lock_key_write(transaction).await?;
         let policy = match registry::lock_instance_security_policy_shared(transaction).await {
             Ok(policy) => policy,
             Err(RegistryError::NotFound) => return Err(AdminWriteError::PolicyUnavailable),
@@ -276,9 +345,10 @@ pub async fn enroll_issuer_key(
 /// `issuer_key_version.update` events, the retirement's first. Never refused
 /// for the audit sink.
 ///
-/// Every key not retired is locked first, so two promotions run one after
-/// the other, and a promotion waits for an issuance that holds the active
-/// key's row. A missing key is [`RegistryError::NotFound`], another revision
+/// The instance's authority key is held first (see the module docs), so two
+/// promotions run one after the other and a promotion waits for the
+/// issuances in progress; every key not retired is then locked. A missing
+/// key is [`RegistryError::NotFound`], another revision
 /// [`RegistryError::StaleRevision`]; a key that is not an enabled standby,
 /// or that `clock` is before the `activate_after` of or not before the
 /// `valid_until` of, is [`AdminWriteError::IssuerKeyNotPromotable`].
@@ -296,6 +366,7 @@ pub async fn promote_issuer_key(
 ) -> Result<PromotedIssuerKey, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        lock_key_write(transaction).await?;
         let keys = registry::lock_unretired_issuer_keys(&mut **transaction).await?;
         let Some(target) = keys.iter().find(|key| key.kid == kid) else {
             // A retired key, or none: the unlocked read tells which.
@@ -369,6 +440,7 @@ pub async fn retire_issuer_key(
 ) -> Result<Audited<IssuerKeyVersion>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        lock_key_write(transaction).await?;
         let stored = current(transaction, kid, expected_revision).await?;
         if stored.signing_state != SigningState::Standby {
             return Err(AdminWriteError::IssuerKeyNotRetirable);
@@ -399,6 +471,7 @@ pub async fn disable_issuer_key(
 ) -> Result<DisabledIssuerKey, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        lock_key_write(transaction).await?;
         let row = registry::update_issuer_key(
             &mut **transaction,
             kid,
