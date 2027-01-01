@@ -274,8 +274,9 @@ pub async fn any_published_issuer_key(
 
 /// Every key that is not retired, by `kid`, locked `FOR NO KEY UPDATE` in
 /// that order: what a write that changes which key is active takes, so that
-/// two of them run one after the other. The lock conflicts with the
-/// `FOR SHARE` an issuance takes on the active key's row.
+/// two of them run one after the other. An issuance locks no key row: the
+/// writes of [`crate::admin::issuer_key`] hold the instance's authority key
+/// first, which waits for the exchanges in progress.
 pub(crate) async fn lock_unretired_issuer_keys<'e>(
     executor: impl PgExecutor<'e>,
 ) -> Result<Vec<IssuerKeyVersion>, RegistryError> {

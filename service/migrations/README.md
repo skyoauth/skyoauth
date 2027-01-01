@@ -3750,6 +3750,12 @@ advanced: its real time is unknown, and a later one only keeps it published
 longer. A restore of a `pg_dump` loads the stamps before it creates the
 triggers, so it keeps them.
 
+Erratum: the `0020` comment (lines 9–13) says every issuance that signed
+with the key holds its row `FOR SHARE`. None does: an issuance holds the
+instance's authority key shared, and a write of a key holds it exclusive
+before it updates the row ("What 0021 adds"), so the conclusion stands: the
+stamp is taken after every such issuance has ended.
+
 ## What 0021 adds
 
 `0021_authority_write_guard.sql` enforces the writers' side of the

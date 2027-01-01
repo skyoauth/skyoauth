@@ -108,8 +108,10 @@ locks and locks no row:
 - an exchange takes the instance key and then its tenant's key, shared,
   before it reads its authority;
 - a write of a tenant's rows takes that tenant's key exclusive, and a write
-  of a resource server or a new tenant the instance key exclusive, before
-  its first row lock on a table the exchange reads;
+  of a resource server, an issuer key or a new tenant the instance key
+  exclusive, before its first row lock on a table the exchange reads (a
+  write of an issuer key waits for the key at least 5 s, longer than a
+  finalize transaction may take, and stalls all issuance while it runs);
 - PostgreSQL queues a later shared request behind a waiting exclusive one,
   so a writer waits only for the exchanges already admitted;
 - the finalize transaction sets its own bounds: `lock_timeout` 2 s,
