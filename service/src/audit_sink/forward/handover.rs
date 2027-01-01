@@ -79,6 +79,8 @@ enum DrainFailure {
     Step(StepKind),
     /// The event at this `sequence` cannot be framed.
     Stalled(i64, FrameError),
+    /// The lease was lost, or the policy row holds another digest.
+    Lease,
 }
 
 impl Forwarder {
@@ -181,6 +183,7 @@ impl Forwarder {
             DrainFailure::Read => ("read", None),
             DrainFailure::Step(step) => (step.as_str(), None),
             DrainFailure::Stalled(sequence, reason) => ("stalled", Some((sequence, reason))),
+            DrainFailure::Lease => ("lease_lost", None),
         };
         tracing::error!(
             alert = "audit_sink.previous_drain_failed",
@@ -196,14 +199,19 @@ impl Forwarder {
     }
 
     /// Marks the issuance records a confirmed batch of the drain carried.
-    /// A failure, or a lost lease, only leaves them unmarked: behind the
-    /// reset cursor they are sealed again, for the new sink.
-    async fn mark_drained(&self, delivered: &[Delivered]) {
+    /// A failure only leaves them unmarked: behind the reset cursor they
+    /// are sealed again, for the new sink. `false` when the handover can no
+    /// longer reset (see [`cursor::confirm_drained`]): the drain stops.
+    async fn mark_drained(&self, delivered: &[Delivered]) -> bool {
         if delivered.is_empty() {
-            return;
+            return true;
         }
-        if let Err(error) = cursor::confirm_drained(&self.pool, &self.holder, delivered).await {
-            store_failed(&error, "drain_mark");
+        match cursor::confirm_drained(&self.pool, &self.holder, delivered).await {
+            Ok(held) => held,
+            Err(error) => {
+                store_failed(&error, "drain_mark");
+                true
+            }
         }
     }
 
@@ -239,7 +247,9 @@ impl Forwarder {
                     .await
                     .map_err(DrainFailure::Step)?;
                 *through = sequence;
-                self.mark_drained(&delivered).await;
+                if !self.mark_drained(&delivered).await {
+                    return Err(DrainFailure::Lease);
+                }
             }
             match (stall, last) {
                 (Some((sequence, reason)), _) => {

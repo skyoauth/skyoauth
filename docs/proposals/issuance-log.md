@@ -211,7 +211,10 @@ cursor, so the sealer seals it again and its record and a seal event reach
 the new sink.
 
 A restart at any point therefore finds no skipped seal marked delivered.
-Delivered rows are not sent again.
+One after a drain batch is marked and before the reset leaves the cursor in
+place, so the next drain sends the previous sink that whole group again; the
+marks keep its rows from being sealed again for the new sink. Otherwise
+delivered rows are not sent again.
 
 **A restored database.** The forwarder has no restore handling today. Rows
 written after the backup are gone; the sink still holds those that were
@@ -398,6 +401,9 @@ seal. The forwarder alerts (the conditions below, as settled):
 - the number and age of the undelivered rows with
   `audit_sink.delivery_failed`, and `issuance_record.delivery_stale` while
   the cursor advances and the oldest is more than 5 minutes old.
+
+The alert at half the bound ("When delivery fails") is not part of 5c; it is
+deferred to 5d.
 
 **Conditions of the later parts** (lead, with the owner's acceptance):
 

@@ -78,11 +78,13 @@ const ADVANCE: &str = "UPDATE audit_sink_cursor \
        AND (config_digest IS NULL OR config_digest = $3) \
        AND $3 = (SELECT audit_sink_config_digest FROM instance_security_policy)";
 
-/// Renews the holder's live lease: `$1` the owner, `$2` the TTL in
-/// milliseconds.
-const RENEW: &str = "UPDATE audit_sink_cursor \
-     SET lease_expires_at = now() + $2::bigint * interval '1 millisecond' \
-     WHERE lease_owner = $1 AND lease_expires_at > now()";
+/// Locks the holder's live lease while the policy row holds its digest:
+/// `$1` the owner, `$2` the digest. It does not renew: a handover that can
+/// no longer reset must not keep the next sink waiting longer.
+const HOLD: &str = "SELECT FROM audit_sink_cursor \
+     WHERE lease_owner = $1 AND lease_expires_at > now() \
+       AND $2 = (SELECT audit_sink_config_digest FROM instance_security_policy) \
+     FOR UPDATE";
 
 /// Release: only the holder's own lease.
 const RELEASE: &str = "UPDATE audit_sink_cursor \
@@ -354,21 +356,20 @@ async fn mark(
 }
 
 /// Marks `delivered`, which a handover's drain confirmed to the previous
-/// sink, under the holder's live lease, which it renews. `false`, with
-/// nothing marked, when the lease was lost.
+/// sink, under the holder's live lease. `false`, with nothing marked, when
+/// the lease was lost or the policy row holds another digest.
 pub(super) async fn confirm_drained(
     pool: &PgPool,
     holder: &Holder,
     delivered: &[Delivered],
 ) -> Result<bool, StoreError> {
     let mut transaction = begin(pool, holder.timeouts).await?;
-    let held = sqlx::query(RENEW)
+    let held = sqlx::query(HOLD)
         .bind(&holder.owner)
-        .bind(milliseconds(holder.ttl))
-        .execute(&mut *transaction)
+        .bind(&holder.digest[..])
+        .fetch_optional(&mut *transaction)
         .await?
-        .rows_affected()
-        == 1;
+        .is_some();
     if held {
         mark(&mut transaction, delivered).await?;
     }

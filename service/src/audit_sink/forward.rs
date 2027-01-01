@@ -46,7 +46,7 @@
 //!
 //! # Confirmed delivery
 //!
-//! Per batch (at most 500 events and 1 MiB of frames), the forwarder
+//! Per batch (at most 500 messages and 1 MiB of frames), the forwarder
 //! connects, writes the frames while it watches the read side (anything the
 //! sink sends before our `close_notify` leaves the batch unconfirmed),
 //! flushes, then runs the closing exchange of [`validate()`](fn@super::validate):
@@ -400,6 +400,8 @@ pub struct Forwarder {
     /// When the outage's head line was last logged; `None` outside an
     /// outage.
     outage_logged: Option<Instant>,
+    /// The cycle's failed delivery, reported once the cycle is over.
+    failed: Option<(StepKind, Option<Bound>)>,
     /// When the stale issuance records were last logged.
     stale_logged: Option<Instant>,
     /// Whether, and how, [`validate_then_run`](Self::validate_then_run)
@@ -493,6 +495,7 @@ impl Forwarder {
             status: watch::Sender::new(SinkStatus::configured(validated)),
             standing: None,
             outage_logged: None,
+            failed: None,
             stale_logged: None,
             recording: None,
             kept: None,
@@ -797,14 +800,22 @@ impl Forwarder {
     pub async fn run_once(&mut self) -> Cycle {
         // Started before the acquire is sent, so the lease outlives it.
         let deadline = Instant::now() + self.settings.batch_total;
+        self.failed = None;
         let cycle = match timeout_at(deadline, self.cycle(deadline)).await {
             Ok(cycle) => cycle,
             Err(_) => {
-                let cycle = Cycle::Failed(StepKind::Timeout);
-                self.delivery_failed(StepKind::Timeout, None).await;
-                cycle
+                self.failed = Some((StepKind::Timeout, None));
+                Cycle::Failed(StepKind::Timeout)
             }
         };
+        // The reports read the database outside the deadline: it bounds the
+        // cycle, and a report must not turn its outcome into a timeout.
+        if let Some((step, head)) = self.failed.take() {
+            self.delivery_failed(step, head).await;
+        }
+        if matches!(cycle, Cycle::Forwarded { .. }) {
+            self.alert_stale().await;
+        }
         if !matches!(cycle, Cycle::Failed(_)) {
             self.outage_logged = None;
         }
@@ -902,7 +913,7 @@ impl Forwarder {
         )
         .await
         {
-            self.delivery_failed(step, Some(head)).await;
+            self.failed = Some((step, Some(head)));
             return Cycle::Failed(step);
         }
         if beats {
@@ -922,7 +933,6 @@ impl Forwarder {
             Ok(true) => {
                 self.status
                     .send_modify(|status| status.confirmed(last_sequence, head.sequence));
-                self.alert_stale().await;
                 Cycle::Forwarded {
                     through: last_sequence,
                     events: sent,
@@ -963,7 +973,7 @@ impl Forwarder {
                 cycle
             }
             Err(step) => {
-                self.delivery_failed(step, Some(head)).await;
+                self.failed = Some((step, Some(head)));
                 Cycle::Failed(step)
             }
         }
@@ -1131,14 +1141,20 @@ impl Forwarder {
     }
 
     /// The undelivered issuance records; `None` when there is none, or the
-    /// read failed (the failure being reported is then the news).
+    /// read failed or took longer than a statement may, the pool's
+    /// connection included (the failure being reported is then the news).
     async fn undelivered(&self) -> Option<Undelivered> {
-        let mut transaction = cursor::begin(&self.pool, self.settings.timeouts)
+        let read = async {
+            let mut transaction = cursor::begin(&self.pool, self.settings.timeouts)
+                .await
+                .ok()?;
+            let undelivered = undelivered_records(&mut transaction).await.ok()?;
+            transaction.commit().await.ok()?;
+            undelivered
+        };
+        tokio::time::timeout(self.settings.timeouts.statement, read)
             .await
-            .ok()?;
-        let undelivered = undelivered_records(&mut transaction).await.ok()?;
-        transaction.commit().await.ok()?;
-        undelivered
+            .ok()?
     }
 
     /// After the cursor advanced: alerts issuance records that stay

@@ -372,6 +372,16 @@ async fn an_unconfirmed_batch_and_a_lost_lease_mark_nothing() {
     let Lease::Held(_, bound) = cursor::acquire(pool, holder).await.unwrap() else {
         panic!("the lease is held");
     };
+    // The policy row moved on: nothing is marked, and the lease is not
+    // extended.
+    let expiry = "SELECT lease_expires_at::text FROM audit_sink_cursor";
+    let before: String = sqlx::query_scalar(expiry).fetch_one(pool).await.unwrap();
+    policy(pool, Some([7; 32])).await;
+    assert!(!cursor::confirm_drained(pool, holder, &marks).await.unwrap());
+    let after: String = sqlx::query_scalar(expiry).fetch_one(pool).await.unwrap();
+    assert_eq!(after, before);
+    assert_eq!(delivered(pool).await, Vec::<String>::new());
+    policy(pool, Some(holder.digest)).await;
     run(
         pool,
         "UPDATE audit_sink_cursor SET lease_expires_at = now() - interval '1 second'",
@@ -386,6 +396,39 @@ async fn an_unconfirmed_batch_and_a_lost_lease_mark_nothing() {
     assert!(!cursor::confirm_drained(pool, holder, &marks).await.unwrap());
     assert_eq!(delivered(pool).await, Vec::<String>::new());
     assert_eq!(cursor_row(pool).await.acked_sequence, 0);
+    db.drop().await;
+}
+
+/// The report of the undelivered records, read past the cycle, changes no
+/// outcome: with the records locked, a confirmed batch is forwarded and a
+/// failed one keeps its step and counts once.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_locked_record_table_changes_no_cycles_outcome() {
+    let db = Db::create().await;
+    let pool = db.pool();
+    let fixture = Fixture::load();
+    let behaviours = vec![Behaviour::Clean, Behaviour::NeverReplyToClose];
+    let acceptors = Acceptors::start(&fixture, "server_localhost", behaviours).await;
+    let mut forwarder = ready(pool, &fixture, acceptors.address).await;
+    // The report's read waits longer than the whole cycle may take.
+    forwarder.settings.batch_total = Duration::from_secs(2);
+    forwarder.settings.close = Duration::from_millis(500);
+    forwarder.settings.timeouts.statement = Duration::from_secs(3);
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE issuance_record IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    append(pool, "success").await;
+    assert_eq!(forwarder.run_once().await, forwarded(1, 1, true));
+    append(pool, "success").await;
+    assert_eq!(
+        forwarder.run_once().await,
+        Cycle::Failed(StepKind::PeerSilent)
+    );
+    assert_eq!(forwarder.status().consecutive_failures, 1);
+    lock.rollback().await.unwrap();
     db.drop().await;
 }
 
@@ -469,19 +512,25 @@ async fn a_record_left_undelivered_behind_an_advancing_cursor_is_alerted() {
 async fn the_sealers_look_for_passed_records_uses_its_index() {
     let db = Db::create().await;
     let pool = db.pool();
-    insert(pool, "a", 20_000, AUDIENCE).await;
-    let history = seal_unsealed(pool, "aud_1").await;
-    run(pool, "UPDATE issuance_record SET delivered_at = now()").await;
-    sqlx::query(
-        "UPDATE audit_sink_cursor SET acked_sequence = $1, \
-             acked_hash = (SELECT head_hash FROM audit_chain_head)",
+    // 20,000 delivered records and a backlog of 5,000 above the cursor,
+    // 100 to a seal, written past the triggers. With `id` after
+    // `seal_sequence` in the index and the order, the planner already reads
+    // the delivered history of a table this small.
+    insert(pool, "a", 25_000, AUDIENCE).await;
+    run(pool, "ALTER TABLE issuance_record DISABLE TRIGGER USER").await;
+    run(
+        pool,
+        "UPDATE issuance_record SET seal_sequence = (id - 1) / 100 + 1, \
+             delivered_at = CASE WHEN id <= 20000 THEN now() END",
     )
-    .bind(history)
-    .execute(pool)
-    .await
-    .unwrap();
-    insert(pool, "b", 5_000, AUDIENCE).await;
-    seal_unsealed(pool, "aud_2").await;
+    .await;
+    run(pool, "ALTER TABLE audit_sink_cursor DISABLE TRIGGER USER").await;
+    run(
+        pool,
+        "UPDATE audit_sink_cursor SET acked_sequence = 200, \
+             acked_hash = sha256(''::bytea)",
+    )
+    .await;
     run(pool, "ANALYZE issuance_record").await;
     for (sql, limit) in [(PASSED, 100), (WAITING, 100)] {
         let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
@@ -493,7 +542,8 @@ async fn the_sealers_look_for_passed_records_uses_its_index() {
         .unwrap();
         let plan = plan.join("\n");
         assert!(
-            plan.contains("issuance_record_undelivered_seal_idx"),
+            plan.contains("issuance_record_undelivered_seal_idx")
+                && !plan.contains("issuance_record_seal_sequence_idx"),
             "{plan}"
         );
     }

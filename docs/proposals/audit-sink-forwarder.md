@@ -1095,7 +1095,8 @@ the `issuance` messages of the records it sealed. They count toward the 500
 messages and 1 MiB of a batch, and a group is never split, so a batch with
 nothing yet takes one whole. The transaction that advances the cursor also
 marks those records delivered, and so does each confirmed batch of a
-handover's drain, with no cursor write. A receiver that keeps MSGID `audit`
+handover's drain, with no cursor write; the drain stops (`lease_lost`) once
+the lease is lost or the policy row holds another digest. A receiver that keeps MSGID `audit`
 frames only keeps the chain, without the records.
 
 ## Reconciliation

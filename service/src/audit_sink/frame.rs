@@ -152,7 +152,7 @@ pub(super) fn heartbeat(
 /// `{"batch_size":N,"record":R,"seal_sequence":S}`: `R` the record's
 /// canonical JSON (`record`, which the caller gives canonical), `S` the
 /// `sequence` of the `issuance_record.seal` event that sealed it and `N`
-/// the number of records that event seals.
+/// the number of records sent with that event, at most a seal's 100.
 ///
 /// # Errors
 ///

@@ -81,12 +81,17 @@ macro_rules! passed {
 /// them. The records passed are ordered as [`PASSED`] takes them: unordered,
 /// the planner, which does not know the cursor's value, reads another index
 /// of the undelivered rows and filters the whole backlog.
+///
+/// Both order by `seal_sequence` alone, the one column of `0023`'s partial
+/// index. With `id` after it, in the index or the order, the planner takes
+/// `0022`'s index of every record's `seal_sequence` and filters the whole
+/// delivered history.
 pub(crate) const WAITING: &str = concat!(
     "SELECT count(*) FROM ( \
          (SELECT FROM issuance_record WHERE seal_sequence IS NULL LIMIT $1) \
          UNION ALL (SELECT FROM issuance_record WHERE ",
     passed!(),
-    " ORDER BY seal_sequence, id LIMIT $1)) AS waiting"
+    " ORDER BY seal_sequence LIMIT $1)) AS waiting"
 );
 
 /// The records to seal again, at most `$1`.
@@ -95,7 +100,7 @@ pub(crate) const PASSED: &str = concat!(
     record_columns!(),
     " FROM issuance_record WHERE ",
     passed!(),
-    " ORDER BY seal_sequence, id LIMIT $1 FOR UPDATE SKIP LOCKED"
+    " ORDER BY seal_sequence LIMIT $1 FOR UPDATE SKIP LOCKED"
 );
 
 /// The next records never sealed, at most `$1`.
@@ -167,7 +172,8 @@ impl From<sqlx::Error> for SealError {
 /// [`SealError`]. An error before the commit rolls the transaction back. A
 /// commit that fails leaves its outcome unknown (the server may have
 /// committed before the connection broke): the batch is then sealed whole or
-/// not at all, and the next call takes only unsealed records either way.
+/// not at all, and the next call does not take a sealed batch again before
+/// the sink's cursor has passed its event.
 pub(crate) async fn seal_issuance_records(
     pool: &PgPool,
     ids: &dyn IdGenerator,

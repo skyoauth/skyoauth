@@ -3882,14 +3882,16 @@ one.
 ## What 0023 adds
 
 `0023_issuance_record_undelivered_seal_idx.sql` adds one partial index,
-`issuance_record_undelivered_seal_idx` on `(seal_sequence, id)` of the
+`issuance_record_undelivered_seal_idx` on `(seal_sequence)` of the
 undelivered records (M2 WP19, part 5c). The sealer also takes the records the
 sink's cursor passed without delivering them (`delivered_at IS NULL` and
 `seal_sequence <= audit_sink_cursor.acked_sequence`), and looks every second.
-In an outage the whole backlog is sealed above the cursor, so that look must
-not read it; both of the sealer's queries order by `(seal_sequence, id)`,
-without which the planner, not knowing the cursor's value, filters another
-index of the backlog. No table, column, constraint or grant changes.
+The look must read neither the delivered history nor, in an outage, the
+backlog sealed above the cursor. Both of the sealer's queries order by
+`seal_sequence` alone: unordered, the planner, not knowing the cursor's
+value, filters another index of the backlog, and with `id` added to the
+order or to the index it reads `0022`'s `seal_sequence` index through the
+whole delivered history. No table, column, constraint or grant changes.
 
 ## Stored constraint values
 
