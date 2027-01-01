@@ -402,10 +402,10 @@ mod unix {
     /// A create's file: a delegation grant, its lists and its constraints'
     /// members unsorted, its name escaped otherwise than the service writes
     /// it (the values of the shared pending create).
-    const CREATE_FILE: &str = r#"{"name":"billing-deleg\u0061te","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"delegation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{"region":["eu"],"n":100,"limit":1.5},"max_ttl":300,"valid_until":1798761600123456,"status":"enabled","activation_state":"not_required","allowed_binding_ids":["bnd_9","bnd_1"],"resource_server_ids":["rsrv_2","rsrv_1"]}"#;
+    const CREATE_FILE: &str = r#"{"name":"billing-deleg\u0061te","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"delegation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{"region":["eu"],"n":["100"],"limit":["1.5"]},"max_ttl":300,"valid_until":1798761600123456,"status":"enabled","activation_state":"not_required","allowed_binding_ids":["bnd_9","bnd_1"],"resource_server_ids":["rsrv_2","rsrv_1"]}"#;
 
     /// The grant [`CREATE_FILE`] creates, as the service answers it.
-    const CREATED: &str = r#"{"id":"grnt_1","tenant_id":"ten_a","name":"billing-delegate","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"delegation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{"limit":1.5,"n":100,"region":["eu"]},"max_ttl":300,"valid_until":1798761600123456,"status":"enabled","activation_state":"not_required","allowed_binding_ids":["bnd_1","bnd_9"],"resource_server_ids":["rsrv_1","rsrv_2"],"revision":1}"#;
+    const CREATED: &str = r#"{"id":"grnt_1","tenant_id":"ten_a","name":"billing-delegate","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"delegation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{"limit":["1.5"],"n":["100"],"region":["eu"]},"max_ttl":300,"valid_until":1798761600123456,"status":"enabled","activation_state":"not_required","allowed_binding_ids":["bnd_1","bnd_9"],"resource_server_ids":["rsrv_1","rsrv_2"],"revision":1}"#;
 
     /// The create of a dormant impersonation grant.
     const DORMANT_FILE: &str = r#"{"name":"billing-as-wld","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"impersonation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{},"max_ttl":300,"valid_until":null,"status":"disabled","activation_state":"requires_reapproval","allowed_binding_ids":["bnd_1","bnd_9"],"resource_server_ids":["rsrv_1"]}"#;
@@ -756,7 +756,10 @@ mod unix {
                                 r#""default_scopes":["orders:read"]"#,
                                 r#""default_scopes":null"#,
                             ),
-                            (r#"{"limit":1.5,"n":100,"region":["eu"]}"#, r#"{"n":100.0}"#),
+                            (
+                                r#"{"limit":["1.5"],"n":["100"],"region":["eu"]}"#,
+                                r#"{"n":100.0}"#,
+                            ),
                             (r#""max_ttl":300"#, r#""max_ttl":60"#),
                             (r#""valid_until":1798761600123456"#, r#""valid_until":null"#),
                         ],
@@ -842,7 +845,7 @@ mod unix {
         mode: \"delegation\"\n\
         scopes: [\"orders:read\",\"orders:write\"]\n\
         default_scopes: [\"orders:read\"]\n\
-        resource_constraints: {\"limit\":1.5,\"n\":100,\"region\":[\"eu\"]}\n\
+        resource_constraints: {\"limit\":[\"1.5\"],\"n\":[\"100\"],\"region\":[\"eu\"]}\n\
         max_ttl: 300\n\
         valid_until: 1798761600123456\n\
         status: \"enabled\"\n\

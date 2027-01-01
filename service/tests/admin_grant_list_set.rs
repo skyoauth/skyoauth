@@ -223,7 +223,7 @@ fn seed_grant(
         mode: GrantMode::Direct,
         scopes: strings(&["read"]),
         default_scopes: Some(strings(&["read"])),
-        resource_constraints: object(json!({"version": 1})),
+        resource_constraints: object(json!({"version": ["1"]})),
         max_ttl: 300,
         valid_until: None,
         status,
@@ -387,7 +387,7 @@ async fn seeded_with(bootstrap: bool) -> (TestDb, PgPool) {
                 tenant_id: tenant.into(),
                 name: format!("service-{id}"),
                 max_scopes: strings(&["read"]),
-                max_resource_constraints: object(json!({"version": 1})),
+                max_resource_constraints: object(json!({"version": ["1"]})),
                 resource_server_ids: strings(&[audience]),
                 status: Status::Enabled,
             },
@@ -1964,7 +1964,7 @@ async fn a_create_takes_at_most_1024_members_a_set() {
     let service_input = |audiences: &[String]| ServiceCreate {
         name: "big-service".into(),
         max_scopes: strings(&["read"]),
-        max_resource_constraints: object(json!({"version": 1})),
+        max_resource_constraints: object(json!({"version": ["1"]})),
         resource_server_ids: audiences.to_vec(),
         status: Status::Enabled,
     };

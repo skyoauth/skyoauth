@@ -33,6 +33,24 @@ pub(super) const MAX_DIMENSION_NAME_BYTES: usize = 255;
 /// (identity-registry IR-141).
 const ENVELOPE_MEMBERS: [&str; 2] = ["version", "authorization"];
 
+/// `value` as a list of strings, or `None` when it is not one: the rule for
+/// every member of a grant's `resource_constraints` and of a service
+/// identity's `max_resource_constraints`. The exchange's authority read
+/// (`persistence::registry`'s `authority` module) takes a row with another
+/// member for one the core cannot hold; the writers refuse to write one
+/// ([`is_constraint_values`]).
+pub(crate) fn string_list(value: &Value) -> Option<Vec<&str>> {
+    value.as_array()?.iter().map(Value::as_str).collect()
+}
+
+/// Whether every member of `constraints` is a list of strings
+/// ([`string_list`]). Member names are not checked against a schema.
+pub(super) fn is_constraint_values(constraints: &Map<String, Value>) -> bool {
+    constraints
+        .values()
+        .all(|values| string_list(values).is_some())
+}
+
 /// Whether `versions` is a resource server's `constraint_versions` in the
 /// form of the module docs.
 pub(super) fn is_server_schema(versions: &[Value]) -> bool {
@@ -149,6 +167,30 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn constraint_values_are_lists_of_strings() {
+        let is = |value: Value| is_constraint_values(value.as_object().unwrap());
+        for taken in [
+            json!({}),
+            json!({"env": []}),
+            json!({"projects": ["b", "a", "a"], "": [""]}),
+        ] {
+            assert!(is(taken.clone()), "{taken}");
+        }
+        for refused in [
+            json!({"env": "prod"}),
+            json!({"env": null}),
+            json!({"env": 1}),
+            json!({"env": {}}),
+            json!({"env": [1]}),
+            json!({"env": [null]}),
+            json!({"env": [["prod"]]}),
+            json!({"env": ["prod"], "version": 1}),
+        ] {
+            assert!(!is(refused.clone()), "{refused}");
+        }
+    }
 
     fn list(value: Value) -> Vec<Value> {
         match value {

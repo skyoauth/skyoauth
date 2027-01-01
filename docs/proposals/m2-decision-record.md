@@ -67,6 +67,10 @@ crypto agility are M2 scope, "in case we need ML-DSA and friends"; and U11:
 the `cryptoki` 0.12 crate, with `softhsm2` in CI for tests, for the PKCS#11
 signer adapter of the remote client (not an M2 work package).
 
+The owner approved, on 2027-01-01 (relayed by the lead), the exchange role's
+`INSERT` of policy snapshot columns on `policy_revision`, a departure from
+the Q-roles matrix ([runtime-role split](runtime-role-split.md), section 4).
+
 Consequence of U3: from a standby promotion until the redeploy mounts the
 promoted key, no replica can sign, and `/oauth/token` answers as unavailable
 (OQ-ERR-7 below). Promotion itself is never refused (T20.2).

@@ -224,7 +224,7 @@ fn seed_grant(tenant_id: &str, id: &str, status: Status) -> NewServiceGrant {
         mode: GrantMode::Direct,
         scopes: strings(&["read"]),
         default_scopes: Some(strings(&["read"])),
-        resource_constraints: object(json!({"version": 1})),
+        resource_constraints: object(json!({"version": ["1"]})),
         max_ttl: 300,
         valid_until: Some(UNIX_EPOCH + Duration::from_micros(T0 + 1_000_000)),
         status,
@@ -373,7 +373,7 @@ async fn seeded_with(bootstrap: bool) -> (TestDb, PgPool) {
                 tenant_id: tenant.into(),
                 name: format!("service-{id}"),
                 max_scopes: strings(&["read"]),
-                max_resource_constraints: object(json!({"version": 1})),
+                max_resource_constraints: object(json!({"version": ["1"]})),
                 resource_server_ids: strings(&[audience]),
                 status: Status::Enabled,
             },
@@ -651,7 +651,7 @@ fn service_create(name: &str) -> ServiceCreate {
     ServiceCreate {
         name: name.into(),
         max_scopes: strings(&["read"]),
-        max_resource_constraints: object(json!({"version": 1})),
+        max_resource_constraints: object(json!({"version": ["1"]})),
         resource_server_ids: strings(&["rs_1"]),
         status: Status::Enabled,
     }
@@ -1821,8 +1821,9 @@ async fn a_grant_a_policy_snapshot_names_is_not_deleted() {
 
 /// A disable-only grant update compares the stored columns as the
 /// registry stores them: a `valid_until` with sub-microsecond digits that
-/// floor to the stored value and a constraint `1.0` for a stored `1` are
-/// the same, so the update applies directly with the gate on; a
+/// floor to the stored value and a constraint `1.0` for a stored `1` (a
+/// grant stored before the constraint value check) are the same, so the
+/// update applies directly with the gate on; a
 /// `valid_until` a microsecond later, another `max_ttl`, other default
 /// scopes, scopes, constraints or name make it widening: it goes pending,
 /// its plan's `changed` naming that member and the status, and writes no
@@ -1879,7 +1880,7 @@ async fn a_disable_only_grant_update_compares_as_stored() {
         ),
         (
             ServiceGrantChanges {
-                resource_constraints: object(json!({"version": 2})),
+                resource_constraints: object(json!({"version": ["2"]})),
                 ..disable.clone()
             },
             "resource_constraints",
@@ -1928,6 +1929,21 @@ async fn a_disable_only_grant_update_compares_as_stored() {
         assert_eq!(changed, json!(expected), "{member}");
     }
     assert_eq!(grant_rows(snapshot(&pool).await), grant_rows(before));
+    // The constraint `1` is stored before the constraint value check (the
+    // registry's writer does not check it), at revision 2: no write here
+    // takes a number.
+    let stored = registry::test_support::update_service_grant(
+        &pool,
+        "ten_a",
+        "grt_1",
+        1,
+        &ServiceGrantChanges {
+            resource_constraints: object(json!({"version": 1})),
+            ..grant_changes(&stored)
+        },
+    )
+    .await
+    .unwrap();
     let same = ServiceGrantChanges {
         valid_until: Some(stored.valid_until.unwrap() + Duration::from_nanos(999)),
         resource_constraints: object(json!({"version": 1.0})),
@@ -1935,7 +1951,7 @@ async fn a_disable_only_grant_update_compares_as_stored() {
     };
     let mut tx = pool.begin().await.unwrap();
     let Gated::Applied(done) =
-        admin::update_service_grant(&mut tx, &r, ("ten_a", "grt_1", 1), &same, false)
+        admin::update_service_grant(&mut tx, &r, ("ten_a", "grt_1", 2), &same, false)
             .await
             .unwrap()
     else {
@@ -1947,6 +1963,334 @@ async fn a_disable_only_grant_update_compares_as_stored() {
         ("service_grant.disable", "success")
     );
     assert_eq!(done.row.valid_until, stored.valid_until);
+    db.drop([pool]).await;
+}
+
+/// The refusal of a constraint value that is not a list of strings.
+const NOT_STRING_LISTS: &str = "Registry(Invariant { kind: Check, constraint: None })";
+
+/// Constraints with a member that is not a list of strings.
+fn not_string_lists() -> [Value; 6] {
+    [
+        json!({"version": 1}),
+        json!({"version": "1"}),
+        json!({"version": null}),
+        json!({"version": {}}),
+        json!({"version": ["1"], "env": [1]}),
+        json!({"env": [["prod"]]}),
+    ]
+}
+
+/// A service identity's `max_resource_constraints` or a grant's
+/// `resource_constraints` with a member that is not a list of strings is
+/// refused by the create and the update, `Invariant { kind: Check }` with
+/// no constraint: a service identity's update whatever its status, a
+/// grant's create enabled, disabled or dormant and its update an enable, a
+/// rename or a disable that also changes the constraints, with the gate off
+/// and on, acknowledged or not. Nothing is written or queued and no ID is
+/// taken.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_constraint_value_not_a_list_of_strings_is_refused() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(58);
+    let r = request(KEY_TRUST_A, &ids);
+    let svc_1 = identity(&pool, "svc_1").await;
+    let grt_1 = grant(&pool, "grt_1").await;
+    let grt_off2 = grant(&pool, "grt_off2").await;
+    for gate in [false, true] {
+        set_policy(&pool, gate, false).await;
+        let before = snapshot(&pool).await;
+        for value in not_string_lists() {
+            let constraints = object(value.clone());
+            let mut tx = pool.begin().await.unwrap();
+            let new = ServiceCreate {
+                max_resource_constraints: constraints.clone(),
+                ..service_create("bad")
+            };
+            refused(
+                admin::create_service_principal(&mut tx, &r, "ten_a", &new).await,
+                NOT_STRING_LISTS,
+            );
+            for status in [Status::Enabled, Status::Disabled] {
+                let changes = ServiceIdentityChanges {
+                    max_resource_constraints: constraints.clone(),
+                    status,
+                    ..identity_changes(&svc_1)
+                };
+                refused(
+                    admin::update_service_identity(&mut tx, &r, "ten_a", "svc_1", 1, &changes)
+                        .await,
+                    NOT_STRING_LISTS,
+                );
+            }
+            for acknowledge in [true, false] {
+                for new in [
+                    grant_create("bad", Status::Enabled),
+                    grant_create("bad", Status::Disabled),
+                    dormant_create("bad"),
+                ] {
+                    let new = GrantCreate {
+                        resource_constraints: constraints.clone(),
+                        ..new
+                    };
+                    refused(
+                        admin::create_service_grant(&mut tx, &r, "ten_a", &new, acknowledge).await,
+                        NOT_STRING_LISTS,
+                    );
+                }
+                for (target, row, status, name) in [
+                    ("grt_1", &grt_1, Status::Enabled, "grant-grt_1"),
+                    ("grt_1", &grt_1, Status::Enabled, "renamed"),
+                    ("grt_1", &grt_1, Status::Disabled, "grant-grt_1"),
+                    ("grt_off2", &grt_off2, Status::Enabled, "grant-grt_off2"),
+                ] {
+                    let changes = ServiceGrantChanges {
+                        name: name.into(),
+                        resource_constraints: constraints.clone(),
+                        status,
+                        ..grant_changes(row)
+                    };
+                    refused(
+                        admin::update_service_grant(
+                            &mut tx,
+                            &r,
+                            ("ten_a", target, 1),
+                            &changes,
+                            acknowledge,
+                        )
+                        .await,
+                        NOT_STRING_LISTS,
+                    );
+                }
+            }
+            tx.commit().await.unwrap();
+            assert_eq!(snapshot(&pool).await, before, "{value}");
+        }
+    }
+    no_id_taken(&ids, 58);
+    db.drop([pool]).await;
+}
+
+/// A service identity or a grant stored with a constraint value that is
+/// not a list of strings (before the check; seeded through the registry's
+/// writers, which do not check it) can always be disabled: by the short
+/// disable and by an update that changes only the status, to `disabled`,
+/// each keeping the stored value, with the gate on for the grant. Any other
+/// update of it, an enable or a rename, is refused and writes nothing;
+/// an update that also gives lists of strings repairs it.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_stored_constraint_value_not_a_list_of_strings_can_be_disabled_and_repaired() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(59);
+    let r = request(KEY_TRUST_A, &ids);
+    let stored_value = object(json!({"version": 1, "env": "prod"}));
+    let repaired = object(json!({"version": ["1"], "env": ["prod"]}));
+
+    // The service identity `svc_1`, at revision 2.
+    let svc_1 = registry::test_support::update_service_identity(
+        &pool,
+        "ten_a",
+        "svc_1",
+        1,
+        &ServiceIdentityChanges {
+            max_resource_constraints: stored_value.clone(),
+            ..identity_changes(&identity(&pool, "svc_1").await)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(svc_1.revision, 2);
+    let before = snapshot(&pool).await;
+    let mut tx = pool.begin().await.unwrap();
+    for changes in [
+        ServiceIdentityChanges {
+            name: "renamed".into(),
+            ..identity_changes(&svc_1)
+        },
+        ServiceIdentityChanges {
+            max_scopes: vec![],
+            ..identity_changes(&svc_1)
+        },
+    ] {
+        refused(
+            admin::update_service_identity(&mut tx, &r, "ten_a", "svc_1", 2, &changes).await,
+            NOT_STRING_LISTS,
+        );
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(snapshot(&pool).await, before);
+    let mut tx = pool.begin().await.unwrap();
+    let disable = ServiceIdentityChanges {
+        status: Status::Disabled,
+        ..identity_changes(&svc_1)
+    };
+    let done = admin::update_service_identity(&mut tx, &r, "ten_a", "svc_1", 2, &disable)
+        .await
+        .unwrap();
+    assert_eq!(done.event.action, "service_identity.disable");
+    let done = admin::disable_service_identity(&mut tx, &r, "ten_a", "svc_1", 3)
+        .await
+        .unwrap();
+    assert_eq!(done.event.action, "service_identity.disable");
+    tx.commit().await.unwrap();
+    let disabled = identity(&pool, "svc_1").await;
+    assert_eq!(
+        (
+            disabled.status,
+            &disabled.max_resource_constraints,
+            disabled.revision
+        ),
+        (Status::Disabled, &stored_value, 4)
+    );
+    let before = snapshot(&pool).await;
+    let mut tx = pool.begin().await.unwrap();
+    for changes in [
+        ServiceIdentityChanges {
+            status: Status::Enabled,
+            ..identity_changes(&disabled)
+        },
+        ServiceIdentityChanges {
+            name: "renamed".into(),
+            ..identity_changes(&disabled)
+        },
+    ] {
+        refused(
+            admin::update_service_identity(&mut tx, &r, "ten_a", "svc_1", 4, &changes).await,
+            NOT_STRING_LISTS,
+        );
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(snapshot(&pool).await, before);
+    let mut tx = pool.begin().await.unwrap();
+    let repair = ServiceIdentityChanges {
+        status: Status::Enabled,
+        max_resource_constraints: repaired.clone(),
+        ..identity_changes(&disabled)
+    };
+    let done = admin::update_service_identity(&mut tx, &r, "ten_a", "svc_1", 4, &repair)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        (
+            done.row.status,
+            &done.row.max_resource_constraints,
+            done.row.revision
+        ),
+        (Status::Enabled, &repaired, 5)
+    );
+
+    // The grant `grt_1`, at revision 2, with the gate on.
+    set_policy(&pool, true, false).await;
+    let grt_1 = registry::test_support::update_service_grant(
+        &pool,
+        "ten_a",
+        "grt_1",
+        1,
+        &ServiceGrantChanges {
+            resource_constraints: stored_value.clone(),
+            ..grant_changes(&grant(&pool, "grt_1").await)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(grt_1.revision, 2);
+    let before = snapshot(&pool).await;
+    let mut tx = pool.begin().await.unwrap();
+    let rename = ServiceGrantChanges {
+        name: "renamed".into(),
+        ..grant_changes(&grt_1)
+    };
+    refused(
+        admin::update_service_grant(&mut tx, &r, ("ten_a", "grt_1", 2), &rename, ACK).await,
+        NOT_STRING_LISTS,
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(snapshot(&pool).await, before);
+    let mut tx = pool.begin().await.unwrap();
+    let disable = ServiceGrantChanges {
+        status: Status::Disabled,
+        ..grant_changes(&grt_1)
+    };
+    let Gated::Applied(done) =
+        admin::update_service_grant(&mut tx, &r, ("ten_a", "grt_1", 2), &disable, false)
+            .await
+            .unwrap()
+    else {
+        panic!("a disable-only update applies directly");
+    };
+    assert_eq!(
+        (done.event.action.as_str(), done.event.outcome.as_str()),
+        ("service_grant.disable", "success")
+    );
+    let done = admin::disable_service_grant(&mut tx, &r, "ten_a", "grt_1", 3)
+        .await
+        .unwrap();
+    assert_eq!(done.event.action, "service_grant.disable");
+    tx.commit().await.unwrap();
+    let disabled = grant(&pool, "grt_1").await;
+    assert_eq!(
+        (
+            disabled.status,
+            &disabled.resource_constraints,
+            disabled.revision
+        ),
+        (Status::Disabled, &stored_value, 4)
+    );
+    let before = snapshot(&pool).await;
+    let mut tx = pool.begin().await.unwrap();
+    for acknowledge in [true, false] {
+        for changes in [
+            ServiceGrantChanges {
+                status: Status::Enabled,
+                ..grant_changes(&disabled)
+            },
+            ServiceGrantChanges {
+                name: "renamed".into(),
+                ..grant_changes(&disabled)
+            },
+        ] {
+            refused(
+                admin::update_service_grant(
+                    &mut tx,
+                    &r,
+                    ("ten_a", "grt_1", 4),
+                    &changes,
+                    acknowledge,
+                )
+                .await,
+                NOT_STRING_LISTS,
+            );
+        }
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(snapshot(&pool).await, before);
+    set_policy(&pool, false, false).await;
+    let mut tx = pool.begin().await.unwrap();
+    let repair = ServiceGrantChanges {
+        status: Status::Enabled,
+        resource_constraints: repaired.clone(),
+        ..grant_changes(&disabled)
+    };
+    let Gated::Applied(done) =
+        admin::update_service_grant(&mut tx, &r, ("ten_a", "grt_1", 4), &repair, ACK)
+            .await
+            .unwrap()
+    else {
+        panic!("with the gate off an update applies");
+    };
+    tx.commit().await.unwrap();
+    assert_eq!(
+        (
+            done.row.status,
+            &done.row.resource_constraints,
+            done.row.revision
+        ),
+        (Status::Enabled, &repaired, 5)
+    );
+    assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
 

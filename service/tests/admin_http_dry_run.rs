@@ -1303,7 +1303,7 @@ async fn each_dry_run_previews_its_writes_rows() {
             routes::SERVICES,
             &fill(routes::SERVICES, &["ten_a"]),
             json!({"name": "svc-new", "max_scopes": ["read"],
-                   "max_resource_constraints": {"region": "eu"},
+                   "max_resource_constraints": {"region": ["eu"]},
                    "resource_server_ids": ["rs_1"], "status": "enabled"}),
         )
         .await;
@@ -1314,7 +1314,7 @@ async fn each_dry_run_previews_its_writes_rows() {
             routes::SERVICE,
             &fill(routes::SERVICE, &["ten_a", &service_id]),
             json!({"name": "svc-new-2", "max_scopes": ["read"],
-                   "max_resource_constraints": {"region": "us"}, "status": "enabled",
+                   "max_resource_constraints": {"region": ["us"]}, "status": "enabled",
                    "expected_revision": revision(&service)}),
         )
         .await;

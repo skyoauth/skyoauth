@@ -57,11 +57,11 @@ const GRANTS: &str = "/admin/v1/tenants/ten_a/grants";
 
 /// A create's file: a delegation grant, its lists and its constraints'
 /// members unsorted (the values of the shared pending create).
-const CREATE_FILE: &str = r#"{"name":"billing-delegate","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"delegation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{"region":["eu"],"n":100,"limit":1.5},"max_ttl":300,"valid_until":1798761600123456,"status":"enabled","activation_state":"not_required","allowed_binding_ids":["bnd_9","bnd_1"],"resource_server_ids":["rsrv_2","rsrv_1"]}"#;
+const CREATE_FILE: &str = r#"{"name":"billing-delegate","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"delegation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{"region":["eu"],"n":["100"],"limit":["1.5"]},"max_ttl":300,"valid_until":1798761600123456,"status":"enabled","activation_state":"not_required","allowed_binding_ids":["bnd_9","bnd_1"],"resource_server_ids":["rsrv_2","rsrv_1"]}"#;
 
 /// The grant [`CREATE_FILE`] creates, as the service answers it (the
 /// shared fixture's `grant`): its lists sorted.
-const CREATED: &str = r#"{"id":"grnt_1","tenant_id":"ten_a","name":"billing-delegate","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"delegation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{"limit":1.5,"n":100,"region":["eu"]},"max_ttl":300,"valid_until":1798761600123456,"status":"enabled","activation_state":"not_required","allowed_binding_ids":["bnd_1","bnd_9"],"resource_server_ids":["rsrv_1","rsrv_2"],"revision":1}"#;
+const CREATED: &str = r#"{"id":"grnt_1","tenant_id":"ten_a","name":"billing-delegate","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"delegation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{"limit":["1.5"],"n":["100"],"region":["eu"]},"max_ttl":300,"valid_until":1798761600123456,"status":"enabled","activation_state":"not_required","allowed_binding_ids":["bnd_1","bnd_9"],"resource_server_ids":["rsrv_1","rsrv_2"],"revision":1}"#;
 
 /// The create of a dormant impersonation grant.
 const DORMANT_FILE: &str = r#"{"name":"billing-as-wld","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"impersonation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{},"max_ttl":300,"valid_until":null,"status":"disabled","activation_state":"requires_reapproval","allowed_binding_ids":["bnd_1","bnd_9"],"resource_server_ids":["rsrv_1"]}"#;
@@ -168,7 +168,7 @@ fn shared_plan(name: &str) -> String {
 
 /// `grnt_1` at revision 4 as a plan holds it (the shared pending audience
 /// addition's).
-const PLANNED: &str = r#"{"activation_state":"not_required","actor_principal_id":"wld_1","allowed_binding_ids":["bnd_1","bnd_9"],"default_scopes":["orders:read"],"id":"grnt_1","max_ttl":300,"mode":"delegation","name":"billing-delegate","resource_constraints":"{\"limit\":1.5,\"n\":100,\"region\":[\"eu\"]}","resource_server_ids":["rsrv_1","rsrv_2"],"revision":4,"scopes":["orders:read","orders:write"],"status":"enabled","target_service_id":"svc_1","tenant_id":"ten_a","valid_until":1798761600123456}"#;
+const PLANNED: &str = r#"{"activation_state":"not_required","actor_principal_id":"wld_1","allowed_binding_ids":["bnd_1","bnd_9"],"default_scopes":["orders:read"],"id":"grnt_1","max_ttl":300,"mode":"delegation","name":"billing-delegate","resource_constraints":"{\"limit\":[\"1.5\"],\"n\":[\"100\"],\"region\":[\"eu\"]}","resource_server_ids":["rsrv_1","rsrv_2"],"revision":4,"scopes":["orders:read","orders:write"],"status":"enabled","target_service_id":"svc_1","tenant_id":"ten_a","valid_until":1798761600123456}"#;
 
 /// The plan of the pending delete of `grnt_1` at 4 (disabled, as the
 /// service deletes only a disabled grant).
@@ -313,7 +313,10 @@ fn applied_writes() -> Vec<(
                         r#""default_scopes":["orders:read"]"#,
                         r#""default_scopes":null"#,
                     ),
-                    (r#"{"limit":1.5,"n":100,"region":["eu"]}"#, r#"{"n":100.0}"#),
+                    (
+                        r#"{"limit":["1.5"],"n":["100"],"region":["eu"]}"#,
+                        r#"{"n":100.0}"#,
+                    ),
                     (r#""max_ttl":300"#, r#""max_ttl":60"#),
                     (r#""valid_until":1798761600123456"#, r#""valid_until":null"#),
                 ],

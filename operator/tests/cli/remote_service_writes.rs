@@ -377,7 +377,7 @@ mod unix {
 
     // The shared bodies read here: `service` (`svc_1` of `ten_a`, enabled
     // at revision 1, scopes `orders:read` and `orders:write`, constraints
-    // `{"limit":1.5,"n":100,"region":["eu","us"]}`, audiences `rsrv_1` and
+    // `{"limit":["1.5"],"n":["100"],"region":["eu","us"]}`, audiences `rsrv_1` and
     // `rsrv_2`, as a create answers it) and `service_unrendered` (`svc_1`
     // disabled at revision 4, its constraints `null` and no audience, as
     // the short disable and an audience removal can answer it).
@@ -387,12 +387,12 @@ mod unix {
 
     /// A create's file of the shared service: its name escaped otherwise
     /// than the service writes it, the constraints' members in another
-    /// order and a number in another form, the audiences unsorted.
-    const CREATE_FILE: &str = r#"{"name":"bill\u0069ng","max_scopes":["orders:read","orders:write"],"max_resource_constraints":{"region":["eu","us"],"n":100,"limit":15e-1},"resource_server_ids":["rsrv_2","rsrv_1"],"status":"enabled"}"#;
+    /// order and a string escaped otherwise, the audiences unsorted.
+    const CREATE_FILE: &str = r#"{"name":"bill\u0069ng","max_scopes":["orders:read","orders:write"],"max_resource_constraints":{"region":["eu","us"],"n":["100"],"limit":["1\u002e5"]},"resource_server_ids":["rsrv_2","rsrv_1"],"status":"enabled"}"#;
 
     /// An update's file: the shared service's name, scopes, constraints
     /// and status.
-    const UPDATE_FILE: &str = r#"{"name":"billing","max_scopes":["orders:read","orders:write"],"max_resource_constraints":{"limit":1.5,"n":100,"region":["eu","us"]},"status":"enabled"}"#;
+    const UPDATE_FILE: &str = r#"{"name":"billing","max_scopes":["orders:read","orders:write"],"max_resource_constraints":{"limit":["1.5"],"n":["100"],"region":["eu","us"]},"status":"enabled"}"#;
 
     /// The short disable, as an update's file.
     const SHORT_FILE: &str = r#"{"status":"disabled"}"#;
@@ -621,7 +621,7 @@ mod unix {
         tenant_id: \"ten_a\"\n\
         name: \"billing\"\n\
         max_scopes: [\"orders:read\",\"orders:write\"]\n\
-        max_resource_constraints: {\"limit\":1.5,\"n\":100,\"region\":[\"eu\",\"us\"]}\n\
+        max_resource_constraints: {\"limit\":[\"1.5\"],\"n\":[\"100\"],\"region\":[\"eu\",\"us\"]}\n\
         resource_server_ids: [\"rsrv_1\",\"rsrv_2\"]\n\
         status: \"enabled\"\n\
         revision: 1\n\
@@ -634,7 +634,7 @@ mod unix {
     // removal not a `DELETE` of the resource server's path with the
     // revision alone; the applied service printed in another form, `--json`
     // ignored; a create's constraints compared as text (members in another
-    // order, a number in another form) or its audiences unsorted; the short
+    // order, a string escaped otherwise) or its audiences unsorted; the short
     // disable's or a removal's `null` constraints refused.
     #[test]
     fn each_service_write_sends_its_body_and_prints_its_answer() {
@@ -1203,15 +1203,24 @@ mod unix {
                     r#"["orders:write","orders:read"]"#,
                 )),
             ),
-            (&CREATE, made(&first.replace(r#""n":100"#, r#""n":101"#))),
-            (&CREATE, made(&first.replace(r#""n":100"#, r#""n":100.5"#))),
             (
                 &CREATE,
-                made(&first.replace(r#""limit":1.5,"#, r#""limit":1.5,"m":1,"#)),
+                made(&first.replace(r#""n":["100"]"#, r#""n":["101"]"#)),
             ),
             (
                 &CREATE,
-                made(&first.replace(r#"{"limit":1.5,"n":100,"region":["eu","us"]}"#, "null")),
+                made(&first.replace(r#""n":["100"]"#, r#""n":[100]"#)),
+            ),
+            (
+                &CREATE,
+                made(&first.replace(r#""limit":["1.5"],"#, r#""limit":["1.5"],"m":["1"],"#)),
+            ),
+            (
+                &CREATE,
+                made(&first.replace(
+                    r#"{"limit":["1.5"],"n":["100"],"region":["eu","us"]}"#,
+                    "null",
+                )),
             ),
             (
                 &CREATE,
@@ -1225,7 +1234,7 @@ mod unix {
             (&UPDATE, ok(&at_2.replace(r#""enabled""#, r#""disabled""#))),
             (
                 &UPDATE,
-                ok(&at_2.replace(r#""limit":1.5"#, r#""limit":2.5"#)),
+                ok(&at_2.replace(r#""limit":["1.5"]"#, r#""limit":["2.5"]"#)),
             ),
             (&UPDATE, ok(&at_2.replace("svc_1", "svc_2"))),
             (&SHORT, ok(&at_4)),
@@ -1307,11 +1316,11 @@ mod unix {
             (
                 &CREATE,
                 CREATE_FILE.replace(
-                    r#"{"region":["eu","us"],"n":100,"limit":15e-1}"#,
+                    r#"{"region":["eu","us"],"n":["100"],"limit":["1\u002e5"]}"#,
                     r#"["eu"]"#,
                 ),
             ),
-            (&CREATE, CREATE_FILE.replace("15e-1", "1e400")),
+            (&CREATE, CREATE_FILE.replace(r#"["1\u002e5"]"#, "1e400")),
             (&CREATE, CREATE_FILE.replace(r#","status":"enabled""#, "")),
             (
                 &UPDATE,
