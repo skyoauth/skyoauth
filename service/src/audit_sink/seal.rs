@@ -23,7 +23,8 @@
 //! forwarder holds the sink's lease (none passed validation, a handover was
 //! refused, or the digest differs), at once and every
 //! [`SealTask::HALF_BOUND_INTERVAL`], when the undelivered records are at
-//! half the issuance bound. While a lease is live its holder raises it.
+//! half the issuance bound. While a lease is live its holder raises it. A
+//! failed look raises `issuance_record.backlog_check_failed`.
 
 use std::{future::Future, time::Duration};
 
@@ -120,15 +121,17 @@ pub(super) fn alert_half_bound(undelivered: &Undelivered, bound: &IssuanceBound)
     true
 }
 
-/// [`alert_half_bound`] for a backlog no forwarder's lease covers. A failed
-/// read is a WARN.
+/// [`alert_half_bound`] for a backlog no forwarder's lease covers.
 pub(super) async fn alert_unheld_backlog(pool: &PgPool, bound: &IssuanceBound) {
     match unheld_undelivered_records(pool).await {
         Ok(Some(undelivered)) => {
             alert_half_bound(&undelivered, bound);
         }
         Ok(None) => {}
-        Err(err) => tracing::warn!("the undelivered issuance records could not be read: {err}"),
+        Err(err) => tracing::error!(
+            alert = "issuance_record.backlog_check_failed",
+            "the undelivered issuance records could not be read: {err}"
+        ),
     }
 }
 

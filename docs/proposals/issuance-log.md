@@ -414,8 +414,9 @@ forwarder that holds the lease raises `issuance_record.backlog_half_bound`,
 every 60 seconds while it lasts, with the undelivered rows' number and age
 and the bound's, when either is at half of it. While no lease is live (no
 sink, none validated, a refused handover, a digest that differs), the sealing
-task of every server raises it instead, at once and every 60 seconds. Both
-use the default bound until WP6 gives the server a setting for it.
+task of every server raises it instead, at once and every 60 seconds (a
+failed look raises `issuance_record.backlog_check_failed`). Both use the
+default bound until WP6 gives the server a setting for it.
 
 **Conditions of the later parts** (lead, with the owner's acceptance):
 
@@ -435,10 +436,12 @@ use the default bound until WP6 gives the server a setting for it.
 4. No production record is inserted until sealing and delivery are in and
    every forwarder older than them has drained.
 5. Alerts: the oldest undelivered row some minutes old while the cursor
-   advances; the half-bound alert from the lease holder only; a signing
-   replica whose start writes a null sink digest stops issuance on every
-   replica (the writer reads the row, not the process), which is documented
-   and has an alert of its own.
+   advances; the half-bound alert from the lease holder while a lease is
+   live, else from every server's sealing task (one per replica a minute)
+   (the lead's amendment with part 5d, not the owner's; it replaces "from
+   the lease holder only"); a signing replica whose start writes a null sink
+   digest stops issuance on every replica (the writer reads the row, not the
+   process), which is documented and has an alert of its own.
 6. Receiver rules: a group whose digest does not match, or a duplicate
    group, is alerted; `id`s need not be contiguous. After a prune or a
    reseal the sink, not the database, is the authority for what was
