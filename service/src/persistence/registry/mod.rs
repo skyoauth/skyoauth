@@ -18,7 +18,9 @@
 //! tenant's advisory locks, and [`resolve_policy_revision`] resolves or
 //! writes its policy snapshot and reads it back, both in the caller's
 //! finalize transaction (M2 WP6; see their modules, which say how the
-//! writers here wait). Like [`bootstrap_instance`] they run
+//! writers here wait); [`record_issuance`] inserts the token's signature
+//! issuance record there, under the backlog bound (M2 WP19; `0022`; see its
+//! module). Like [`bootstrap_instance`] they run
 //! several statements, in a caller
 //! [`Transaction`](sqlx::Transaction). The operator identities,
 //! credentials and role bindings of `0005` have their own functions (the
@@ -483,6 +485,7 @@ mod event_actions;
 mod events;
 mod grant;
 mod instance;
+mod issuance_record;
 mod issuer_key;
 pub mod mirror;
 mod model;
@@ -651,6 +654,10 @@ use operator::insert_admin_credential;
 pub use authority::{AuthorityError, AuthorityKeys, UploadedKey, read_authority};
 pub(crate) use authority_lock::{AuthorityScope, lock_authority_write};
 pub(crate) use grant::binding_profiles_of_source;
+pub use issuance_record::{
+    Backlog, GithubRun, IssuanceBound, IssuanceRecordError, NewIssuanceRecord, SEAL_BATCH,
+    record_issuance,
+};
 pub(crate) use operator::{
     create_admin_credential, create_admin_identity, create_admin_role_binding,
     disable_enabled_admin_identity, lock_active_security_admin, revoke_unrevoked_admin_credential,

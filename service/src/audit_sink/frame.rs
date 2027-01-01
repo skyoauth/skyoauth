@@ -24,6 +24,11 @@ const AFTER_TIMESTAMP: &str = " - skyoauth - audit - ";
 /// As [`AFTER_TIMESTAMP`], for a heartbeat: MSGID `heartbeat` (D6d).
 const AFTER_HEARTBEAT_TIMESTAMP: &str = " - skyoauth - heartbeat - ";
 
+/// As [`AFTER_TIMESTAMP`], for a signature issuance record: MSGID
+/// `issuance` (`docs/proposals/issuance-log.md`, "Delivery and tamper
+/// detection").
+const AFTER_ISSUANCE_TIMESTAMP: &str = " - skyoauth - issuance - ";
+
 /// Why an event cannot be framed. Either way the forwarder stalls before
 /// the event and alerts with its `sequence` only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +141,43 @@ pub(super) fn heartbeat(
     let hash = head_hash.map_or_else(|| "null".to_owned(), |hash| format!("\"{}\"", hex(hash)));
     let message = format!("{{\"head_hash\":{hash},\"head_sequence\":{head_sequence}}}");
     syslog_frame(&timestamp, AFTER_HEARTBEAT_TIMESTAMP, &message)
+}
+
+/// The RFC 5425 frame of one signature issuance record sent with its seal
+/// event (`docs/proposals/issuance-log.md`, "Delivery and tamper
+/// detection"): the RFC 5424 message
+/// `<110>1 TIMESTAMP - skyoauth - issuance - MSG`, TIMESTAMP the record's
+/// `issued_at` as the event frames write a time (inferred: a record's own
+/// time, as an event's), and MSG the canonical JSON (RFC 8785)
+/// `{"batch_size":N,"record":R,"seal_sequence":S}`: `R` the record's
+/// canonical JSON (`record`, which the caller gives canonical), `S` the
+/// `sequence` of the `issuance_record.seal` event that sealed it and `N`
+/// the number of records that event seals.
+///
+/// # Errors
+///
+/// [`FrameError::Unencodable`] for an `issued_at` outside the years `0000`
+/// to `9999`, or a sequence or batch size outside `1` to `2^53 - 1`;
+/// [`FrameError::TooLarge`] for a frame above 8 KiB.
+pub(crate) fn issuance_frame(
+    record: &str,
+    issued_at: SystemTime,
+    seal_sequence: i64,
+    batch_size: i64,
+) -> Result<Vec<u8>, FrameError> {
+    let timestamp = rfc3339_utc(issued_at).map_err(|_| FrameError::Unencodable)?;
+    let range = 1..=crate::persistence::registry::MAX_ENVELOPE_INTEGER;
+    if !range.contains(&seal_sequence) || !range.contains(&batch_size) {
+        return Err(FrameError::Unencodable);
+    }
+    let message = format!(
+        "{{\"batch_size\":{batch_size},\"record\":{record},\"seal_sequence\":{seal_sequence}}}"
+    );
+    let frame = syslog_frame(&timestamp, AFTER_ISSUANCE_TIMESTAMP, &message);
+    if frame.len() > MAX_FRAME {
+        return Err(FrameError::TooLarge);
+    }
+    Ok(frame)
 }
 
 #[cfg(test)]
@@ -333,5 +375,46 @@ mod tests {
     #[test]
     fn hex_is_lowercase() {
         assert_eq!(hex(&[0x00, 0x0f, 0xab, 0xff]), "000fabff");
+    }
+
+    #[test]
+    fn an_issuance_record_frames_with_its_seal_and_batch() {
+        let issued_at = UNIX_EPOCH + Duration::from_secs(1_795_253_400);
+        let frame = issuance_frame("{\"id\":7}", issued_at, 42, 100).unwrap();
+        let (count, message) = split(&frame);
+        assert_eq!(count, message.len());
+        assert_eq!(
+            message,
+            "<110>1 2026-11-21T09:30:00.000000Z - skyoauth - issuance - \
+             {\"batch_size\":100,\"record\":{\"id\":7},\"seal_sequence\":42}"
+        );
+        assert!(!message.contains(" - audit - "));
+        for (sequence, batch) in [(0, 1), (1, 0), (MAX_ENVELOPE_INTEGER + 1, 1), (1, -1)] {
+            assert_eq!(
+                issuance_frame("{}", issued_at, sequence, batch),
+                Err(FrameError::Unencodable)
+            );
+        }
+        let far = UNIX_EPOCH + Duration::from_secs(253_402_300_800);
+        assert_eq!(
+            issuance_frame("{}", far, 1, 1),
+            Err(FrameError::Unencodable)
+        );
+    }
+
+    #[test]
+    fn an_issuance_frame_is_at_most_8_kib() {
+        let issued_at = UNIX_EPOCH + Duration::from_secs(1_795_253_400);
+        let empty = issuance_frame("\"\"", issued_at, 1, 1).unwrap().len();
+        // The octet count grows by one digit between the two.
+        let fits = "a".repeat(MAX_FRAME - empty - 1);
+        let record = format!("\"{fits}\"");
+        let frame = issuance_frame(&record, issued_at, 1, 1).unwrap();
+        assert_eq!(frame.len(), MAX_FRAME);
+        let over = format!("\"{fits}a\"");
+        assert_eq!(
+            issuance_frame(&over, issued_at, 1, 1),
+            Err(FrameError::TooLarge)
+        );
     }
 }

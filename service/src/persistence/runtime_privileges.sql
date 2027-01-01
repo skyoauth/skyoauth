@@ -39,7 +39,10 @@ DECLARE
     -- The privileges of section 4, one entry per table of the schema:
     -- `select`, `insert` and `delete` are table-level; `update` lists the
     -- columns granted `UPDATE`, `revision` included where the table has one.
-    -- Nothing gets TRUNCATE, TRIGGER or REFERENCES.
+    -- An entry may add `select_columns`, the columns granted `SELECT` on a
+    -- table without table-level `select` (the role check refuses any other
+    -- column's); no entry uses it yet. Nothing gets TRUNCATE, TRIGGER or
+    -- REFERENCES.
     expected CONSTANT jsonb := $expected$
 {
   "_sqlx_migrations":                 {"select": true,  "insert": false, "delete": false, "update": []},
@@ -87,7 +90,8 @@ DECLARE
   "oauth_authorization_code":         {"select": true,  "insert": true,  "delete": false, "update": ["consumed_at"]},
   "cli_refresh_family":               {"select": true,  "insert": true,  "delete": false, "update": ["absolute_expires_at", "idle_timeout_seconds", "idle_expires_at", "current_generation", "last_issued_at", "revoked_at"]},
   "cli_refresh_credential":           {"select": true,  "insert": true,  "delete": false, "update": ["consumed_at", "retry_request_id_hash", "retry_payload_hash", "retry_until", "retry_successor_generation", "retry_policy_revision", "encrypted_retry_response", "retry_encryption_key_ref"]},
-  "policy_revision":                  {"select": true,  "insert": true,  "delete": false, "update": []}
+  "policy_revision":                  {"select": true,  "insert": true,  "delete": false, "update": []},
+  "issuance_record":                  {"select": true,  "insert": false, "delete": false, "update": ["seal_sequence", "delivered_at"]}
 }
 $expected$;
     entry_table text;
@@ -168,6 +172,13 @@ BEGIN
     FOR entry_table, entry IN SELECT * FROM jsonb_each(expected) LOOP
         IF (entry ->> 'select')::boolean THEN
             EXECUTE format('GRANT SELECT ON TABLE %I.%I TO %I', schema_name, entry_table, runtime_role);
+        END IF;
+        SELECT string_agg(format('%I', name), ', ') INTO updates
+        FROM jsonb_array_elements_text(coalesce(entry -> 'select_columns', '[]'::jsonb))
+            AS listed_columns(name);
+        IF updates IS NOT NULL THEN
+            EXECUTE format('GRANT SELECT (%s) ON TABLE %I.%I TO %I',
+                updates, schema_name, entry_table, runtime_role);
         END IF;
         IF (entry ->> 'insert')::boolean THEN
             EXECUTE format('GRANT INSERT ON TABLE %I.%I TO %I', schema_name, entry_table, runtime_role);

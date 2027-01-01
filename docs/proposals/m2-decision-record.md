@@ -166,7 +166,17 @@ Lead decisions on the audit issues
   member for `kid`, `jti`, audience or subject. A short proposal settles the
   record, its delivery, tamper detection and what issuance does when logging
   fails, before WP5:
-  [the issuance log proposal](issuance-log.md).
+  [the issuance log proposal](issuance-log.md). The owner accepted it on
+  2027-01-01 with every default of its "For the owner". Part 5a is
+  implemented: the `issuance_record` table of migration `0022`, its trigger
+  and grants, and the writer `record_issuance` that the finalize
+  transaction of WP6 calls before it signs, which refuses with no
+  configured sink, over the backlog bound (1,000,000 undelivered rows or
+  24 hours, a parameter) and for a record whose frame could exceed 8 KiB.
+  The table and the insert come with WP6; sealing, delivery and pruning
+  (parts 5b and 5c) come before the WP6 gate, and no production record is
+  inserted before them. The conditions the lead set for those parts are in
+  the proposal's "Part 5a and the conditions of the later parts".
 - **WP5 (lead decisions, 2026-12-30).** The WP19 proposal and WP16 come
   first, and WP8's `finish_reusable` lands before the signer, being the first
   thing that makes an `IssuancePermit`. The audiences of `SigningRules` are

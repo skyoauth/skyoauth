@@ -78,7 +78,7 @@ pub use config::{
 pub(crate) use config::{PemCertificatesError, pem_certificates, pem_private_key};
 pub use forward::{Cycle, Forwarder, ForwarderInitError, SinkStatus};
 pub use frame::FrameError;
-pub(crate) use frame::hex;
+pub(crate) use frame::{hex, issuance_frame};
 pub use task::{MirroredDigest, SinkTask};
 pub use validate::{StepKind, ValidateError, validate};
 

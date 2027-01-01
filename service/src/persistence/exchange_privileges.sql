@@ -15,8 +15,15 @@
 -- `insert_columns`, where given, grants `INSERT` on those columns only:
 -- on `policy_revision`, the columns of the snapshot the finalize
 -- transaction writes, so never `invalidated_at`, `created_at` or
--- `human_access_policy_id`.
--- The role check refuses any privilege beyond the table, a `SELECT` too.
+-- `human_access_policy_id`; on `issuance_record`, the record's claims, so
+-- never `id` (the database's), `seal_sequence` or `delivered_at` (the
+-- runtime role's sealer and forwarder, part 5c).
+-- `select_columns`, where given, grants `SELECT` on those columns only: on
+-- `instance_security_policy`, the sink digest the finalize transaction reads
+-- before it records an issuance, and nothing else of that row; on
+-- `issuance_record`, what the backlog bound reads and `RETURNING id`.
+-- The role check refuses any privilege beyond the table, a `SELECT` too,
+-- and a `SELECT` on any column a `select_columns` does not list.
 -- The runtime role keeps its own `INSERT` on `consumed_assertion` for now:
 -- older binaries expect it.
 
@@ -50,12 +57,20 @@ DECLARE
   "policy_revision":                  {"select": true,  "insert": false, "delete": false, "update": [],
     "insert_columns": ["id", "tenant_id", "profile", "resource_server_id", "dependency_revisions",
       "selected_binding_id", "grant_id", "effective_scopes", "effective_constraints",
-      "snapshot_digest"]}
+      "snapshot_digest"]},
+  "instance_security_policy":         {"select": false, "insert": false, "delete": false, "update": [],
+    "select_columns": ["audit_sink_config_digest"]},
+  "issuance_record":                  {"select": false, "insert": false, "delete": false, "update": [],
+    "insert_columns": ["issued_at", "expires_at", "kid", "jti", "tenant_id", "grant_id", "mode",
+      "sub", "act_sub", "audience", "policy_revision_id", "signing_input_sha256", "github_run_id",
+      "github_run_attempt"],
+    "select_columns": ["id", "issued_at", "delivered_at"]}
 }
 $expected$;
     entry_table text;
     entry jsonb;
     inserted text;
+    selected text;
 BEGIN
     IF schema_oid IS NULL THEN
         RAISE EXCEPTION 'exchange grants step: no schema is selected';
@@ -88,6 +103,12 @@ BEGIN
         IF inserted IS NOT NULL THEN
             EXECUTE format('GRANT INSERT (%s) ON TABLE %I.%I TO %I',
                 inserted, schema_name, entry_table, exchange_role);
+        END IF;
+        SELECT string_agg(format('%I', listed_columns.name), ', ') INTO selected
+            FROM jsonb_array_elements_text(entry -> 'select_columns') AS listed_columns(name);
+        IF selected IS NOT NULL THEN
+            EXECUTE format('GRANT SELECT (%s) ON TABLE %I.%I TO %I',
+                selected, schema_name, entry_table, exchange_role);
         END IF;
     END LOOP;
     -- The role check asks it of every role, as of the runtime role.

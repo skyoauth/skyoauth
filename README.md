@@ -93,8 +93,8 @@ hold the login to exactly those privileges
 included, and require the database of `SKYOAUTH_DATABASE_URL`, its primary,
 with the same current schema. Set `SKYOAUTH_DATABASE_EXCHANGE_ROLE` on every
 server, those that issue no token included: without it their start warns that
-the exchange role can insert into `consumed_assertion` and
-`policy_revision`, and revoking that breaks the replicas that issue. After an
+the exchange role can insert into `consumed_assertion`, `policy_revision`
+and `issuance_record`, and revoking that breaks the replicas that issue. After an
 upgrade, run `migrate` with `SKYOAUTH_DATABASE_EXCHANGE_ROLE` set before you
 start the new token-issuing replicas. The start checks compare the exchange
 role with its own version's privileges, so an old replica that restarts after
@@ -235,8 +235,8 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   database (`ALTER ROLE … SET`, `ALTER DATABASE … SET`) gives its sessions
   a `session_replication_role` other than `origin`. An extra `SELECT` is a WARN only, and so is
   another role that holds `INSERT`, `UPDATE` or `DELETE` on the tables (the
-  known exchange role's `INSERT` into `consumed_assertion` and
-  `policy_revision` excepted): a
+  known exchange role's `INSERT` into `consumed_assertion`,
+  `policy_revision` and `issuance_record` excepted): a
   renamed runtime or former exchange role keeps its old grants until the
   operator removes them (`REVOKE` or `DROP ROLE`).
 - The application schema must hold only skyoauth's objects. An extension

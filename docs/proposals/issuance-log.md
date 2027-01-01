@@ -1,6 +1,8 @@
 # Proposal: the signature issuance log (M2 WP19)
 
-Status: proposal, not implemented. It answers
+Status: accepted by the owner on 2027-01-01, with every default under "For
+the owner"; part 5a is implemented ("Part 5a and the conditions of the later
+parts", at the end). It answers
 [#585](https://github.com/skyoauth/skyoauth/issues/585) and comes before the
 signer (WP5). Every choice not in a ruling or a contract is labelled
 **(pick)** and may be changed by the lead or the owner. The choices that are
@@ -292,3 +294,85 @@ proposal (the records sent with a seal event); the runtime-role proposal
 (the lock grants of Q-roles); the migrations README (the table and grants);
 and the decision record (the table and the insert with
 WP6; sealing, delivery and pruning before the WP6 gate).
+
+## Part 5a and the conditions of the later parts
+
+**Part 5a** (implemented) is the record and its writer; no endpoint calls
+them, and nothing seals, delivers or prunes yet:
+
+- migration `0022_issuance_record.sql`: the table above (with `id` stopping
+  at `2^53 - 1`, the largest integer JCS writes, and no foreign key), its
+  partial indexes (the undelivered rows by `id` and by `issued_at`, the
+  unsealed rows by `id`) and an index of `seal_sequence`, and the trigger of
+  "Grants and retention", made precise: `seal_sequence` is set from null
+  only to the `sequence` of an `issuance_record.seal` event that the same
+  transaction inserted; it is cleared, or moved to such an event, only
+  while `delivered_at` is null and only when its old value is at or below
+  the cursor's `acked_sequence`; `delivered_at` is set once, on a row that
+  is sealed and stays sealed, and the database stamps it with its own
+  clock, whatever the writer gave; no other column changes; a row is
+  deleted only 30 days after `delivered_at`, and never truncated
+  (migrations README, "What 0022 adds");
+- the grants of "Grants and retention": the exchange role inserts the
+  record's claims (never `id`, `seal_sequence` or `delivered_at`) and
+  selects `id`, `issued_at` and `delivered_at`, and it may read the policy
+  row's `audit_sink_config_digest` and no other column of it; the runtime
+  role selects records and updates `seal_sequence` and `delivered_at`, and
+  neither inserts nor deletes. The grants files gained `select_columns`,
+  and the role check refuses a column read the list does not name;
+- the writer `record_issuance` (`persistence::registry`), for the finalize
+  transaction: it refuses a record whose `issuance` frame could exceed
+  8 KiB with the largest `id`, `sequence` and batch size (100), then reads
+  the sink digest without a lock (no row or a null digest refuses; a digest
+  set but not validated is an outage, under the bound; the process's own
+  configuration is not read), then checks the bound before its insert,
+  counting the new row (the largest `id` less the smallest, plus one, plus
+  one for the new row; the oldest `issued_at`, the new row's included), and
+  inserts. The bound is a parameter, 1,000,000 rows and 24 hours by default;
+- the record's canonical JSON and its `issuance` frame,
+  `{"batch_size":N,"record":R,"seal_sequence":S}` under MSGID `issuance`,
+  stamped with the record's `issued_at`;
+- the action `issuance_record.seal` in the closed action table, with
+  `0022`, whose trigger names it, rather than with the sealing loop: the
+  table and the trigger then agree from the start, and tests can append
+  the event.
+
+The check above is "before the insert", where "Issuance" and "When delivery
+fails" say "after": counting the new row gives the same bound without a row
+that a refusal would roll back.
+
+**Conditions of the later parts** (lead, with the owner's acceptance):
+
+1. Sealing (5b or 5c) uses the index of the unsealed rows, in `id` order,
+   and appends its event and writes `seal_sequence` in one transaction.
+   `delivered_at` is the database's stamp; the forwarder gives none.
+2. At a sink change the reset does not clear every undelivered seal.
+   Instead, the undelivered rows whose `seal_sequence` is at or below the
+   cursor's `acked_sequence` may be sealed again, in batches of 100; the
+   old sink's drain passes its confirmed position to the reset, and each
+   seal group is written on one connection (5c).
+3. The forwarder sends all the rows of a seal in `id` order and then the
+   event. On a mismatch (a missing row, a count that differs) it alerts
+   with the sequence and both counts and never stalls; a row it cannot
+   frame goes as a stub of its `id` and record hash; `delivered_at` is set
+   only on the rows actually framed (5c).
+4. No production record is inserted until sealing and delivery are in and
+   every forwarder older than them has drained.
+5. Alerts: the oldest undelivered row some minutes old while the cursor
+   advances; the half-bound alert from the lease holder only; a signing
+   replica whose start writes a null sink digest stops issuance on every
+   replica (the writer reads the row, not the process), which is documented
+   and has an alert of its own.
+6. Receiver rules: a group whose digest does not match, or a duplicate
+   group, is alerted; `id`s need not be contiguous. After a prune or a
+   reseal the sink, not the database, is the authority for what was
+   issued.
+7. The readers that took an instance event's `object_id` to be the
+   `instance_id` were checked: the startup mirror's `change_algorithms`
+   read and the cursor's `change_sink` anchor each filter on their own
+   action, and a dry run's event list reads `object_id` as given, so a seal
+   event, whose `object_id` is its batch's digest, is none of theirs
+   (`persistence::registry::event_actions`). IR-057 is amended when the
+   sealing loop writes the first such event.
+8. WP6 measures `min()` of the bound under a long-running snapshot, which
+   keeps dead index entries the aggregate must skip.

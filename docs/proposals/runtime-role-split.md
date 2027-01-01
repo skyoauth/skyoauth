@@ -295,6 +295,7 @@ or `REFERENCES` (foreign key checks run as the table owner, README
 | `cli_refresh_family`               | yes    | `absolute_expires_at`, `idle_timeout_seconds`, `idle_expires_at`, `current_generation`, `last_issued_at`, `revoked_at`              | no     | tests only (`persistence::human`); locked `FOR UPDATE` by the rotation                                                             |
 | `cli_refresh_credential`           | yes    | `consumed_at`, the five `retry_` receipt columns, `encrypted_retry_response`, `retry_encryption_key_ref`                            | no     | tests only (`persistence::human`); locked `FOR UPDATE` by the rotation                                                             |
 | `policy_revision`                  | yes    | none (no writer yet; the invalidation that sets `invalidated_at` once brings its grant)                                             | no     | none yet (added by `0017`; the issuance adapter writes or resolves it in its finalize transaction)                                 |
+| `issuance_record`                  | **no** | `seal_sequence`, `delivered_at` (the sealer and the forwarder; a trigger of `0022` rules both)                                      | no     | none yet (added by `0022`; the exchange role inserts, the [issuance log](issuance-log.md)'s sealer and forwarder, part 5c, update; `DELETE` comes with the pruning) |
 
 **Must not hold.** `UPDATE`, `DELETE` or `TRUNCATE` on `audit_event`;
 `INSERT`, `DELETE` or `TRUNCATE` on `audit_chain_head` and on
@@ -409,6 +410,20 @@ signs. `exchange_privileges.sql` grants it `SELECT` on `policy_revision` and
 `created_at` or `human_access_policy_id`; no `UPDATE` and no `DELETE`. The
 "no lock-only grant" of the "never" row holds: the exchange takes advisory
 locks, not row locks (the decision record, "Authority locks").
+
+M2 WP19 part 5a (the [issuance log](issuance-log.md), accepted by the owner
+on 2027-01-01): the exchange also inserts the issuance record of each token
+in its finalize transaction. `exchange_privileges.sql` grants it `INSERT`
+on the record's claim columns only (never `id`, `seal_sequence` or
+`delivered_at`), `SELECT` on `id`, `issued_at` and `delivered_at` of the
+records (the backlog bound and `RETURNING id`), and `SELECT` on
+`audit_sink_config_digest` of `instance_security_policy` and no other
+column of it (whether a sink is configured). A column read is listed as
+`select_columns`, and the role check refuses a `SELECT` on any column of
+such a table that the list does not name, as it refuses any extra
+privilege of the exchange role. The runtime role selects the records and
+updates `seal_sequence` and `delivered_at`; it inserts none and deletes
+none until the pruning writer.
 
 ## 5. The guard functions' `search_path`
 
