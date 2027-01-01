@@ -824,13 +824,13 @@ impl Forwarder {
                 Cycle::Failed(StepKind::Timeout)
             }
         };
+        // A cycle that lost the lease holds none; its successor reports.
+        if cycle == Cycle::LeaseLost {
+            self.leading = false;
+        }
         // The reports read the database outside the deadline: it bounds the
         // cycle, and a report must not turn its outcome into a timeout.
-        if let Some((step, head)) = self.failed.take() {
-            self.delivery_failed(step, head).await;
-        }
-        self.alert_undelivered(matches!(cycle, Cycle::Forwarded { .. }))
-            .await;
+        self.report(cycle).await;
         if !matches!(cycle, Cycle::Failed(_)) {
             self.outage_logged = None;
         }
@@ -1127,10 +1127,14 @@ impl Forwarder {
 
     /// A failed batch: counts it, logs it, and logs the chain head at the
     /// first failure of an outage and every `repeat` during it.
-    async fn delivery_failed(&mut self, step: StepKind, head: Option<Bound>) {
+    fn delivery_failed(
+        &mut self,
+        step: StepKind,
+        head: Option<Bound>,
+        undelivered: Option<Undelivered>,
+    ) {
         self.status.send_modify(SinkStatus::failed);
         let status = self.status();
-        let undelivered = self.undelivered().await;
         tracing::error!(
             alert = "audit_sink.delivery_failed",
             step = step.as_str(),
@@ -1173,21 +1177,28 @@ impl Forwarder {
             .ok()?
     }
 
-    /// After a cycle: the alerts on undelivered issuance records, each at
-    /// its first sight and every `repeat`. While the cycle holds the lease,
-    /// a backlog at half the issuance bound; after the cursor advanced
-    /// (`forwarded`), records that stay undelivered behind it.
-    async fn alert_undelivered(&mut self, forwarded: bool) {
+    /// After a cycle: its delivery failure, if any, and the alerts on
+    /// undelivered issuance records, each at its first sight and every
+    /// `repeat`. While the cycle holds the lease, a backlog at half the
+    /// issuance bound; after the cursor advanced, records that stay
+    /// undelivered behind it. The records are read once for all of them.
+    async fn report(&mut self, cycle: Cycle) {
         let now = Instant::now();
         let repeat = self.settings.repeat;
         let due =
             |logged: Option<Instant>| logged.is_none_or(|at| now.duration_since(at) >= repeat);
         let half_due = self.leading && due(self.half_bound_logged);
-        let stale_due = forwarded && due(self.stale_logged);
-        if !half_due && !stale_due {
-            return;
+        let stale_due = matches!(cycle, Cycle::Forwarded { .. }) && due(self.stale_logged);
+        let failed = self.failed.take();
+        let undelivered = if failed.is_some() || half_due || stale_due {
+            self.undelivered().await
+        } else {
+            None
+        };
+        if let Some((step, head)) = failed {
+            self.delivery_failed(step, head, undelivered);
         }
-        let Some(undelivered) = self.undelivered().await else {
+        let Some(undelivered) = undelivered else {
             return;
         };
         let bound = self.settings.bound;

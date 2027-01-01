@@ -516,7 +516,8 @@ async fn the_lease_holder_alerts_a_backlog_at_half_the_bound() {
     let db = Db::create().await;
     let pool = db.pool();
     let fixture = Fixture::load();
-    let behaviours = vec![Behaviour::NeverReplyToClose; 4];
+    let mut behaviours = vec![Behaviour::NeverReplyToClose; 4];
+    behaviours.push(Behaviour::Clean);
     let acceptors = Acceptors::start(&fixture, "server_localhost", behaviours).await;
     let mut forwarder = ready(pool, &fixture, acceptors.address).await;
     insert(pool, "a", 3, AUDIENCE).await;
@@ -553,6 +554,11 @@ async fn the_lease_holder_alerts_a_backlog_at_half_the_bound() {
     other.settings.bound = bound(6);
     let capture = Capture::start();
     assert_eq!(other.run_once().await, Cycle::Busy);
+    assert_eq!(half(&capture.logs()), 0, "{}", capture.logs());
+    // Nor does one whose lease ran out before the cursor advanced.
+    forwarder.holder.ttl = Duration::from_millis(1);
+    forwarder.settings.bound = bound(6);
+    assert_eq!(forwarder.run_once().await, Cycle::LeaseLost);
     assert_eq!(half(&capture.logs()), 0, "{}", capture.logs());
     drop(capture);
     db.drop().await;

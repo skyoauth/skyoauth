@@ -97,6 +97,8 @@ impl Forwarder {
                      server name; forwarding continues from the cursor"
                 );
                 self.standing = None;
+                // The rekey took the lease.
+                self.leading = true;
                 return Cycle::Rekeyed;
             }
             Ok(None) => {}
@@ -289,8 +291,11 @@ mod tests {
             test_logs::Capture,
         },
         ids::RandomIds,
-        persistence::registry::mirror::{
-            self, CHANGE_SINK, ConfiguredAlgorithms, Deployment, MirroredSink, Validation,
+        persistence::registry::{
+            IssuanceBound,
+            mirror::{
+                self, CHANGE_SINK, ConfiguredAlgorithms, Deployment, MirroredSink, Validation,
+            },
         },
     };
 
@@ -413,11 +418,15 @@ mod tests {
         assert_ne!(new.holder.digest, old.holder.digest);
         assert_eq!(new.holder.identity, old.holder.identity);
         mirror(pool, Some(new.holder.digest)).await;
+        // The rekey takes the lease, so its cycle reports the backlog.
+        insert(pool, "a", 1, "'https://api.example'").await;
+        new.settings.bound = IssuanceBound::new(1, std::time::Duration::from_secs(3600)).unwrap();
         let capture = Capture::start();
         assert_eq!(new.run_once().await, Cycle::Rekeyed);
         let logs = capture.logs();
         assert!(
-            logs.contains("forwarding continues from the cursor"),
+            logs.contains("forwarding continues from the cursor")
+                && logs.contains("issuance_record.backlog_half_bound"),
             "{logs}"
         );
         assert_eq!(
