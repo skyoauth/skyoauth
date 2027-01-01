@@ -616,7 +616,7 @@ pub(super) fn grant_body(
         "mode": "direct",
         "scopes": ["read", "write"],
         "default_scopes": ["read"],
-        "resource_constraints": {"repo": "a48"},
+        "resource_constraints": {"repo": ["a48"]},
         "max_ttl": 300,
         "valid_until": null,
         "status": "enabled",

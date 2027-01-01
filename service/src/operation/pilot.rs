@@ -1358,8 +1358,8 @@ mod tests {
           AS b(id, environment, workload, status);
         INSERT INTO service_identity
           (id, tenant_id, name, max_scopes, max_resource_constraints, status) VALUES
-          ('svc_1', 'ten_a', 'service-svc_1', '["read", "deploy:write"]', '{"version": 1}', 'enabled'),
-          ('svc_2', 'ten_a', 'service-svc_2', '["read", "deploy:write"]', '{"version": 1}', 'enabled');
+          ('svc_1', 'ten_a', 'service-svc_1', '["read", "deploy:write"]', '{"version": ["1"]}', 'enabled'),
+          ('svc_2', 'ten_a', 'service-svc_2', '["read", "deploy:write"]', '{"version": ["1"]}', 'enabled');
         INSERT INTO service_identity_resource_server (service_id, tenant_id, resource_server_id)
           VALUES ('svc_1', 'ten_a', 'rs_1'), ('svc_2', 'ten_a', 'rs_1');
         INSERT INTO admin_identity (id, status, created_at)
@@ -1416,7 +1416,7 @@ mod tests {
             mode: GrantMode::Direct,
             scopes: strings(&["read", "deploy:write"]),
             default_scopes: Some(strings(&["read"])),
-            resource_constraints: object(json!({"version": 1})),
+            resource_constraints: object(json!({"version": ["1"]})),
             max_ttl: 300,
             valid_until: Some(stored(2_000_000)),
             status: Status::Enabled,
@@ -1876,8 +1876,9 @@ mod tests {
     }
 
     /// Direct and delegated creates, with their lists in the requested
-    /// order or reversed, and a `jsonb` number the plan renders as `1e16`:
-    /// the pilot writes exactly the service's rows (the grant, its list
+    /// order or reversed, and `resource_constraints` whose plan text is
+    /// not the stored `jsonb`'s text (members in another order, a
+    /// non-ASCII value, an empty list): the pilot writes exactly the service's rows (the grant, its list
     /// rows, the approval operation, the consumed operation, both events
     /// with their hashes and the chain head) and answers the same grant.
     #[tokio::test]
@@ -1895,8 +1896,8 @@ mod tests {
                 ..direct("grant-reversed")
             },
             GrantCreate {
-                resource_constraints: object(json!({"version": 1, "n": 1e16})),
-                ..direct("grant-number")
+                resource_constraints: object(json!({"version": ["1"], "ab": ["é"], "b": []})),
+                ..direct("grant-text")
             },
         ];
         for new in &creates {
@@ -1983,7 +1984,7 @@ mod tests {
             trigger(
                 "service_grant",
                 "NEW.resource_constraints := jsonb_set(NEW.resource_constraints, \
-                 '{version}', '2');",
+                 '{version}', '[\"2\"]');",
             ),
             trigger("service_grant", "NEW.max_ttl := NEW.max_ttl - 1;"),
             trigger("service_grant", "NEW.name := NEW.name || '-x';"),
@@ -3266,7 +3267,7 @@ mod tests {
 
         sqlx::raw_sql(
             "CREATE FUNCTION pilot_changed() RETURNS trigger LANGUAGE plpgsql AS $$ \
-             BEGIN NEW.resource_constraints := '{\"version\": 2}'; RETURN NEW; END $$; \
+             BEGIN NEW.resource_constraints := '{\"version\": [\"2\"]}'; RETURN NEW; END $$; \
              CREATE TRIGGER pilot_changed BEFORE INSERT ON service_grant \
              FOR EACH ROW EXECUTE FUNCTION pilot_changed();",
         )
@@ -3802,11 +3803,11 @@ mod tests {
         body
     }
 
-    /// A direct create of `name` whose `resource_constraints` holds `pad`
-    /// `x` characters.
+    /// A direct create of `name` whose `resource_constraints` holds one
+    /// string of `pad` `x` characters.
     fn padded(name: &str, pad: usize) -> GrantCreate {
         GrantCreate {
-            resource_constraints: object(json!({"pad": "x".repeat(pad)})),
+            resource_constraints: object(json!({"pad": ["x".repeat(pad)]})),
             ..direct(name)
         }
     }

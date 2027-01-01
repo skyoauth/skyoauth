@@ -613,7 +613,8 @@ members, in `prior` or in a stored grant, is stored as its JSON text (a
 JSON string, `serde_json`'s compact form), as a source plan stores
 `proof_bounds` (`source_plan.rs`:8-17): the plan's canonical digest
 accepts no number but an `i64` (`operation/digest.rs`:16-17, :179), and
-a constraint may hold any JSON number. A binding's `claim_match_policy`
+a stored constraint, one written before the service required lists of
+strings, may hold any JSON number. A binding's `claim_match_policy`
 is a map of strings (`registry/model.rs`:1074) and stays an object;
 `valid_until` is integer microseconds or `null`. At the approve, each
 stored object the plan carries is read again under its lock

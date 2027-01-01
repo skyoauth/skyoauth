@@ -153,7 +153,7 @@ fn grt_a() -> Value {
     json!({
         "id": "grt_a", "tenant_id": "ten_a", "name": "deploy", "actor_principal_id": "wld_a",
         "target_service_id": null, "mode": "direct", "scopes": ["read", "write"],
-        "default_scopes": ["read"], "resource_constraints": {"v": 1}, "max_ttl": 300,
+        "default_scopes": ["read"], "resource_constraints": {"v": ["1"]}, "max_ttl": 300,
         "valid_until": T0, "status": "enabled", "activation_state": "not_required",
         "allowed_binding_ids": ["bnd_a1"], "resource_server_ids": ["rs_1"], "revision": 1,
     })
@@ -423,7 +423,7 @@ async fn seeded() -> (TestDb, PgPool) {
            target_service_id, mode, scopes, default_scopes, resource_constraints, max_ttl, \
            valid_until, status, activation_state) VALUES \
            ('grt_a', 'ten_a', 'deploy', 'wld_a', NULL, 'direct', '[\"read\",\"write\"]', \
-             '[\"read\"]', '{\"v\":1}', 300, \
+             '[\"read\"]', '{\"v\":[\"1\"]}', 300, \
              timestamptz 'epoch' + 1790000000123456 * interval '1 microsecond', \
              'enabled', 'not_required'), \
            ('grt_d', 'ten_a', 'delegate', 'wld_a', 'svc_a', 'delegation', '[\"read\"]', NULL, \
@@ -797,7 +797,7 @@ async fn the_list_pages_a_tenants_grants() {
         r#"{"grants":[{"id":"grt_a","tenant_id":"ten_a","name":"deploy","#,
         r#""actor_principal_id":"wld_a","target_service_id":null,"mode":"direct","#,
         r#""scopes":["read","write"],"default_scopes":["read"],"#,
-        r#""resource_constraints":{"v":1},"max_ttl":300,"valid_until":1790000000123456,"#,
+        r#""resource_constraints":{"v":["1"]},"max_ttl":300,"valid_until":1790000000123456,"#,
         r#""status":"enabled","activation_state":"not_required","#,
         r#""allowed_binding_ids":["bnd_a1"],"resource_server_ids":["rs_1"],"revision":1}],"#,
         r#""next":"grt_a"}"#
@@ -1531,6 +1531,8 @@ async fn a_bad_value_is_refused_before_the_gate() {
         ("resource_server_ids", json!([long_id])),
         ("allowed_binding_ids", json!(many)),
         ("resource_server_ids", json!(many)),
+        ("resource_constraints", json!({"v": "1"})),
+        ("resource_constraints", json!({"v": ["1"], "w": [1]})),
     ] {
         bad_creates.push((with(base.clone(), member, value), invalid.0, invalid.1));
     }
@@ -1575,6 +1577,7 @@ async fn a_bad_value_is_refused_before_the_gate() {
         ("max_ttl", json!(0)),
         ("max_ttl", json!(301)),
         ("activation_state", json!("requires_reapproval")),
+        ("resource_constraints", json!({"v": 1})),
     ] {
         bad_updates.push(with(replace.clone(), member, value));
     }
@@ -1695,7 +1698,10 @@ async fn the_name_check_agrees_with_the_database() {
 /// revision is 409 `stale_revision`; a name the tenant's grants hold 409
 /// `conflict`; an impersonation grant 409 `conflict` on every update, the
 /// short disable included; the actor, the target, the mode and the lists
-/// are not members (400).
+/// are not members (400). A grant stored with a constraint value no write
+/// takes (seeded through the registry's writer) still takes the
+/// disable-only full replace, its constraints compared as `jsonb`, and its
+/// enable is 400.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn an_update_replaces_and_the_short_disable_writes_the_status_alone() {
@@ -1704,27 +1710,20 @@ async fn an_update_replaces_and_the_short_disable_writes_the_status_alone() {
     let uri = item_uri("ten_a", "grt_a");
 
     // The gate on: the disable-only full replace, unacknowledged, with the
-    // constraints as `1.0` (`jsonb` equality) and `valid_until` as stored.
-    // The update writes the body's members, so the grant now holds `1.0`.
+    // constraints and `valid_until` as stored. (The constraints as `1.0`
+    // against a stored `1`, `jsonb` equality, are at the end: a number is
+    // now on a grant stored before the constraint value check only.)
     let body = with(
-        with(
-            without(replace_of(&grt_a(), 1), "acknowledge_widening"),
-            "status",
-            json!("disabled"),
-        ),
-        "resource_constraints",
-        json!({"v": 1.0}),
+        without(replace_of(&grt_a(), 1), "acknowledge_widening"),
+        "status",
+        json!("disabled"),
     );
     let object = applied(
         &patch(&router, KEY_TRUST, &uri, &body).await,
         StatusCode::OK,
     );
     let expected = with(
-        with(
-            with(grt_a(), "status", json!("disabled")),
-            "resource_constraints",
-            json!({"v": 1.0}),
-        ),
+        with(grt_a(), "status", json!("disabled")),
         "revision",
         json!(2),
     );
@@ -1869,6 +1868,72 @@ async fn an_update_replaces_and_the_short_disable_writes_the_status_alone() {
             assert_error(&answer, StatusCode::CONFLICT, "conflict");
         }
     }
+    assert_eq!(snapshot(&pool).await, before);
+
+    // A grant stored before the constraint value check, its `v` the number
+    // `1` (the registry's writer does not check it): with the gate on, the
+    // disable-only full replace, unacknowledged, with the constraints as
+    // `1.0` (`jsonb` equality), applies, and the update writes the body's
+    // members, so the grant now holds `1.0`; an enable of it is 400
+    // `invalid_request`, writing nothing.
+    let stored = registry::test_support::update_service_grant(
+        &pool,
+        "ten_a",
+        "grt_a",
+        6,
+        &ServiceGrantChanges {
+            name: "deploy-x".into(),
+            scopes: strings(&["read", "write", "admin"]),
+            default_scopes: Some(strings(&["read"])),
+            resource_constraints: crate::object(json!({"v": 1})),
+            max_ttl: 300,
+            valid_until: Some(UNIX_EPOCH + Duration::from_micros(T0)),
+            status: Status::Enabled,
+            activation_state: ActivationState::NotRequired,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(stored.revision, 7);
+    let legacy = read_one(&router, "grt_a").await;
+    assert_eq!(legacy["resource_constraints"], json!({"v": 1}));
+    let body = with(
+        with(
+            without(replace_of(&legacy, 7), "acknowledge_widening"),
+            "status",
+            json!("disabled"),
+        ),
+        "resource_constraints",
+        json!({"v": 1.0}),
+    );
+    let object = applied(
+        &patch(&router, KEY_TRUST, &uri, &body).await,
+        StatusCode::OK,
+    );
+    let expected = with(
+        with(
+            with(legacy, "status", json!("disabled")),
+            "resource_constraints",
+            json!({"v": 1.0}),
+        ),
+        "revision",
+        json!(8),
+    );
+    assert_eq!(object, expected);
+    assert_eq!(read_one(&router, "grt_a").await, expected);
+    assert_eq!(
+        last_event(&pool).await,
+        event(
+            "service_grant.disable",
+            "grt_a",
+            "success",
+            (Some(7), Some(8))
+        )
+    );
+    let before = snapshot(&pool).await;
+    let enable = with(replace_of(&expected, 8), "status", json!("enabled"));
+    let answer = patch(&router, KEY_TRUST, &uri, &enable).await;
+    assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
     assert_eq!(snapshot(&pool).await, before);
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
@@ -2369,7 +2434,7 @@ async fn every_refusal_writes_nothing() {
         changed("name", json!(null)),
         changed("name", json!("a\u{0}b")),
         changed("scopes", json!(["a\u{0}"])),
-        changed("resource_constraints", json!({"k": "\u{0}"})),
+        changed("resource_constraints", json!({"k": ["\u{0}"]})),
         changed("max_ttl", json!(1.5)),
         changed("valid_until", json!(i64::MAX)),
         changed("status", json!("paused")),
@@ -3038,7 +3103,7 @@ async fn long_members(pool: &PgPool, count: i32) -> (Vec<String>, Vec<String>) {
 
 /// The grant `id` of `wld_a` in `ten_a`, created through the registry's
 /// test support (unbounded): direct, enabled, named `name`, with these
-/// lists and `resource_constraints` `{"pad": ""}`.
+/// lists and `resource_constraints` `{"pad": [""]}`.
 async fn library_grant(
     pool: &PgPool,
     (id, name): (&str, &str),
@@ -3056,7 +3121,7 @@ async fn library_grant(
             mode: GrantMode::Direct,
             scopes: strings(&["read"]),
             default_scopes: None,
-            resource_constraints: object(json!({"pad": ""})),
+            resource_constraints: object(json!({"pad": [""]})),
             max_ttl: 60,
             valid_until: None,
             status: Status::Enabled,
@@ -3069,7 +3134,7 @@ async fn library_grant(
     .unwrap();
 }
 
-/// Pads the grant `id` (`resource_constraints` `{"pad": ...}`), through the
+/// Pads the grant `id` (`resource_constraints` `{"pad": [...]}`), through the
 /// registry's test support at its revision 1, so that its single read is
 /// `length` bytes at revision 2.
 async fn pad_to(pool: &PgPool, router: &Router, (id, name): (&str, &str), length: usize) {
@@ -3086,7 +3151,7 @@ async fn pad_to(pool: &PgPool, router: &Router, (id, name): (&str, &str), length
             name: name.into(),
             scopes: strings(&["read"]),
             default_scopes: None,
-            resource_constraints: object(json!({ "pad": pad })),
+            resource_constraints: object(json!({ "pad": [pad] })),
             max_ttl: 60,
             valid_until: None,
             status: Status::Enabled,

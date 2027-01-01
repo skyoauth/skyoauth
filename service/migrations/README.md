@@ -3776,6 +3776,54 @@ The keys are ordinary advisory locks, which any login of the database can
 take: a session that holds one stalls issuance or admin writes until it
 ends (`pg_terminate_backend`).
 
+## Stored constraint values
+
+Every member of `service_grant.resource_constraints` and of
+`service_identity.max_resource_constraints` must be a list of strings. The
+exchange's authority read refuses a row with another member, and the admin
+writes refuse to store one (`service/src/admin`, "Constraint values"). The
+database checks only that the column is an object, and no migration rewrites
+a row, so a row written before that check, or around the admin writes, stays
+as it is. To list such rows:
+
+```sql
+SELECT kind, tenant_id, id
+FROM (
+    SELECT 'service_identity' AS kind, tenant_id, id, max_resource_constraints AS constraints
+    FROM service_identity
+    UNION ALL
+    SELECT 'service_grant', tenant_id, id, resource_constraints
+    FROM service_grant
+) AS stored
+WHERE EXISTS (
+    SELECT FROM jsonb_each(stored.constraints) AS member
+    WHERE CASE
+        WHEN jsonb_typeof(member.value) <> 'array' THEN true
+        ELSE EXISTS (
+            SELECT FROM jsonb_array_elements(member.value) AS element
+            WHERE jsonb_typeof(element) <> 'string'
+        )
+    END
+)
+ORDER BY kind, tenant_id, id;
+```
+
+Repair each one with an admin update of that object that gives the column as
+lists of strings (a single value becomes a one-member list; check what each
+member is meant to allow before changing it). Until then every other full
+update (`PATCH`) of the row is refused, an enable included; a disable still
+applies, and the list additions and removals and the delete skip this check.
+An impersonation grant cannot be updated; it is stored disabled.
+
+An admin update reads the stored row before it writes, so it cannot repair a
+column nested too deep for the service to decode (it answers 500). Disable
+such a row with the short disable (`{"status":"disabled"}`), then repair the
+column out of band, in the database.
+
+A pending grant create or update queued before that check may hold such a
+value. Its approval is refused (409 `not_approvable`) and it stays pending:
+cancel or reject it, and make the request again with lists of strings.
+
 ## Limits
 
 - The guard triggers are a tripwire against application DML, not a
