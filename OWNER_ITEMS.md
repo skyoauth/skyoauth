@@ -1,6 +1,6 @@
 # Owner items (open only)
 
-Kept by the lead session. Resolved items are not listed here. Last updated 2026-12-31.
+Kept by the lead session. Resolved items are not listed here. Last updated 2027-01-01.
 
 Later in M2 you will also need to make `verus-proof` a required check in the branch ruleset.
 
