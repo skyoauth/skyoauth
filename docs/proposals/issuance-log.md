@@ -462,8 +462,9 @@ server's configured bound (condition 10).
    - the bound's query: 1 to 4 ms with no dead entries; about 200 to 300 ms
      with the 900,000 dead entries, still so just after the snapshot ended,
      and 1 to 2 ms again after a `VACUUM`;
-   - a prune of 1,000 records: about 4 ms, and about 20 ms after 200,000
-     more records were pruned under the same snapshot.
+   - a prune of 1,000 records, its delete guard running: about 7 ms, and
+     about 20 ms after 200,000 more records were pruned under the same
+     snapshot.
 
    The slow query is inside the finalize transaction's bounds, but every
    finalize pays it until a vacuum removes the entries, so a long-running

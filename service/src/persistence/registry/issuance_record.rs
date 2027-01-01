@@ -804,6 +804,15 @@ mod tests {
         }
     }
 
+    /// Half of an age is compared whole: a one-second bound is half reached
+    /// at 500 ms, not at the second after.
+    #[test]
+    fn half_of_the_age_bound_keeps_the_fraction_of_a_second() {
+        let bound = IssuanceBound::new(1_000, Duration::from_secs(1)).unwrap();
+        assert!(!bound.half_reached(1, Duration::from_micros(499_999)));
+        assert!(bound.half_reached(1, Duration::from_millis(500)));
+    }
+
     #[test]
     fn the_default_bound_is_the_owners() {
         assert_eq!(

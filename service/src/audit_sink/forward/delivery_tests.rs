@@ -583,8 +583,9 @@ async fn a_backlog_no_lease_covers_is_alerted() {
     assert_eq!(half(&capture.logs()), 0, "{}", capture.logs());
     alert_unheld_backlog(pool, &bound(6, 3600)).await;
     assert_eq!(half(&capture.logs()), 1, "{}", capture.logs());
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    alert_unheld_backlog(pool, &bound(1_000, 2)).await;
+    // Past half of 3 s only with the age's fraction of a second kept.
+    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    alert_unheld_backlog(pool, &bound(1_000, 3)).await;
     assert_eq!(half(&capture.logs()), 2, "{}", capture.logs());
 
     let Lease::Held(..) = cursor::acquire(pool, &forwarder.holder).await.unwrap() else {
@@ -711,7 +712,13 @@ async fn the_bound_and_the_pruning_under_a_held_snapshot() {
     let db = Db::create().await;
     let pool = db.pool();
     insert(pool, "a", 1_000_000, AUDIENCE).await;
-    run(pool, "ALTER TABLE issuance_record DISABLE TRIGGER USER").await;
+    // Only the guard that would refuse the synthetic update: the prune runs
+    // with its own row trigger.
+    run(
+        pool,
+        "ALTER TABLE issuance_record DISABLE TRIGGER issuance_record_transition",
+    )
+    .await;
     run(pool, "ANALYZE issuance_record").await;
     let bound = async |state: &str| {
         for _ in 0..3 {
