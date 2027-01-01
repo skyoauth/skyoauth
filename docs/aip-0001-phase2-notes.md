@@ -168,3 +168,4 @@ Nothing was built. Not checked: hosted-runner feasibility of the Envoy/k3s leg, 
 - #674 merged (issuance record 5a). Next: 5b sealing, 5c forwarder, 5d prune; condition 9 before WP6 wiring. Render demo videos was still running at merge: check on main.
 - #675 merged (5b sealing). Next: 5c forwarder delivery, then 5d prune.
 - #676 merged (5c delivery). Next: 5d prune + half-bound alert; then wiring PR (condition 9, issuer-key lock, finalize bound) and 6b /oauth/token (stop-rule report due; verus-proof required).
+- #677 merged (5d prune + half-bound alert). Signature log parts 1-5 done. Next: wiring PR (conditions 8-10, issuer-key lock, finalize bound), then 6b /oauth/token (stop-rule report due; verus-proof required). Owner should hear: lead amendment to condition 5 (every replica alerts while no lease is live).
