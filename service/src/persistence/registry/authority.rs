@@ -44,8 +44,9 @@
 //!
 //! The read runs in the caller's transaction, which must use
 //! `READ COMMITTED`. It first bounds the transaction (`lock_timeout` 2s,
-//! `statement_timeout` and `idle_in_transaction_session_timeout` 5s, for
-//! the rest of it), reads the source's tenant, which never changes (`0004`),
+//! `statement_timeout` and `idle_in_transaction_session_timeout`
+//! [`FINALIZE_STATEMENT_TIMEOUT`], for the rest of it), reads the source's
+//! tenant, which never changes (`0004`),
 //! and takes the instance key and the tenant's key shared (the module
 //! `authority_lock`). It locks no row.
 //!
@@ -187,8 +188,8 @@ impl From<sqlx::Error> for AuthorityError {
 }
 
 /// Whether `err` is one to run the whole transaction again for: a
-/// serialization failure or a deadlock, or a time bound of [`BOUNDS`]
-/// (`lock_not_available`, `query_canceled`).
+/// serialization failure or a deadlock, or a time bound of [`BOUNDS`] or of
+/// [`read_authority`] (`lock_not_available`, `query_canceled`).
 pub(super) fn retried(err: &RegistryError) -> bool {
     match err {
         RegistryError::Retry(_) => true,
@@ -203,17 +204,27 @@ pub(super) fn retried(err: &RegistryError) -> bool {
 /// The longest the client gives a finalize transaction, from its `BEGIN` to
 /// its `COMMIT`. A write of an issuer key waits longer than this
 /// ([`KEY_WAIT_FLOOR`](crate::admin::issuer_key::KEY_WAIT_FLOOR)). The
-/// finalize core, which sets it and
-/// [`FINALIZE_STATEMENT_TIMEOUT`], is a later part (M2 WP6).
+/// finalize core, which keeps it, is a later part (M2 WP6).
 pub const FINALIZE_DEADLINE: Duration = Duration::from_secs(4);
 
 /// The finalize transaction's `statement_timeout`, and so the longest a
 /// statement of its can run on the server past [`FINALIZE_DEADLINE`].
 pub const FINALIZE_STATEMENT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The finalize transaction's time bounds, for the rest of it: the wait for
-/// a lock, one statement, and a pause between statements. It answers the
-/// transaction's isolation level.
+/// The finalize transaction's wait for a lock.
+const FINALIZE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// [`read_authority`]'s time bounds, for the rest of the finalize
+/// transaction: `$1` the wait for a lock, `$2` one statement and a pause
+/// between statements. It answers the transaction's isolation level.
+const FINALIZE_BOUNDS: &str = "SELECT current_setting('transaction_isolation'), \
+     set_config('lock_timeout', $1, true), \
+     set_config('statement_timeout', $2, true), \
+     set_config('idle_in_transaction_session_timeout', $2, true)";
+
+/// The time bounds of the sealing, delivery and pruning transactions, for the
+/// rest of each: the wait for a lock, one statement, and a pause between
+/// statements. It answers the transaction's isolation level.
 pub(super) const BOUNDS: &str = "SELECT current_setting('transaction_isolation'), \
      set_config('lock_timeout', '2s', true), \
      set_config('statement_timeout', '5s', true), \
@@ -317,7 +328,10 @@ pub async fn read_authority(
     transaction: &mut Transaction<'_, Postgres>,
     keys: &AuthorityKeys<'_>,
 ) -> Result<Authority, AuthorityError> {
-    let isolation: String = sqlx::query_scalar(BOUNDS)
+    let milliseconds = |bound: Duration| format!("{}ms", bound.as_millis());
+    let isolation: String = sqlx::query_scalar(FINALIZE_BOUNDS)
+        .bind(milliseconds(FINALIZE_LOCK_TIMEOUT))
+        .bind(milliseconds(FINALIZE_STATEMENT_TIMEOUT))
         .fetch_one(&mut **transaction)
         .await?;
     if isolation != "read committed" {

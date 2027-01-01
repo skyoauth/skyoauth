@@ -1211,6 +1211,26 @@ async fn the_read_refuses_a_snapshot_isolation_level() {
     db.drop().await;
 }
 
+/// The read bounds the rest of its transaction: 2 s for a lock, and 3 s for
+/// a statement or a pause, which the key writes' floor counts on.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_read_bounds_the_rest_of_the_transaction() {
+    let db = Db::seeded().await;
+    let mut tx = db.exchange.begin().await.unwrap();
+    read_authority(&mut tx, &every_row()).await.unwrap();
+    let bounds: (String, String, String) = sqlx::query_as(
+        "SELECT current_setting('lock_timeout'), current_setting('statement_timeout'), \
+         current_setting('idle_in_transaction_session_timeout')",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(bounds, ("2s".into(), "3s".into(), "3s".into()));
+    tx.rollback().await.unwrap();
+    db.drop().await;
+}
+
 /// The decision the core takes for `grt_deleg` through `src_ci`, on the
 /// authority the exchange role reads.
 fn decide(authority: &Authority, now_micros: i64) -> Decision {
@@ -1451,6 +1471,47 @@ fn the_files_that_write_the_authority_are_reviewed() {
     }
     found.sort();
     assert_eq!(found, REVIEWED);
+}
+
+/// The issuer key's writers are called only by the admin operations, which
+/// take the instance's authority key first: no trigger enforces it on
+/// `issuer_key_version` yet.
+#[test]
+fn only_the_admin_operations_call_the_issuer_key_writers() {
+    const WRITERS: [&str; 3] = [
+        "create_issuer_key",
+        "lock_unretired_issuer_keys",
+        "update_issuer_key",
+    ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found = Vec::new();
+    let mut directories = vec![root.clone()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs")
+                && std::fs::read_to_string(&path)
+                    .unwrap()
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|word| WRITERS.contains(&word))
+            {
+                let name = path.strip_prefix(&root).unwrap();
+                found.push(name.to_str().unwrap().to_owned());
+            }
+        }
+    }
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "admin/issuer_key.rs",
+            // Where they are defined, and the module that re-exports them.
+            "persistence/registry/issuer_key.rs",
+            "persistence/registry/mod.rs",
+        ]
+    );
 }
 
 /// The values a snapshot row cannot hold refuse before any statement, and

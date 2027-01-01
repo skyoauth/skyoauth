@@ -761,9 +761,9 @@ codes and their statuses are the admin wire error catalogue's,
   therefore gives a valid 503 sooner than the default, and a looser one
   is capped. One wait is the exception: a write of an issuer key (enroll,
   promote, retire, disable) waits for the exchanges in progress, on the
-  instance's authority key, under at least 8 s, however short the
-  configured or session bounds are, which apply to every other wait of the
-  same transaction. A write that waits longer for a row another session holds is
+  instance's authority key, under timeouts of at least 8 s, however short
+  the configured, role or database bounds are, which apply to every other
+  wait of the same transaction. A write that waits longer for a row another session holds is
   rolled back and writes nothing. Every admin `GET` reads in one
   `REPEATABLE READ`, `READ ONLY` transaction with the same two bounds,
   set the same way by the transaction's first statement, before the

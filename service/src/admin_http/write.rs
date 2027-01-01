@@ -649,7 +649,7 @@ pub(super) type CallFuture<'t, R> = Pin<Box<dyn Future<Output = R> + Send + 't>>
 ///    `auth_unavailable` with `Retry-After: 1`, and the transaction is
 ///    rolled back: nothing is written, whichever statement it stopped.
 ///    One wait may exceed them: a write of an issuer key waits for the
-///    instance's authority key for at least
+///    instance's authority key under timeouts of at least
 ///    [`KEY_WAIT_FLOOR`](crate::admin::issuer_key::KEY_WAIT_FLOOR).
 /// 3. The anchored check ([`AdminPeer::check_anchor`]) and then
 ///    [`authenticate_operator`], in that transaction: a peer whose

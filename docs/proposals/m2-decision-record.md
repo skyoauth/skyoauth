@@ -116,10 +116,13 @@ locks and locks no row:
 - the finalize transaction sets its own bounds: a client deadline of 4 s
   from `BEGIN` to `COMMIT`, `lock_timeout` 2 s, `statement_timeout` 3 s and
   `idle_in_transaction_session_timeout` 3 s, and a timeout is a retry. The
-  finalize core, a later part, sets them;
-- a write of an issuer key waits for the instance key for at least 8 s (the
-  deadline, one statement still running at it and a second), whatever the
-  configured admin timeouts.
+  authority read sets the three server bounds; the finalize core, a later
+  part, keeps the deadline;
+- a write of an issuer key waits for the instance key under timeouts of at
+  least 8 s (the deadline, one statement still running at it and a second's
+  margin), whatever the configured admin timeouts or a stricter role
+  setting. That covers a client that gives up at its deadline, not a hung
+  one: the write then answers 503, which is accepted, as it changes nothing.
 
 The exchange role needs no `UPDATE` privilege. Migration `0021` enforces the
 writers' side with triggers (migrations README, "What 0021 adds"). For
@@ -144,11 +147,14 @@ What this costs, accepted:
    writes fail (`SK001`), and the binary cannot be rolled back, since an
    older one refuses a database with `0021`. Drain the old admin writers
    first.
+6. Only the issuer key writes have the longer wait. Every other writer of
+   an instance or tenant row, a trust source disable included, keeps the
+   admin timeouts, and behind an exchange may answer a 503 to be retried.
 
 For the pull request that wires the exchange:
 
-- bound the whole finalize transaction, signing included, under the
-  writers' 5 s, and treat `25P03` or a lost connection as "not issued";
+- bound the whole finalize transaction, signing included, by the client
+  deadline above, and treat `25P03` or a lost connection as "not issued";
 - a policy snapshot row planted ahead of its exchange makes that exchange
   refused until one of the snapshot's dependencies changes;
 - pin the `search_path` and the timing of `0021`'s triggers and functions

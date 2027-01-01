@@ -86,8 +86,13 @@ pub const PUBLICATION_WAIT: Duration = Duration::from_secs(450);
 /// waits for the instance's authority key, 8 s: an exchange admitted before
 /// it holds the key shared for at most its client deadline
 /// ([`FINALIZE_DEADLINE`]) and one statement still running then
-/// ([`FINALIZE_STATEMENT_TIMEOUT`]), so with a second to spare a disable or a
+/// ([`FINALIZE_STATEMENT_TIMEOUT`]), so with a second's margin a disable or a
 /// promotion is not given up while it waits for one.
+///
+/// It covers an exchange whose client gives up at its deadline, not a hung
+/// one that goes on sending statements: a write behind that may answer 503,
+/// to be retried, and nothing is issued or changed by it. The floor also
+/// raises a stricter role or database setting, for this wait alone.
 pub const KEY_WAIT_FLOOR: Duration = FINALIZE_DEADLINE
     .saturating_add(FINALIZE_STATEMENT_TIMEOUT)
     .saturating_add(Duration::from_secs(1));

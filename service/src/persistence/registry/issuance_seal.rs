@@ -166,7 +166,7 @@ impl From<sqlx::Error> for SealError {
 /// Seals the next batch of records if at least `at_least` wait, and returns
 /// how many it sealed: `None`, with nothing written, when fewer wait (rows
 /// another transaction holds do not count). The transaction takes the
-/// finalize transaction's time bounds.
+/// registry's time bounds.
 ///
 /// # Errors
 ///

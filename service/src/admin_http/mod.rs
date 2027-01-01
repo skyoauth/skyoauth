@@ -348,7 +348,7 @@
 //! by default ([`effective_bound`]; lead decision, 2026-12-12; tasks, "S7
 //! router hardening", admin write timeouts), so a stricter role setting is
 //! never overridden. One wait is the exception: a write of an issuer key
-//! waits for the instance's authority key under at least
+//! waits for the instance's authority key under timeouts of at least
 //! [`KEY_WAIT_FLOOR`](crate::admin::issuer_key::KEY_WAIT_FLOOR), and its
 //! transaction's bounds are restored once it holds the key (public-api
 //! API-162). The bounds' variables are parsed by
