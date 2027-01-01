@@ -872,7 +872,9 @@ WHERE CASE WHEN x.listed
         ELSE pg_catalog.has_table_privilege(h.oid, t.oid, x.privilege) END)
     END
 UNION ALL
-SELECT CASE WHEN x.listed THEN 'missing' ELSE 'extra' END,
+SELECT CASE WHEN x.listed THEN 'missing'
+        WHEN x.privilege = 'SELECT' AND c.entry ? 'select_columns' THEN 'extra_column'
+        ELSE 'extra' END,
     format('%I', CASE WHEN x.listed THEN a.rolname ELSE s.rolname END), NULL,
     format('%I', c.relname), x.privilege, format('%I', c.attname), NULL, c.attnum
 FROM checked AS s, actor AS a, cols AS c,
@@ -880,7 +882,8 @@ FROM checked AS s, actor AS a, cols AS c,
         ('INSERT', coalesce((c.entry ->> 'insert')::boolean, false)
             OR coalesce((c.entry -> 'insert_columns') ? c.attname::text, false)),
         ('UPDATE', coalesce((c.entry -> 'update') ? c.attname::text, false)),
-        ('SELECT', coalesce((c.entry ->> 'select')::boolean, false))
+        ('SELECT', coalesce((c.entry ->> 'select')::boolean, false)
+            OR coalesce((c.entry -> 'select_columns') ? c.attname::text, false))
     ) AS x(privilege, listed)
 WHERE CASE WHEN x.listed
     THEN NOT pg_catalog.has_column_privilege(a.oid, c.relid, c.attnum, x.privilege)
@@ -958,9 +961,11 @@ type CheckRow = (
 /// queries run as lacks `USAGE` on the schema, `EXECUTE` on the policy
 /// `CHECK`'s function
 /// (`skyoauth_is_signature_algorithm_policy(text)`) or a privilege the
-/// grants file lists (`SELECT` included); and when `PUBLIC` holds a write
-/// privilege on a table. An extra `SELECT`, and a role outside _R_ that is
-/// not the owner and can write a table, are warnings.
+/// grants file lists (`SELECT` included); when the role or a role in _R_
+/// can read a column of a table whose entry lists its readable columns
+/// (`select_columns`) and the list does not name it; and when `PUBLIC` holds
+/// a write privilege on a table. Any other extra `SELECT`, and a role
+/// outside _R_ that is not the owner and can write a table, are warnings.
 ///
 /// The catalog is read in one statement, in a transaction (a savepoint
 /// when `conn` is already in one) that is rolled back. For
@@ -1000,10 +1005,12 @@ fn keeps_row(row: &CheckRow, privileges: Privileges) -> bool {
 
 /// Whether `warning` is an insert the exchange matrix lists, held by one of
 /// `intended` (role names, unquoted): the exchange role the caller knows of.
-/// That is `INSERT` on the whole of `consumed_assertion`, or on columns of
-/// `policy_revision` that the matrix lists, each written `INSERT(column)`.
-/// Any other insert stays a warning: of another role, such as a former
-/// exchange role, on another column, or on the whole of `policy_revision`.
+/// That is `INSERT` on the whole of a table whose entry grants `insert`
+/// (`consumed_assertion`), or on columns a table's `insert_columns` lists
+/// (`policy_revision`, `issuance_record`), each written `INSERT(column)`.
+/// Any other write stays a warning: of another role, such as a former
+/// exchange role, on another column or table, or on the whole of a table
+/// whose entry lists columns.
 pub fn is_intended_writer(warning: &RoleWarning, intended: &[String]) -> bool {
     let RoleWarning::OtherWriter {
         grantee,
@@ -1016,25 +1023,25 @@ pub fn is_intended_writer(warning: &RoleWarning, intended: &[String]) -> bool {
     if !intended.iter().any(|name| *name == unquoted(grantee)) {
         return false;
     }
-    match &*unquoted(table) {
-        "consumed_assertion" => privileges.len() == 1 && privileges[0] == "INSERT",
-        "policy_revision" => {
-            let matrix: serde_json::Value =
-                serde_json::from_str(expected_exchange_privileges_json())
-                    .expect("the privilege table is JSON");
-            let listed = matrix["policy_revision"]["insert_columns"].as_array();
-            privileges.iter().all(|privilege| {
-                privilege
-                    .strip_prefix("INSERT(")
-                    .and_then(|rest| rest.strip_suffix(')'))
-                    .is_some_and(|column| {
-                        let column = unquoted(column);
-                        listed.is_some_and(|listed| listed.iter().any(|name| *name == *column))
-                    })
-            })
-        }
-        _ => false,
+    let matrix: serde_json::Value = serde_json::from_str(expected_exchange_privileges_json())
+        .expect("the privilege table is JSON");
+    let entry = &matrix[&*unquoted(table)];
+    if entry["insert"].as_bool() == Some(true) {
+        return privileges.len() == 1 && privileges[0] == "INSERT";
     }
+    let Some(listed) = entry["insert_columns"].as_array() else {
+        return false;
+    };
+    !privileges.is_empty()
+        && privileges.iter().all(|privilege| {
+            privilege
+                .strip_prefix("INSERT(")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .is_some_and(|column| {
+                    let column = unquoted(column);
+                    listed.iter().any(|name| *name == *column)
+                })
+        })
 }
 
 /// The name that `format('%I')` wrote as `identifier`. Which names it quotes
@@ -1236,7 +1243,10 @@ fn classify(rows: Vec<CheckRow>) -> Result<(Vec<RoleViolation>, Vec<RoleWarning>
                 let columns = select.entry((role, object)).or_default();
                 columns.extend(column);
             }
-            "extra" => {
+            // A `SELECT` on a column of a table whose entry lists its
+            // readable columns: the list is the whole of what the role may
+            // read, so more is refused, not a warning.
+            "extra" | "extra_column" => {
                 let columns = extra.entry((role, privilege, object)).or_default();
                 columns.extend(column);
             }
@@ -2288,6 +2298,93 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A column `SELECT` on a table whose entry lists its readable columns
+    /// refuses the role; the row kind comes from the query's `CASE`.
+    #[test]
+    fn a_select_beyond_the_listed_columns_is_a_violation() {
+        assert!(ROLE_CHECK.contains(
+            "WHEN x.privilege = 'SELECT' AND c.entry ? 'select_columns' THEN 'extra_column'"
+        ));
+        assert!(
+            ROLE_CHECK
+                .contains("OR coalesce((c.entry -> 'select_columns') ? c.attname::text, false))")
+        );
+        let (violations, notices) = classify(vec![
+            row(
+                "extra_column",
+                None,
+                Some("instance_security_policy"),
+                Some("SELECT"),
+                Some(("single_actor_mode", 4)),
+            ),
+            row(
+                "extra_column",
+                None,
+                Some("instance_security_policy"),
+                Some("SELECT"),
+                Some(("one", 1)),
+            ),
+        ])
+        .unwrap();
+        assert!(notices.is_empty());
+        assert_eq!(
+            violations,
+            [RoleViolation::Extra {
+                role: "runtime".into(),
+                privilege: "SELECT".into(),
+                table: "instance_security_policy".into(),
+                columns: vec!["one".into(), "single_actor_mode".into()],
+            }]
+        );
+    }
+
+    /// The exchange role's inserts are not another writer to the runtime
+    /// role's check: the whole of a table with `insert`, the listed columns
+    /// of one with `insert_columns`; anything else of it still is.
+    #[test]
+    fn the_exchange_roles_listed_inserts_are_intended() {
+        let intended = ["exchange".to_owned()];
+        let writer = |table: &str, privileges: &[&str]| RoleWarning::OtherWriter {
+            grantee: "exchange".into(),
+            table: table.into(),
+            privileges: privileges.iter().map(|p| (*p).to_owned()).collect(),
+        };
+        for (table, privileges, expected) in [
+            ("consumed_assertion", &["INSERT"][..], true),
+            ("consumed_assertion", &["INSERT", "UPDATE"][..], false),
+            (
+                "policy_revision",
+                &["INSERT(id)", "INSERT(grant_id)"][..],
+                true,
+            ),
+            ("policy_revision", &["INSERT(invalidated_at)"][..], false),
+            ("policy_revision", &["INSERT"][..], false),
+            (
+                "issuance_record",
+                &["INSERT(jti)", "INSERT(signing_input_sha256)"][..],
+                true,
+            ),
+            ("issuance_record", &["INSERT(id)"][..], false),
+            ("issuance_record", &["INSERT(seal_sequence)"][..], false),
+            ("issuance_record", &["UPDATE"][..], false),
+            ("issuance_record", &["INSERT"][..], false),
+            ("instance_security_policy", &["INSERT"][..], false),
+            ("tenant", &["INSERT"][..], false),
+        ] {
+            assert_eq!(
+                is_intended_writer(&writer(table, privileges), &intended),
+                expected,
+                "{table} {privileges:?}"
+            );
+        }
+        let other = RoleWarning::OtherWriter {
+            grantee: "old_exchange".into(),
+            table: "issuance_record".into(),
+            privileges: vec!["INSERT(jti)".into()],
+        };
+        assert!(!is_intended_writer(&other, &intended));
     }
 
     /// Every message is built from identifiers and fixed text; a long list

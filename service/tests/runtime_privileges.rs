@@ -8,13 +8,14 @@
 //! (`service/src/persistence/runtime_privileges.sql`, its `$expected$`
 //! table), so these tests check that the database ends up with what the
 //! file says, not that the file says what section 4 says. The unit tests
-//! next to the file check only part of that: the set of 46 tables; that
+//! next to the file check only part of that: the set of 47 tables; that
 //! `audit_event` gets no `UPDATE` or `DELETE`, `audit_chain_head` no
 //! `INSERT` or `DELETE` and `UPDATE` of `sequence` and `head_hash` only,
 //! `consumed_assertion` `INSERT` only, `schema_info` nothing and
 //! `_sqlx_migrations` `SELECT` only; that `DELETE` goes to exactly six
 //! tables, the four list tables, `service_grant` and `principal_binding`;
-//! that every other table
+//! that `issuance_record` gets `SELECT`, no `INSERT` and `UPDATE` of
+//! `seal_sequence` and `delivered_at` only; that every other table
 //! gets `SELECT` and `INSERT`; and that `service_grant_binding`'s `UPDATE`
 //! is `grant_id` only. The `UPDATE` lists of the other tables are checked
 //! only for naming existing columns and for listing `revision` where the

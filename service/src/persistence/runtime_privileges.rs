@@ -460,6 +460,9 @@ mod tests {
         /// The exchange file only: a column-level `INSERT`.
         #[serde(default)]
         insert_columns: Vec<String>,
+        /// A column-level `SELECT`, the whole of what the role may read.
+        #[serde(default)]
+        select_columns: Vec<String>,
     }
 
     /// The privilege table of the grants file, parsed from its
@@ -476,7 +479,7 @@ mod tests {
     }
 
     /// The tables of section 4 of the proposal.
-    const CLASSIFIED: [&str; 46] = [
+    const CLASSIFIED: [&str; 47] = [
         "_sqlx_migrations",
         "admin_credential",
         "admin_identity",
@@ -496,6 +499,7 @@ mod tests {
         "human_authentication",
         "human_provider",
         "instance_security_policy",
+        "issuance_record",
         "issuer_key_version",
         "oauth_authorization_code",
         "oauth_authorization_request",
@@ -526,24 +530,28 @@ mod tests {
     ];
 
     /// Q-roles: the exchange role reads authority rows, inserts consumed
-    /// assertions, which it cannot read, and policy snapshots, column by
-    /// column, and nothing else.
+    /// assertions, which it cannot read, policy snapshots and issuance
+    /// records, column by column, reads the sink digest of the instance
+    /// policy and the bound's columns of the records, and nothing else.
     #[test]
-    fn the_exchange_matrix_writes_only_assertions_and_snapshots() {
+    fn the_exchange_matrix_writes_only_assertions_snapshots_and_records() {
         let entries: BTreeMap<String, Entry> =
             serde_json::from_str(expected_exchange_privileges_json()).expect("JSON");
         for (name, entry) in &entries {
             assert!(CLASSIFIED.contains(&name.as_str()), "{name}");
             assert!(!entry.delete && entry.update.is_empty(), "{name}");
             let consumed = name == "consumed_assertion";
+            let by_column =
+                ["instance_security_policy", "issuance_record"].contains(&name.as_str());
             assert_eq!(
                 (entry.select, entry.insert),
-                (!consumed, consumed),
+                (!consumed && !by_column, consumed),
                 "{name}"
             );
-            // Never `invalidated_at`, `created_at` or the human policy.
-            let columns: &[&str] = if name == "policy_revision" {
-                &[
+            // Never `invalidated_at`, `created_at` or the human policy; never
+            // the record's `id`, `seal_sequence` or `delivered_at`.
+            let columns: &[&str] = match name.as_str() {
+                "policy_revision" => &[
                     "id",
                     "tenant_id",
                     "profile",
@@ -554,11 +562,32 @@ mod tests {
                     "effective_scopes",
                     "effective_constraints",
                     "snapshot_digest",
-                ]
-            } else {
-                &[]
+                ],
+                "issuance_record" => &[
+                    "issued_at",
+                    "expires_at",
+                    "kid",
+                    "jti",
+                    "tenant_id",
+                    "grant_id",
+                    "mode",
+                    "sub",
+                    "act_sub",
+                    "audience",
+                    "policy_revision_id",
+                    "signing_input_sha256",
+                    "github_run_id",
+                    "github_run_attempt",
+                ],
+                _ => &[],
             };
             assert_eq!(entry.insert_columns, columns, "{name}");
+            let read: &[&str] = match name.as_str() {
+                "instance_security_policy" => &["audit_sink_config_digest"],
+                "issuance_record" => &["id", "issued_at", "delivered_at"],
+                _ => &[],
+            };
+            assert_eq!(entry.select_columns, read, "{name}");
         }
         let names: Vec<&str> = entries.keys().map(String::as_str).collect();
         assert_eq!(
@@ -568,6 +597,8 @@ mod tests {
                 "audience_tenant_assignment",
                 "consumed_assertion",
                 "egress_allowlist_entry",
+                "instance_security_policy",
+                "issuance_record",
                 "policy_revision",
                 "principal",
                 "principal_binding",
@@ -610,7 +641,8 @@ mod tests {
                 insert: true,
                 delete: false,
                 update: Vec::new(),
-                insert_columns: Vec::new()
+                insert_columns: Vec::new(),
+                select_columns: Vec::new(),
             }
         );
         let nothing = Entry {
@@ -619,6 +651,7 @@ mod tests {
             delete: false,
             update: Vec::new(),
             insert_columns: Vec::new(),
+            select_columns: Vec::new(),
         };
         assert_eq!(entries["schema_info"], nothing);
         assert_eq!(
@@ -654,7 +687,12 @@ mod tests {
         // lease and replicas").
         let cursor = &entries["audit_sink_cursor"];
         assert!(cursor.select && !cursor.insert && !cursor.delete);
-        // Every table gets INSERT but these five (only the provider
+        // The issuance record (0022): inserted by the exchange role only;
+        // the runtime role seals and delivers it, and deletes none until
+        // the pruning writer (part 5d).
+        let record = &entries["issuance_record"];
+        assert!(record.select && !record.insert && !record.delete);
+        // Every table gets INSERT but these six (only the provider
         // transition, T13.9, will write the login state of 0014), and SELECT
         // but the two of the second list.
         for (name, entry) in &entries {
@@ -664,6 +702,7 @@ mod tests {
                 "audit_chain_head",
                 "audit_sink_cursor",
                 "tenant_login_state",
+                "issuance_record",
             ]
             .contains(&name.as_str())
             {
@@ -672,6 +711,8 @@ mod tests {
             if !["schema_info", "consumed_assertion"].contains(&name.as_str()) {
                 assert!(entry.select, "{name}");
             }
+            // Column reads are the exchange file's only.
+            assert!(entry.select_columns.is_empty(), "{name}");
         }
         assert_eq!(entries["service_grant_binding"].update, ["grant_id"]);
         // The login state of 0014 is read only until T13.9 lands.
@@ -683,6 +724,7 @@ mod tests {
                 delete: false,
                 update: Vec::new(),
                 insert_columns: Vec::new(),
+                select_columns: Vec::new(),
             }
         );
     }
@@ -697,7 +739,7 @@ mod tests {
     /// `service_grant_binding`'s `grant_id` is the lock-only grant of F5.
     #[test]
     fn the_grants_file_updates_exactly_the_columns_of_section_4() {
-        let pinned: [(&str, &[&str]); 46] = [
+        let pinned: [(&str, &[&str]); 47] = [
             ("_sqlx_migrations", &[]),
             ("admin_credential", &["status", "revoked_at"]),
             ("admin_identity", &["status"]),
@@ -789,6 +831,9 @@ mod tests {
                     "revision",
                 ],
             ),
+            // The sealer and the forwarder of parts 5b and 5c (0022); the trigger
+            // stamps `delivered_at` with the database's clock.
+            ("issuance_record", &["seal_sequence", "delivered_at"]),
             // The promotion, retirement and disable of
             // `crate::admin::issuer_key`.
             (

@@ -491,7 +491,7 @@ pub(crate) fn rfc3339_utc(time: SystemTime) -> Result<String, RegistryError> {
 /// `microseconds` from the Unix epoch as RFC 3339 in UTC with six
 /// fractional digits and `Z`. The caller keeps it in the years `0000` to
 /// `9999` ([`in_envelope_years`]).
-fn rfc3339_microseconds(microseconds: i64) -> String {
+pub(super) fn rfc3339_microseconds(microseconds: i64) -> String {
     const PER_DAY: i64 = 86_400_000_000;
     let days = microseconds.div_euclid(PER_DAY);
     let of_day = microseconds.rem_euclid(PER_DAY);

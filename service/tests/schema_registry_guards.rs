@@ -398,6 +398,14 @@ async fn every_table_guards_truncate_and_each_delete_guard_is_pinned() {
                 "skyoauth_reject_delete_before_retention",
                 DELETE,
             ),
+            // The issuance records of 0022: deleted only once delivered and
+            // 30 days old (schema_issuance_record.rs).
+            trigger(
+                "issuance_record",
+                "delete_after_delivery",
+                "skyoauth_issuance_record_delete_after_delivery",
+                DELETE,
+            ),
             // The deferred binding-set check of 0004 (AFTER ... FOR EACH ROW).
             trigger(
                 "service_grant_binding",
