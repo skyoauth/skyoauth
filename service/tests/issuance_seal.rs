@@ -19,7 +19,9 @@ use skyoauth_service::{
     ids::{IdError, IdGenerator, IdKind, RandomIds},
     persistence::{
         self, PgPool,
-        registry::{ChainVerdict, SealError, seal_issuance_records, verify_audit_chain},
+        registry::{
+            ChainVerdict, SealError, test_support::seal_issuance_records, verify_audit_chain,
+        },
     },
 };
 use sqlx::AssertSqlSafe;

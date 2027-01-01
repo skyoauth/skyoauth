@@ -107,7 +107,7 @@ impl From<sqlx::Error> for SealError {
 /// # Errors
 ///
 /// [`SealError`]; the transaction is rolled back.
-pub async fn seal_issuance_records(
+pub(crate) async fn seal_issuance_records(
     pool: &PgPool,
     ids: &dyn IdGenerator,
     at_least: i64,

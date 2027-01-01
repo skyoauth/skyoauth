@@ -2,7 +2,7 @@
 //! "Delivery and tamper detection"): a task of its own, apart from the
 //! forwarder and whatever the state of the sink, that seals issuance
 //! records into the audit chain
-//! ([`seal_issuance_records`](crate::persistence::registry::seal_issuance_records)).
+//! (the registry's crate-private `seal_issuance_records`).
 //!
 //! It looks for waiting records every [`SealTask::POLL`]. A full batch
 //! ([`SEAL_BATCH`]) is sealed at once, and the next right after it; a

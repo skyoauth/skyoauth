@@ -773,6 +773,8 @@ trust/source.rs | async fn append_stamped( | append_audit_event | 1
 trust/write.rs | use crate::persistence::registry::{ | append_audit_event | 1
 trust/write.rs | pub(crate) async fn append_flagged_use<E: From<RegistryError>>( | append_audit_event | 1
 audit_sink/forward.rs |     impl Drop for Db { | append_audit_event | 1
+persistence/registry/issuance_seal.rs | use super::{ | append_audit_event | 1
+persistence/registry/issuance_seal.rs | pub(crate) async fn seal_issuance_records( | append_audit_event | 1
 persistence/registry/mirror.rs | use super::{ | append_audit_event | 1
 persistence/registry/mirror.rs | async fn append_mirror_event( | append_audit_event | 1
 persistence/registry/mirror.rs | async fn append_mirror_event( | append_mirror_event | 1
