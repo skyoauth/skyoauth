@@ -74,10 +74,10 @@ it releases such a token.
 The record is part of the finalize transaction of WP6 and WP9, under the
 authority locks (AIP-0001, "Final issuance after a wait"):
 
-1. the signer picks the active key, whose `kid` goes into the header; the
-   transaction holds the instance's authority key shared until it ends, and
-   a write of an issuer key holds it exclusive, so a disable does not
-   overtake the signature;
+1. the transaction takes the instance's authority key shared, until it ends,
+   and only then reads the row of the active, enabled key, whose `kid` goes
+   into the header; a write of an issuer key holds that authority key
+   exclusive, so a disable does not overtake the signature;
 2. the record is inserted, with that `kid`, the proposed claims and the
    digest of their signing input;
 3. after all these waits, the final clock is sampled and the finalizer's

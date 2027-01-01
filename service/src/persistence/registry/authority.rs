@@ -82,7 +82,7 @@
 //! sample and the signing (the caller's), and the transaction itself, which
 //! the caller opens, at `READ COMMITTED`, and commits after the signing.
 
-use std::{collections::BTreeMap, fmt, str::FromStr};
+use std::{collections::BTreeMap, fmt, str::FromStr, time::Duration};
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -199,6 +199,17 @@ pub(super) fn retried(err: &RegistryError) -> bool {
         _ => false,
     }
 }
+
+/// The longest the client gives a finalize transaction, from its `BEGIN` to
+/// its `COMMIT`. A write of an issuer key waits longer than this
+/// ([`KEY_WAIT_FLOOR`](crate::admin::issuer_key::KEY_WAIT_FLOOR)). The
+/// finalize core, which sets it and
+/// [`FINALIZE_STATEMENT_TIMEOUT`], is a later part (M2 WP6).
+pub const FINALIZE_DEADLINE: Duration = Duration::from_secs(4);
+
+/// The finalize transaction's `statement_timeout`, and so the longest a
+/// statement of its can run on the server past [`FINALIZE_DEADLINE`].
+pub const FINALIZE_STATEMENT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The finalize transaction's time bounds, for the rest of it: the wait for
 /// a lock, one statement, and a pause between statements. It answers the

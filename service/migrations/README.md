@@ -3754,7 +3754,10 @@ Erratum: the `0020` comment (lines 9–13) says every issuance that signed
 with the key holds its row `FOR SHARE`. None does: an issuance holds the
 instance's authority key shared, and a write of a key holds it exclusive
 before it updates the row ("What 0021 adds"), so the conclusion stands: the
-stamp is taken after every such issuance has ended.
+stamp is taken after every such issuance has ended. No trigger enforces the
+writer's side for this table yet: it holds once every admin replica runs the
+release whose key writes take the key, until a later migration (`0025`) adds
+the guard. Nothing issues with these keys yet.
 
 ## What 0021 adds
 

@@ -648,6 +648,9 @@ pub(super) type CallFuture<'t, R> = Pin<Box<dyn Future<Output = R> + Send + 't>>
 ///    either bound fails with `55P03` or `57014`, which maps to 503
 ///    `auth_unavailable` with `Retry-After: 1`, and the transaction is
 ///    rolled back: nothing is written, whichever statement it stopped.
+///    One wait may exceed them: a write of an issuer key waits for the
+///    instance's authority key for at least
+///    [`KEY_WAIT_FLOOR`](crate::admin::issuer_key::KEY_WAIT_FLOOR).
 /// 3. The anchored check ([`AdminPeer::check_anchor`]) and then
 ///    [`authenticate_operator`], in that transaction: a peer whose
 ///    credential's `trust_anchor_ref` is not one of the trust anchor

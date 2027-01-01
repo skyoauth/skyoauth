@@ -1386,18 +1386,22 @@ async fn a_stale_decision_and_an_altered_row_are_refused() {
 /// authority. A new one takes the key of what it writes
 /// (`lock_authority_write`) before its first row lock, and a test drives it
 /// as the runtime role, which `0021` refuses without the key.
+/// `issuer_key_version` has no such trigger yet: its writes take the key in
+/// `admin/issuer_key.rs`, which `tests/admin_issuer_key.rs` checks.
 #[test]
 fn the_files_that_write_the_authority_are_reviewed() {
-    const REVIEWED: [&str; 7] = [
+    const REVIEWED: [&str; 8] = [
         "admin/workload.rs",
         "persistence/registry/audience.rs",
         "persistence/registry/grant.rs",
+        "persistence/registry/issuer_key.rs",
         "persistence/registry/policy_revision.rs",
         "persistence/registry/tenant.rs",
         "persistence/registry/trust.rs",
         "trust/source.rs",
     ];
-    const TABLES: [&str; 14] = [
+    const TABLES: [&str; 15] = [
+        "issuer_key_version",
         "tenant",
         "resource_server",
         "audience_tenant_assignment",

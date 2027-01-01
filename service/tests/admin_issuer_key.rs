@@ -43,9 +43,10 @@ use skyoauth_service::{
     persistence::{
         self, PgPool,
         registry::{
-            self, AdminRole, BootstrapRequest, ChainVerdict, IssuerKeyVersion, NewAdminCredential,
-            NewAdminIdentity, NewAdminRoleBinding, Page, RegistryError, SigningState, Status,
-            bootstrap_instance, verify_audit_chain,
+            self, AdminRole, BootstrapRequest, ChainVerdict, FINALIZE_DEADLINE,
+            FINALIZE_STATEMENT_TIMEOUT, IssuerKeyVersion, NewAdminCredential, NewAdminIdentity,
+            NewAdminRoleBinding, Page, RegistryError, SigningState, Status, bootstrap_instance,
+            verify_audit_chain,
         },
     },
 };
@@ -683,10 +684,18 @@ async fn holding_the_instance_key(pool: &PgPool) -> Transaction<'static, Postgre
 /// authority key and succeed once it ends.
 macro_rules! waits_for_the_exchange {
     ($pool:expr, $write:expr) => {{
-        let held = holding_the_instance_key(&$pool).await;
+        let mut held = holding_the_instance_key(&$pool).await;
         let waiting = async { $write };
         let release = async {
             until_blocked(&$pool).await;
+            // The write waits for the key before it locks a row the exchange
+            // reads: both are free to lock.
+            for rows in [
+                "SELECT 1 FROM instance_security_policy FOR UPDATE NOWAIT",
+                "SELECT 1 FROM issuer_key_version FOR UPDATE NOWAIT",
+            ] {
+                sqlx::query(rows).execute(&mut *held).await.expect(rows);
+            }
             held.commit().await.unwrap();
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(60), async {
@@ -773,7 +782,8 @@ async fn a_write_of_a_key_waits_for_the_exchanges_in_progress() {
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_write_of_a_key_waits_for_the_key_under_a_floor() {
-    assert_eq!(KEY_WAIT_FLOOR, Duration::from_secs(5));
+    assert_eq!(KEY_WAIT_FLOOR, Duration::from_secs(8));
+    assert!(KEY_WAIT_FLOOR > FINALIZE_DEADLINE + FINALIZE_STATEMENT_TIMEOUT);
     let (db, pool) = seeded().await;
     set_sink(&pool, true, true).await;
     let ids = SequentialIds::default();
@@ -782,7 +792,7 @@ async fn a_write_of_a_key_waits_for_the_key_under_a_floor() {
     let never = Duration::from_secs(30);
     for (lock, statement, held_for, written) in [
         ("900ms", "900ms", Duration::from_millis(1500), true),
-        ("7s", "1min", Duration::from_millis(5500), true),
+        ("10s", "1min", Duration::from_millis(8500), true),
         ("0", "0", never, false),
     ] {
         let held = holding_the_instance_key(&pool).await;
@@ -809,7 +819,8 @@ async fn a_write_of_a_key_waits_for_the_key_under_a_floor() {
         };
         let waiting = enroll_issuer_key(&mut transaction, &request, &new);
         // The write that gives up ends first, and the hold with it.
-        let result = tokio::time::timeout(Duration::from_secs(20), async {
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
             if written {
                 tokio::join!(waiting, release).0
             } else {
@@ -819,15 +830,20 @@ async fn a_write_of_a_key_waits_for_the_key_under_a_floor() {
         .await
         .unwrap();
         assert_eq!(result.is_ok(), written, "{lock} {statement}: {result:?}");
-        if written {
-            let settings: (String, String) = sqlx::query_as(
-                "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
-            )
-            .fetch_one(&mut *transaction)
-            .await
-            .unwrap();
-            assert_eq!(settings, (lock.to_owned(), statement.to_owned()));
+        if let Err(err) = &result {
+            // `lock_not_available` or `query_canceled`: the floor ran out.
+            let err = format!("{err:?}");
+            assert!(err.contains("55P03") || err.contains("57014"), "{err}");
+            assert!(started.elapsed() >= KEY_WAIT_FLOOR, "{err}");
         }
+        // Restored after the wait, and by the write's rollback when it gave up.
+        let settings: (String, String) = sqlx::query_as(
+            "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .unwrap();
+        assert_eq!(settings, (lock.to_owned(), statement.to_owned()));
         transaction.rollback().await.unwrap();
     }
     db.drop([pool]).await;

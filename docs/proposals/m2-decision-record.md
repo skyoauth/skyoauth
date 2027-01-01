@@ -110,16 +110,23 @@ locks and locks no row:
 - a write of a tenant's rows takes that tenant's key exclusive, and a write
   of a resource server, an issuer key or a new tenant the instance key
   exclusive, before its first row lock on a table the exchange reads (a
-  write of an issuer key waits for the key at least 5 s, longer than a
-  finalize transaction may take, and stalls all issuance while it runs);
+  write of an issuer key stalls all issuance while it runs);
 - PostgreSQL queues a later shared request behind a waiting exclusive one,
   so a writer waits only for the exchanges already admitted;
-- the finalize transaction sets its own bounds: `lock_timeout` 2 s,
-  `statement_timeout` 5 s and `idle_in_transaction_session_timeout` 5 s, and
-  a timeout is a retry.
+- the finalize transaction sets its own bounds: a client deadline of 4 s
+  from `BEGIN` to `COMMIT`, `lock_timeout` 2 s, `statement_timeout` 3 s and
+  `idle_in_transaction_session_timeout` 3 s, and a timeout is a retry. The
+  finalize core, a later part, sets them;
+- a write of an issuer key waits for the instance key for at least 8 s (the
+  deadline, one statement still running at it and a second), whatever the
+  configured admin timeouts.
 
 The exchange role needs no `UPDATE` privilege. Migration `0021` enforces the
-writers' side with triggers (migrations README, "What 0021 adds").
+writers' side with triggers (migrations README, "What 0021 adds"). For
+issuer keys that side is not enforced yet: it holds once every admin replica
+runs the release whose key writes take the instance key, and the database
+enforces it only with the guard of `issuer_key_version`, a later migration
+(`0025`).
 
 What this costs, accepted:
 

@@ -758,6 +758,9 @@ trust anchor reference from the trust anchors file.
   an invalid timeout refuses the start, naming its variable.
 - Each file, the CA bundles included, is a non-empty regular file of at
   most 1 MiB.
+- One wait may exceed the two timeouts: a write of an issuer key (enroll,
+  promote, retire, disable) waits for the exchanges in progress for at least
+  8 seconds, however low they are set.
 - A resolved admin address (of a port other than 0) may not be on the
   same port as an address the HTTP listener is bound to when the two
   addresses are the same (an IPv4-mapped IPv6 address read as IPv4) or

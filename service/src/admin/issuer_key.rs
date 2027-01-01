@@ -62,8 +62,9 @@ use crate::ids::IdKind;
 use crate::jwk::{Algorithm, EcCurve};
 use crate::operation::{Clock, OUTCOME_SUCCESS, Requester, UnstampedEvent};
 use crate::persistence::registry::{
-    self, AuditActor, AuthorityScope, IssuerKeyVersion, NewIssuerKey, RegistryError, SigningState,
-    Status, floor_to_microsecond, lock_authority_write,
+    self, AuditActor, AuthorityScope, FINALIZE_DEADLINE, FINALIZE_STATEMENT_TIMEOUT,
+    IssuerKeyVersion, NewIssuerKey, RegistryError, SigningState, Status, floor_to_microsecond,
+    lock_authority_write,
 };
 use crate::signer::is_plain_file_name;
 use crate::trust::write::in_savepoint;
@@ -82,10 +83,14 @@ use crate::trust::write::in_savepoint;
 pub const PUBLICATION_WAIT: Duration = Duration::from_secs(450);
 
 /// The least `lock_timeout` and `statement_timeout` under which a key's write
-/// waits for the instance's authority key: longer than a finalize transaction
-/// may take, so that a disable or a promotion is not given up while it waits
-/// for the exchanges admitted before it.
-pub const KEY_WAIT_FLOOR: Duration = Duration::from_secs(5);
+/// waits for the instance's authority key, 8 s: an exchange admitted before
+/// it holds the key shared for at most its client deadline
+/// ([`FINALIZE_DEADLINE`]) and one statement still running then
+/// ([`FINALIZE_STATEMENT_TIMEOUT`]), so with a second to spare a disable or a
+/// promotion is not given up while it waits for one.
+pub const KEY_WAIT_FLOOR: Duration = FINALIZE_DEADLINE
+    .saturating_add(FINALIZE_STATEMENT_TIMEOUT)
+    .saturating_add(Duration::from_secs(1));
 
 /// Raises the transaction's `lock_timeout` and `statement_timeout` to `$1`
 /// milliseconds where they are shorter or unset (0), a longer one staying,
@@ -93,11 +98,9 @@ pub const KEY_WAIT_FLOOR: Duration = Duration::from_secs(5);
 /// `admin_http::write`'s are, without a relation lock.
 const FLOOR_TIMEOUTS: &str = "SELECT l.setting, s.setting, \
        pg_catalog.set_config('lock_timeout', \
-         (CASE WHEN l.setting::bigint = 0 THEN $1::bigint \
-               ELSE greatest(l.setting::bigint, $1::bigint) END)::text || 'ms', true), \
+         greatest(l.setting::bigint, $1::bigint)::text || 'ms', true), \
        pg_catalog.set_config('statement_timeout', \
-         (CASE WHEN s.setting::bigint = 0 THEN $1::bigint \
-               ELSE greatest(s.setting::bigint, $1::bigint) END)::text || 'ms', true) \
+         greatest(s.setting::bigint, $1::bigint)::text || 'ms', true) \
      FROM pg_catalog.pg_show_all_settings() l, pg_catalog.pg_show_all_settings() s \
      WHERE l.name = 'lock_timeout' AND l.unit = 'ms' \
        AND s.name = 'statement_timeout' AND s.unit = 'ms'";
@@ -115,7 +118,8 @@ async fn lock_key_write(
     transaction: &mut Transaction<'_, Postgres>,
 ) -> Result<(), AdminWriteError> {
     let floor = i64::try_from(KEY_WAIT_FLOOR.as_millis()).unwrap_or(i64::MAX);
-    // One row, or the settings' unit is not `ms` and nothing is bounded.
+    // No row, from a setting whose unit is not `ms`, is an error here: the
+    // write never goes on to wait without a bound.
     let (lock_timeout, statement_timeout): (String, String) = sqlx::query_as(FLOOR_TIMEOUTS)
         .bind(floor)
         .fetch_one(&mut **transaction)
