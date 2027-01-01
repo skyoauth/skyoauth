@@ -7,7 +7,8 @@
 // :9001  Check over mTLS, trusting the gateway's client CA
 // :9002  Check over mTLS, trusting another CA, so the gateway's certificate
 //        is refused
-// :8082  GET /checks: the requests :9001 and :9002 were asked about, each with
+// :9003  Check over mTLS as :9001, with a P-256 server key
+// :8082  GET /checks: the requests the ports above were asked about, each with
 //        the key exchange of its connection to :9001, and `waited` once a late
 //        answer's delay has passed
 //        GET /ca: the CA of the server certificates, which clients of the
@@ -230,11 +231,11 @@ const CERTS = process.env.CHECK_CERTS ?? "/certs";
 const certificate = (name: string) => readFileSync(`${CERTS}/${name}`);
 
 /** Check over mTLS with client certificates of `clientCa` only. */
-function server(clientCa: string) {
+function server(clientCa: string, name = "tls") {
   return createSecureServer(
     {
-      cert: certificate("tls.crt"),
-      key: certificate("tls.key"),
+      cert: certificate(`${name}.crt`),
+      key: certificate(`${name}.key`),
       ca: certificate(clientCa),
       requestCert: true,
       rejectUnauthorized: true,
@@ -281,6 +282,7 @@ trusted.listen(9000, "127.0.0.1", () => {
 });
 
 server("other-client-ca.crt").listen(9002);
+server("client-ca.crt", "p256").listen(9003);
 
 createHttpServer((request, response) => {
   if (request.url === "/ca") return void response.end(certificate("server-ca.crt"));

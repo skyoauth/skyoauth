@@ -84,6 +84,12 @@ fn minkgw_check_an_allowed_call_is_asked_about_over_mtls_and_forwarded() {
     // required: the job prints the stand-in's log of each handshake.
     assert!(check["handshake"]["offered"].is_array(), "{check}");
     assert!(check["handshake"]["selected"].is_string(), "{check}");
+    // What the TLS policy blocks is not even offered.
+    let offered = check["handshake"]["offered"].to_string();
+    assert!(
+        !offered.to_ascii_lowercase().contains("secp256r1"),
+        "{check}"
+    );
     assert!(reached_backend(&marker));
 }
 
@@ -129,6 +135,9 @@ fn minkgw_check_a_service_that_cannot_be_reached_as_required_refuses_the_call() 
         ("wrong-ca", 502),
         ("plaintext", 502),
         ("other-client-ca", 502),
+        // A P-256 key, which the TLS policy blocks. `check.sh` saw the same
+        // listener answered before it enforced the policy.
+        ("p256", 502),
     ] {
         let (response, marker) = call(case, None);
         assert_eq!(response.0, status, "{case}: {}", response.1);

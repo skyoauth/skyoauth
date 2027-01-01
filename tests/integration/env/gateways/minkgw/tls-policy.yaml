@@ -1,0 +1,9 @@
+# The TLS policy check.sh puts on the GatewayClass: no P-256, in a key exchange,
+# a signature or a certificate.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: skyoauth-tls-policy, namespace: default}
+data:
+  tlsPolicy.yaml: |
+    enforce:
+      blockedKeyAlgorithms: [P-256]

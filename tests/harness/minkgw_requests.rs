@@ -70,17 +70,30 @@ fn refused() -> Outcome {
     }
 }
 
+/// The outcome expected of a target the gateway resolves out of the service's
+/// prefix: the stand-in is asked about `seen`, which no route has.
+fn resolved_away(seen: &str) -> Outcome {
+    Outcome {
+        status: Some(404),
+        check: Some(seen.to_owned()),
+        backend: None,
+    }
+}
+
 /// The targets of GW-002 and of issue #611, after the service's prefix, with
-/// what becomes of each. Most reach the stand-in as the client sent them, so
-/// it can refuse them; the exceptions are marked.
+/// what becomes of each. The gateway decodes unreserved characters and resolves
+/// dot segments before it asks the stand-in, so the service cannot refuse
+/// those. The rest reach it as the client sent them, unless marked.
 fn targets() -> Vec<(&'static str, Outcome)> {
     let as_sent = |target| (target, passed(target));
     vec![
         as_sent("/Echo"),
-        as_sent("/../Echo"),
-        as_sent("/./Echo"),
-        as_sent("/%2e%2e/Echo"),
-        as_sent("/%2E./Echo"),
+        ("/./Echo", passed("/Echo")),
+        ("/a/../Echo", passed("/Echo")),
+        ("/%45cho", passed("/Echo")),
+        ("/../Echo", resolved_away("/Echo")),
+        ("/%2e%2e/Echo", resolved_away("/Echo")),
+        ("/%2E./Echo", resolved_away("/Echo")),
         as_sent("/a%2fEcho"),
         as_sent("/a%2FEcho"),
         as_sent("/a%5cEcho"),
@@ -287,25 +300,31 @@ fn minkgw_requests_https_and_http2_calls_go_through_the_filter() {
 // The HTTP/2 form of the targets #611 tested over HTTP/1.1.
 #[test]
 #[ignore = "needs the minkgw environment"]
-fn minkgw_requests_a_target_over_http2_is_not_rewritten_either() {
+fn minkgw_requests_a_target_over_http2_is_read_as_over_http1() {
     let ca = CaFile::fetch();
     let mut wrong = Vec::new();
+    let as_sent = |target: &str| {
+        let path = format!("{SERVICE}{target}");
+        (path.clone(), Some(path))
+    };
+    let resolved_away = || ("/Echo".to_owned(), None);
     let targets = [
-        "/../Echo",
-        "/%2e%2e/Echo",
-        "/a%2fEcho",
-        "/a%5cEcho",
-        "//Echo",
+        ("/../Echo", resolved_away()),
+        ("/%2e%2e/Echo", resolved_away()),
+        ("/a%2fEcho", as_sent("/a%2fEcho")),
+        ("/a%5cEcho", as_sent("/a%5cEcho")),
+        ("//Echo", as_sent("//Echo")),
     ];
-    for (index, target) in targets.into_iter().enumerate() {
+    for (index, (target, (seen, forwarded))) in targets.into_iter().enumerate() {
         let marker = marker(&format!("h2-path{index}"));
         let path = format!("{SERVICE}{target}");
         let headers = [(MARKER, marker.as_str())];
-        https(&ca, "https.check.test", &path, &headers, b"{}");
+        let response = https(&ca, "https.check.test", &path, &headers, b"{}");
         let check = asked(&marker).map(|check| check["path"].clone());
         let backend = head_at_backend(&marker).map(|head| target_of(&head));
-        if check != Some(path.clone().into()) || backend != Some(path) {
-            wrong.push(format!("{target}: {check:?}, {backend:?}"));
+        let found = forwarded.is_some() || response.starts_with("HTTP/2 404");
+        if check != Some(seen.into()) || backend != forwarded || !found {
+            wrong.push(format!("{target}: {check:?}, {backend:?}, {response}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

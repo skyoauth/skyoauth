@@ -2,7 +2,8 @@
 # per way of reaching it, all on the Gateway's port, told apart by hostname.
 # Only `allow` reaches it as it must: the others have no endpoint, trust the
 # wrong server CA, have no BackendTLSPolicy (so are called without TLS), or
-# meet a server that refuses the Gateway's client certificate.
+# meet a server that refuses the Gateway's client certificate. `p256` reaches a
+# server with a P-256 key, which works until check.sh enforces tls-policy.yaml.
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: check-standin, namespace: default}
@@ -52,6 +53,13 @@ spec:
 ---
 apiVersion: v1
 kind: Service
+metadata: {name: check-p256, namespace: default}
+spec:
+  selector: {app: check-standin}
+  ports: [{port: 9001, targetPort: 9003}]
+---
+apiVersion: v1
+kind: Service
 metadata: {name: check-no-endpoints, namespace: default}
 spec:
   selector: {app: check-nobody}
@@ -97,6 +105,15 @@ kind: BackendTLSPolicy
 metadata: {name: check-no-endpoints, namespace: default}
 spec:
   targetRefs: [{group: "", kind: Service, name: check-no-endpoints}]
+  validation:
+    hostname: check.skyoauth.test
+    caCertificateRefs: [{group: "", kind: ConfigMap, name: server-ca}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata: {name: check-p256, namespace: default}
+spec:
+  targetRefs: [{group: "", kind: Service, name: check-p256}]
   validation:
     hostname: check.skyoauth.test
     caCertificateRefs: [{group: "", kind: ConfigMap, name: server-ca}]
@@ -152,6 +169,14 @@ spec:
         requests:
           - type: ExternalAuth
             externalAuth: {protocol: GRPC, grpc: {}, backendRef: {name: check-other-client-ca, port: 9001}}
+    - name: p256
+      protocol: HTTP
+      port: 80
+      hostname: p256.check.test
+      filters:
+        requests:
+          - type: ExternalAuth
+            externalAuth: {protocol: GRPC, grpc: {}, backendRef: {name: check-p256, port: 9001}}
     - name: https
       protocol: HTTPS
       port: 443
