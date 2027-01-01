@@ -68,7 +68,7 @@
 //!   `issuance_record.seal`: an instance event whose `object_id` is the
 //!   batch's digest, not the `instance_id`. It is listed with migration
 //!   `0022`, whose trigger accepts a record's `seal_sequence` only for an
-//!   event of that action; the sealing loop that appends it is part 5b. The
+//!   event of that action; `seal_issuance_records` appends it. The
 //!   readers of an instance event's `object_id` (the startup mirror's
 //!   `change_algorithms` read, the sink cursor's `change_sink` anchor) each
 //!   filter on their own action, so a seal event is none of theirs.
@@ -124,7 +124,7 @@ pub const AUDIT_ACTIONS: &[&str] = &[
     "instance_security_policy.mirror",
     // IR-059.
     "instance_security_policy.update",
-    // The seal of a batch of issuance records (0022; part 5b writes it).
+    // The seal of a batch of issuance records (0022; `issuance_seal`).
     "issuance_record.seal",
     // The public signer's keys (`crate::admin::issuer_key`): `update` is a
     // promotion or a retirement, `disable` the disable.

@@ -803,6 +803,10 @@ slice 1a)
   Provisional until the maintainer ratifies the ADRs (T00.8–T00.17, Gate
   M0). (lead decision, 2026-11-20, OQ-IR-14; amended 2026-12-03, the
   startup mirror)
+  Amended by M2 WP19 part 5b (`docs/proposals/issuance-log.md`, accepted
+  by the owner on 2027-01-01): the instance-scope event
+  `issuance_record.seal` names its batch instead. Its `object_id` is the
+  lowercase hex of the batch's digest.
 - **IR-058** Events that the service writes on its own, with no
   administrator acting (such as the startup event of IR-053), record the
   fixed reserved actor `{"type": "system", "id": "system"}`. The system actor
@@ -880,7 +884,10 @@ slice 1a)
   `administrative_operation.cancel`, by its requester, and
   `administrative_operation.reject`, by an approver, each with the revoked
   operation as `object_id` (`docs/proposals/second-approver-gated-writes.md`
-  section 7; inferred verbs, provisional lead pick, 2026-11-23). `<verb>` is
+  section 7; inferred verbs, provisional lead pick, 2026-11-23). The seal
+  of a batch of signature issuance records is `issuance_record.seal`, which
+  the server writes on its own (IR-058) with no tenant and no revisions
+  (IR-057 says what its `object_id` is). `<verb>` is
   lowercase snake case too (inferred). Human, gateway, key and provider
   actions are added with their writers. The stored `key_algorithm` of a
   credential or checker, and a recovery challenge's

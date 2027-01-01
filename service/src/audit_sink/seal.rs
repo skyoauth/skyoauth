@@ -1,0 +1,91 @@
+//! The sealing loop (M2 WP19, part 5b; `docs/proposals/issuance-log.md`,
+//! "Delivery and tamper detection"): a task of its own, apart from the
+//! forwarder and whatever the state of the sink, that seals issuance
+//! records into the audit chain
+//! ([`seal_issuance_records`](crate::persistence::registry::seal_issuance_records)).
+//!
+//! It looks for waiting records every [`SealTask::POLL`]. A full batch
+//! ([`SEAL_BATCH`]) is sealed at once, and the next right after it; a
+//! smaller one no sooner than [`SealTask::SMALL_BATCH_INTERVAL`] after this
+//! task's last seal. A failure raises `issuance_record.seal_failed`, and the
+//! task tries again after [`SealTask::SMALL_BATCH_INTERVAL`].
+
+use std::{future::Future, time::Duration};
+
+use sqlx::PgPool;
+use tokio::{
+    task::JoinHandle,
+    time::{Instant, sleep},
+};
+
+use crate::{
+    ids::RandomIds,
+    persistence::registry::{SEAL_BATCH, seal_issuance_records},
+};
+
+/// The sealing loop's task. It ends when its shutdown future completes,
+/// dropping a seal in progress, which is then rolled back or complete.
+#[derive(Debug)]
+pub struct SealTask {
+    task: JoinHandle<()>,
+}
+
+impl SealTask {
+    /// How often the task looks for waiting records.
+    pub const POLL: Duration = Duration::from_secs(1);
+
+    /// The least time between a seal and a following smaller batch.
+    pub const SMALL_BATCH_INTERVAL: Duration = Duration::from_secs(10);
+
+    /// Spawns the task on `pool` (a handle of the server's runtime pool)
+    /// and returns at once.
+    ///
+    /// # Panics
+    ///
+    /// Outside a `tokio` runtime.
+    pub fn spawn(pool: PgPool, shutdown: impl Future<Output = ()> + Send + 'static) -> Self {
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = shutdown => {}
+                () = seal_until_dropped(pool) => {}
+            }
+        });
+        Self { task }
+    }
+
+    /// Waits for the task, once its shutdown future completed.
+    pub async fn wait(self) {
+        if let Err(err) = self.task.await {
+            tracing::error!(
+                alert = "issuance_record.seal_task_failed",
+                "the sealing task failed: {err}"
+            );
+        }
+    }
+}
+
+async fn seal_until_dropped(pool: PgPool) {
+    let ids = RandomIds::new();
+    let mut last: Option<Instant> = None;
+    loop {
+        let due = last.is_none_or(|at| at.elapsed() >= SealTask::SMALL_BATCH_INTERVAL);
+        let at_least = if due { 1 } else { SEAL_BATCH };
+        let wait = match seal_issuance_records(&pool, &ids, at_least).await {
+            Ok(Some(sealed)) => {
+                last = Some(Instant::now());
+                if sealed == SEAL_BATCH {
+                    Duration::ZERO
+                } else {
+                    SealTask::POLL
+                }
+            }
+            Ok(None) => SealTask::POLL,
+            Err(err) => {
+                tracing::error!(alert = "issuance_record.seal_failed", "{err}");
+                SealTask::SMALL_BATCH_INTERVAL
+            }
+        };
+        sleep(wait).await;
+    }
+}

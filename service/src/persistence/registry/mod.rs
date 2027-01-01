@@ -20,7 +20,8 @@
 //! finalize transaction (M2 WP6; see their modules, which say how the
 //! writers here wait); [`record_issuance`] inserts the token's signature
 //! issuance record there, under the backlog bound (M2 WP19; `0022`; see its
-//! module). Like [`bootstrap_instance`] they run
+//! module). [`seal_issuance_records`] seals a batch of those records into
+//! the audit chain, in a transaction of its own. Like [`bootstrap_instance`] they run
 //! several statements, in a caller
 //! [`Transaction`](sqlx::Transaction). The operator identities,
 //! credentials and role bindings of `0005` have their own functions (the
@@ -486,6 +487,7 @@ mod events;
 mod grant;
 mod instance;
 mod issuance_record;
+mod issuance_seal;
 mod issuer_key;
 pub mod mirror;
 mod model;
@@ -658,6 +660,7 @@ pub use issuance_record::{
     Backlog, GithubRun, IssuanceBound, IssuanceRecordError, NewIssuanceRecord, SEAL_BATCH,
     record_issuance,
 };
+pub use issuance_seal::{SealError, seal_issuance_records};
 pub(crate) use operator::{
     create_admin_credential, create_admin_identity, create_admin_role_binding,
     disable_enabled_admin_identity, lock_active_security_admin, revoke_unrevoked_admin_credential,

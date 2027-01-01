@@ -23,7 +23,7 @@ use skyoauth_service::{
 use skyoauth_service::{
     algorithm_enforcement::{BLOCKED_ALERT, FLAGGED_ALERT},
     algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey},
-    audit_sink::{self, MirroredDigest, SinkConfig, SinkTask},
+    audit_sink::{self, MirroredDigest, SealTask, SinkConfig, SinkTask},
     ids::RandomIds,
     persistence::{
         self, ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR, DatabaseConfig, MIGRATE_URL_VAR, MigrateConfig,
@@ -215,7 +215,9 @@ async fn run() -> ExitCode {
 /// seconds. A configured sink gets a [`SinkTask`] on a handle of the
 /// runtime pool, spawned before the listener serves: it validates the sink
 /// in the background (a failure alerts and is retried; it never stops the
-/// server) and then forwards. The stop signal ends the task, the socket and
+/// server) and then forwards. Whatever the sink's configuration, a
+/// [`SealTask`] on the same pool seals signature issuance records into the
+/// audit chain. The stop signal ends both tasks, the socket and
 /// the HTTP listener together, and so does an end of the HTTP listener
 /// without one. The socket stops accepting, removes its path and waits for
 /// its open requests, at most [`local_transport::SHUTDOWN_GRACE`]; the
@@ -660,6 +662,7 @@ async fn serve() -> Result<(), String> {
     }
     // The socket first, then the admin listener, then HTTP: nothing is
     // served before the checks, the mirror and the sink task's start.
+    let seal_task = SealTask::spawn(pool.clone(), stopped(&stop));
     let mut local_task = tokio::spawn(local.serve(stopped(&stop)));
     let mut admin_task = admin.map(|(admin, timeouts)| {
         let mut state =
@@ -697,7 +700,7 @@ async fn serve() -> Result<(), String> {
             task.wait().await;
         }
     };
-    tokio::join!(local_done, admin_done, sink_done);
+    tokio::join!(local_done, admin_done, sink_done, seal_task.wait());
     jwks_pool.close().await;
     pool.close().await;
     result

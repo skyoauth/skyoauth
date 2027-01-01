@@ -122,9 +122,9 @@ one (the D6 ruling). **(pick)** Records are sealed into it in batches:
   cursor's position, which a sink change also moves.
 
 The IR-056 envelope takes the event unchanged: `object_id` is non-empty text
-of at most 255 bytes, and the digest is 64. One contract amendment is
-needed: IR-057 makes the `instance_id` the `object_id` of an instance-scope
-event, and this event names its batch instead.
+of at most 255 bytes, and the digest is 64. It needed one contract
+amendment, made with part 5b: IR-057 made the `instance_id` the `object_id`
+of an instance-scope event, and this event names its batch instead.
 
 A receiver recomputes the digest from the records and compares it with the
 event, whose place in the chain it already checks. It discards a group of
@@ -356,6 +356,19 @@ row to roll back. It assumes the next `id` follows the largest, which a
 rolled-back insert breaks, so the writer counts again with the `id` the
 insert returns, in a savepoint it rolls back over the bound.
 
+**Part 5b** (implemented) is the sealing loop: every server runs it,
+whatever the sink's configuration, on the runtime pool. It looks for
+waiting records every second, seals a full batch of 100 at once, and a
+smaller one no sooner than 10 seconds after its own last seal. A batch and
+its event are one transaction under the finalize transaction's time bounds;
+a failure raises `issuance_record.seal_failed` and is tried again after 10
+seconds. Until part 5c the forwarder sends a seal event without its records
+(condition 4 keeps that from production). Seal events do not follow `id`
+order: concurrent sealers append their batches in either order, and a record
+committed late is sealed after records of larger `id`s; only the records of
+one batch are in `id` order. Every row the `CHECK`s of `0022` admit has a
+canonical JSON, so none can block the batch it is in.
+
 **Conditions of the later parts** (lead, with the owner's acceptance):
 
 1. Sealing (5b) uses the index of the unsealed rows, in `id` order,
@@ -387,8 +400,8 @@ insert returns, in a savepoint it rolls back over the bound.
    read and the cursor's `change_sink` anchor each filter on their own
    action, and a dry run's event list reads `object_id` as given, so a seal
    event, whose `object_id` is its batch's digest, is none of theirs
-   (`persistence::registry::event_actions`). IR-057 is amended when the
-   sealing loop writes the first such event.
+   (`persistence::registry::event_actions`). IR-057 was amended with the
+   sealing loop (5b).
 8. WP6 measures `min()` of the bound under a long-running snapshot, which
    keeps dead index entries the aggregate must skip.
 9. Before WP6 wires the writer in, the widening of the bound by refusals
