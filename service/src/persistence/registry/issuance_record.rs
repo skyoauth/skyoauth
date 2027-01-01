@@ -38,7 +38,9 @@
 //!    row's included, by the database's statement time. Over either,
 //!    [`IssuanceRecordError::Backlog`]. Concurrent transactions can each
 //!    pass for the last place: there is no reservation.
-//! 5. The insert, which returns the row's `id`.
+//! 5. The insert, which returns the row's `id`. The database refuses an
+//!    `iat` more than 300 seconds from its own time
+//!    ([`IssuanceRecordError::Store`]).
 //!
 //! The exchange role may read the digest and the record's `id`,
 //! `issued_at` and `delivered_at`, and insert the record's claims, nothing
@@ -75,6 +77,9 @@ use super::{
 /// (`docs/proposals/issuance-log.md`, "Delivery and tamper detection"): the
 /// batch size a record's frame is checked with.
 pub const SEAL_BATCH: i64 = 100;
+
+/// The longest a record's token is valid (`0022`).
+const MAX_LIFETIME_MICROSECONDS: i64 = 300 * 1_000_000;
 
 /// The longest `kid`, ID and subject the row holds, in bytes (`0022`).
 const MAX_TEXT: usize = 255;
@@ -129,15 +134,30 @@ pub struct NewIssuanceRecord<'a> {
     pub github_run: Option<GithubRun>,
 }
 
+/// The largest age a bound takes (inferred), far inside what the database's
+/// time arithmetic holds.
+const MAX_BOUND_AGE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 /// The backlog bound (`docs/proposals/issuance-log.md`, "When delivery
 /// fails"): issuance is refused over either. Set in deployment
 /// configuration; the defaults are the owner's (2027-01-01).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IssuanceBound {
     /// The most undelivered rows, the new one included.
-    pub max_rows: i64,
+    max_rows: i64,
     /// The greatest age of the oldest undelivered row.
-    pub max_age: Duration,
+    max_age: Duration,
+}
+
+impl IssuanceBound {
+    /// A bound of `max_rows` undelivered rows, the new one included, and of
+    /// `max_age` for the oldest. `None` for a bound that would refuse every
+    /// issuance (no row, or less than a second) or whose age is over 365
+    /// days.
+    pub fn new(max_rows: i64, max_age: Duration) -> Option<Self> {
+        (max_rows >= 1 && (Duration::from_secs(1)..=MAX_BOUND_AGE).contains(&max_age))
+            .then_some(Self { max_rows, max_age })
+    }
 }
 
 impl Default for IssuanceBound {
@@ -350,7 +370,7 @@ fn columns<'a>(
     let proposed = record.proposed;
     let issued_at = microseconds(&proposed.iat, "iat")?;
     let expires_at = microseconds(&proposed.exp, "exp")?;
-    if expires_at <= issued_at {
+    if expires_at <= issued_at || expires_at - issued_at > MAX_LIFETIME_MICROSECONDS {
         return Err(IssuanceRecordError::Unwritable("exp"));
     }
     let (mode, act_sub) = match proposed.mode {
@@ -579,6 +599,11 @@ mod tests {
         );
         assert_eq!(check(&|_| {}, None, ""), Some("kid"));
         assert_eq!(check(&|p| p.exp = Seconds(p.iat.0), None, "k"), Some("exp"));
+        assert_eq!(check(&|p| p.exp = Seconds(p.iat.0 + 300), None, "k"), None);
+        assert_eq!(
+            check(&|p| p.exp = Seconds(p.iat.0 + 301), None, "k"),
+            Some("exp")
+        );
         assert_eq!(
             check(&|p| p.iat = Seconds(253_402_300_800), None, "k"),
             Some("iat")
@@ -650,6 +675,20 @@ mod tests {
                 max_age: Duration::from_secs(86_400),
             }
         );
+        let day = Duration::from_secs(86_400);
+        let second = Duration::from_secs(1);
+        assert!(IssuanceBound::new(1, second).is_some());
+        assert!(IssuanceBound::new(i64::MAX, MAX_BOUND_AGE).is_some());
+        for (rows, age) in [
+            (0, day),
+            (-1, day),
+            (1, Duration::ZERO),
+            (1, Duration::from_millis(999)),
+            (1, MAX_BOUND_AGE + second),
+            (1, Duration::MAX),
+        ] {
+            assert_eq!(IssuanceBound::new(rows, age), None, "{rows} {age:?}");
+        }
         assert!(!IssuanceRecordError::NoSink.is_retry());
         assert!(!IssuanceRecordError::Backlog(Backlog::Age).is_retry());
         assert!(

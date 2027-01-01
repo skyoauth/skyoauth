@@ -20,7 +20,10 @@ CREATE TABLE issuance_record (
         PRIMARY KEY
         CONSTRAINT issuance_record_id_check
         CHECK (id BETWEEN 1 AND 9007199254740991),
-    -- The token's iat and exp.
+    -- The token's iat and exp, in the years 0000 to 9999
+    -- (issuance_record_years_check): the record's canonical JSON writes no other, and
+    -- a row it cannot write could be neither sealed nor delivered, so never
+    -- deleted.
     issued_at             timestamptz NOT NULL
         CONSTRAINT issuance_record_issued_at_range_check
         CHECK (issued_at >= timestamptz '4714-11-24 00:00:00+00 BC'
@@ -82,6 +85,13 @@ CREATE TABLE issuance_record (
         CHECK (delivered_at >= timestamptz '4714-11-24 00:00:00+00 BC'
             AND delivered_at <= timestamptz '294247-01-10 04:00:54.775806+00'),
     CONSTRAINT issuance_record_validity_check CHECK (expires_at > issued_at),
+    -- Year 0000 is 1 BC. One constraint over both columns: a check of one
+    -- timestamp column alone is its _range_check.
+    CONSTRAINT issuance_record_years_check
+        CHECK (issued_at >= timestamptz '0001-01-01 00:00:00+00 BC'
+            AND issued_at < timestamptz '10000-01-01 00:00:00+00'
+            AND expires_at >= timestamptz '0001-01-01 00:00:00+00 BC'
+            AND expires_at < timestamptz '10000-01-01 00:00:00+00'),
     -- A delegation names its actor, a direct token none (inferred: the
     -- signer writes act in a delegation only).
     CONSTRAINT issuance_record_act_sub_mode_check
@@ -130,7 +140,11 @@ ALTER TABLE issuance_record ENABLE ALWAYS TRIGGER issuance_record_immutable;
 
 -- The life of a row (SK001 for every refusal):
 --
---   * an INSERT sets neither seal_sequence nor delivered_at;
+--   * an INSERT sets neither seal_sequence nor delivered_at, its issued_at
+--     is within 300 seconds of the inserting transaction's now() (inferred:
+--     the server's clock and the database's may differ by that much), and
+--     its expires_at at most 300 seconds after issued_at, a public access
+--     token's longest life;
 --   * an UPDATE changes no column but seal_sequence and delivered_at (also
 --     one added later: the row is compared whole);
 --   * seal_sequence is set from NULL only to the sequence of an
@@ -191,6 +205,15 @@ BEGIN
     IF TG_OP = 'INSERT' THEN
         IF NEW.seal_sequence IS NOT NULL OR NEW.delivered_at IS NOT NULL THEN
             RAISE EXCEPTION 'issuance_record: a record is inserted unsealed and undelivered'
+                USING ERRCODE = 'SK001';
+        END IF;
+        IF NEW.issued_at < pg_catalog.now() - interval '300 seconds'
+            OR NEW.issued_at > pg_catalog.now() + interval '300 seconds' THEN
+            RAISE EXCEPTION 'issuance_record.issued_at: not within 300 seconds of the database''s time'
+                USING ERRCODE = 'SK001';
+        END IF;
+        IF NEW.expires_at > NEW.issued_at + interval '300 seconds' THEN
+            RAISE EXCEPTION 'issuance_record.expires_at: more than 300 seconds after issued_at'
                 USING ERRCODE = 'SK001';
         END IF;
         RETURN NEW;
@@ -270,7 +293,7 @@ ALTER TABLE issuance_record ENABLE ALWAYS TRIGGER issuance_record_transition;
 -- A record is deleted only 30 days of 24 hours after its delivery, by the
 -- deleting transaction's now() (as consumed_assertion's retention, 0006): an
 -- undelivered row is never removed. The pruning writer, and the runtime
--- role's DELETE, come with part 5c.
+-- role's DELETE, come with part 5d.
 CREATE FUNCTION skyoauth_issuance_record_delete_after_delivery() RETURNS trigger
     LANGUAGE plpgsql
     SET search_path = pg_catalog, pg_temp

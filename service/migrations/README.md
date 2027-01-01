@@ -3805,7 +3805,10 @@ nothing seals, delivers or prunes one.
   row). Text is `COLLATE "C"`, non-empty and at most 255 bytes, 2048 for
   `audience` (as `resource_server.audience`). No foreign key (inferred): a
   record outlives what it names, and a key would lock the named rows
-  `FOR KEY SHARE` on every issuance.
+  `FOR KEY SHARE` on every issuance. `issued_at` and `expires_at` lie in
+  the years `0000` to `9999` (`issuance_record_years_check`, one check over
+  both): the canonical JSON writes no other, so another row could be neither
+  sealed nor delivered, and an undelivered row is never deleted.
 - **Indexes.** The undelivered rows by `id` and by `issued_at` (the
   backlog bound's `min` and `max`), the unsealed rows by `id` (the
   sealer's next batch) and `seal_sequence` (the rows of one seal).
@@ -3817,7 +3820,11 @@ nothing seals, delivers or prunes one.
   - `issuance_record_immutable`: every column but `seal_sequence` and
     `delivered_at` is fixed (`skyoauth_reject_immutable_change`);
   - `issuance_record_transition` (`skyoauth_issuance_record_transition`):
-    an insert sets neither `seal_sequence` nor `delivered_at`; an update
+    an insert sets neither `seal_sequence` nor `delivered_at`, its
+    `issued_at` is within 300 seconds of the inserting transaction's `now()`
+    (inferred: the server's clock and the database's may differ by that
+    much) and its `expires_at` at most 300 seconds after `issued_at`; an
+    update
     changes no other column (the rows are compared whole, so a column
     added later is covered); `seal_sequence` is set from null only to the
     `sequence` of an `issuance_record.seal` audit event inserted in the
@@ -3843,8 +3850,9 @@ nothing seals, delivers or prunes one.
   and takes no transaction ID) refuses too. It holds under any isolation
   level. **Limit:** an event at least `2^31` transactions older than the
   sealing transaction, whose raw (frozen) `xmin` repeats the low 32 bits
-  of a transaction then running, would count as that transaction's. An
-  attacker who can write rows that old can write the table anyway.
+  of a transaction then running, would count as that transaction's. That
+  gives the runtime role, which seals, nothing new: it can append a fresh
+  seal event and seal with that.
 - **Grants** (`exchange_privileges.sql`, `runtime_privileges.sql`). The
   exchange role inserts the record's claim columns only (never `id`,
   `seal_sequence` or `delivered_at`), selects `id`, `issued_at` and

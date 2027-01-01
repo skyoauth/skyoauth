@@ -17,7 +17,7 @@
 -- transaction writes, so never `invalidated_at`, `created_at` or
 -- `human_access_policy_id`; on `issuance_record`, the record's claims, so
 -- never `id` (the database's), `seal_sequence` or `delivered_at` (the
--- runtime role's sealer and forwarder, part 5c).
+-- runtime role's sealer and forwarder, parts 5b and 5c).
 -- `select_columns`, where given, grants `SELECT` on those columns only: on
 -- `instance_security_policy`, the sink digest the finalize transaction reads
 -- before it records an issuance, and nothing else of that row; on

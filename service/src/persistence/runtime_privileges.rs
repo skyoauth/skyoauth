@@ -689,7 +689,7 @@ mod tests {
         assert!(cursor.select && !cursor.insert && !cursor.delete);
         // The issuance record (0022): inserted by the exchange role only;
         // the runtime role seals and delivers it, and deletes none until
-        // the pruning writer (part 5c).
+        // the pruning writer (part 5d).
         let record = &entries["issuance_record"];
         assert!(record.select && !record.insert && !record.delete);
         // Every table gets INSERT but these six (only the provider
@@ -831,7 +831,7 @@ mod tests {
                     "revision",
                 ],
             ),
-            // The sealer and the forwarder of part 5c (0022); the trigger
+            // The sealer and the forwarder of parts 5b and 5c (0022); the trigger
             // stamps `delivered_at` with the database's clock.
             ("issuance_record", &["seal_sequence", "delivered_at"]),
             // The promotion, retirement and disable of

@@ -190,7 +190,8 @@ One that is set but has not passed validation is an outage, under the bound
 above (this differs from the key gate of API-153, where IR-053 counts such a
 sink as not configured).
 
-**A changed sink.** The new sink's stream starts at the change event. The
+**A changed sink** (amended: see condition 2 of "Part 5a and the conditions
+of the later parts"). The new sink's stream starts at the change event. The
 transaction that resets the cursor for it, after the old sink's best-effort
 drain, also:
 
@@ -211,6 +212,9 @@ receiver knows is a fork (its rule 1), which it alerts on. A lost end that
 the receiver never saw leaves no trace there.
 
 ## Grants and retention
+
+Amended: when a seal may be cleared is as condition 2 of "Part 5a and the
+conditions of the later parts" says.
 
 The exchange role (Q-roles of the
 [runtime-role proposal](runtime-role-split.md)) may insert records and
@@ -312,7 +316,10 @@ them, and nothing seals, delivers or prunes yet:
   is sealed and stays sealed, and the database stamps it with its own
   clock, whatever the writer gave; no other column changes; a row is
   deleted only 30 days after `delivered_at`, and never truncated
-  (migrations README, "What 0022 adds");
+  (migrations README, "What 0022 adds"). The database also refuses an
+  inserted record whose `issued_at` is more than 300 seconds from its own
+  time or whose `expires_at` is more than 300 seconds after `issued_at`,
+  and holds both times to the years `0000` to `9999`;
 - the grants of "Grants and retention": the exchange role inserts the
   record's claims (never `id`, `seal_sequence` or `delivered_at`) and
   selects `id`, `issued_at` and `delivered_at`, and it may read the policy
@@ -328,7 +335,8 @@ them, and nothing seals, delivers or prunes yet:
   configuration is not read), then checks the bound before its insert,
   counting the new row (the largest `id` less the smallest, plus one, plus
   one for the new row; the oldest `issued_at`, the new row's included), and
-  inserts. The bound is a parameter, 1,000,000 rows and 24 hours by default;
+  inserts. The bound is a parameter, 1,000,000 rows and 24 hours by default,
+  at least one row, and one second to 365 days;
 - the record's canonical JSON and its `issuance` frame,
   `{"batch_size":N,"record":R,"seal_sequence":S}` under MSGID `issuance`,
   stamped with the record's `issued_at`;
@@ -343,7 +351,7 @@ that a refusal would roll back.
 
 **Conditions of the later parts** (lead, with the owner's acceptance):
 
-1. Sealing (5b or 5c) uses the index of the unsealed rows, in `id` order,
+1. Sealing (5b) uses the index of the unsealed rows, in `id` order,
    and appends its event and writes `seal_sequence` in one transaction.
    `delivered_at` is the database's stamp; the forwarder gives none.
 2. At a sink change the reset does not clear every undelivered seal.

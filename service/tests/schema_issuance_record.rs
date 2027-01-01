@@ -239,6 +239,21 @@ async fn a_record_is_sealed_only_by_a_seal_event_of_its_own_transaction() {
         "is not of this transaction",
     );
     tx.rollback().await.unwrap();
+    // Committed after the sealing transaction took its ID, so its xmin
+    // comes after it: only its status tells it is another's.
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::query("SELECT pg_current_xact_id()")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut later = appender.begin().await.unwrap();
+    let after = event(&mut later, "aud_8", "issuance_record.seal").await;
+    later.commit().await.unwrap();
+    refused_with(
+        seal(&mut tx, ids[5], Some(after)).await,
+        "is not of this transaction",
+    );
+    tx.rollback().await.unwrap();
     // Outside a transaction block, the statement's own.
     refused_with(
         seal(&mut conn, ids[4], Some(theirs)).await,
@@ -393,6 +408,53 @@ async fn a_record_is_otherwise_fixed_and_kept_30_days_after_its_delivery() {
     ] {
         refused(&mut conn, sql, "SK001", message).await;
     }
+    // A token is issued about now and lives at most 300 seconds.
+    for (issued_at, expires_at, message) in [
+        (
+            "now() - interval '301 seconds'",
+            "now()",
+            "not within 300 seconds",
+        ),
+        (
+            "now() + interval '301 seconds'",
+            "now() + interval '400 seconds'",
+            "not within 300 seconds",
+        ),
+        (
+            "now()",
+            "now() + interval '301 seconds'",
+            "more than 300 seconds after",
+        ),
+    ] {
+        let sql = format!(
+            "INSERT INTO issuance_record (issued_at, expires_at, kid, jti, tenant_id, grant_id, \
+                 mode, sub, audience, policy_revision_id, signing_input_sha256) \
+             VALUES ({issued_at}, {expires_at}, 'k', 'j8', 't', 'g', 'direct', 's', 'a', 'p', \
+                 sha256('x'))"
+        );
+        refused(&mut conn, &sql, "SK001", message).await;
+    }
+    // Without the triggers too, both times lie in the years the canonical
+    // JSON writes.
+    for (issued_at, expires_at) in [
+        ("timestamptz '0002-12-31 00:00:00+00 BC'", "now()"),
+        ("now()", "timestamptz '10000-01-01 00:00:00+00'"),
+    ] {
+        let mut tx = conn.begin().await.unwrap();
+        sqlx::query("ALTER TABLE issuance_record DISABLE TRIGGER issuance_record_transition")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let sql = format!(
+            "INSERT INTO issuance_record (issued_at, expires_at, kid, jti, tenant_id, grant_id, \
+                 mode, sub, audience, policy_revision_id, signing_input_sha256) \
+             VALUES ({issued_at}, {expires_at}, 'k', 'j9', 't', 'g', 'direct', 's', 'a', 'p', \
+                 sha256('x'))"
+        );
+        refused(&mut tx, &sql, "23514", "issuance_record_years_check").await;
+        tx.rollback().await.unwrap();
+    }
+
     // The identity is the database's; a delegation names its actor; a
     // token is valid for some time; a run has its attempt; the digest is
     // 32 bytes.
@@ -585,7 +647,7 @@ fn opaque<Kind>(text: &str) -> Opaque<Kind> {
 fn proposed(jti: &str, age: Duration) -> Proposed {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let iat = i64::try_from((now - age).as_secs()).unwrap();
-    let exp = i64::try_from(now.as_secs()).unwrap() + 300;
+    let exp = iat + 300;
     Proposed {
         tenant: opaque("ten_a"),
         grant: opaque("grn_a"),
@@ -669,10 +731,8 @@ async fn the_writer_needs_a_sink_and_holds_the_backlog_to_its_bound() {
         .unwrap();
 
     // Two rows at most: the first counts 1, the second 2, the third 3.
-    let two = IssuanceBound {
-        max_rows: 2,
-        ..wide
-    };
+    let rows = |most| IssuanceBound::new(most, Duration::from_secs(86_400)).unwrap();
+    let two = rows(2);
     let first = record(&mut conn, &proposed("j1", fresh), two)
         .await
         .unwrap();
@@ -694,10 +754,7 @@ async fn the_writer_needs_a_sink_and_holds_the_backlog_to_its_bound() {
     );
 
     // A gap counts: a rolled-back insert took an id.
-    let four = IssuanceBound {
-        max_rows: 4,
-        ..wide
-    };
+    let four = rows(4);
     let mut tx = conn.begin().await.unwrap();
     let snapshot: PolicyRevisionId = opaque("pr_1");
     let proposal = proposed("j4", fresh);
@@ -741,27 +798,22 @@ async fn the_writer_needs_a_sink_and_holds_the_backlog_to_its_bound() {
         .unwrap();
     tx.commit().await.unwrap();
     drop(sealing);
-    let one = IssuanceBound {
-        max_rows: 1,
-        ..wide
-    };
+    let one = rows(1);
     record(&mut conn, &proposed("j7", fresh), one)
         .await
         .unwrap();
 
-    // The age: the oldest undelivered row, inserted after a younger one.
-    let hour = IssuanceBound {
-        max_age: Duration::from_secs(3_600),
-        ..wide
-    };
-    record(&mut conn, &proposed("j8", Duration::from_secs(1_800)), hour)
-        .await
-        .unwrap();
-    let half = IssuanceBound {
-        max_age: Duration::from_secs(1_200),
-        ..wide
-    };
-    let refused = record(&mut conn, &proposed("j9", fresh), half).await;
+    // The age: the oldest undelivered row, inserted after a younger one. A
+    // record is inserted at most 300 seconds old, so the ages are small.
+    let age = |seconds| IssuanceBound::new(1_000_000, Duration::from_secs(seconds)).unwrap();
+    record(
+        &mut conn,
+        &proposed("j8", Duration::from_secs(200)),
+        age(250),
+    )
+    .await
+    .unwrap();
+    let refused = record(&mut conn, &proposed("j9", fresh), age(150)).await;
     assert!(
         matches!(refused, Err(IssuanceRecordError::Backlog(Backlog::Age))),
         "{refused:?}"
@@ -769,8 +821,8 @@ async fn the_writer_needs_a_sink_and_holds_the_backlog_to_its_bound() {
     // A new row that is itself too old.
     let refused = record(
         &mut conn,
-        &proposed("j10", Duration::from_secs(7_200)),
-        hour,
+        &proposed("j10", Duration::from_secs(280)),
+        age(250),
     )
     .await;
     assert!(

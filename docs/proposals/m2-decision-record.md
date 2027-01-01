@@ -177,9 +177,9 @@ Lead decisions on the audit issues
   transaction of WP6 calls before it signs, which refuses with no
   configured sink, over the backlog bound (1,000,000 undelivered rows or
   24 hours, a parameter) and for a record whose frame could exceed 8 KiB.
-  The table and the insert come with WP6; sealing, delivery and pruning
-  (parts 5b and 5c) come before the WP6 gate, and no production record is
-  inserted before them. The conditions the lead set for those parts are in
+  WP6 calls the writer; sealing (part 5b), delivery (5c) and pruning (5d)
+  come before the WP6 gate, and no production record is inserted before
+  sealing and delivery are in. The conditions the lead set for those parts are in
   the proposal's "Part 5a and the conditions of the later parts".
 - **WP5 (lead decisions, 2026-12-30).** The WP19 proposal and WP16 come
   first, and WP8's `finish_reusable` lands before the signer, being the first
