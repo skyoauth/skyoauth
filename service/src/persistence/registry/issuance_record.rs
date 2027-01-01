@@ -195,8 +195,8 @@ pub enum IssuanceRecordError {
     NoSink,
     /// The backlog is over the bound.
     Backlog(Backlog),
-    /// A statement failed: [`RegistryError::Retry`] means run the whole
-    /// transaction again, anything else is a store failure.
+    /// A statement failed: [`IssuanceRecordError::is_retry`] means run the
+    /// whole transaction again, anything else is a store failure.
     Store(RegistryError),
 }
 
@@ -416,12 +416,13 @@ fn columns<'a>(
 /// the insert leaves the transaction usable after a refused insert, so a
 /// commit would then succeed with no record.
 ///
-/// [`IssuanceRecordError::Store`] with [`RegistryError::Retry`]: run the
-/// transaction again ([`IssuanceRecordError::is_retry`]). With
-/// [`RegistryError::Guard`]: the insert's trigger refused the times, which
-/// from this writer means `iat` is outside the database's 300 seconds, a
-/// skew between the application's and the database's clocks. The other
-/// variants as their docs say.
+/// [`IssuanceRecordError::is_retry`] says whether to run the transaction
+/// again: a serialization failure, a deadlock, `lock_not_available`
+/// (`55P03`) or `query_canceled` (`57014`).
+/// [`IssuanceRecordError::Store`] with [`RegistryError::Guard`]: the
+/// insert's trigger refused the times, which from this writer means `iat`
+/// is outside the database's 300 seconds, a skew between the application's
+/// and the database's clocks. The other variants as their docs say.
 pub async fn record_issuance(
     transaction: &mut Transaction<'_, Postgres>,
     record: &NewIssuanceRecord<'_>,

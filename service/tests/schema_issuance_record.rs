@@ -30,7 +30,7 @@ use skyoauth_service::persistence::{
     self, DatabaseConfig, PgPool,
     registry::{
         AuditActor, Backlog, GithubRun, IssuanceBound, IssuanceRecordError, NewAuditEvent,
-        NewIssuanceRecord, record_issuance, test_support::append_audit_event,
+        NewIssuanceRecord, RegistryError, record_issuance, test_support::append_audit_event,
     },
 };
 use sqlx::{
@@ -876,6 +876,33 @@ async fn the_writer_needs_a_sink_and_holds_the_backlog_to_its_bound() {
     .await;
     assert!(
         matches!(refused, Err(IssuanceRecordError::TooLarge)),
+        "{refused:?}"
+    );
+    sqlx::query("SELECT 1").execute(&mut *tx).await.unwrap();
+    tx.rollback().await.unwrap();
+
+    // An `iat` past the database's 300 seconds: the insert is refused, and
+    // its savepoint leaves the transaction usable, for the caller to roll
+    // back.
+    let stale = proposed("j12", Duration::from_secs(301));
+    let mut tx = conn.begin().await.unwrap();
+    let refused = record_issuance(
+        &mut tx,
+        &NewIssuanceRecord {
+            proposed: &stale,
+            snapshot: &snapshot,
+            kid: "key_1",
+            signing_input_sha256: &[0; 32],
+            github_run: None,
+        },
+        wide,
+    )
+    .await;
+    assert!(
+        matches!(
+            refused,
+            Err(IssuanceRecordError::Store(RegistryError::Guard))
+        ),
         "{refused:?}"
     );
     sqlx::query("SELECT 1").execute(&mut *tx).await.unwrap();
