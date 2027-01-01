@@ -1840,6 +1840,7 @@ pub async fn create_service_principal(
         let requester = trust_admin(transaction, request, tenant_id).await?;
         check_input_set(new.resource_server_ids.len())?;
         check_tenant(transaction, tenant_id, false).await?;
+        check_constraint_values(&new.max_resource_constraints)?;
         let id = request.ids.new_id(IdKind::ServicePrincipal)?;
         let principal = NewPrincipal {
             id: id.clone(),
@@ -1910,6 +1911,9 @@ pub async fn update_service_identity(
         let status_only = same_service_identity(transaction, target, changes).await?;
         let disable_only = status_only && changes.status == Status::Disabled;
         check_tenant(transaction, tenant_id, disable_only).await?;
+        if !disable_only {
+            check_constraint_values(&changes.max_resource_constraints)?;
+        }
         let row = registry::update_service_identity(
             &mut **transaction,
             tenant_id,
@@ -2148,6 +2152,7 @@ pub async fn create_service_grant(
         check_input_set(new.resource_server_ids.len())?;
         check_plan_readable(&new.resource_constraints)?;
         check_grant_create_values(new)?;
+        check_constraint_values(&new.resource_constraints)?;
         let mode = if new.is_dormant() {
             Mode::Apply(OUTCOME_SUCCESS)
         } else {
@@ -2305,6 +2310,24 @@ fn foreign_key(constraint: &'static str) -> AdminWriteError {
 /// not a `0004` check), 400 `invalid_request` on the wire.
 fn check_plan_readable(resource_constraints: &JsonObject) -> Result<(), AdminWriteError> {
     if readable_in_plan(resource_constraints) {
+        Ok(())
+    } else {
+        Err(RegistryError::Invariant {
+            kind: InvariantKind::Check,
+            constraint: None,
+        }
+        .into())
+    }
+}
+
+/// Refuses a grant's `resource_constraints`, or a service identity's
+/// `max_resource_constraints`, with a member that is not a list of strings
+/// ([`constraint_schema::is_constraint_values`]): the exchange's authority
+/// read would refuse the stored row. See the module docs of [`super`],
+/// "Constraint values". The refusal is [`check_plan_readable`]'s, 400
+/// `invalid_request` on the wire.
+fn check_constraint_values(constraints: &JsonObject) -> Result<(), AdminWriteError> {
+    if constraint_schema::is_constraint_values(constraints) {
         Ok(())
     } else {
         Err(RegistryError::Invariant {
@@ -2681,6 +2704,7 @@ pub(crate) async fn apply_grant_create(
     requester: &Requester,
     new: &NewServiceGrant,
 ) -> Result<(ServiceGrant, UnstampedEvent), AdminWriteError> {
+    check_constraint_values(&new.resource_constraints)?;
     let row = registry::create_service_grant(&mut **transaction, new).await?;
     let event = grant_event(requester, GRANT.create, &row, None, Some(row.revision));
     Ok((row, event))
@@ -2698,6 +2722,10 @@ pub(crate) async fn apply_grant_update(
     changes: &ServiceGrantChanges,
     changed: &[&str],
 ) -> Result<(ServiceGrant, UnstampedEvent), AdminWriteError> {
+    let disable_only = status_only(changed) && changes.status == Status::Disabled;
+    if !disable_only {
+        check_constraint_values(&changes.resource_constraints)?;
+    }
     let row = registry::update_service_grant(
         &mut **transaction,
         &before.tenant_id,
@@ -2865,6 +2893,7 @@ pub async fn update_service_grant(
             OUTCOME_SUCCESS
         } else {
             check_grant_values(&GrantValues::of_update(&before, changes))?;
+            check_constraint_values(&changes.resource_constraints)?;
             match widening_mode(transaction, acknowledge_widening, gated.security_admin()).await? {
                 Mode::Apply(outcome) => outcome,
                 Mode::Pending => {

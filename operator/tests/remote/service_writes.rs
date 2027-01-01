@@ -55,11 +55,11 @@ const WAITS: Waits = Waits {
 const SERVICES: &str = "/admin/v1/tenants/ten_a/services";
 
 /// A create's file of the `service` fixture: its constraints' members in
-/// another order, a number in another form, its audiences unsorted.
-const CREATE_FILE: &str = r#"{"name":"billing","max_scopes":["orders:read","orders:write"],"max_resource_constraints":{"region":["eu","us"],"n":100,"limit":15e-1},"resource_server_ids":["rsrv_2","rsrv_1"],"status":"enabled"}"#;
+/// another order, a string written with an escape, its audiences unsorted.
+const CREATE_FILE: &str = r#"{"name":"billing","max_scopes":["orders:read","orders:write"],"max_resource_constraints":{"region":["eu","us"],"n":["100"],"limit":["1\u002e5"]},"resource_server_ids":["rsrv_2","rsrv_1"],"status":"enabled"}"#;
 
 /// An update's file of the `service` fixture's values.
-const UPDATE_FILE: &str = r#"{"name":"billing","max_scopes":["orders:read","orders:write"],"max_resource_constraints":{"limit":1.5,"n":100,"region":["eu","us"]},"status":"enabled"}"#;
+const UPDATE_FILE: &str = r#"{"name":"billing","max_scopes":["orders:read","orders:write"],"max_resource_constraints":{"limit":["1.5"],"n":["100"],"region":["eu","us"]},"status":"enabled"}"#;
 
 fn revision(text: &str) -> ExpectedRevision {
     ExpectedRevision::parse(text).unwrap()
@@ -294,7 +294,8 @@ fn each_write_is_sent_after_the_instance_read_on_one_connection() {
 }
 
 // Mutants: a create's answer of another tenant, name, status, scope order,
-// constraints (a member more, a number of another value, `null`) or
+// constraints (a member more, a string of another value, a number for a
+// string, `null`) or
 // audiences, or at another revision, taken; an update's answer of another
 // tenant, service or status, or at another revision, taken; a disable's
 // answer enabled, of another service or at another revision taken; an
@@ -329,15 +330,19 @@ fn an_answer_of_another_service_or_state_is_exit_5() {
                 r#"["orders:write","orders:read"]"#,
             ),
         ),
-        (create(), made(r#""n":100"#, r#""n":100.0"#)),
-        (create(), made(r#""limit":1.5"#, r#""limit":1.25"#)),
+        (create(), made(r#""n":["100"]"#, r#""n":["100.0"]"#)),
+        (create(), made(r#""limit":["1.5"]"#, r#""limit":["1.25"]"#)),
+        (create(), made(r#""limit":["1.5"]"#, r#""limit":[1.5]"#)),
         (
             create(),
-            made(r#""limit":1.5,"#, r#""limit":1.5,"m":null,"#),
+            made(r#""limit":["1.5"],"#, r#""limit":["1.5"],"m":null,"#),
         ),
         (
             create(),
-            made(r#"{"limit":1.5,"n":100,"region":["eu","us"]}"#, "null"),
+            made(
+                r#"{"limit":["1.5"],"n":["100"],"region":["eu","us"]}"#,
+                "null",
+            ),
         ),
         (create(), made(r#"["rsrv_1","rsrv_2"]"#, r#"["rsrv_1"]"#)),
         (create(), made(r#""revision":1"#, r#""revision":2"#)),
@@ -376,11 +381,11 @@ fn an_answer_of_another_service_or_state_is_exit_5() {
         assert_eq!(wrote.result.unwrap_err(), SHAPE, "{write:?}");
         assert_eq!(wrote.seen.requests.len(), 2);
     }
-    // A number of the same value written otherwise is the one sent, as
-    // are the constraints' members in another order; an update keeps the
-    // audiences, whatever they are; a removal takes any number of them.
+    // An update keeps the audiences, whatever they are; a removal takes
+    // any number of them. (A create's constraints written otherwise than
+    // the answer, members in another order and a string escaped otherwise,
+    // are `CREATE_FILE`'s, whose answer `writes` takes as applied.)
     for (write, answer) in [
-        (create(), made(r#""limit":1.5"#, r#""limit":15e-1"#)),
         (update(), ok(&at_2.replace(r#"["rsrv_1","rsrv_2"]"#, "[]"))),
         (remove(), ok(&crowded)),
     ] {
@@ -500,7 +505,10 @@ fn a_success_to_a_body_the_service_refuses_is_exit_5() {
     let creates = [
         CREATE_FILE.replace(r#""billing""#, r#""bill ing""#),
         CREATE_FILE.replace(r#"["rsrv_2","rsrv_1"]"#, r#"["rsrv_1","rsrv_1"]"#),
-        CREATE_FILE.replace(r#"{"region":["eu","us"],"n":100,"limit":15e-1}"#, "[]"),
+        CREATE_FILE.replace(
+            r#"{"region":["eu","us"],"n":["100"],"limit":["1\u002e5"]}"#,
+            "[]",
+        ),
         CREATE_FILE.replace(r#","status":"enabled""#, ""),
     ];
     let updates = [

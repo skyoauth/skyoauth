@@ -140,7 +140,7 @@ fn service(
 /// A create body.
 fn create_body(name: &str, resource_server_ids: &[&str], status: &str) -> Value {
     json!({
-        "name": name, "max_scopes": ["read"], "max_resource_constraints": {"region": "eu"},
+        "name": name, "max_scopes": ["read"], "max_resource_constraints": {"region": ["eu"]},
         "resource_server_ids": resource_server_ids, "status": status,
     })
 }
@@ -338,7 +338,7 @@ const SEEDED_A: [Seeded; 4] = [
     ),
     (
         ("svc_a", "ten_a", "billing"),
-        (r#"["read", "write"]"#, r#"{"region": "eu"}"#),
+        (r#"["read", "write"]"#, r#"{"region": ["eu"]}"#),
         &["rsrv_a", "rsrv_b"],
         "enabled",
     ),
@@ -682,7 +682,7 @@ async fn the_list_pages_a_tenants_service_identities() {
     let first = get(&router, KEY_TRUST, &format!("{a}?limit=1&after=svc_Z")).await;
     let expected = concat!(
         r#"{"services":[{"id":"svc_a","tenant_id":"ten_a","name":"billing","#,
-        r#""max_scopes":["read","write"],"max_resource_constraints":{"region":"eu"},"#,
+        r#""max_scopes":["read","write"],"max_resource_constraints":{"region":["eu"]},"#,
         r#""resource_server_ids":["rsrv_a","rsrv_b"],"status":"enabled","revision":1}],"#,
         r#""next":"svc_a"}"#
     );
@@ -819,7 +819,7 @@ async fn a_create_makes_a_service_principal_and_its_identity() {
         (FIRST_ID, "ten_a", "payments"),
         (
             json!(["read"]),
-            json!({"region": "eu"}),
+            json!({"region": ["eu"]}),
             &["rsrv_a", "rsrv_b"],
         ),
         ("enabled", 1),
@@ -975,7 +975,7 @@ async fn a_renamed_create_is_replayed_as_a_second_service() {
             &item_uri("ten_a", FIRST_ID),
             &update_body(
                 "ledger-2",
-                (json!(["read"]), json!({"region": "eu"})),
+                (json!(["read"]), json!({"region": ["eu"]})),
                 "enabled",
                 1,
             ),
@@ -1070,7 +1070,7 @@ async fn an_update_replaces_and_the_short_disable_writes_the_status_alone() {
     let wider = || {
         (
             json!(["read", "write", "admin"]),
-            json!({"region": "us", "tier": 2}),
+            json!({"region": ["us"], "tier": ["2"]}),
         )
     };
 
@@ -1544,7 +1544,8 @@ async fn a_full_audience_set_refuses_an_addition_and_still_shrinks() {
 /// Every refusal writes nothing: the request checks of every write (an
 /// unknown or read-only member, `acknowledge_widening`, `tenant_id` and,
 /// on an update, `resource_server_ids` included, a missing member, a wrong
-/// type, a `max_resource_constraints` that is not an object, a NUL, another
+/// type, a `max_resource_constraints` that is not an object or has a member
+/// that is not a list of strings, a NUL, another
 /// content type, a query, a NUL in the path: 400), and the credential and
 /// the role on every write (401, 403; a missing or other tenant's identity,
 /// a missing tenant, a stale revision and a write a disabled tenant refuses
@@ -1573,6 +1574,16 @@ async fn every_refusal_writes_nothing() {
         with(create.clone(), "max_scopes", json!([1])),
         with(create.clone(), "max_resource_constraints", json!([])),
         with(create.clone(), "max_resource_constraints", json!(null)),
+        with(
+            create.clone(),
+            "max_resource_constraints",
+            json!({"region": "eu"}),
+        ),
+        with(
+            create.clone(),
+            "max_resource_constraints",
+            json!({"region": [1]}),
+        ),
         with(create.clone(), "resource_server_ids", json!("rsrv_a")),
         with(create.clone(), "status", json!("paused")),
         json!({}),
@@ -1599,6 +1610,11 @@ async fn every_refusal_writes_nothing() {
         with(update.clone(), "revision", json!(1)),
         with(update.clone(), "acknowledge_widening", json!(true)),
         with(update.clone(), "max_resource_constraints", json!("x")),
+        with(
+            update.clone(),
+            "max_resource_constraints",
+            json!({"region": ["eu"], "tier": 2}),
+        ),
         with(update.clone(), "expected_revision", json!(null)),
         with(update.clone(), "status", json!("Enabled")),
         with(short_disable(1), "acknowledge_widening", json!(false)),
@@ -1851,10 +1867,10 @@ async fn a_service_identity_without_its_principal_is_404() {
 }
 
 /// Inserts the service `id` of `ten_a`, enabled, with no audience and a
-/// `max_resource_constraints` of one member whose string is `length`
-/// bytes.
+/// `max_resource_constraints` of one member, a list of one string of
+/// `length` bytes.
 async fn insert_big(pool: &PgPool, id: &str, length: usize) {
-    let constraints = json!({ "k": "c".repeat(length) }).to_string();
+    let constraints = json!({ "k": ["c".repeat(length)] }).to_string();
     insert_service(
         pool,
         (id, "ten_a", id),
