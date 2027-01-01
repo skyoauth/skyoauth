@@ -38,9 +38,12 @@
 //!    row's included, by the database's statement time. Over either,
 //!    [`IssuanceRecordError::Backlog`]. Concurrent transactions can each
 //!    pass for the last place: there is no reservation.
-//! 5. The insert, which returns the row's `id`. The database refuses an
-//!    `iat` more than 300 seconds from its own time
-//!    ([`IssuanceRecordError::Store`]).
+//! 5. The insert, in a savepoint, which returns the row's `id`. The
+//!    database refuses an `iat` more than 300 seconds from its own time
+//!    ([`IssuanceRecordError::Store`]). A rolled-back insert leaves a gap,
+//!    so the number is counted again with the assigned `id`: over the
+//!    bound, the savepoint is rolled back
+//!    ([`IssuanceRecordError::Backlog`]), and nothing is recorded.
 //!
 //! The exchange role may read the digest and the record's `id`,
 //! `issued_at` and `delivered_at`, and insert the record's claims, nothing
@@ -64,7 +67,7 @@ use skyoauth_core::{
     issuance::ExchangeMode,
     opaque::{PolicyRevisionId, Seconds},
 };
-use sqlx::{Postgres, Transaction, postgres::types::PgInterval};
+use sqlx::{Connection, Postgres, Transaction, postgres::types::PgInterval};
 
 use super::{
     RegistryError,
@@ -443,12 +446,16 @@ pub async fn record_issuance(
         (Some(smallest), Some(largest)) => i128::from(largest) - i128::from(smallest) + 2,
         _ => 1,
     };
-    if rows > i128::from(bound.max_rows) {
+    let most = i128::from(bound.max_rows);
+    if rows > most {
         return Err(IssuanceRecordError::Backlog(Backlog::Rows));
     }
     if too_old {
         return Err(IssuanceRecordError::Backlog(Backlog::Age));
     }
+    // A rolled-back insert leaves a gap, so the assigned `id` can lie past
+    // the one the bound counted: checked again, and the insert undone.
+    let mut savepoint = transaction.begin().await?;
     let id: i64 = sqlx::query_scalar(INSERT)
         .bind(since_epoch(issued_at)?)
         .bind(since_epoch(time_of(row.expires_at))?)
@@ -464,8 +471,13 @@ pub async fn record_issuance(
         .bind(row.signing_input_sha256.as_slice())
         .bind(row.github_run.map(|run| run.id))
         .bind(row.github_run.map(|run| run.attempt))
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *savepoint)
         .await?;
+    if smallest.is_some_and(|smallest| i128::from(id) - i128::from(smallest) + 1 > most) {
+        savepoint.rollback().await?;
+        return Err(IssuanceRecordError::Backlog(Backlog::Rows));
+    }
+    savepoint.commit().await?;
     Ok(id)
 }
 

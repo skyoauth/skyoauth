@@ -772,12 +772,39 @@ async fn the_writer_needs_a_sink_and_holds_the_backlog_to_its_bound() {
     .await
     .unwrap();
     tx.rollback().await.unwrap();
-    // Rows 1, 2 and the gap at 3: the fourth place is the last.
-    let fourth = record(&mut conn, &proposed("j5", fresh), four)
+    // Rows 1, 2 and the gap at 3 pass the check before the insert; the
+    // assigned id, 4, is past the third place. The insert is undone even
+    // though the caller commits.
+    let proposal = proposed("j5", fresh);
+    let mut tx = conn.begin().await.unwrap();
+    let refused = record_issuance(
+        &mut tx,
+        &NewIssuanceRecord {
+            proposed: &proposal,
+            snapshot: &snapshot,
+            kid: "key_1",
+            signing_input_sha256: &[0; 32],
+            github_run: None,
+        },
+        rows(3),
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(IssuanceRecordError::Backlog(Backlog::Rows))),
+        "{refused:?}"
+    );
+    tx.commit().await.unwrap();
+    let recorded: i64 = sqlx::query_scalar("SELECT count(id) FROM issuance_record")
+        .fetch_one(&mut conn)
         .await
         .unwrap();
-    assert_eq!(fourth, first + 3);
-    let refused = record(&mut conn, &proposed("j6", fresh), four).await;
+    assert_eq!(recorded, 2);
+    // That insert took id 4 too, so the next is 5: the fifth place.
+    let fifth = record(&mut conn, &proposed("j6", fresh), rows(5))
+        .await
+        .unwrap();
+    assert_eq!(fifth, first + 4);
+    let refused = record(&mut conn, &proposed("j6b", fresh), rows(5)).await;
     assert!(
         matches!(refused, Err(IssuanceRecordError::Backlog(Backlog::Rows))),
         "{refused:?}"

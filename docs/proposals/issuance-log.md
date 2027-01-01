@@ -346,8 +346,10 @@ them, and nothing seals, delivers or prunes yet:
   the event.
 
 The check above is "before the insert", where "Issuance" and "When delivery
-fails" say "after": counting the new row gives the same bound without a row
-that a refusal would roll back.
+fails" say "after": counting the new row refuses a full backlog without a
+row to roll back. It assumes the next `id` follows the largest, which a
+rolled-back insert breaks, so the writer counts again with the `id` the
+insert returns, in a savepoint it rolls back over the bound.
 
 **Conditions of the later parts** (lead, with the owner's acceptance):
 

@@ -19,10 +19,11 @@
 -- of truth for both.
 --
 -- Every table of the schema must have an entry in the privilege table below:
--- a migration that adds a table adds its entry here, or `migrate` fails. A
--- migration that adds a sequence adds its grant here too (none exists; the
--- REVOKE below covers sequences, and the role check refuses any sequence
--- privilege).
+-- a migration that adds a table adds its entry here, or `migrate` fails. No
+-- role gets a sequence grant: the one sequence is an identity column's,
+-- which needs none (`service/migrations/README.md`, "IDs"); the REVOKE
+-- below covers sequences, and the role check refuses any sequence
+-- privilege.
 
 -- Step 1: serialize concurrent grants steps. sqlx releases its own session
 -- lock when the migrations end, so two runs could otherwise update the same
