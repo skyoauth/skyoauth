@@ -37,13 +37,18 @@
 //!    count; the age is the time since the smallest `issued_at`, the new
 //!    row's included, by the database's statement time. Over either,
 //!    [`IssuanceRecordError::Backlog`]. Concurrent transactions can each
-//!    pass for the last place: there is no reservation.
-//! 5. The insert, in a savepoint, which returns the row's `id`. The
-//!    database refuses an `iat` more than 300 seconds from its own time
-//!    ([`IssuanceRecordError::Store`]). A rolled-back insert leaves a gap,
-//!    so the number is counted again with the assigned `id`: over the
-//!    bound, the savepoint is rolled back
-//!    ([`IssuanceRecordError::Backlog`]), and nothing is recorded.
+//!    pass for the last place: there is no reservation, so the undelivered
+//!    rows can exceed the bound by fewer than the finalize transactions in
+//!    flight. The number is the span of the ids, so with gaps it can pass
+//!    the bound while few rows are stored, until the rows below a gap are
+//!    delivered.
+//! 5. The insert, which returns the row's `id`. The database refuses an
+//!    `iat` more than 300 seconds from its own time
+//!    ([`IssuanceRecordError::Store`]). The bound is not checked again: a
+//!    refusal by it, or by another check before the insert, takes no `id`,
+//!    so such refusals do not widen the gaps the next check counts. A
+//!    refused insert takes one, as does a transaction rolled back after
+//!    its insert.
 //!
 //! The exchange role may read the digest and the record's `id`,
 //! `issued_at` and `delivered_at`, and insert the record's claims, nothing
@@ -58,6 +63,7 @@
 //! seal event's digest hashes it, and the `issuance` frame carries it.
 
 use std::{
+    ffi::OsString,
     fmt,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -67,7 +73,7 @@ use skyoauth_core::{
     issuance::ExchangeMode,
     opaque::{PolicyRevisionId, Seconds},
 };
-use sqlx::{Connection, Postgres, Transaction, postgres::types::PgInterval};
+use sqlx::{Postgres, Transaction, postgres::types::PgInterval};
 
 use super::{
     RegistryError,
@@ -95,7 +101,7 @@ const MAX_AUDIENCE: usize = 2048;
 /// intervals. One row: the smallest and the largest `id` of the undelivered
 /// rows, and whether the oldest `issued_at`, the new row's included, is
 /// older than the largest age.
-const BACKLOG: &str = "SELECT min(id), max(id), \
+pub(crate) const BACKLOG: &str = "SELECT min(id), max(id), \
          least(min(issued_at), timestamptz 'epoch' + $1) < statement_timestamp() - $2 \
      FROM issuance_record WHERE delivered_at IS NULL";
 
@@ -141,9 +147,62 @@ pub struct NewIssuanceRecord<'a> {
 /// time arithmetic holds.
 const MAX_BOUND_AGE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
+/// The setting of the most undelivered records ([`IssuanceBound`]).
+pub const MAX_BACKLOG_RECORDS_VAR: &str = "SKYOAUTH_ISSUANCE_MAX_BACKLOG_RECORDS";
+
+/// The setting of the oldest undelivered record's greatest age, in seconds
+/// ([`IssuanceBound`]).
+pub const MAX_BACKLOG_SECONDS_VAR: &str = "SKYOAUTH_ISSUANCE_MAX_BACKLOG_SECONDS";
+
+/// A bound's setting that is not a whole number in its range. Names the
+/// variable and the range, never the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IssuanceBoundError {
+    variable: &'static str,
+    most: u64,
+}
+
+impl IssuanceBoundError {
+    /// The variable that was refused.
+    pub fn variable(&self) -> &'static str {
+        self.variable
+    }
+}
+
+impl fmt::Display for IssuanceBoundError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} must be a whole number from 1 to {} (digits only)",
+            self.variable, self.most
+        )
+    }
+}
+
+impl std::error::Error for IssuanceBoundError {}
+
+/// `variable`'s number from 1 to `most`, `None` when unset or empty.
+fn setting(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+    variable: &'static str,
+    most: u64,
+) -> Result<Option<u64>, IssuanceBoundError> {
+    let Some(value) = lookup(variable).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .filter(|text| text.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|text| text.parse().ok())
+        .filter(|number| (1..=most).contains(number))
+        .map(Some)
+        .ok_or(IssuanceBoundError { variable, most })
+}
+
 /// The backlog bound (`docs/proposals/issuance-log.md`, "When delivery
 /// fails"): issuance is refused over either. Set in deployment
-/// configuration; the defaults are the owner's (2027-01-01).
+/// configuration ([`IssuanceBound::from_lookup`]), the same on every
+/// replica; the defaults are the owner's (2027-01-01).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IssuanceBound {
     /// The most undelivered rows, the new one included.
@@ -159,6 +218,27 @@ impl IssuanceBound {
     pub fn new(max_rows: i64, max_age: Duration) -> Option<Self> {
         (max_rows >= 1 && (Duration::from_secs(1)..=MAX_BOUND_AGE).contains(&max_age))
             .then_some(Self { max_rows, max_age })
+    }
+
+    /// The bound of [`MAX_BACKLOG_RECORDS_VAR`] and
+    /// [`MAX_BACKLOG_SECONDS_VAR`], each the default's when unset or empty.
+    ///
+    /// # Errors
+    ///
+    /// When a set value is not a whole number in its range: 1 to
+    /// `i64::MAX` records, 1 to 31,536,000 seconds (365 days).
+    pub fn from_lookup(
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, IssuanceBoundError> {
+        let default = Self::default();
+        let records = setting(&lookup, MAX_BACKLOG_RECORDS_VAR, i64::MAX.unsigned_abs())?;
+        let seconds = setting(&lookup, MAX_BACKLOG_SECONDS_VAR, MAX_BOUND_AGE.as_secs())?;
+        Ok(Self {
+            max_rows: records.map_or(default.max_rows, |records| {
+                i64::try_from(records).unwrap_or(i64::MAX)
+            }),
+            max_age: seconds.map_or(default.max_age, Duration::from_secs),
+        })
     }
 
     /// The most undelivered rows, and the greatest age of the oldest.
@@ -423,9 +503,7 @@ fn columns<'a>(
 ///
 /// # Errors
 ///
-/// On any `Err` the caller rolls the transaction back. The savepoint round
-/// the insert leaves the transaction usable after a refused insert, so a
-/// commit would then succeed with no record.
+/// On any `Err` the caller rolls the transaction back.
 ///
 /// [`IssuanceRecordError::is_retry`] says whether to run the transaction
 /// again: a serialization failure, a deadlock, `lock_not_available`
@@ -471,9 +549,6 @@ pub async fn record_issuance(
     if too_old {
         return Err(IssuanceRecordError::Backlog(Backlog::Age));
     }
-    // A rolled-back insert leaves a gap, so the assigned `id` can lie past
-    // the one the bound counted: checked again, and the insert undone.
-    let mut savepoint = transaction.begin().await?;
     let id: i64 = sqlx::query_scalar(INSERT)
         .bind(since_epoch(issued_at)?)
         .bind(since_epoch(time_of(row.expires_at))?)
@@ -489,13 +564,8 @@ pub async fn record_issuance(
         .bind(row.signing_input_sha256.as_slice())
         .bind(row.github_run.map(|run| run.id))
         .bind(row.github_run.map(|run| run.attempt))
-        .fetch_one(&mut *savepoint)
+        .fetch_one(&mut **transaction)
         .await?;
-    if smallest.is_some_and(|smallest| i128::from(id) - i128::from(smallest) + 1 > most) {
-        savepoint.rollback().await?;
-        return Err(IssuanceRecordError::Backlog(Backlog::Rows));
-    }
-    savepoint.commit().await?;
     Ok(id)
 }
 
@@ -694,6 +764,53 @@ mod tests {
         let mut large = proposed(ExchangeMode::Delegation);
         large.aud = opaque(&"\u{1}".repeat(2048));
         assert!(frame(&large).is_err());
+    }
+
+    /// The settings: each the default's when unset or empty, else a whole
+    /// number in its range, refused naming the variable only.
+    #[test]
+    fn the_bound_is_read_from_its_variables() {
+        let parse = |records: Option<&str>, seconds: Option<&str>| {
+            IssuanceBound::from_lookup(|var| {
+                match var {
+                    MAX_BACKLOG_RECORDS_VAR => records,
+                    MAX_BACKLOG_SECONDS_VAR => seconds,
+                    _ => None,
+                }
+                .map(OsString::from)
+            })
+        };
+        let of = |rows, seconds| IssuanceBound::new(rows, Duration::from_secs(seconds)).unwrap();
+        assert_eq!(parse(None, None), Ok(IssuanceBound::default()));
+        assert_eq!(parse(Some(""), Some("")), Ok(IssuanceBound::default()));
+        assert_eq!(parse(Some("1"), None), Ok(of(1, 86_400)));
+        assert_eq!(parse(None, Some("1")), Ok(of(1_000_000, 1)));
+        assert_eq!(
+            parse(Some("9223372036854775807"), Some("31536000")),
+            Ok(of(i64::MAX, 31_536_000))
+        );
+        for (records, seconds, variable) in [
+            (Some("0"), None, MAX_BACKLOG_RECORDS_VAR),
+            (Some("+5"), None, MAX_BACKLOG_RECORDS_VAR),
+            (Some("5 "), None, MAX_BACKLOG_RECORDS_VAR),
+            (Some("9223372036854775808"), None, MAX_BACKLOG_RECORDS_VAR),
+            (None, Some("0"), MAX_BACKLOG_SECONDS_VAR),
+            (None, Some("31536001"), MAX_BACKLOG_SECONDS_VAR),
+            (None, Some("1h"), MAX_BACKLOG_SECONDS_VAR),
+        ] {
+            let error = parse(records, seconds).unwrap_err();
+            assert_eq!(error.variable(), variable);
+            assert!(error.to_string().starts_with(variable), "{error}");
+        }
+    }
+
+    /// Half of an age is compared whole: a one-second bound is half reached
+    /// at 500 ms, not at the second after.
+    #[test]
+    fn half_of_the_age_bound_keeps_the_fraction_of_a_second() {
+        let bound = IssuanceBound::new(1_000, Duration::from_secs(1)).unwrap();
+        assert!(!bound.half_reached(1, Duration::from_micros(499_999)));
+        assert!(bound.half_reached(1, Duration::from_millis(500)));
     }
 
     #[test]

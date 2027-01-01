@@ -4,7 +4,8 @@
 use std::{net::SocketAddr, time::Duration};
 
 use sha2::{Digest as _, Sha256};
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::{AssertSqlSafe, PgPool, postgres::types::PgInterval};
+use tokio::time::Instant;
 
 use super::{
     Cycle, Forwarder,
@@ -21,7 +22,7 @@ use crate::{
     },
     ids::RandomIds,
     persistence::registry::{
-        AuditActor, Delivered, IssuanceBound, NewAuditEvent, PASSED, PRUNE, WAITING,
+        AuditActor, BACKLOG, Delivered, IssuanceBound, NewAuditEvent, PASSED, PRUNE, WAITING,
         seal_issuance_records, test_support,
     },
 };
@@ -582,8 +583,9 @@ async fn a_backlog_no_lease_covers_is_alerted() {
     assert_eq!(half(&capture.logs()), 0, "{}", capture.logs());
     alert_unheld_backlog(pool, &bound(6, 3600)).await;
     assert_eq!(half(&capture.logs()), 1, "{}", capture.logs());
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    alert_unheld_backlog(pool, &bound(1_000, 2)).await;
+    // Past half of 3 s only with the age's fraction of a second kept.
+    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    alert_unheld_backlog(pool, &bound(1_000, 3)).await;
     assert_eq!(half(&capture.logs()), 2, "{}", capture.logs());
 
     let Lease::Held(..) = cursor::acquire(pool, &forwarder.holder).await.unwrap() else {
@@ -600,8 +602,8 @@ async fn a_backlog_no_lease_covers_is_alerted() {
     assert_eq!(half(&capture.logs()), 3, "{}", capture.logs());
     drop(capture);
 
-    // The task raises it on its own, here for a record past half of the
-    // default bound's 24 hours.
+    // The task raises it on its own, with the bound it is given: here for a
+    // record past half of 25 hours.
     run(pool, "ALTER TABLE issuance_record DISABLE TRIGGER USER").await;
     run(
         pool,
@@ -610,7 +612,7 @@ async fn a_backlog_no_lease_covers_is_alerted() {
     .await;
     let capture = Capture::start();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let task = SealTask::spawn(pool.clone(), async {
+    let task = SealTask::spawn(pool.clone(), bound(1_000, 25 * 3600), async {
         let _ = stopped.await;
     });
     let alerted = tokio::time::timeout(Duration::from_secs(10), async {
@@ -620,6 +622,11 @@ async fn a_backlog_no_lease_covers_is_alerted() {
     })
     .await;
     assert!(alerted.is_ok(), "{}", capture.logs());
+    assert!(
+        capture.logs().contains("max_seconds=90000"),
+        "{}",
+        capture.logs()
+    );
     stop.send(()).unwrap();
     task.wait().await;
     drop(capture);
@@ -684,5 +691,100 @@ async fn the_sealers_look_for_passed_records_uses_its_index() {
         plan.contains("issuance_record_delivered_at_idx") && !plan.contains("Seq Scan"),
         "{plan}"
     );
+    db.drop().await;
+}
+
+/// The variable that makes
+/// [`the_bound_and_the_pruning_under_a_held_snapshot`] run.
+const MEASURE_VAR: &str = "SKYOAUTH_MEASURE_ISSUANCE";
+
+/// A measurement, not a check (condition 8 of the issuance log proposal):
+/// the time of the bound's query and of one prune batch over 1,000,000
+/// records while a `REPEATABLE READ` snapshot keeps the dead index entries
+/// of 900,000 of them, delivered since. It runs only with [`MEASURE_VAR`]
+/// set.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_bound_and_the_pruning_under_a_held_snapshot() {
+    if std::env::var_os(MEASURE_VAR).is_none() {
+        return;
+    }
+    let db = Db::create().await;
+    let pool = db.pool();
+    insert(pool, "a", 1_000_000, AUDIENCE).await;
+    // Only the guard that would refuse the synthetic update: the prune runs
+    // with its own row trigger.
+    run(
+        pool,
+        "ALTER TABLE issuance_record DISABLE TRIGGER issuance_record_transition",
+    )
+    .await;
+    run(pool, "ANALYZE issuance_record").await;
+    let bound = async |state: &str| {
+        for _ in 0..3 {
+            let started = Instant::now();
+            sqlx::query(BACKLOG)
+                .bind(PgInterval {
+                    months: 0,
+                    days: 0,
+                    microseconds: 1_800_000_000_000_000,
+                })
+                .bind(PgInterval {
+                    months: 0,
+                    days: 1,
+                    microseconds: 0,
+                })
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            eprintln!("the bound's query, {state}: {:?}", started.elapsed());
+        }
+    };
+    let prune = async |state: &str| {
+        let started = Instant::now();
+        let deleted = sqlx::query(PRUNE)
+            .bind(1000_i64)
+            .execute(pool)
+            .await
+            .unwrap()
+            .rows_affected();
+        eprintln!(
+            "a prune of {deleted} records, {state}: {:?}",
+            started.elapsed()
+        );
+    };
+    bound("1,000,000 undelivered").await;
+
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM issuance_record LIMIT 1")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    run(
+        pool,
+        "UPDATE issuance_record SET seal_sequence = 1, \
+             delivered_at = now() - interval '721 hours' WHERE id <= 900000",
+    )
+    .await;
+    run(pool, "ANALYZE issuance_record").await;
+    bound("900,000 delivered under the snapshot").await;
+    prune("first").await;
+    for _ in 0..200 {
+        sqlx::query(PRUNE)
+            .bind(1000_i64)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    prune("after 200,000 more under the snapshot").await;
+    bound("201,000 pruned under the snapshot").await;
+    held.commit().await.unwrap();
+    bound("the snapshot released").await;
+    run(pool, "VACUUM issuance_record").await;
+    bound("vacuumed").await;
     db.drop().await;
 }

@@ -726,6 +726,33 @@ these variables after its start checks:
   the instance policy row holds this configuration's digest, which the
   server's start writes.
 
+#### Issuance backlog bound
+
+The signature issuance record ([issuance log
+proposal](docs/proposals/issuance-log.md)) refuses issuance once the
+undelivered records reach a bound, so that a sink outage cannot fill the
+database. The server alerts `issuance_record.backlog_half_bound` at half of
+it. Nothing issues tokens yet.
+
+| Variable                                | Meaning                                                                                        |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `SKYOAUTH_ISSUANCE_MAX_BACKLOG_RECORDS` | The most undelivered records, the new one included: a whole number from 1, default 1000000     |
+| `SKYOAUTH_ISSUANCE_MAX_BACKLOG_SECONDS` | The greatest age of the oldest undelivered record, in seconds: 1 to 31536000, default 86400    |
+
+- An empty variable counts as unset. A value that is not such a number
+  refuses the start, naming its variable, never the value.
+- Set both the same on every replica: each checks and alerts by its own.
+- The count is the span of the undelivered records' ids, so it includes the
+  gaps left by issuances rolled back after their insert. The alert's
+  `undelivered_records` can exceed the bound while few rows are stored; it
+  clears once the rows below the gap are delivered.
+- Replicas issuing at once can each take the last place, so the undelivered
+  records can exceed the bound by fewer than the finalize transactions in
+  flight. Size storage with room beyond it.
+- A very small value refuses issuance while the sink is healthy: a record
+  waits up to about 10 seconds to be sealed before it can be delivered, and
+  counts until then.
+
 ### Admin listener
 
 The admin listener serves the admin API (`/admin/v1/...`) over HTTP/1.1

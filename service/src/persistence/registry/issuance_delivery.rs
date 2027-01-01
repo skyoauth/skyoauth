@@ -30,9 +30,10 @@ const DELIVERED: &str = "UPDATE issuance_record SET delivered_at = now() \
      WHERE seal_sequence = $1 AND id = ANY($2) AND delivered_at IS NULL";
 
 /// The number of undelivered records, as the backlog bound counts them
-/// (gaps included), and the age in seconds of the oldest.
+/// (gaps included), and the age in microseconds of the oldest: the half-bound
+/// alert compares it whole, and only the log rounds it.
 const UNDELIVERED: &str = "SELECT max(id) - min(id) + 1, \
-     floor(extract(epoch FROM statement_timestamp() - min(issued_at)))::bigint \
+     floor(extract(epoch FROM statement_timestamp() - min(issued_at)) * 1000000)::bigint \
      FROM issuance_record WHERE delivered_at IS NULL";
 
 /// A sealed record as read for delivery.
@@ -147,6 +148,6 @@ pub(crate) async fn undelivered_records(
         .await?;
     Ok(records.zip(oldest).map(|(records, oldest)| Undelivered {
         records,
-        oldest: Duration::from_secs(u64::try_from(oldest).unwrap_or(0)),
+        oldest: Duration::from_micros(u64::try_from(oldest).unwrap_or(0)),
     }))
 }

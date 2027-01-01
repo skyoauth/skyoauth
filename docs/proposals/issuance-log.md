@@ -167,23 +167,24 @@ Issuance goes on while the record can be committed, **up to a bound**, so
 that an outage cannot fill the database and block an emergency disable.
 **(pick)** The bound is 1,000,000 undelivered rows or an oldest undelivered
 row of 24 hours, both set in deployment configuration. The finalize
-transaction checks it itself, after its insert, over the undelivered rows
-(partial indexes):
+transaction checks it itself, before its insert, counting the new row, over
+the undelivered rows (partial indexes):
 
 - age: the smallest `issued_at`, since rows are not inserted in `iat` order;
 - number: the largest `id` less the smallest, plus one. Gaps count too, so it
   errs toward refusing.
 
-A refusal after the insert (part 5a) uses up an `id`: the row is rolled back
-and the sequence is not. With a gap near the bound, each such refusal widens
-it, and issuance can stay refused until every undelivered row is delivered
-(condition 9, under "Part 5a and the conditions of the later parts").
+A transaction rolled back after its insert, a refused insert included,
+leaves a gap, as the sequence is not rolled back. With gaps the number can
+pass the bound while few rows are stored, until the rows below a gap are
+delivered. A refusal by the bound, or by another check before the insert,
+takes no `id`, so such refusals do not widen a gap (condition 9).
 
 Over either bound, the request is refused as unavailable (OQ-ERR-7). The
 check depends on no timer, lease or sink validation. Concurrent requests can
-each pass for the last place, so the number can exceed the bound by at most
-the finalize transactions in flight, which the replicas' database pools
-limit; there is no reservation counter. Storage is sized with room beyond the
+each pass for the last place, so the undelivered rows can exceed the bound
+by fewer than the finalize transactions in flight, which the replicas'
+database pools limit; there is no reservation counter. Storage is sized with room beyond the
 bound for operator writes, and an emergency disable and every other operator
 write are never refused for the backlog.
 
@@ -358,11 +359,10 @@ them, and nothing seals, delivers or prunes yet:
   table and the trigger then agree from the start, and tests can append
   the event.
 
-The check above is "before the insert", where "Issuance" and "When delivery
-fails" say "after": counting the new row refuses a full backlog without a
-row to roll back. It assumes the next `id` follows the largest, which a
-rolled-back insert breaks, so the writer counts again with the `id` the
-insert returns, in a savepoint it rolls back over the bound.
+The check above is "before the insert": counting the new row refuses a full
+backlog without a row to roll back. Part 5a also counted again with the `id`
+the insert returned and rolled the insert back over the bound; that second
+check is removed (condition 9).
 
 **Part 5b** (implemented) is the sealing loop: every server runs it,
 whatever the sink's configuration, on the runtime pool. It looks for
@@ -415,7 +415,7 @@ and the bound's, when either is at half of it. While no lease is live (no
 sink, none validated, a refused handover, a digest that differs), the sealing
 task of every server raises it instead, at once and every 60 seconds (a
 failed look raises `issuance_record.backlog_check_failed`). Both use the
-default bound until WP6 gives the server a setting for it.
+server's configured bound (condition 10).
 
 **Conditions of the later parts** (lead, with the owner's acceptance):
 
@@ -454,9 +454,31 @@ default bound until WP6 gives the server a setting for it.
    sealing loop (5b).
 8. WP6 measures `min()` of the bound and the pruning (5d) under a
    long-running snapshot, which keeps dead index entries that both must
-   skip.
+   skip. Measured (2027-01-01; PostgreSQL 16, 4 cores, everything cached;
+   `the_bound_and_the_pruning_under_a_held_snapshot`), over 1,000,000
+   records of which 900,000 were delivered while a snapshot was held:
+
+   - the bound's query: 1 to 4 ms with no dead entries; about 200 to 300 ms
+     with the 900,000 dead entries, still so just after the snapshot ended,
+     and 1 to 2 ms again after a `VACUUM`;
+   - a prune of 1,000 records, its delete guard running: about 7 ms, and
+     about 20 ms after 200,000 more records were pruned under the same
+     snapshot.
+
+   The slow query is inside the finalize transaction's bounds, but every
+   finalize pays it until a vacuum removes the entries, so a long-running
+   transaction on the database slows issuance.
 9. Before WP6 wires the writer in, the widening of the bound by refusals
-   after the insert ("When delivery fails") is fixed or accepted.
+   after the insert is fixed or accepted. Fixed: the bound is checked only
+   before the insert ("When delivery fails").
 10. When WP6 gives the bound a setting, the forwarder and the sealing task,
     which alert at half of it, get the same configured bound as the
-    finalize transaction.
+    finalize transaction. The setting is
+    `SKYOAUTH_ISSUANCE_MAX_BACKLOG_RECORDS` and
+    `SKYOAUTH_ISSUANCE_MAX_BACKLOG_SECONDS` (README), which the forwarder
+    and the sealing task take; the finalize transaction takes the same value
+    when it is wired in.
+11. The part that wires the writer in inserts the record as late as it can,
+    does not let a client's disconnect cancel the work from the insert to
+    the commit, and bounds the retries of a transaction that had inserted:
+    each rolled-back insert leaves a gap the bound counts.

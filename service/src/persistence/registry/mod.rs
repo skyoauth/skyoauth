@@ -663,7 +663,8 @@ pub use authority::{
 pub(crate) use authority_lock::{AuthorityScope, lock_authority_write};
 pub(crate) use grant::binding_profiles_of_source;
 pub use issuance_record::{
-    Backlog, GithubRun, IssuanceBound, IssuanceRecordError, NewIssuanceRecord, SEAL_BATCH,
+    Backlog, GithubRun, IssuanceBound, IssuanceBoundError, IssuanceRecordError,
+    MAX_BACKLOG_RECORDS_VAR, MAX_BACKLOG_SECONDS_VAR, NewIssuanceRecord, SEAL_BATCH,
     record_issuance,
 };
 pub use issuance_seal::SealError;
@@ -678,9 +679,12 @@ pub(crate) use issuance_delivery::{
     unheld_undelivered_records,
 };
 pub(crate) use issuance_seal::{batch_digest, record_hash};
-// The sealer's and the pruning's queries, whose plans the delivery tests read.
+// The sealer's, the pruning's and the bound's queries, whose plans and times
+// the delivery tests read.
 #[cfg(test)]
 pub(crate) use issuance_prune::PRUNE;
+#[cfg(test)]
+pub(crate) use issuance_record::BACKLOG;
 #[cfg(test)]
 pub(crate) use issuance_seal::{PASSED, WAITING};
 pub(crate) use operator::{
