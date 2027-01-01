@@ -82,10 +82,11 @@ macro_rules! passed {
 /// the planner, which does not know the cursor's value, reads another index
 /// of the undelivered rows and filters the whole backlog.
 ///
-/// Both order by `seal_sequence` alone, the one column of `0023`'s partial
-/// index. With `id` after it, in the index or the order, the planner takes
+/// `0023`'s partial index holds `seal_sequence` alone, and both order by
+/// it. With `id` as a second column of that index, the planner takes
 /// `0022`'s index of every record's `seal_sequence` and filters the whole
-/// delivered history.
+/// delivered history. This assumes custom plans: a generic plan does not
+/// know the limit either.
 pub(crate) const WAITING: &str = concat!(
     "SELECT count(*) FROM ( \
          (SELECT FROM issuance_record WHERE seal_sequence IS NULL LIMIT $1) \

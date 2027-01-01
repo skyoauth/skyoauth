@@ -193,7 +193,7 @@ until the bound refuses. WP6 measures both rates.
 
 The server alerts as for the audit stream (`audit_sink.delivery_failed`,
 with the number and age of undelivered records), and again at half the
-bound. If the record cannot be committed, the request is refused as
+bound (deferred to part 5d). If the record cannot be committed, the request is refused as
 unavailable and no token is released.
 
 **No configured sink.** Issuance is refused, and a sink removed later is the
@@ -211,10 +211,11 @@ cursor, so the sealer seals it again and its record and a seal event reach
 the new sink.
 
 A restart at any point therefore finds no skipped seal marked delivered.
-One after a drain batch is marked and before the reset leaves the cursor in
-place, so the next drain sends the previous sink that whole group again; the
-marks keep its rows from being sealed again for the new sink. Otherwise
-delivered rows are not sent again.
+Whenever a handover does not reach its reset (a restart, a failed reset, a
+lost lease), the cursor stays, and the next handover's drain, on this
+replica or another, sends the previous sink again every group an earlier
+drain confirmed; the marks keep those rows from being sealed again for the
+new sink. Otherwise delivered rows are not sent again.
 
 **A restored database.** The forwarder has no restore handling today. Rows
 written after the backup are gone; the sink still holds those that were

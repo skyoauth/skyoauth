@@ -3887,11 +3887,13 @@ undelivered records (M2 WP19, part 5c). The sealer also takes the records the
 sink's cursor passed without delivering them (`delivered_at IS NULL` and
 `seal_sequence <= audit_sink_cursor.acked_sequence`), and looks every second.
 The look must read neither the delivered history nor, in an outage, the
-backlog sealed above the cursor. Both of the sealer's queries order by
-`seal_sequence` alone: unordered, the planner, not knowing the cursor's
-value, filters another index of the backlog, and with `id` added to the
-order or to the index it reads `0022`'s `seal_sequence` index through the
-whole delivered history. No table, column, constraint or grant changes.
+backlog sealed above the cursor. The index holds `seal_sequence` alone:
+with `id` as a second column the planner reads `0022`'s `seal_sequence`
+index through the whole delivered history. Both of the sealer's queries
+order by `seal_sequence`: unordered, the planner, not knowing the cursor's
+value, filters another index of the backlog. This assumes custom plans: a
+generic plan does not know the queries' limit either. No table, column,
+constraint or grant changes.
 
 ## Stored constraint values
 
