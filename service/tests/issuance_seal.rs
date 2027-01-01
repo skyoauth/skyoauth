@@ -1,6 +1,7 @@
 //! The sealing of issuance records (M2 WP19, part 5b) against a real
 //! PostgreSQL server: `persistence::registry::seal_issuance_records` under
-//! the runtime role, and the cadence of `audit_sink::SealTask`.
+//! the runtime role, the cadence of `audit_sink::SealTask`, and its removal
+//! of records past their retention (part 5d).
 //!
 //! The tests need `SKYOAUTH_IT_DATABASE_URL` with `CREATEROLE` (see
 //! `common/mod.rs`); each creates and drops its own database.
@@ -376,5 +377,53 @@ async fn the_task_seals_a_small_batch_each_ten_seconds_and_a_full_one_at_once() 
     stop.send(()).unwrap();
     task.wait().await;
     assert_eq!(checked_batches(&owner).await, [1, 1, 100, 100]);
+    db.drop([owner, runtime]).await;
+}
+
+/// The `jti`s' first letters and counts of the records, by letter.
+async fn kept(owner: &PgPool) -> Vec<(String, i64)> {
+    sqlx::query_as("SELECT left(jti, 1), count(*) FROM issuance_record GROUP BY 1 ORDER BY 1")
+        .fetch_all(owner)
+        .await
+        .unwrap()
+}
+
+/// The task, under the runtime role, removes every record delivered more
+/// than 30 days ago, here more than one prune takes, and keeps a record
+/// delivered since and an undelivered one.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_task_prunes_the_records_past_their_retention() {
+    let (db, owner, runtime) = migrated().await;
+    insert(&owner, "o", 1500).await;
+    insert(&owner, "y", 3).await;
+    insert(&owner, "u", 3).await;
+    // The transition trigger stamps the times itself.
+    sqlx::raw_sql(
+        "ALTER TABLE issuance_record DISABLE TRIGGER issuance_record_transition; \
+         UPDATE issuance_record SET seal_sequence = 1, \
+             delivered_at = CASE left(jti, 1) \
+                 WHEN 'o' THEN now() - interval '721 hours' \
+                 WHEN 'y' THEN now() - interval '719 hours' END; \
+         ALTER TABLE issuance_record ENABLE ALWAYS TRIGGER issuance_record_transition;",
+    )
+    .execute(&owner)
+    .await
+    .unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = SealTask::spawn(runtime.clone(), async {
+        let _ = stopped.await;
+    });
+    let left = [("u".to_owned(), 3), ("y".to_owned(), 3)];
+    // Well within the interval between two prunes of an emptied table.
+    let pruned = tokio::time::timeout(Duration::from_secs(20), async {
+        while kept(&owner).await != left {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(pruned.is_ok(), "{:?}", kept(&owner).await);
+    stop.send(()).unwrap();
+    task.wait().await;
     db.drop([owner, runtime]).await;
 }

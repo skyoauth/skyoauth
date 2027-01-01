@@ -160,6 +160,17 @@ impl IssuanceBound {
         (max_rows >= 1 && (Duration::from_secs(1)..=MAX_BOUND_AGE).contains(&max_age))
             .then_some(Self { max_rows, max_age })
     }
+
+    /// The most undelivered rows, and the greatest age of the oldest.
+    pub(crate) fn limits(&self) -> (i64, Duration) {
+        (self.max_rows, self.max_age)
+    }
+
+    /// Whether `records` undelivered rows, or an oldest of age `oldest`,
+    /// are at half this bound or past it.
+    pub(crate) fn half_reached(&self, records: i64, oldest: Duration) -> bool {
+        records.saturating_mul(2) >= self.max_rows || oldest.saturating_mul(2) >= self.max_age
+    }
 }
 
 impl Default for IssuanceBound {

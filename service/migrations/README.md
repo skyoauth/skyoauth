@@ -3792,8 +3792,8 @@ record of M2 WP19 (`docs/proposals/issuance-log.md`, accepted by the owner on
 2027-01-01; part 5a): one row for each token the server releases, inserted
 by the exchange role in the token's finalize transaction
 (`persistence::registry::record_issuance`). Nothing writes one yet; the
-sealer (5b) and the forwarder (5c) seal and deliver them, and nothing prunes
-one.
+sealer (5b) and the forwarder (5c) seal and deliver them, and the server
+removes them 30 days after delivery (5d, `0024`).
 
 - **Columns.** `id` (a `bigint` identity whose sequence stops at
   `2^53 - 1`, with a `CHECK` to match), `issued_at` and `expires_at` (the
@@ -3861,7 +3861,7 @@ one.
   `instance_security_policy` and no other column of it; both reads are
   `select_columns`, held exactly by the role check. The runtime role
   selects the records and updates `seal_sequence` and `delivered_at`; it
-  inserts none and deletes none (the pruning writer adds `DELETE`). The
+  inserts none, and since part 5d, with its pruning, deletes them. The
   transition trigger runs as its caller: the runtime role reads
   `audit_event` and `audit_sink_cursor`, and an insert reads no table.
 - **The seal event** `issuance_record.seal` is in the closed action table
@@ -3894,6 +3894,19 @@ order by `seal_sequence`: unordered, the planner, not knowing the cursor's
 value, filters another index of the backlog. This assumes custom plans: a
 generic plan does not know the queries' limit either. No table, column,
 constraint or grant changes.
+
+## What 0024 adds
+
+`0024_issuance_record_delivered_at_idx.sql` adds one partial index,
+`issuance_record_delivered_at_idx` on `(delivered_at)` of the delivered
+records (M2 WP19, part 5d). Every server removes the records delivered more
+than 30 days ago, up to 1,000 at a time, and looks every 60 seconds; without
+the index each look would read the whole retained history. No table, column
+or constraint changes. The runtime role's new `DELETE` on `issuance_record`
+is a grant of `runtime_privileges.sql`, which `migrate` applies; `0022`'s
+delete trigger limits it. Migration before restart, as usual: a new server
+on a database without the grant raises `issuance_record.prune_failed` and
+otherwise runs.
 
 ## Stored constraint values
 

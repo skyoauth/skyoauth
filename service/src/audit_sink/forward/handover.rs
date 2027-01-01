@@ -115,6 +115,7 @@ impl Forwarder {
             }
             Err(error) => return self.store(&error, "handover"),
         };
+        self.leading = true;
         self.status
             .send_modify(|status| status.held(handover.from.sequence));
         let drain = self.drain(&handover, deadline).await;

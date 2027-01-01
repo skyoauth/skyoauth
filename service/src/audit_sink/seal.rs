@@ -12,6 +12,12 @@
 //! [`SealTask::POLL`]. Any other, and the [`SealTask::RETRIES`]th of those
 //! in a row, raises `issuance_record.seal_failed`, and the task tries again
 //! after [`SealTask::SMALL_BATCH_INTERVAL`].
+//!
+//! Beside that loop the task removes delivered records past their retention
+//! (part 5d): the registry's crate-private `prune_issuance_records`, one
+//! batch every [`SealTask::PRUNE_INTERVAL`] and, after a full one, the next
+//! after [`SealTask::PRUNE_PAUSE`]. A failure raises
+//! `issuance_record.prune_failed` and is tried again after the interval.
 
 use std::{future::Future, time::Duration};
 
@@ -23,11 +29,14 @@ use tokio::{
 
 use crate::{
     ids::RandomIds,
-    persistence::registry::{SEAL_BATCH, seal_issuance_records},
+    persistence::registry::{
+        PRUNE_BATCH, SEAL_BATCH, prune_issuance_records, seal_issuance_records,
+    },
 };
 
-/// The sealing loop's task. It ends when its shutdown future completes,
-/// dropping a seal in progress, which is then rolled back or complete.
+/// The sealing and pruning loops' task. It ends when its shutdown future
+/// completes, dropping a seal or a prune in progress, which is then rolled
+/// back or complete.
 #[derive(Debug)]
 pub struct SealTask {
     task: JoinHandle<()>,
@@ -43,6 +52,12 @@ impl SealTask {
     /// How many retryable failures in a row raise the alert.
     pub const RETRIES: u32 = 5;
 
+    /// How often the task looks for records past their retention.
+    pub const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
+    /// The pause after a full prune batch, before the next.
+    pub const PRUNE_PAUSE: Duration = Duration::from_millis(100);
+
     /// Spawns the task on `pool` (a handle of the server's runtime pool)
     /// and returns at once.
     ///
@@ -54,7 +69,12 @@ impl SealTask {
             tokio::select! {
                 biased;
                 () = shutdown => {}
-                () = seal_until_dropped(pool) => {}
+                () = async {
+                    tokio::join!(
+                        seal_until_dropped(pool.clone()),
+                        prune_until_dropped(pool),
+                    );
+                } => {}
             }
         });
         Self { task }
@@ -68,6 +88,23 @@ impl SealTask {
                 "the sealing task failed: {err}"
             );
         }
+    }
+}
+
+async fn prune_until_dropped(pool: PgPool) {
+    loop {
+        let wait = match prune_issuance_records(&pool).await {
+            Ok(PRUNE_BATCH) => SealTask::PRUNE_PAUSE,
+            Ok(_) => SealTask::PRUNE_INTERVAL,
+            Err(err) => {
+                tracing::error!(
+                    alert = "issuance_record.prune_failed",
+                    "delivered issuance records could not be removed: {err}"
+                );
+                SealTask::PRUNE_INTERVAL
+            }
+        };
+        sleep(wait).await;
     }
 }
 

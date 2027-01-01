@@ -19,7 +19,8 @@ use crate::{
     },
     ids::RandomIds,
     persistence::registry::{
-        AuditActor, Delivered, NewAuditEvent, PASSED, WAITING, seal_issuance_records, test_support,
+        AuditActor, Delivered, IssuanceBound, NewAuditEvent, PASSED, PRUNE, WAITING,
+        seal_issuance_records, test_support,
     },
 };
 
@@ -504,9 +505,52 @@ async fn a_record_left_undelivered_behind_an_advancing_cursor_is_alerted() {
     db.drop().await;
 }
 
+/// Undelivered records at half the bound are alerted by the lease holder,
+/// also when its delivery fails, once in the repeat interval. A forwarder
+/// without the lease alerts nothing.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_lease_holder_alerts_a_backlog_at_half_the_bound() {
+    let db = Db::create().await;
+    let pool = db.pool();
+    let fixture = Fixture::load();
+    let behaviours = vec![Behaviour::NeverReplyToClose; 3];
+    let acceptors = Acceptors::start(&fixture, "server_localhost", behaviours).await;
+    let mut forwarder = ready(pool, &fixture, acceptors.address).await;
+    insert(pool, "a", 3, AUDIENCE).await;
+    seal(pool).await;
+    let half = |logs: &str| logs.matches("issuance_record.backlog_half_bound").count();
+    let bound = |rows| IssuanceBound::new(rows, Duration::from_secs(3600)).unwrap();
+    let failed = Cycle::Failed(StepKind::PeerSilent);
+    let capture = Capture::start();
+    // Three records are under half of seven, and at half of six.
+    forwarder.settings.bound = bound(7);
+    assert_eq!(forwarder.run_once().await, failed);
+    assert_eq!(half(&capture.logs()), 0, "{}", capture.logs());
+    forwarder.settings.bound = bound(6);
+    assert_eq!(forwarder.run_once().await, failed);
+    assert_eq!(forwarder.run_once().await, failed);
+    assert_eq!(half(&capture.logs()), 1, "{}", capture.logs());
+    assert!(
+        capture.logs().contains("max_records=6"),
+        "{}",
+        capture.logs()
+    );
+    drop(capture);
+
+    let mut other = super::tests::forwarder(pool, &fixture, acceptors.address, quick());
+    other.settings.bound = bound(6);
+    let capture = Capture::start();
+    assert_eq!(other.run_once().await, Cycle::Busy);
+    assert_eq!(half(&capture.logs()), 0, "{}", capture.logs());
+    drop(capture);
+    db.drop().await;
+}
+
 /// With delivered records behind the cursor and a backlog sealed ahead of
 /// it, the sealer finds that no record was passed from the
-/// `(seal_sequence, id)` index of the undelivered rows, reading neither.
+/// `(seal_sequence, id)` index of the undelivered rows, reading neither; and
+/// the pruning reads the records past their retention by `delivered_at`.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_sealers_look_for_passed_records_uses_its_index() {
@@ -547,5 +591,17 @@ async fn the_sealers_look_for_passed_records_uses_its_index() {
             "{plan}"
         );
     }
+    let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "EXPLAIN (COSTS OFF) {}",
+        PRUNE.replace("$1", "1000")
+    )))
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let plan = plan.join("\n");
+    assert!(
+        plan.contains("issuance_record_delivered_at_idx") && !plan.contains("Seq Scan"),
+        "{plan}"
+    );
     db.drop().await;
 }

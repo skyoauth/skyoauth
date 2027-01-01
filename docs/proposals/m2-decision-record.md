@@ -177,11 +177,10 @@ Lead decisions on the audit issues
   transaction of WP6 calls before it signs, which refuses with no
   configured sink, over the backlog bound (1,000,000 undelivered rows or
   24 hours, a parameter) and for a record whose frame could exceed 8 KiB.
-  WP6 calls the writer. Part 5b, the sealing loop, and part 5c, delivery,
-  are implemented; they and part 5d, pruning and the half-bound alert, come
-  before the WP6 gate, and no
-  production record is inserted until every forwarder older than part 5c has
-  drained. The conditions the
+  WP6 calls the writer. Part 5b, the sealing loop, part 5c, delivery, and
+  part 5d, pruning and the half-bound alert, are implemented and come before
+  the WP6 gate, and no production record is inserted until every forwarder
+  older than part 5c has drained. The conditions the
   lead set for those parts are in the proposal's "Part 5a and the conditions
   of the later parts".
 - **WP5 (lead decisions, 2026-12-30).** The WP19 proposal and WP16 come

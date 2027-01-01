@@ -1,7 +1,7 @@
 # Proposal: the signature issuance log (M2 WP19)
 
 Status: accepted by the owner on 2027-01-01, with every default under "For
-the owner"; parts 5a, 5b and 5c are implemented ("Part 5a and the conditions
+the owner"; parts 5a to 5d are implemented ("Part 5a and the conditions
 of the later parts", at the end). It answers
 [#585](https://github.com/skyoauth/skyoauth/issues/585) and comes before the
 signer (WP5). Every choice not in a ruling or a contract is labelled
@@ -193,7 +193,7 @@ until the bound refuses. WP6 measures both rates.
 
 The server alerts as for the audit stream (`audit_sink.delivery_failed`,
 with the number and age of undelivered records), and again at half the
-bound (deferred to part 5d). If the record cannot be committed, the request is refused as
+bound. If the record cannot be committed, the request is refused as
 unavailable and no token is released.
 
 **No configured sink.** Issuance is refused, and a sink removed later is the
@@ -403,8 +403,18 @@ seal. The forwarder alerts (the conditions below, as settled):
   `audit_sink.delivery_failed`, and `issuance_record.delivery_stale` while
   the cursor advances and the oldest is more than 5 minutes old.
 
-The alert at half the bound ("When delivery fails") is not part of 5c; it is
-deferred to 5d.
+**Part 5d** (implemented) is retention and the alert at half the bound. The
+sealing task of every server also removes the records whose `delivered_at` is
+more than 30 days of 24 hours old, up to 1,000 in a transaction, looking
+every 60 seconds and continuing after a full batch; replicas pruning at once
+take different rows (`FOR UPDATE SKIP LOCKED`). A failure raises
+`issuance_record.prune_failed`. Migration `0024` indexes `delivered_at`, and
+the runtime role gains `DELETE`, which `0022`'s trigger limits. The
+forwarder that holds the lease raises `issuance_record.backlog_half_bound`,
+every 60 seconds while it lasts, with the undelivered rows' number and age
+and the bound's, when either is at half of it; it uses the default bound
+until WP6 gives the server a setting for it. Where no forwarder holds the
+lease (no sink, or one not validated), this alert is not raised.
 
 **Conditions of the later parts** (lead, with the owner's acceptance):
 
