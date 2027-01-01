@@ -7,7 +7,8 @@
 stage "external auth: certificates and the stand-in"
 certs="$work/check"
 mkdir "$certs"
-# No P-256: minkgw's TLS policy can block it, so the deployment will not use it.
+# No P-256, except for one service that the TLS policy below must refuse: the
+# deployment will not use it.
 new_ca() {
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -sha384 -days 2 \
     -subj "/CN=$1" -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign \
@@ -27,6 +28,9 @@ leaf() {
 }
 leaf check.skyoauth.test server-ca 'subjectAltName=DNS:check.skyoauth.test\nextendedKeyUsage=serverAuth\n' \
   ec -pkeyopt ec_paramgen_curve:P-384
+# The same service's certificate on a P-256 key.
+leaf p256.skyoauth.test server-ca 'subjectAltName=DNS:check.skyoauth.test\nextendedKeyUsage=serverAuth\n' \
+  ec -pkeyopt ec_paramgen_curve:P-256
 # The certificate of the gateway's own HTTPS listeners.
 leaf https.check.test server-ca \
   'subjectAltName=DNS:https.check.test,DNS:grpc.check.test\nextendedKeyUsage=serverAuth\n' \
@@ -41,6 +45,7 @@ pem() { sed 's/^/    /' "$certs/$1"; }
   printf '  tls.crt: %s\n  tls.key: %s\n' "$(data check.skyoauth.test.crt)" "$(data check.skyoauth.test.key)"
   printf '  client-ca.crt: %s\n  other-client-ca.crt: %s\n' "$(data client-ca.crt)" "$(data other-client-ca.crt)"
   printf '  server-ca.crt: %s\n' "$(data server-ca.crt)"
+  printf '  p256.crt: %s\n  p256.key: %s\n' "$(data p256.skyoauth.test.crt)" "$(data p256.skyoauth.test.key)"
   printf -- '---\napiVersion: v1\nkind: Secret\ntype: kubernetes.io/tls\n'
   printf 'metadata: {name: gateway-server, namespace: default}\ndata:\n'
   printf '  tls.crt: %s\n  tls.key: %s\n' "$(data https.check.test.crt)" "$(data https.check.test.key)"
@@ -66,11 +71,22 @@ as() {
 # Until a listener is programmed, its host falls to the unfiltered one, which
 # answers 200: the allowing host is checked with a denial, the others by not
 # being allowed.
+# denial HOST: the status of a call that names HOST and asks for a denial.
+denial() {
+  curl -sS --max-time 10 --noproxy '*' -o /dev/null -w '%{http_code}' -H "Host: $1" \
+    -H 'x-check-standin: deny' "http://$gateway/smoke"
+}
+# denies HOST: HOST's filter is answered by the stand-in.
 denies() {
   local status
-  status="$(curl -sS --max-time 10 --noproxy '*' -o /dev/null -w '%{http_code}' -H 'Host: allow.check.test' \
-    -H 'x-check-standin: deny' "http://$gateway/smoke")" || return 1
+  status="$(denial "$1")" || return 1
   [ "$status" = 403 ]
+}
+# refuses HOST: HOST's filter fails to call the stand-in.
+refuses() {
+  local status
+  status="$(denial "$1")" || return 1
+  [ "$status" = 502 ]
 }
 allows() {
   local status
@@ -82,7 +98,17 @@ not_allowed() {
   status="$(as "$1")" || return 1
   [ "$status" != 200 ]
 }
-retry 90 denies
+retry 90 denies allow.check.test
+retry 60 allows
+# The control of the TLS policy: without one, the P-256 service answers.
+retry 60 denies p256.check.test
+stage "external auth: enforce the TLS policy"
+kube apply -f - <"$gateway_dir/tls-policy.yaml" >/dev/null
+kube patch gatewayclass minkgw --type merge -p '{"spec":{"parametersRef":
+  {"group":"","kind":"ConfigMap","namespace":"default","name":"skyoauth-tls-policy"}}}' >/dev/null
+retry 120 kube wait --for=condition=minkgw.dev/ParametersValid gatewayclass/minkgw --timeout=1s
+retry 90 refuses p256.check.test
+retry 60 denies allow.check.test
 retry 60 allows
 for host in no-endpoints wrong-ca plaintext other-client-ca; do
   retry 60 not_allowed "$host.check.test"
