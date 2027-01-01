@@ -877,7 +877,8 @@ SELECT CASE WHEN x.listed THEN 'missing' ELSE 'extra' END,
     format('%I', c.relname), x.privilege, format('%I', c.attname), NULL, c.attnum
 FROM checked AS s, actor AS a, cols AS c,
     LATERAL (VALUES
-        ('INSERT', coalesce((c.entry ->> 'insert')::boolean, false)),
+        ('INSERT', coalesce((c.entry ->> 'insert')::boolean, false)
+            OR coalesce((c.entry -> 'insert_columns') ? c.attname::text, false)),
         ('UPDATE', coalesce((c.entry -> 'update') ? c.attname::text, false)),
         ('SELECT', coalesce((c.entry ->> 'select')::boolean, false))
     ) AS x(privilege, listed)
@@ -913,7 +914,8 @@ WHERE a.privilege_type IN ('INSERT', 'UPDATE', 'DELETE')
   AND a.grantee <> t.relowner AND a.grantee NOT IN (SELECT h.oid FROM held AS h)
 UNION ALL
 SELECT 'other_writer', NULL, format('%I', g.rolname), format('%I', c.relname),
-    a.privilege_type, NULL, NULL, 0
+    CASE a.privilege_type WHEN 'INSERT' THEN format('INSERT(%I)', c.attname)
+        ELSE a.privilege_type END, NULL, NULL, 0
 FROM cols AS c, pg_catalog.aclexplode(c.attacl) AS a
 JOIN pg_catalog.pg_roles AS g ON g.oid = a.grantee
 WHERE a.privilege_type IN ('INSERT', 'UPDATE')
@@ -996,19 +998,43 @@ fn keeps_row(row: &CheckRow, privileges: Privileges) -> bool {
     privileges == Privileges::Runtime || row.0 != "other_writer"
 }
 
-/// Whether `warning` is the insert the exchange matrix lists, held by one of
+/// Whether `warning` is an insert the exchange matrix lists, held by one of
 /// `intended` (role names, unquoted): the exchange role the caller knows of.
-/// Any other role that can insert a consumed assertion, such as a former
-/// exchange role, stays a warning.
+/// That is `INSERT` on the whole of `consumed_assertion`, or on columns of
+/// `policy_revision` that the matrix lists, each written `INSERT(column)`.
+/// Any other insert stays a warning: of another role, such as a former
+/// exchange role, on another column, or on the whole of `policy_revision`.
 pub fn is_intended_writer(warning: &RoleWarning, intended: &[String]) -> bool {
-    matches!(
-        warning,
-        RoleWarning::OtherWriter { grantee, table, privileges }
-            if unquoted(table) == "consumed_assertion"
-                && privileges.len() == 1
-                && privileges[0] == "INSERT"
-                && intended.iter().any(|name| *name == unquoted(grantee))
-    )
+    let RoleWarning::OtherWriter {
+        grantee,
+        table,
+        privileges,
+    } = warning
+    else {
+        return false;
+    };
+    if !intended.iter().any(|name| *name == unquoted(grantee)) {
+        return false;
+    }
+    match &*unquoted(table) {
+        "consumed_assertion" => privileges.len() == 1 && privileges[0] == "INSERT",
+        "policy_revision" => {
+            let matrix: serde_json::Value =
+                serde_json::from_str(expected_exchange_privileges_json())
+                    .expect("the privilege table is JSON");
+            let listed = matrix["policy_revision"]["insert_columns"].as_array();
+            privileges.iter().all(|privilege| {
+                privilege
+                    .strip_prefix("INSERT(")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .is_some_and(|column| {
+                        let column = unquoted(column);
+                        listed.is_some_and(|listed| listed.iter().any(|name| *name == *column))
+                    })
+            })
+        }
+        _ => false,
+    }
 }
 
 /// The name that `format('%I')` wrote as `identifier`. Which names it quotes

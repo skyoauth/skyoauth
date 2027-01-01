@@ -67,6 +67,7 @@ use crate::persistence::registry::{
     TrustSourceText, append_audit_event, authorize_operator_locked, check_tenant_child,
     template_fits, validate_claim_match_policy,
 };
+use crate::persistence::registry::{AuthorityScope, lock_authority_write};
 use crate::policy::is_scope_token;
 use crate::trust::write::{
     GatedRequester, Mode, authorize_gated_identity, in_savepoint, require_read_committed,
@@ -417,7 +418,7 @@ async fn trust_admin(
     tenant_id: &str,
 ) -> Result<Requester, AdminWriteError> {
     require_read_committed::<AdminWriteError>(transaction).await?;
-    authorize(
+    let requester = authorize(
         transaction,
         &OperatorRequest {
             public_identity: request.public_identity,
@@ -425,7 +426,10 @@ async fn trust_admin(
             role: AdminRole::TrustAdmin,
         },
     )
-    .await
+    .await?;
+    // Every write that follows is of the tenant's rows.
+    lock_authority_write(transaction, AuthorityScope::Tenant(tenant_id)).await?;
+    Ok(requester)
 }
 
 /// The locked lookup of `operator`; every miss is `Unauthorized`.
@@ -1039,6 +1043,7 @@ pub async fn create_tenant(
 ) -> Result<Audited<Tenant>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        lock_authority_write(transaction, AuthorityScope::Instance).await?;
         let new = NewTenant {
             id: request.ids.new_id(IdKind::Tenant)?,
             name: new.name.clone(),
@@ -1067,6 +1072,7 @@ pub async fn update_tenant(
 ) -> Result<Audited<Tenant>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        lock_authority_write(transaction, AuthorityScope::Tenant(id)).await?;
         let before = registry::get_tenant(&mut **transaction, id).await?;
         check_revision(before.revision, expected_revision)?;
         // The tenant itself: a disabled tenant takes a status-only write (an
@@ -1097,6 +1103,7 @@ pub async fn disable_tenant(
 ) -> Result<Audited<Tenant>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        lock_authority_write(transaction, AuthorityScope::Tenant(id)).await?;
         let patch = TenantPatch {
             name: None,
             status: Some(Status::Disabled),
@@ -1263,6 +1270,7 @@ pub async fn create_resource_server(
 ) -> Result<Audited<ResourceServer>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        lock_authority_write(transaction, AuthorityScope::Instance).await?;
         check_server_schema(&new.constraint_versions)?;
         let new = NewResourceServer {
             id: request.ids.new_id(IdKind::ResourceServer)?,
@@ -1337,6 +1345,7 @@ pub async fn update_resource_server(
 ) -> Result<Audited<ResourceServer>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        lock_authority_write(transaction, AuthorityScope::Instance).await?;
         let before = registry::get_resource_server(&mut **transaction, id).await?;
         check_revision(before.revision, expected_revision)?;
         let status_only = same_resource_server(transaction, id, expected_revision, changes).await?;
@@ -1374,6 +1383,7 @@ pub async fn disable_resource_server(
 ) -> Result<Audited<Rendered<ResourceServer>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        lock_authority_write(transaction, AuthorityScope::Instance).await?;
         let before = registry::get_resource_server_rendered(&mut **transaction, id).await?;
         check_revision(before.row.revision, expected_revision)?;
         disable_status(
@@ -1416,6 +1426,7 @@ pub async fn create_audience_tenant_assignment(
 ) -> Result<Audited<AudienceTenantAssignment>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
+        lock_authority_write(transaction, AuthorityScope::Tenant(&new.tenant_id)).await?;
         check_tenant(transaction, &new.tenant_id, false).await?;
         check_assignment_versions(&new.constraint_versions)?;
         let new = NewAudienceTenantAssignment {
@@ -1494,6 +1505,7 @@ pub async fn update_audience_tenant_assignment(
         let status_only =
             same_assignment_ceiling(transaction, id, expected_revision, changes).await?;
         let disable_only = status_only && changes.status == Status::Disabled;
+        lock_authority_write(transaction, AuthorityScope::Tenant(&before.tenant_id)).await?;
         check_tenant(transaction, &before.tenant_id, disable_only).await?;
         if !disable_only {
             check_assignment_versions(&changes.constraint_versions)?;
@@ -1528,6 +1540,8 @@ pub async fn disable_audience_tenant_assignment(
         let before =
             registry::get_audience_tenant_assignment_rendered(&mut **transaction, id).await?;
         check_revision(before.row.revision, expected_revision)?;
+        let scope = AuthorityScope::Tenant(&before.row.tenant_id);
+        lock_authority_write(transaction, scope).await?;
         check_tenant(transaction, &before.row.tenant_id, true).await?;
         disable_status(transaction, DisableTable::Assignment, id, expected_revision).await?;
         let row = registry::get_audience_tenant_assignment_rendered(&mut **transaction, id).await?;

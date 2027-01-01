@@ -109,6 +109,9 @@
 //!
 //! # Not done here
 //!
+//! - The finalize decision does not take its bindings from here:
+//!   `read_authority` reads every row of the grant's allowed bindings,
+//!   profiles included, and the core applies eligibility itself.
 //! - Verifying the proof (step 2) is the verifier's (T11.x, T22.2, T23.3).
 //!   [`Evidence`](crate::policy::Evidence) is the verified claims it will
 //!   hand over; nothing here decodes or checks a token.

@@ -1050,8 +1050,15 @@ async fn a_gated_create_is_pending_until_a_second_approver_applies_it() {
 async fn every_keyset_write_applies_as_the_runtime_role() {
     let (mut db, pool) = seeded().await;
     let runtime = db.runtime_pool().await;
+    // The bare writers take no authority key, so the test holds the
+    // tenant's, as their callers do.
+    let mut bare = runtime.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_a'))")
+        .execute(&mut *bare)
+        .await
+        .unwrap();
     let keyset = registry::test_support::create_trust_keyset(
-        &runtime,
+        &mut *bare,
         &NewTrustKeyset {
             id: "ks_rt".into(),
             tenant_id: "ten_a".into(),
@@ -1062,7 +1069,7 @@ async fn every_keyset_write_applies_as_the_runtime_role() {
     .await
     .unwrap();
     let keyset = registry::test_support::update_trust_keyset(
-        &runtime,
+        &mut *bare,
         "ten_a",
         &keyset.id,
         keyset.revision,
@@ -1073,6 +1080,7 @@ async fn every_keyset_write_applies_as_the_runtime_role() {
     )
     .await
     .unwrap();
+    bare.commit().await.unwrap();
     assert_eq!(keyset.revision, 2);
     let keys: Vec<ValidatedKeyset> = vec![
         upload(key_a("rt1")).await,

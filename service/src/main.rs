@@ -366,8 +366,8 @@ async fn serve() -> Result<(), String> {
             }
         }
     };
-    // The runtime role's warnings, once the exchange role, whose insert of
-    // consumed assertions is expected, is known.
+    // The runtime role's warnings, once the exchange role, whose inserts of
+    // the exchange matrix are expected, is known.
     for notice in &start.notices {
         if !persistence::is_intended_writer(notice, &intended_writers) {
             tracing::warn!("{notice}");

@@ -1279,6 +1279,13 @@ async fn replica_mode_keeps_the_guard_and_only_switching_it_off_skips_it() {
 async fn destination_writers_need_select_and_update_on_the_entries() {
     let (mut db, pool) = seeded().await;
     let (role, connect) = db.create_login_role().await;
+    // The writer here takes no authority key; `0021`'s row guard is not
+    // what this test checks.
+    run(
+        &pool,
+        "ALTER TABLE trust_source DISABLE TRIGGER trust_source_authority_lock",
+    )
+    .await;
     run(
         &pool,
         &format!("GRANT SELECT, INSERT, UPDATE ON trust_source TO {role}"),
@@ -1340,6 +1347,13 @@ async fn destination_writers_need_select_and_update_on_the_entries() {
 async fn a_table_level_update_lets_a_destination_writer_flip_an_entry() {
     let (mut db, pool) = seeded().await;
     let (role, connect) = db.create_login_role().await;
+    // The writer here takes no authority key; `0021`'s row guard is not
+    // what this test checks.
+    run(
+        &pool,
+        "ALTER TABLE trust_source DISABLE TRIGGER trust_source_authority_lock",
+    )
+    .await;
     run(
         &pool,
         &format!("GRANT SELECT, INSERT, UPDATE ON trust_source TO {role}"),
@@ -1890,6 +1904,14 @@ async fn unordered_races_never_commit_through_a_disabled_entry() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn writes_on_one_entry_do_not_block_each_other() {
     let (db, pool) = seeded().await;
+    // Two open writes of one owner: without this, `0021`'s guards have the
+    // second wait for the instance key, or refuse it without one.
+    run(
+        &pool,
+        "ALTER TABLE trust_source DISABLE TRIGGER trust_source_authority_key;
+         ALTER TABLE trust_source DISABLE TRIGGER trust_source_authority_lock",
+    )
+    .await;
     let mut n = 0;
     for member in Member::ALL {
         for (first, second) in [

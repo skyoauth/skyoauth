@@ -137,6 +137,21 @@ fn new_action(id: &str, resource_server_id: &str, action_name: &str) -> NewResou
 
 /// Tenants `ten_a` and `ten_b`, resource servers `rs_1` and `rs_2`, and
 /// assignments of `rs_1` to `ten_a` and of `rs_2` to `ten_b`.
+/// `0021`'s guards have a second owner write wait for the instance key, or
+/// refuse a write without its key; the races of this file need both writers
+/// to reach the row.
+async fn without_key_guards(pool: &PgPool, tables: &[&str]) {
+    for table in tables {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} DISABLE TRIGGER {table}_authority_key;
+             ALTER TABLE {table} DISABLE TRIGGER {table}_authority_lock"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
 async fn seeded() -> (TestDb, PgPool) {
     let (db, pool) = migrated().await;
     for (id, ns) in [("ten_a", "ns_a"), ("ten_b", "ns_b")] {
@@ -847,6 +862,7 @@ async fn backend_pid(conn: &mut PgConnection) -> i32 {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_second_updater_from_the_same_revision_is_stale_after_the_first_commits() {
     let (db, pool) = seeded().await;
+    without_key_guards(&pool, &["resource_server"]).await;
     let mut first = pool.acquire().await.unwrap().detach();
     let mut second = pool.acquire().await.unwrap().detach();
     let (first_pid, second_pid) = (
@@ -899,6 +915,7 @@ async fn a_second_updater_from_the_same_revision_must_retry_under_repeatable_rea
         "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
     ] {
         let (db, pool) = seeded().await;
+        without_key_guards(&pool, &["resource_server"]).await;
         let mut first = pool.begin().await.unwrap();
         let mut second = pool.begin().await.unwrap();
         sqlx::raw_sql(set_level).execute(&mut *first).await.unwrap();
@@ -965,6 +982,8 @@ async fn a_second_updater_from_the_same_revision_must_retry_under_repeatable_rea
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_deadlock_between_two_updaters_must_retry() {
     let (db, pool) = seeded().await;
+    // Their row locks alone decide.
+    without_key_guards(&pool, &["resource_server"]).await;
     let mut first = pool.begin().await.unwrap();
     let mut second = pool.begin().await.unwrap();
     let (first_pid, second_pid) = (
@@ -1140,6 +1159,7 @@ async fn a_second_checker_tenant_change_from_the_same_revision_is_stale_after_th
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn concurrent_updates_from_one_revision_have_exactly_one_winner() {
     let (db, pool) = seeded().await;
+    without_key_guards(&pool, &["resource_server", "audience_tenant_assignment"]).await;
     registry::test_support::create_resource_server_checker(
         &pool,
         &new_checker("chk_1", "rs_1", "sha256:aa"),

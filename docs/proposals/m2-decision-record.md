@@ -94,6 +94,53 @@ holds the question is updated by the work package that implements the answer.
 | Standby key at a live check | A token verifying under a `standby` key is denied and alerted (TP-082). | WP13 |
 | Test pins | Envoy Gateway v1.10.x, as design §13 cites, with its Envoy; a pinned k3s. | T1 |
 
+## Authority locks
+
+Lead decision (WP6). Overlapping `FOR SHARE` row locks can hold a writer off
+without end, so continuous exchanges could delay a disable indefinitely
+(A21). The finalize transaction therefore takes transaction-level advisory
+locks and locks no row:
+
+- an exchange takes the instance key and then its tenant's key, shared,
+  before it reads its authority;
+- a write of a tenant's rows takes that tenant's key exclusive, and a write
+  of a resource server or a new tenant the instance key exclusive, before
+  its first row lock on a table the exchange reads;
+- PostgreSQL queues a later shared request behind a waiting exclusive one,
+  so a writer waits only for the exchanges already admitted;
+- the finalize transaction sets its own bounds: `lock_timeout` 2 s,
+  `statement_timeout` 5 s and `idle_in_transaction_session_timeout` 5 s, and
+  a timeout is a retry.
+
+The exchange role needs no `UPDATE` privilege. Migration `0021` enforces the
+writers' side with triggers (migrations README, "What 0021 adds").
+
+What this costs, accepted:
+
+1. The protection is cooperative: it holds because every writer takes the
+   key, which the triggers enforce, not because PostgreSQL locks the rows.
+2. Any role with `CONNECT` on the database, with or without a grant on a
+   table, can take a key and so stall issuance or admin writes. The
+   lock-only grants let only the exchange role stall a writer. The remedy
+   is `pg_terminate_backend`.
+3. Admin writes within one tenant run one at a time, and an admin write in a
+   tenant stalls that tenant's issuance for as long as it holds the key.
+4. A queued writer of an instance row holds every new exchange behind it
+   until it gets the key or gives up.
+5. Between `migrate` and the last admin replica's upgrade, an old writer's
+   writes fail (`SK001`), and the binary cannot be rolled back, since an
+   older one refuses a database with `0021`. Drain the old admin writers
+   first.
+
+For the pull request that wires the exchange:
+
+- bound the whole finalize transaction, signing included, under the
+  writers' 5 s, and treat `25P03` or a lost connection as "not issued";
+- a policy snapshot row planted ahead of its exchange makes that exchange
+  refused until one of the snapshot's dependencies changes;
+- pin the `search_path` and the timing of `0021`'s triggers and functions
+  in a test.
+
 ## Processes, keys and channels
 
 Lead decisions on the audit issues
@@ -412,10 +459,12 @@ path part, and an accepted decision names the evidence's tenant; the core's
 `evidence_of_another_tenant_is_refused_before_either_path` tests it. The
 caller's duty stated in `skyoauth_core::finish` is gone.
 
-No Kubernetes source can issue until its evidence is normalized to the claims
-a `kubernetes_production` binding names (T23.3 for TokenReview, T23.6 for
-projected service account tokens): the core holds such a source to that
-template, and no adapter makes those claims yet.
+The core holds a Kubernetes source to the `kubernetes_production` template,
+but template fit and matching do not show how a claim's value was produced,
+and `to_core` passes every top-level string claim through. Normalizing a
+Kubernetes source's evidence to the claims that template names is its
+adapter's job (T23.3 for TokenReview, T23.6 for projected service account
+tokens), and no such source may issue before that.
 
 Follow-up, for the work package that adds the first production caller of the
 service's `match_binding`: tighten `EligibleBindings`

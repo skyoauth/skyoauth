@@ -340,16 +340,16 @@ on any replica must wait behind it or fail closed. Bound the time already
 admitted exchanges can hold locks, including signing, so they drain within
 the writer’s lock budget.
 
-One option is to take transaction-level advisory locks before the authority
-row locks, shared for issuance and exclusive for every conflicting write.
-All paths must use the same keys for overlapping authority and acquire them
-in a common order. Verify writer progress on each supported database version.
+The service takes transaction-level advisory locks, shared for issuance and
+exclusive for every conflicting write, and the exchange locks no authority
+row (the M2 decision record, “Authority locks”). All paths use the same keys
+for overlapping authority. Verify writer progress on each supported database
+version.
 
-Lock the relevant authority rows in the service’s established order, including
-the parent rows whose revisions guard membership changes. Reload all decision
-dependencies under those locks. For uploaded keys, [lock the parent keyset
-before reading the verifying version][version-lock] in a new statement.
-Protect both through signing.
+Reload all decision dependencies under those locks, the parent rows whose
+revisions guard membership changes included. For uploaded keys, read the
+parent keyset and the verifying version under them. Protect both through
+signing.
 
 In that transaction, persist or resolve the immutable [`PolicyRevision`][policy-row]
 for the decision. Read back the snapshot by its ID and protect it against
@@ -678,7 +678,6 @@ and the core API for that expansion.
 [policy-row]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/skyoauth-tasks.md#L372-L374
 [policy-claim]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/contracts/token-profiles.md#L131-L136
 [key-version]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/persistence/registry/trust.rs#L249-L264
-[version-lock]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/trust/keyset.rs#L1660-L1668
 [version-update]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/persistence/registry/trust.rs#L544-L562
 [reader-overlap]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/service/src/persistence/registry/recovery.rs#L505-L510
 [write-bounds]: https://github.com/skyoauth/skyoauth/blob/70fc9d7b4bf892cf57a386e03fcde2c81170c0a0/docs/contracts/public-api.md#L615-L629

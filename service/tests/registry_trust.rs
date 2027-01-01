@@ -343,6 +343,21 @@ fn grant_changes(grant: &ServiceGrant) -> ServiceGrantChanges {
 /// `svc_b`, `rs_2` assigned, keyset `ks_b`, source `src_b`, binding `bnd_b`,
 /// service identity `svc_b` and grant `grt_b`. The enabled egress entries of
 /// [`EGRESS`], which the `0011` guard needs for every destination written.
+/// `0021`'s guards have a second owner write wait for the instance key, or
+/// refuse a write without its key; the races of this file need both writers
+/// to reach the row.
+async fn without_key_guards(pool: &PgPool, tables: &[&str]) {
+    for table in tables {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} DISABLE TRIGGER {table}_authority_key;
+             ALTER TABLE {table} DISABLE TRIGGER {table}_authority_lock"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
 async fn seeded() -> (TestDb, PgPool) {
     let (db, pool) = migrated().await;
     for tenant in ["ten_a", "ten_b"] {
@@ -2210,6 +2225,7 @@ fn retry_sqlstate(err: &RegistryError) -> String {
 /// grant keeps a binding. Returns the loser's error.
 async fn race_binding_removals(level: &str) -> RegistryError {
     let (db, pool) = seeded().await;
+    without_key_guards(&pool, &["service_grant", "service_grant_binding"]).await;
     let mut first = pool.acquire().await.unwrap().detach();
     let mut second = pool.acquire().await.unwrap().detach();
     let (first_pid, second_pid) = (
@@ -2331,6 +2347,20 @@ async fn concurrent_binding_removals_through_the_registry_under_repeatable_read(
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn concurrent_writes_from_one_revision_have_exactly_one_winner() {
     let (db, pool) = seeded().await;
+    without_key_guards(
+        &pool,
+        &[
+            "principal_binding",
+            "service_identity",
+            "service_identity_resource_server",
+            "service_grant",
+            "service_grant_binding",
+            "service_grant_resource_server",
+            "trust_keyset",
+            "trust_source",
+        ],
+    )
+    .await;
     // Four more bindings of wld_1 and four more audiences of ten_a, so
     // concurrent adds name different rows.
     for n in 0..4 {
@@ -3453,6 +3483,19 @@ async fn a_grant_update_repairs_a_valid_until_outside_a_not_valid_range_check() 
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn binding_and_grant_list_writers_run_as_the_runtime_role() {
     let (mut db, pool) = seeded().await;
+    // These repository writers take no authority key (their callers do);
+    // this test checks their privileges, not `0021`'s row guard.
+    sqlx::raw_sql(
+        "ALTER TABLE principal_binding DISABLE TRIGGER principal_binding_authority_lock;
+         ALTER TABLE service_grant DISABLE TRIGGER service_grant_authority_lock;
+         ALTER TABLE service_grant_binding
+             DISABLE TRIGGER service_grant_binding_authority_lock;
+         ALTER TABLE service_grant_resource_server
+             DISABLE TRIGGER service_grant_resource_server_authority_lock",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let runtime = db.runtime_pool().await;
 
     let created = registry::test_support::create_principal_binding(

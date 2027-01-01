@@ -1818,6 +1818,13 @@ async fn update_guard_writer(db: &mut TestDb, pool: &PgPool) -> PgConnection {
     )
     .await;
     let (role, connect) = db.create_login_role().await;
+    // The writer takes no authority key: `0021`'s row guard would refuse
+    // it before the update guard under test.
+    run(
+        pool,
+        "ALTER TABLE tenant DISABLE TRIGGER tenant_authority_lock",
+    )
+    .await;
     sqlx::raw_sql(AssertSqlSafe(format!(
         "GRANT SELECT, UPDATE ON tenant, instance_security_policy, egress_allowlist_entry
          TO {role}"
@@ -1883,6 +1890,13 @@ async fn update_guards_ignore_a_temporary_jsonb_type_of_the_runtime_role() {
         &pool,
         "INSERT INTO egress_allowlist_entry VALUES
              ('egr_1', 'jwks', 'https://keys.example:443/', 'enabled')",
+    )
+    .await;
+    // The writer takes no authority key: `0021`'s row guard would refuse
+    // it before the update guard under test.
+    run(
+        &pool,
+        "ALTER TABLE tenant DISABLE TRIGGER tenant_authority_lock",
     )
     .await;
     let (_, connect) = db.runtime_login().await;

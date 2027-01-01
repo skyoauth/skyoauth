@@ -201,6 +201,27 @@ async fn seeded() -> (TestDb, PgPool) {
     (db, pool)
 }
 
+/// `0021`'s guards have a second owner write wait for the instance key, or
+/// refuse a write without its key, which a race of this file must not do: it
+/// asserts the waits of `0010`'s guard.
+async fn without_the_key_guards(pool: &PgPool) {
+    for table in [
+        "audience_tenant_assignment",
+        "service_identity_resource_server",
+        "service_grant_resource_server",
+        "service_identity",
+    ] {
+        run(
+            pool,
+            &format!(
+                "ALTER TABLE {table} DISABLE TRIGGER {table}_authority_key;
+                 ALTER TABLE {table} DISABLE TRIGGER {table}_authority_lock"
+            ),
+        )
+        .await;
+    }
+}
+
 async fn run<'c>(executor: impl Executor<'c, Database = Postgres>, sql: &str) {
     if let Err(err) = sqlx::raw_sql(AssertSqlSafe(sql.to_string()))
         .execute(executor)
@@ -823,6 +844,7 @@ async fn a_statement_that_also_writes_the_assignment_is_judged_by_its_end_state(
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn an_insert_holds_the_assignment_so_a_disable_waits_for_its_commit() {
     let (db, pool) = seeded().await;
+    without_the_key_guards(&pool).await;
     for (table, ..) in TABLES {
         let mut inserter = pool.acquire().await.unwrap().detach();
         let mut disabler = pool.acquire().await.unwrap().detach();
@@ -875,6 +897,7 @@ async fn an_insert_holds_the_assignment_so_a_disable_waits_for_its_commit() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_disable_that_commits_first_refuses_the_insert() {
     let (db, pool) = seeded().await;
+    without_the_key_guards(&pool).await;
     for (table, ..) in TABLES {
         // Committed before the insert starts.
         run(&pool, &set_status("ata_3", "disabled")).await;
@@ -937,6 +960,7 @@ async fn a_disable_that_commits_first_refuses_the_insert() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn an_assignment_created_disabled_while_the_statement_runs_is_refused() {
     let (db, pool) = seeded().await;
+    without_the_key_guards(&pool).await;
     let mut next = 10;
     let writers = [TABLES[0].0, TABLES[1].0, "create_service_identity"];
     for writer in writers {
@@ -1046,6 +1070,7 @@ async fn an_assignment_created_disabled_while_the_statement_runs_is_refused() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn an_insert_after_a_concurrent_update_must_retry_under_repeatable_read() {
     let (db, pool) = seeded().await;
+    without_the_key_guards(&pool).await;
     for isolation in ["REPEATABLE READ", "SERIALIZABLE"] {
         for (table, ..) in TABLES {
             for update in [
@@ -1123,6 +1148,7 @@ async fn an_insert_after_a_concurrent_update_must_retry_under_repeatable_read() 
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_list_insert_and_a_disable_in_the_prescribed_order_never_deadlock() {
     let (db, pool) = seeded().await;
+    without_the_key_guards(&pool).await;
     for (table, ..) in TABLES {
         // The disable first: it holds the assignment, the insert waits.
         let mut disabler = pool.acquire().await.unwrap().detach();
@@ -1374,6 +1400,19 @@ async fn list_row_writers_need_select_and_update_on_the_assignment() {
                               ON audience_tenant_assignment";
     let (mut db, pool) = seeded().await;
     let (role, connect) = db.create_login_role().await;
+    // The writer takes no authority key; `0021`'s row guard is not what
+    // this test checks.
+    for table in [
+        "service_identity_resource_server",
+        "service_grant_resource_server",
+        "audience_tenant_assignment",
+    ] {
+        run(
+            &pool,
+            &format!("ALTER TABLE {table} DISABLE TRIGGER {table}_authority_lock"),
+        )
+        .await;
+    }
     run(
         &pool,
         &format!(

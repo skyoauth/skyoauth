@@ -105,6 +105,25 @@ fn principal_patch(patch: TenantPatch) -> PrincipalPatch {
 /// human `usr_1`, in `ten_b` the workload `wld_b`; in each tenant a keyset
 /// (`ks_1`, `ks_b`) with one version (`kv_1`, `kv_b`). Every row is at
 /// revision 1.
+/// `0021`'s guards have a second owner write wait for the instance key, or
+/// refuse a write without its key; the races of this file need both writers
+/// to reach the row.
+async fn without_key_guards(pool: &PgPool) {
+    sqlx::raw_sql(
+        "ALTER TABLE tenant DISABLE TRIGGER tenant_authority_key;
+         ALTER TABLE tenant DISABLE TRIGGER tenant_authority_lock;
+         ALTER TABLE principal DISABLE TRIGGER principal_authority_key;
+         ALTER TABLE principal DISABLE TRIGGER principal_authority_lock;
+         ALTER TABLE trust_keyset_version
+             DISABLE TRIGGER trust_keyset_version_authority_key;
+         ALTER TABLE trust_keyset_version
+             DISABLE TRIGGER trust_keyset_version_authority_lock",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 async fn seeded() -> (TestDb, PgPool) {
     let (db, pool) = migrated().await;
     for tenant in ["ten_a", "ten_b"] {
@@ -1166,6 +1185,7 @@ async fn backend_pid(conn: &mut PgConnection) -> i32 {
 async fn a_second_update_from_one_revision_is_stale_after_the_first_commits() {
     for target in TARGETS {
         let (db, pool) = seeded().await;
+        without_key_guards(&pool).await;
         let mut first = pool.acquire().await.unwrap().detach();
         let mut second = pool.acquire().await.unwrap().detach();
         let level: String = sqlx::query_scalar("SHOW transaction_isolation")
@@ -1206,6 +1226,7 @@ async fn a_second_update_from_one_revision_is_stale_after_the_first_commits() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn concurrent_updates_from_one_revision_have_exactly_one_winner() {
     let (db, pool) = seeded().await;
+    without_key_guards(&pool).await;
     for target in TARGETS {
         let tasks: Vec<_> = (0..4)
             .map(|_| {

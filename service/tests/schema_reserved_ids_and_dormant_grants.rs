@@ -1078,6 +1078,15 @@ async fn a_grant_committed_after_the_snapshot_is_refused_by_the_foreign_key() {
 async fn list_row_writers_need_select_on_service_grant() {
     let (mut db, pool) = seeded().await;
     let (role, connect) = db.create_login_role().await;
+    // The writer takes no authority key; `0021`'s row guard is not what
+    // this test checks.
+    for table in ["service_grant_binding", "service_grant_resource_server"] {
+        run(
+            &pool,
+            &format!("ALTER TABLE {table} DISABLE TRIGGER {table}_authority_lock"),
+        )
+        .await;
+    }
     // Since `0010` an audience row also needs the assignment privileges
     // the guard of `0010` reads with, here its prescribed grant (its own
     // test checks them).

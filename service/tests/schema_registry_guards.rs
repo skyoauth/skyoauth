@@ -281,7 +281,7 @@ async fn every_table_guards_truncate_and_each_delete_guard_is_pinned() {
         "SELECT c.relname::text, t.tgname::text, p.proname::text, t.tgtype, t.tgenabled::text
          FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_proc p ON p.oid = t.tgfoid
          WHERE NOT t.tgisinternal AND c.relnamespace = to_regnamespace(quote_ident(current_schema()))
-           AND t.tgtype & (8 | 32) <> 0",
+           AND t.tgtype & (8 | 32) <> 0 AND t.tgname !~ '_authority_(key|lock)$'",
     )
     .fetch_all(&pool)
     .await
@@ -913,6 +913,14 @@ async fn wait_until_blocked(pool: &PgPool, blocked: i32, holder: i32) {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn binding_delete_guard_sees_a_concurrent_status_change() {
     let (db, pool) = seeded().await;
+    // The deleter must reach the row: `0021`'s guards would have it wait for
+    // the instance key, or refuse it without one.
+    run(
+        &pool,
+        "ALTER TABLE principal_binding DISABLE TRIGGER principal_binding_authority_key;
+         ALTER TABLE principal_binding DISABLE TRIGGER principal_binding_authority_lock",
+    )
+    .await;
     let mut updater = pool.acquire().await.unwrap().detach();
     let mut deleter = pool.acquire().await.unwrap().detach();
     let (updater_pid, deleter_pid) = (
@@ -963,6 +971,13 @@ async fn binding_delete_guard_sees_a_concurrent_status_change() {
 async fn delete_guards_ignore_operators_on_the_callers_search_path() {
     let (mut db, pool) = seeded().await;
     let (role, connect) = db.create_login_role().await;
+    // The writer takes no authority key: `0021`'s row guard would refuse
+    // it before the delete guard this test checks.
+    run(
+        &pool,
+        "ALTER TABLE principal_binding DISABLE TRIGGER principal_binding_authority_lock",
+    )
+    .await;
     run(
         &pool,
         &format!(

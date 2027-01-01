@@ -93,8 +93,12 @@ hold the login to exactly those privileges
 included, and require the database of `SKYOAUTH_DATABASE_URL`, its primary,
 with the same current schema. Set `SKYOAUTH_DATABASE_EXCHANGE_ROLE` on every
 server, those that issue no token included: without it their start warns that
-the exchange role can insert into `consumed_assertion`, and revoking that
-breaks the replicas that issue.
+the exchange role can insert into `consumed_assertion` and
+`policy_revision`, and revoking that breaks the replicas that issue. After an
+upgrade, run `migrate` with `SKYOAUTH_DATABASE_EXCHANGE_ROLE` set before you
+start the new token-issuing replicas. The start checks compare the exchange
+role with its own version's privileges, so an old replica that restarts after
+that `migrate` may refuse the changed grants: replace the old replicas.
 
 `cargo coverage` is an alias (in `.cargo/config.toml`) for `cargo llvm-cov`
 that fails if line coverage is below 85%. It needs `cargo install
@@ -182,7 +186,7 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
 | `SKYOAUTH_DATABASE_MIGRATE_URL`          | The migrate role's URL, read by `migrate` only; when set and nonempty, `migrate` uses it and applies the runtime role's grants                                     |
 | `SKYOAUTH_DATABASE_RUNTIME_ROLE`         | The runtime group role, read by `migrate` only; required, with no default, whenever `SKYOAUTH_DATABASE_MIGRATE_URL` is set                                         |
 | `SKYOAUTH_DATABASE_EXCHANGE_URL`         | The exchange role's URL, read by the server only, and required by it when `SKYOAUTH_SIGNING_KEY_DIR` is set |
-| `SKYOAUTH_DATABASE_EXCHANGE_ROLE`        | The exchange group role; `migrate` grants it the exchange privileges when `SKYOAUTH_DATABASE_MIGRATE_URL` is set, and the server takes its insert of consumed assertions as expected |
+| `SKYOAUTH_DATABASE_EXCHANGE_ROLE`        | The exchange group role; `migrate` grants it the exchange privileges when `SKYOAUTH_DATABASE_MIGRATE_URL` is set, and the server takes the inserts its exchange privileges list as expected |
 | `SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS` | Size of the exchange pool, 1 to 100, default 10 |
 | `SKYOAUTH_DATABASE_MAX_CONNECTIONS`      | Pool size, 1 to 100, default 10                                                                                                                                    |
 | `SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS` | Connection wait, 1 to 300 seconds, default 10                                                                                                                      |
@@ -231,7 +235,8 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   database (`ALTER ROLE … SET`, `ALTER DATABASE … SET`) gives its sessions
   a `session_replication_role` other than `origin`. An extra `SELECT` is a WARN only, and so is
   another role that holds `INSERT`, `UPDATE` or `DELETE` on the tables (the
-  known exchange role's `INSERT` into `consumed_assertion` excepted): a
+  known exchange role's `INSERT` into `consumed_assertion` and
+  `policy_revision` excepted): a
   renamed runtime or former exchange role keeps its old grants until the
   operator removes them (`REVOKE` or `DROP ROLE`).
 - The application schema must hold only skyoauth's objects. An extension

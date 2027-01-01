@@ -2395,9 +2395,8 @@ async fn list_writes_run_only_at_read_committed() {
 /// wait observed with `pg_blocking_pids`, never a sleep:
 ///
 /// 1. two writes of one grant at one revision: the second waits for the
-///    first's grant row (after its own tenant row `FOR SHARE`, which the
-///    first's does not block) and, once the first commits, is
-///    `StaleRevision`, writing nothing;
+///    first's authority key of the tenant, before any row, and, once the
+///    first commits, is `StaleRevision`, writing nothing;
 /// 2. a tenant status write that holds the tenant row: each of the four
 ///    writes waits for it at its tenant step, holding no grant, list,
 ///    binding or assignment row while it waits (the tenant row before every
@@ -2444,15 +2443,15 @@ async fn the_lock_order_of_a_list_write() {
         ),
         async {
             wait_until_blocked(&pool, second_pid, first_pid).await;
-            // The second waits at the grant row, past its tenant row: the
-            // first holds the tenant row `FOR SHARE` only, never upgraded.
+            // The second waits at the tenant's key: writes of one tenant
+            // run one at a time.
             let waiting: String =
                 sqlx::query_scalar("SELECT query FROM pg_stat_activity WHERE pid = $1")
                     .bind(second_pid)
                     .fetch_one(&pool)
                     .await
                     .unwrap();
-            assert!(waiting.contains("UPDATE service_grant"), "{waiting}");
+            assert!(waiting.contains("pg_advisory_xact_lock"), "{waiting}");
             first.commit().await.unwrap();
         }
     );

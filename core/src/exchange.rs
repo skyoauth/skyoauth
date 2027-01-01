@@ -357,7 +357,9 @@ pub struct Authority {
     pub service: Option<ServiceRow>,
     /// Its principal.
     pub service_principal: Option<PrincipalRow>,
-    /// Every row of the grant's allowed bindings, in any order.
+    /// Every row of the grant's allowed bindings, in any order: the finalize
+    /// read's rows, not the eligible set that grant selection loads without
+    /// their profiles.
     pub bindings: Vec<BindingRow>,
     /// The resource server of the request's audience.
     pub resource_server: Option<ResourceServerRow>,

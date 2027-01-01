@@ -150,9 +150,32 @@ async fn only_the_known_exchange_role_is_an_expected_writer() {
     // A replica that issues no token learns of the role from its variable.
     let mut command = server_command(Some(&runtime.url));
     command.env("SKYOAUTH_DATABASE_EXCHANGE_ROLE", &ours);
-    let (_server, lines) = spawn_until_listening(command);
+    let (server, lines) = spawn_until_listening(command);
     assert!(lines.contains(&former), "{lines}");
     assert!(!lines.contains(&ours), "{lines}");
+    drop(server);
+    // Only the matrix's columns are expected: another column, or the whole
+    // of the snapshot table, is warned of.
+    for excess in ["INSERT (invalidated_at)", "INSERT"] {
+        let change = |verb: &str, preposition: &str| {
+            AssertSqlSafe(format!(
+                "{verb} {excess} ON policy_revision {preposition} {ours}"
+            ))
+        };
+        sqlx::query(change("GRANT", "TO"))
+            .execute(&runtime.pool)
+            .await
+            .unwrap();
+        let mut command = server_command(Some(&runtime.url));
+        command.env("SKYOAUTH_DATABASE_EXCHANGE_ROLE", &ours);
+        let (server, lines) = spawn_until_listening(command);
+        assert!(lines.contains(&ours), "{excess}: {lines}");
+        drop(server);
+        sqlx::query(change("REVOKE", "FROM"))
+            .execute(&runtime.pool)
+            .await
+            .unwrap();
+    }
     runtime.drop().await;
 }
 
@@ -337,6 +360,45 @@ async fn the_exchange_grants_are_the_matrix_and_separate_from_the_runtime_role()
     persistence::apply_runtime_privileges(&runtime.pool, &runtime.runtime_role)
         .await
         .unwrap();
+    runtime.drop().await;
+}
+
+/// The exchange role inserts a policy snapshot by its columns, never one
+/// that is already invalidated or dated by the caller, and updates, deletes
+/// and locks no row.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_exchange_role_inserts_a_snapshot_by_its_columns_and_locks_no_row() {
+    let mut runtime = RuntimeDb::create().await;
+    let exchange = runtime.exchange_url().await;
+    let mut connection = PgConnection::connect(&exchange).await.unwrap();
+    let insert = |column: &str, value: &str| {
+        format!(
+            "INSERT INTO policy_revision (id, tenant_id, profile, resource_server_id, \
+                 dependency_revisions, effective_scopes, effective_constraints, \
+                 snapshot_digest, {column}) \
+             VALUES ('pr_1', 'ten_a', 'wif', 'rs_1', '[]', '[]', '{{}}', sha256('1'), {value})"
+        )
+    };
+    let mut refused = vec![
+        insert("invalidated_at", "statement_timestamp()"),
+        insert("created_at", "statement_timestamp()"),
+        insert("human_access_policy_id", "'hap_1'"),
+        "DELETE FROM policy_revision".to_owned(),
+    ];
+    for table in ["tenant", "service_grant", "policy_revision"] {
+        refused.push(format!("UPDATE {table} SET id = id"));
+        refused.push(format!("SELECT 1 FROM {table} FOR SHARE"));
+    }
+    for sql in refused {
+        let err = sqlx::query(AssertSqlSafe(sql.clone()))
+            .execute(&mut connection)
+            .await
+            .expect_err(&sql);
+        let code = err.as_database_error().and_then(|err| err.code());
+        assert_eq!(code.as_deref(), Some("42501"), "{sql}: {err}");
+    }
+    connection.close().await.unwrap();
     runtime.drop().await;
 }
 

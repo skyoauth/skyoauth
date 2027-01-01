@@ -1725,7 +1725,9 @@ The database does not enforce these rules; the service must:
   bindings that target a tenant carry none, `tenant_id` `None`, and take
   no event tenant row; then the audit head), and no
   other tenant row; an instance kind (the toggle, the egress and the instance
-  operator kinds) takes no tenant row.
+  operator kinds) takes no tenant row. Since `0021`, a write of a table the
+  exchange reads also takes its authority key, after its authorization and
+  before the first row lock of such a table ("What 0021 adds").
 
   1. the operator rows `FOR SHARE`, in the `0005` order (`admin_identity`,
      `admin_credential`, `admin_role_binding`, each by ID): the
@@ -3614,9 +3616,11 @@ keys are reference targets: `human_authentication_principal_key`
 The `PolicyRevision` of tasks section 3 ("Policy revisions"; M2 WP1):
 `policy_revision`, the immutable snapshot of one issuance decision, whose
 ID a credential signs as `skyoauth_policy_revision` (TP-035; design
-section 6). The table and its grants only: no writer, route, ID kind or
-command writes it yet; the issuance adapter will write or resolve a row in
-its finalize transaction (`docs/proposals/m2-decision-record.md`).
+section 6). The table and its grants only: no route, ID kind or command
+writes it yet; the issuance adapter's writer
+(`persistence::registry::resolve_policy_revision`), which writes or resolves
+a row in its finalize transaction
+(`docs/proposals/m2-decision-record.md`), has no caller yet.
 
 | Table | Columns |
 | --- | --- |
@@ -3674,6 +3678,9 @@ its finalize transaction (`docs/proposals/m2-decision-record.md`).
   foreign-key check of their deletes.
 - **Runtime grants:** `SELECT` and `INSERT`; no `UPDATE`, not even of
   `invalidated_at`, until a writer invalidates rows; no `DELETE`.
+- **Exchange grants** (`service/src/persistence/exchange_privileges.sql`):
+  `SELECT`, and `INSERT` on the columns of a `wif` snapshot only, never
+  `invalidated_at`, `created_at` or `human_access_policy_id`.
 - **Inferred, beyond the sources:** `snapshot_digest` and its partial
   unique key; the 32-byte length; `created_at` by `statement_timestamp()`;
   `invalidated_at` not before `created_at`; no assignment guard and no
@@ -3733,6 +3740,41 @@ A row that was already retired is stamped by the migration, with its revision
 advanced: its real time is unknown, and a later one only keeps it published
 longer. A restore of a `pg_dump` loads the stamps before it creates the
 triggers, so it keeps them.
+
+## What 0021 adds
+
+`0021_authority_write_guard.sql` enforces the writers' side of the
+exchange's authority locks (`persistence::registry::authority_lock`;
+`docs/proposals/m2-decision-record.md`, "Authority locks"). The exchange
+holds advisory locks, shared, while it reads and signs, and locks no row, so
+a write of a table it reads must hold the matching lock exclusive:
+
+- the instance key, `(1397446985, 0)`, for a resource server or a new
+  tenant;
+- the tenant's key, `(1397446996, hashtext(tenant_id))`, for a row of that
+  tenant.
+
+On each such table, and on `policy_revision` for `UPDATE` and `DELETE`, two
+`ENABLE ALWAYS` triggers:
+
+- `<table>_authority_key`, per statement: for the table's owner (manual
+  statements, migrations), takes the instance key unless the session holds
+  one of the keys already;
+- `<table>_authority_lock`, per row: for every role, refuses the write
+  (`SK001`) unless the session holds the instance key or the row's tenant's
+  key exclusive; a new tenant's row takes the instance key only. An owner's
+  session that holds a shared key, or another tenant's, is refused too. The
+  trigger takes the key it finds for the transaction, so releasing a
+  session's lock before the commit does not shorten it.
+
+A release older than this migration writes without the keys, so on a
+migrated database its admin writes in these tables fail (`SK001`) until it
+is upgraded, and it refuses to start against a database that holds a
+migration it does not know. Stop the old admin writers before migrating.
+
+The keys are ordinary advisory locks, which any login of the database can
+take: a session that holds one stalls issuance or admin writes until it
+ends (`pg_terminate_backend`).
 
 ## Limits
 

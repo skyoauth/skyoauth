@@ -402,6 +402,14 @@ confirmed: the M2 rows, and whether the exchange handler will call
 anything beyond `select_grant`, `load_scope_ceilings`, `consume_assertion`
 and `consume_assertion_set`.
 
+M2 WP6 (the finalize transaction; a departure from the matrix above, for the
+owner to confirm): the exchange also writes the policy snapshot its token
+signs. `exchange_privileges.sql` grants it `SELECT` on `policy_revision` and
+`INSERT` on the columns of a snapshot only, so never `invalidated_at`,
+`created_at` or `human_access_policy_id`; no `UPDATE` and no `DELETE`. The
+"no lock-only grant" of the "never" row holds: the exchange takes advisory
+locks, not row locks (the decision record, "Authority locks").
+
 ## 5. The guard functions' `search_path`
 
 - **R10 (lead pick): no SQL change.** Every function the migrations create

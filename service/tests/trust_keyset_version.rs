@@ -2109,9 +2109,10 @@ async fn a_write_at_the_cap_waits_for_the_eighth_version() {
     db.drop([pool]).await;
 }
 
-/// Two transactions that each write one keyset and then the other's
-/// deadlock: the first holds the audit head when it asks for the second
-/// keyset, which the second holds while it waits for the head. PostgreSQL
+/// Two transactions that each write one tenant's keyset and then the
+/// other's deadlock: the first holds the audit head when it asks for the
+/// second tenant's authority key, which the second holds while it waits for
+/// the head. (Two writes of one tenant queue on its key instead.) PostgreSQL
 /// aborts exactly one statement with `40P01`, which is
 /// `Registry(Retry)`; that transaction rolls back and the other commits.
 /// Which one loses depends on whose deadlock check runs first, so the test
@@ -2127,21 +2128,20 @@ async fn two_keysets_in_one_transaction_can_deadlock_into_a_retry() {
         backend_pid(&mut first).await,
         backend_pid(&mut second).await,
     );
-    let write = |mut tx: Transaction<'static, Postgres>,
-                 id: &'static str,
-                 keyset_id: &'static str,
-                 event_id: &'static str| {
-        let keys = keys.clone();
-        async move {
-            let new = NewKeysetVersion {
-                keyset_id,
-                ..disabled(id, &keys)
-            };
-            let result = create_version(&mut tx, TRUST, &new, &audit(event_id)).await;
-            (tx, result)
-        }
-    };
-    // The first holds ks_1 and the audit head.
+    let write =
+        |mut tx: Transaction<'static, Postgres>, id: &'static str, event_id: &'static str| {
+            let keys = keys.clone();
+            async move {
+                let new = NewKeysetVersion {
+                    tenant_id: "ten_b",
+                    keyset_id: "ks_b",
+                    ..disabled(id, &keys)
+                };
+                let result = create_version(&mut tx, TRUST_B, &new, &audit(event_id)).await;
+                (tx, result)
+            }
+        };
+    // The first holds ten_a's key, ks_1 and the audit head.
     create_version(
         &mut first,
         TRUST,
@@ -2150,11 +2150,11 @@ async fn two_keysets_in_one_transaction_can_deadlock_into_a_retry() {
     )
     .await
     .unwrap();
-    // The second takes ks_2, then waits for the head.
-    let second_task = tokio::spawn(write(second, "ver_2", "ks_2", "aud_2"));
+    // The second takes ten_b's key and ks_b, then waits for the head.
+    let second_task = tokio::spawn(write(second, "ver_2", "aud_2"));
     wait_until_blocked(&pool, second_pid, first_pid, &second_task).await;
-    // The first now asks for ks_2.
-    let first_task = tokio::spawn(write(first, "ver_3", "ks_2", "aud_3"));
+    // The first now asks for ks_b.
+    let first_task = tokio::spawn(write(first, "ver_3", "aud_3"));
     let mut tasks = [Some(first_task), Some(second_task)];
     let done = tokio::time::timeout(Duration::from_secs(30), async {
         loop {

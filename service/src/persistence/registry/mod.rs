@@ -13,7 +13,14 @@
 //! steps 1, 3 and 4; see their modules). [`load_scope_ceilings`] loads the
 //! scope ceilings of an exchange and
 //! [`policy::resolve_scopes`](crate::policy::resolve_scopes) applies them
-//! (IR-062, IR-063, IR-083; see their modules). The operator identities,
+//! (IR-062, IR-063, IR-083; see their modules). [`read_authority`] reads
+//! the exchange's authority into the core's under the instance's and the
+//! tenant's advisory locks, and [`resolve_policy_revision`] resolves or
+//! writes its policy snapshot and reads it back, both in the caller's
+//! finalize transaction (M2 WP6; see their modules, which say how the
+//! writers here wait). Like [`bootstrap_instance`] they run
+//! several statements, in a caller
+//! [`Transaction`](sqlx::Transaction). The operator identities,
 //! credentials and role bindings of `0005` have their own functions (the
 //! writers that add operator access, `create_admin_identity`,
 //! `create_admin_credential`, `insert_admin_credential`,
@@ -467,6 +474,8 @@
 
 mod assertion;
 mod audience;
+mod authority;
+mod authority_lock;
 mod bootstrap;
 mod ceilings;
 mod error;
@@ -479,6 +488,7 @@ pub mod mirror;
 mod model;
 mod operation;
 mod operator;
+mod policy_revision;
 mod predicate;
 mod recovery;
 mod recovery_pair;
@@ -638,12 +648,15 @@ use operator::insert_admin_credential;
 // Crate-private: `bootstrap` and `recovery` enroll an operator with the
 // creates, and `crate::admin::operator` calls them all from its audited,
 // authorized writes (S5b); tests reach them through `test_support`.
+pub use authority::{AuthorityError, AuthorityKeys, UploadedKey, read_authority};
+pub(crate) use authority_lock::{AuthorityScope, lock_authority_write};
 pub(crate) use grant::binding_profiles_of_source;
 pub(crate) use operator::{
     create_admin_credential, create_admin_identity, create_admin_role_binding,
     disable_enabled_admin_identity, lock_active_security_admin, revoke_unrevoked_admin_credential,
     update_admin_role_binding, usable_security_admin_exists,
 };
+pub use policy_revision::{PolicyRevisionError, resolve_policy_revision};
 pub(crate) use predicate::template_fits;
 pub use predicate::{GITHUB_JOB_WORKFLOW_REF, required_claims, validate_claim_match_policy};
 #[cfg(feature = "test-support")]

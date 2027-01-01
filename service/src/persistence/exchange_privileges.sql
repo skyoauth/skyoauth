@@ -10,8 +10,12 @@
 -- Unlike the runtime file, a table with no entry here is one the exchange
 -- role holds nothing on. The reads are those the Q-roles matrix expects of
 -- the exchange, some before the code that reads them; a later privilege is
--- added by the change that needs it. `update` stays empty until the
--- exchange takes row locks.
+-- added by the change that needs it. `update` is empty everywhere: the
+-- exchange takes no row lock (`persistence::registry::authority_lock`).
+-- `insert_columns`, where given, grants `INSERT` on those columns only:
+-- on `policy_revision`, the columns of the snapshot the finalize
+-- transaction writes, so never `invalidated_at`, `created_at` or
+-- `human_access_policy_id`.
 -- The role check refuses any privilege beyond the table, a `SELECT` too.
 -- The runtime role keeps its own `INSERT` on `consumed_assertion` for now:
 -- older binaries expect it.
@@ -42,11 +46,16 @@ DECLARE
   "service_grant":                    {"select": true,  "insert": false, "delete": false, "update": []},
   "service_grant_binding":            {"select": true,  "insert": false, "delete": false, "update": []},
   "service_grant_resource_server":    {"select": true,  "insert": false, "delete": false, "update": []},
-  "consumed_assertion":               {"select": false, "insert": true,  "delete": false, "update": []}
+  "consumed_assertion":               {"select": false, "insert": true,  "delete": false, "update": []},
+  "policy_revision":                  {"select": true,  "insert": false, "delete": false, "update": [],
+    "insert_columns": ["id", "tenant_id", "profile", "resource_server_id", "dependency_revisions",
+      "selected_binding_id", "grant_id", "effective_scopes", "effective_constraints",
+      "snapshot_digest"]}
 }
 $expected$;
     entry_table text;
     entry jsonb;
+    inserted text;
 BEGIN
     IF schema_oid IS NULL THEN
         RAISE EXCEPTION 'exchange grants step: no schema is selected';
@@ -73,6 +82,12 @@ BEGIN
         END IF;
         IF (entry ->> 'insert')::boolean THEN
             EXECUTE format('GRANT INSERT ON TABLE %I.%I TO %I', schema_name, entry_table, exchange_role);
+        END IF;
+        SELECT string_agg(format('%I', listed_columns.name), ', ') INTO inserted
+            FROM jsonb_array_elements_text(entry -> 'insert_columns') AS listed_columns(name);
+        IF inserted IS NOT NULL THEN
+            EXECUTE format('GRANT INSERT (%s) ON TABLE %I.%I TO %I',
+                inserted, schema_name, entry_table, exchange_role);
         END IF;
     END LOOP;
     -- The role check asks it of every role, as of the runtime role.

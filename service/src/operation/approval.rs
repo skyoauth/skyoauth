@@ -56,12 +56,13 @@ use crate::algorithm_enforcement::{
 use crate::jwk::{Algorithm, ValidatedKeyset};
 use crate::persistence::registry::{
     AdminRole, AdminRoleBinding, AdministrativeOperation, ApprovalAuthority, AuditActor,
-    AuthorizedOperator, GrantMode, JsonObject, NewAdministrativeOperation, NewAuditEvent,
-    NewEgressAllowlistEntry, NewTrustKeyset, OperatorRequest, OperatorScope, RegistryError, Status,
-    TrustKeysetChanges, append_audit_event, authorize_approval_locked, authorize_operator,
-    authorize_operator_locked, consume_administrative_operation, create_trust_keyset,
-    credential_key_policy, floor_to_microsecond, insert_administrative_operation,
-    lock_administrative_operation, revoke_administrative_operation, update_trust_keyset,
+    AuthorityScope, AuthorizedOperator, GrantMode, JsonObject, NewAdministrativeOperation,
+    NewAuditEvent, NewEgressAllowlistEntry, NewTrustKeyset, OperatorRequest, OperatorScope,
+    RegistryError, Status, TrustKeysetChanges, append_audit_event, authorize_approval_locked,
+    authorize_operator, authorize_operator_locked, consume_administrative_operation,
+    create_trust_keyset, credential_key_policy, floor_to_microsecond,
+    insert_administrative_operation, lock_administrative_operation, lock_authority_write,
+    revoke_administrative_operation, update_trust_keyset,
 };
 use crate::trust::{
     KeysetWriteError, NewKeysetVersion,
@@ -747,6 +748,12 @@ async fn approve_steps(
             }
             CredentialKey::Unavailable => true,
         };
+    // Step 3, a tenant's kind, each of which writes rows of the exchange's
+    // authority: the tenant's authority key, before any row of those tables
+    // is locked. An instance kind writes none.
+    if let OperatorScope::Tenant(tenant_id) = requester_scope {
+        lock_authority_write(transaction, AuthorityScope::Tenant(tenant_id)).await?;
+    }
     // Step 3, a binding enable only: the binding it updates FOR NO KEY
     // UPDATE, before the operation row, in the `0005` order of the tables
     // (`admin_role_binding` before `administrative_operation`). The ID is

@@ -340,7 +340,7 @@ pub async fn apply_runtime_privileges_within(
 }
 
 /// [`apply_runtime_privileges`] beside the exchange role `exchange_role`,
-/// whose insert of consumed assertions is then not a warning
+/// whose inserts of the exchange matrix are then not a warning
 /// ([`is_intended_writer`]).
 pub async fn apply_runtime_privileges_beside(
     pool: &PgPool,
@@ -457,6 +457,9 @@ mod tests {
         insert: bool,
         delete: bool,
         update: Vec<String>,
+        /// The exchange file only: a column-level `INSERT`.
+        #[serde(default)]
+        insert_columns: Vec<String>,
     }
 
     /// The privilege table of the grants file, parsed from its
@@ -523,9 +526,10 @@ mod tests {
     ];
 
     /// Q-roles: the exchange role reads authority rows, inserts consumed
-    /// assertions, which it cannot read, and nothing else.
+    /// assertions, which it cannot read, and policy snapshots, column by
+    /// column, and nothing else.
     #[test]
-    fn the_exchange_matrix_writes_only_consumed_assertions() {
+    fn the_exchange_matrix_writes_only_assertions_and_snapshots() {
         let entries: BTreeMap<String, Entry> =
             serde_json::from_str(expected_exchange_privileges_json()).expect("JSON");
         for (name, entry) in &entries {
@@ -537,6 +541,24 @@ mod tests {
                 (!consumed, consumed),
                 "{name}"
             );
+            // Never `invalidated_at`, `created_at` or the human policy.
+            let columns: &[&str] = if name == "policy_revision" {
+                &[
+                    "id",
+                    "tenant_id",
+                    "profile",
+                    "resource_server_id",
+                    "dependency_revisions",
+                    "selected_binding_id",
+                    "grant_id",
+                    "effective_scopes",
+                    "effective_constraints",
+                    "snapshot_digest",
+                ]
+            } else {
+                &[]
+            };
+            assert_eq!(entry.insert_columns, columns, "{name}");
         }
         let names: Vec<&str> = entries.keys().map(String::as_str).collect();
         assert_eq!(
@@ -546,6 +568,7 @@ mod tests {
                 "audience_tenant_assignment",
                 "consumed_assertion",
                 "egress_allowlist_entry",
+                "policy_revision",
                 "principal",
                 "principal_binding",
                 "resource_action",
@@ -586,7 +609,8 @@ mod tests {
                 select: false,
                 insert: true,
                 delete: false,
-                update: Vec::new()
+                update: Vec::new(),
+                insert_columns: Vec::new()
             }
         );
         let nothing = Entry {
@@ -594,6 +618,7 @@ mod tests {
             insert: false,
             delete: false,
             update: Vec::new(),
+            insert_columns: Vec::new(),
         };
         assert_eq!(entries["schema_info"], nothing);
         assert_eq!(
@@ -657,6 +682,7 @@ mod tests {
                 insert: false,
                 delete: false,
                 update: Vec::new(),
+                insert_columns: Vec::new(),
             }
         );
     }

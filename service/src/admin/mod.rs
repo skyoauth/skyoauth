@@ -906,7 +906,7 @@
 //! [`RegistryError::Retry`]: crate::persistence::registry::RegistryError::Retry
 //! [`RegistryError::StaleRevision`]: crate::persistence::registry::RegistryError::StaleRevision
 
-mod constraint_schema;
+pub(crate) mod constraint_schema;
 pub mod egress;
 pub mod issuer_key;
 pub mod operator;

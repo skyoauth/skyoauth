@@ -2158,7 +2158,8 @@ async fn spawn_approve(
 }
 
 /// The tenant status write of `ten_a` to `status` on its own connection,
-/// committed.
+/// committed: the tenant's authority key first, as the admin writer takes
+/// it, then the row.
 async fn spawn_tenant_status(
     pool: &PgPool,
     status: Status,
@@ -2166,6 +2167,10 @@ async fn spawn_tenant_status(
     let (mut connection, pid) = connection(pool).await;
     let task = tokio::spawn(async move {
         let mut transaction = connection.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_a'))")
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
         let result = sqlx::query(TENANT_STATUS)
             .bind(status.as_str())
             .execute(&mut *transaction)
