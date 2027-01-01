@@ -168,6 +168,50 @@ async fn a_batch_is_sealed_with_the_digest_of_its_records() {
     db.drop([owner, runtime]).await;
 }
 
+/// A failure after the event is appended rolls the event back with the
+/// rows: a trigger of the test's own fails the seal's update.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_failed_seal_update_rolls_the_event_back() {
+    let (db, owner, runtime) = migrated().await;
+    let ids = RandomIds::new();
+    insert(&owner, "a", 3).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_refuse_update() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN RAISE EXCEPTION 'test: refused'; END $$; \
+         CREATE TRIGGER test_refuse_update BEFORE UPDATE ON issuance_record \
+             FOR EACH ROW EXECUTE FUNCTION test_refuse_update();",
+    )
+    .execute(&owner)
+    .await
+    .unwrap();
+    let head = || async {
+        sqlx::query_as::<_, (i64, Option<Vec<u8>>)>(
+            "SELECT sequence, head_hash FROM audit_chain_head",
+        )
+        .fetch_one(&owner)
+        .await
+        .unwrap()
+    };
+    let before = head().await;
+
+    let failed = seal_issuance_records(&runtime, &ids, 1).await;
+    let err = failed.expect_err("the update is refused");
+    assert!(!err.is_retry(), "{err}");
+    assert_eq!(head().await, before);
+    assert_eq!(unsealed(&owner).await, 3);
+    assert_eq!(checked_batches(&owner).await, Vec::<usize>::new());
+
+    sqlx::query("DROP TRIGGER test_refuse_update ON issuance_record")
+        .execute(&owner)
+        .await
+        .unwrap();
+    let sealed = seal_issuance_records(&runtime, &ids, 1).await.unwrap();
+    assert_eq!(sealed, Some(3));
+    assert_eq!(checked_batches(&owner).await, [3]);
+    db.drop([owner, runtime]).await;
+}
+
 /// Rows another transaction holds are skipped, and two sealers at once
 /// seal each row once.
 #[tokio::test]

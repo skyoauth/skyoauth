@@ -65,7 +65,8 @@ const BATCH: &str = "SELECT id, \
 
 const SEAL: &str = "UPDATE issuance_record SET seal_sequence = $1 WHERE id = ANY($2)";
 
-/// Why a batch was not sealed. Nothing of it was written.
+/// Why a batch was not sealed, or may not have been. Nothing of it was
+/// written, unless the commit failed, which leaves its outcome unknown.
 #[derive(Debug)]
 pub enum SealError {
     /// No ID for the seal event.
@@ -120,7 +121,10 @@ impl From<sqlx::Error> for SealError {
 ///
 /// # Errors
 ///
-/// [`SealError`]; the transaction is rolled back.
+/// [`SealError`]. An error before the commit rolls the transaction back. A
+/// commit that fails leaves its outcome unknown (the server may have
+/// committed before the connection broke): the batch is then sealed whole or
+/// not at all, and the next call takes only unsealed records either way.
 pub(crate) async fn seal_issuance_records(
     pool: &PgPool,
     ids: &dyn IdGenerator,

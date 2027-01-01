@@ -295,7 +295,8 @@ const FIXED_SQL: [&str; 1] = ["DISABLE_SOURCE"];
 /// gates, verifies or audits for its own public caller (the registry's
 /// `bootstrap_steps`, `issue_steps` and `restore_steps`, and the policy
 /// mirror's `append_mirror_event`, which appends the startup mirror's
-/// events; `crate::trust`'s
+/// events, and the issuance sealer's `seal_issuance_records`, which appends
+/// a batch's seal event; `crate::trust`'s
 /// `append_stamped` and `*_steps`; `crate::operation`'s approval steps (the
 /// trust `apply_*` and the operator `apply_operator_*` of `approve_steps`),
 /// `toggle_steps` and `insert_pending`, the pending branch of every gated
@@ -317,7 +318,7 @@ const FIXED_SQL: [&str; 1] = ["DISABLE_SOURCE"];
 /// ungated write as surely as a forwarder of the writer: the source check
 /// counts where each is named too, and the probes require each to be
 /// unreachable from outside the crate.
-const CALLERS: [(&str, &str, &str); 42] = [
+const CALLERS: [(&str, &str, &str); 43] = [
     ("admin", "admin", "append_applied_event"),
     ("admin::egress", "admin", "write_egress_status"),
     ("admin::egress", "admin", "apply_entry_create"),
@@ -354,6 +355,11 @@ const CALLERS: [(&str, &str, &str); 42] = [
         "persistence::registry::mirror",
         "persistence::registry",
         "append_mirror_event",
+    ),
+    (
+        "persistence::registry::issuance_seal",
+        "persistence::registry",
+        "seal_issuance_records",
     ),
     ("operation::toggle", "operation", "insert_pending"),
     ("operation::toggle", "operation", "toggle_steps"),
@@ -602,7 +608,10 @@ const MIRROR_PUBLIC: [&str; 1] = ["mirror::sync_with_algorithms"];
 /// `append_mirror_event`, which its crate-private `sync_in` and
 /// `record_validation_in` call (the public `sync_with_algorithms`, the
 /// server's startup write of its own deployment configuration, calls
-/// `sync_in`, and so does `sync`, compiled for tests only). The resource
+/// `sync_in`, and so does `sync`, compiled for tests only), and by the
+/// issuance sealer's crate-private `seal_issuance_records`, which
+/// `audit_sink::SealTask` calls and a `test_support` wrapper shares its name
+/// with. The resource
 /// server, assignment, checker, action, tenant and principal writers, the
 /// service identity writers, the principal binding create, update and delete
 /// writers and the grant create, update, delete and list-set writers are
@@ -780,6 +789,11 @@ persistence/registry/mirror.rs | async fn append_mirror_event( | append_audit_ev
 persistence/registry/mirror.rs | async fn append_mirror_event( | append_mirror_event | 1
 persistence/registry/mirror.rs | pub(crate) async fn sync_in( | append_mirror_event | 2
 persistence/registry/mirror.rs | pub(crate) async fn record_validation_in( | append_mirror_event | 1
+audit_sink/seal.rs | async fn seal_until_dropped(pool: PgPool) { | seal_issuance_records | 1
+audit_sink/seal.rs | use crate::{ | seal_issuance_records | 1
+persistence/registry/issuance_seal.rs | pub(crate) async fn seal_issuance_records( | seal_issuance_records | 1
+persistence/registry/mod.rs | pub(crate) use issuance_seal::seal_issuance_records; | seal_issuance_records | 1
+persistence/registry/test_support.rs | pub async fn seal_issuance_records( | seal_issuance_records | 2
 persistence/registry/audience.rs | pub(crate) async fn create_resource_server_checker<'e>( | create_resource_server_checker | 1
 persistence/registry/audience.rs | pub(crate) async fn update_resource_server_checker<'e>( | update_resource_server_checker | 1
 persistence/registry/audience.rs | pub(crate) async fn add_resource_server_checker_tenant<'e>( | add_resource_server_checker_tenant | 1
