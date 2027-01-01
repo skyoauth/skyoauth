@@ -2,15 +2,16 @@
 //! WP19, part 5c; `docs/proposals/issuance-log.md`, "Delivery and tamper
 //! detection"): the records of one seal event, their `delivered_at` once
 //! the sink confirmed them, and what is still undelivered. The audit sink
-//! forwarder calls them under the runtime role; none locks a record before
-//! it marks it.
+//! forwarder and `crate::audit_sink::SealTask` call them under the runtime
+//! role; none locks a record before it marks it.
 
 use std::time::{Duration, SystemTime};
 
-use sqlx::{PgConnection, Row};
+use sqlx::{PgConnection, PgPool, Row};
 
 use super::{
     RegistryError,
+    authority::BOUNDS,
     issuance_record::{SEAL_BATCH, time_of},
     issuance_seal::{record_columns, record_json},
 };
@@ -102,6 +103,35 @@ pub(crate) async fn mark_delivered(
         .execute(&mut *connection)
         .await?;
     Ok(())
+}
+
+/// Whether a forwarder's lease on the sink's cursor is live.
+const LEASE_LIVE: &str = "SELECT EXISTS (SELECT FROM audit_sink_cursor \
+     WHERE lease_owner IS NOT NULL AND lease_expires_at > now())";
+
+/// The undelivered records while no forwarder holds the sink's lease; `None`
+/// while one does, or when there is none.
+///
+/// # Errors
+///
+/// [`RegistryError`] for a failed statement.
+pub(crate) async fn unheld_undelivered_records(
+    pool: &PgPool,
+) -> Result<Option<Undelivered>, RegistryError> {
+    let mut transaction = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    sqlx::query(BOUNDS).execute(&mut *transaction).await?;
+    let held: bool = sqlx::query_scalar(LEASE_LIVE)
+        .fetch_one(&mut *transaction)
+        .await?;
+    let undelivered = if held {
+        None
+    } else {
+        undelivered_records(&mut transaction).await?
+    };
+    transaction.commit().await?;
+    Ok(undelivered)
 }
 
 /// The undelivered records, or `None` when there is none.

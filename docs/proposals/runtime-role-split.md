@@ -295,7 +295,7 @@ or `REFERENCES` (foreign key checks run as the table owner, README
 | `cli_refresh_family`               | yes    | `absolute_expires_at`, `idle_timeout_seconds`, `idle_expires_at`, `current_generation`, `last_issued_at`, `revoked_at`              | no     | tests only (`persistence::human`); locked `FOR UPDATE` by the rotation                                                             |
 | `cli_refresh_credential`           | yes    | `consumed_at`, the five `retry_` receipt columns, `encrypted_retry_response`, `retry_encryption_key_ref`                            | no     | tests only (`persistence::human`); locked `FOR UPDATE` by the rotation                                                             |
 | `policy_revision`                  | yes    | none (no writer yet; the invalidation that sets `invalidated_at` once brings its grant)                                             | no     | none yet (added by `0017`; the issuance adapter writes or resolves it in its finalize transaction)                                 |
-| `issuance_record`                  | **no** | `seal_sequence`, `delivered_at` (the sealer and the forwarder; a trigger of `0022` rules both)                                      | no     | none yet (added by `0022`; the exchange role inserts, the [issuance log](issuance-log.md)'s sealer and forwarder, parts 5b and 5c, update; `DELETE` comes with the pruning) |
+| `issuance_record`                  | **no** | `seal_sequence`, `delivered_at` (the sealer and the forwarder; a trigger of `0022` rules both)                                      | yes    | the [issuance log](issuance-log.md)'s sealer, forwarder and pruning (added by `0022`; the exchange role inserts, and nothing calls its writer yet; `0022` allows a delete only 30 days after `delivered_at`) |
 
 **Must not hold.** `UPDATE`, `DELETE` or `TRUNCATE` on `audit_event`;
 `INSERT`, `DELETE` or `TRUNCATE` on `audit_chain_head` and on
@@ -371,7 +371,8 @@ depend on the triggers being enabled.
   `principal_binding` and `service_grant`, whose `0006` guards allow it for
   a disabled row (never for an impersonation grant) under ADR-008 item 3.
   Each is added to the grants file by the PR that adds its writer:
-  `service_grant` by S3b, `principal_binding` by S3c-1.
+  `service_grant` by S3b, `principal_binding` by S3c-1. `DELETE` on
+  `issuance_record` came with its pruning (M2 WP19, part 5d).
 - **R9 (lead pick): grant the registry surface, tests-only writers
   included.** Least privilege would leave out the binding, service
   identity, grant and keyset writers that no production code calls yet.

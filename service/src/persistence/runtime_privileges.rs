@@ -665,7 +665,8 @@ mod tests {
         // keep, on service_grant, whose writer (S3b) deletes a disabled,
         // non-impersonation grant, and on principal_binding, whose writer
         // (S3c-1) deletes a disabled, unreferenced binding (F6: not on
-        // consumed_assertion until a writer exists).
+        // consumed_assertion until a writer exists), and on issuance_record,
+        // whose pruning (WP19 5d) deletes what the 0022 trigger lets go.
         let deletable: BTreeSet<&str> = entries
             .iter()
             .filter(|(_, entry)| entry.delete)
@@ -674,6 +675,7 @@ mod tests {
         assert_eq!(
             deletable,
             BTreeSet::from([
+                "issuance_record",
                 "principal_binding",
                 "resource_server_checker_tenant",
                 "service_grant",
@@ -688,10 +690,9 @@ mod tests {
         let cursor = &entries["audit_sink_cursor"];
         assert!(cursor.select && !cursor.insert && !cursor.delete);
         // The issuance record (0022): inserted by the exchange role only;
-        // the runtime role seals and delivers it, and deletes none until
-        // the pruning writer (part 5d).
+        // the runtime role seals, delivers and prunes it.
         let record = &entries["issuance_record"];
-        assert!(record.select && !record.insert && !record.delete);
+        assert!(record.select && !record.insert && record.delete);
         // Every table gets INSERT but these six (only the provider
         // transition, T13.9, will write the login state of 0014), and SELECT
         // but the two of the second list.

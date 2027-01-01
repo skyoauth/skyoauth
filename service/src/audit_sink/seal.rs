@@ -12,6 +12,19 @@
 //! [`SealTask::POLL`]. Any other, and the [`SealTask::RETRIES`]th of those
 //! in a row, raises `issuance_record.seal_failed`, and the task tries again
 //! after [`SealTask::SMALL_BATCH_INTERVAL`].
+//!
+//! Beside that loop the task removes delivered records past their retention
+//! (part 5d): the registry's crate-private `prune_issuance_records`, one
+//! batch every [`SealTask::PRUNE_INTERVAL`] and, after a full one, the next
+//! after [`SealTask::PRUNE_PAUSE`]. A failure raises
+//! `issuance_record.prune_failed` and is tried again after the interval.
+//!
+//! The task also raises `issuance_record.backlog_half_bound` while no
+//! forwarder holds the sink's lease (none passed validation, a handover was
+//! refused, or the digest differs), at once and every
+//! [`SealTask::HALF_BOUND_INTERVAL`], when the undelivered records are at
+//! half the issuance bound. While a lease is live its holder raises it. A
+//! failed look raises `issuance_record.backlog_check_failed`.
 
 use std::{future::Future, time::Duration};
 
@@ -23,11 +36,15 @@ use tokio::{
 
 use crate::{
     ids::RandomIds,
-    persistence::registry::{SEAL_BATCH, seal_issuance_records},
+    persistence::registry::{
+        IssuanceBound, PRUNE_BATCH, SEAL_BATCH, Undelivered, prune_issuance_records,
+        seal_issuance_records, unheld_undelivered_records,
+    },
 };
 
-/// The sealing loop's task. It ends when its shutdown future completes,
-/// dropping a seal in progress, which is then rolled back or complete.
+/// The task of the sealing, pruning and backlog loops. It ends when its
+/// shutdown future completes, dropping a seal or a prune in progress, which
+/// is then rolled back or complete.
 #[derive(Debug)]
 pub struct SealTask {
     task: JoinHandle<()>,
@@ -43,6 +60,15 @@ impl SealTask {
     /// How many retryable failures in a row raise the alert.
     pub const RETRIES: u32 = 5;
 
+    /// How often the task looks for records past their retention.
+    pub const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
+    /// The pause after a full prune batch, before the next.
+    pub const PRUNE_PAUSE: Duration = Duration::from_millis(100);
+
+    /// How often the task looks for a backlog no lease holder alerts.
+    pub const HALF_BOUND_INTERVAL: Duration = Duration::from_secs(60);
+
     /// Spawns the task on `pool` (a handle of the server's runtime pool)
     /// and returns at once.
     ///
@@ -54,7 +80,13 @@ impl SealTask {
             tokio::select! {
                 biased;
                 () = shutdown => {}
-                () = seal_until_dropped(pool) => {}
+                () = async {
+                    tokio::join!(
+                        seal_until_dropped(pool.clone()),
+                        prune_until_dropped(pool.clone()),
+                        alert_unheld_until_dropped(pool),
+                    );
+                } => {}
             }
         });
         Self { task }
@@ -68,6 +100,64 @@ impl SealTask {
                 "the sealing task failed: {err}"
             );
         }
+    }
+}
+
+/// Raises `issuance_record.backlog_half_bound` if `undelivered` is at half
+/// of `bound`, and says whether it did.
+pub(super) fn alert_half_bound(undelivered: &Undelivered, bound: &IssuanceBound) -> bool {
+    if !bound.half_reached(undelivered.records, undelivered.oldest) {
+        return false;
+    }
+    let (max_records, max_age) = bound.limits();
+    tracing::error!(
+        alert = "issuance_record.backlog_half_bound",
+        undelivered_records = undelivered.records,
+        undelivered_seconds = undelivered.oldest.as_secs(),
+        max_records,
+        max_seconds = max_age.as_secs(),
+        "the undelivered issuance records are at half the bound past which issuance is refused"
+    );
+    true
+}
+
+/// [`alert_half_bound`] for a backlog no forwarder's lease covers.
+pub(super) async fn alert_unheld_backlog(pool: &PgPool, bound: &IssuanceBound) {
+    match unheld_undelivered_records(pool).await {
+        Ok(Some(undelivered)) => {
+            alert_half_bound(&undelivered, bound);
+        }
+        Ok(None) => {}
+        Err(err) => tracing::error!(
+            alert = "issuance_record.backlog_check_failed",
+            "the undelivered issuance records could not be read: {err}"
+        ),
+    }
+}
+
+async fn alert_unheld_until_dropped(pool: PgPool) {
+    // The default until the server takes a setting for the bound (WP6).
+    let bound = IssuanceBound::default();
+    loop {
+        alert_unheld_backlog(&pool, &bound).await;
+        sleep(SealTask::HALF_BOUND_INTERVAL).await;
+    }
+}
+
+async fn prune_until_dropped(pool: PgPool) {
+    loop {
+        let wait = match prune_issuance_records(&pool).await {
+            Ok(PRUNE_BATCH) => SealTask::PRUNE_PAUSE,
+            Ok(_) => SealTask::PRUNE_INTERVAL,
+            Err(err) => {
+                tracing::error!(
+                    alert = "issuance_record.prune_failed",
+                    "delivered issuance records could not be removed: {err}"
+                );
+                SealTask::PRUNE_INTERVAL
+            }
+        };
+        sleep(wait).await;
     }
 }
 

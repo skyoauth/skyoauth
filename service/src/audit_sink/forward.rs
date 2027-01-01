@@ -102,7 +102,12 @@
 //! seconds) names them while the cursor advances and the oldest is more than
 //! 5 minutes old, and `issuance_record.unframeable` and
 //! `issuance_record.seal_mismatch` carry the seal event's `sequence` and
-//! counts only.
+//! counts only. The lease holder also raises
+//! `issuance_record.backlog_half_bound` (error, every 60 seconds) while the
+//! undelivered records are at half the issuance bound
+//! ([`IssuanceBound`], its default until the server takes a setting for it),
+//! in number or in the oldest's age; a cycle that holds no lease raises
+//! none. While no lease is live, [`SealTask`](super::SealTask) raises it.
 
 use std::{
     fmt,
@@ -123,12 +128,13 @@ use super::{
     config::{SinkConfig, SinkConfigError},
     cursor::{self, Acked, Bound, Holder, Lease, StoreError, Timeouts},
     frame::{self, FrameError, hex},
+    seal::alert_half_bound,
     task::MirroredDigest,
     validate::{self, StepKind},
 };
 use crate::ids::RandomIds;
 use crate::persistence::registry::{
-    AuditEvent, Delivered, SEAL_BATCH, SealedRecord, Undelivered, batch_digest,
+    AuditEvent, Delivered, IssuanceBound, SEAL_BATCH, SealedRecord, Undelivered, batch_digest,
     first_oversized_event,
     mirror::{self, MirrorError, Recorded, Validation},
     read_events_after, read_sealed_records, record_hash, undelivered_records,
@@ -154,6 +160,8 @@ struct Settings {
     /// An undelivered issuance record older than this is alerted while the
     /// cursor advances.
     stale_after: Duration,
+    /// The issuance bound, half of which is alerted.
+    bound: IssuanceBound,
     /// Frame bytes per batch.
     batch_bytes: usize,
     /// The whole cycle, started before the lease acquire is sent.
@@ -192,6 +200,7 @@ impl Default for Settings {
         Self {
             batch_events: 500,
             stale_after: Duration::from_secs(300),
+            bound: IssuanceBound::default(),
             batch_bytes: 1024 * 1024,
             batch_total: Duration::from_secs(60),
             connect: validate::CONNECT_DEADLINE,
@@ -404,6 +413,10 @@ pub struct Forwarder {
     failed: Option<(StepKind, Option<Bound>)>,
     /// When the stale issuance records were last logged.
     stale_logged: Option<Instant>,
+    /// When the backlog at half the bound was last logged.
+    half_bound_logged: Option<Instant>,
+    /// Whether this cycle holds the lease.
+    leading: bool,
     /// Whether, and how, [`validate_then_run`](Self::validate_then_run)
     /// records its validations in the policy row (S8): what the startup
     /// mirror did with this sink's digest. `None` records nothing.
@@ -497,6 +510,8 @@ impl Forwarder {
             outage_logged: None,
             failed: None,
             stale_logged: None,
+            half_bound_logged: None,
+            leading: false,
             recording: None,
             kept: None,
             previous: None,
@@ -801,6 +816,7 @@ impl Forwarder {
         // Started before the acquire is sent, so the lease outlives it.
         let deadline = Instant::now() + self.settings.batch_total;
         self.failed = None;
+        self.leading = false;
         let cycle = match timeout_at(deadline, self.cycle(deadline)).await {
             Ok(cycle) => cycle,
             Err(_) => {
@@ -808,14 +824,13 @@ impl Forwarder {
                 Cycle::Failed(StepKind::Timeout)
             }
         };
+        // A cycle that lost the lease holds none; its successor reports.
+        if cycle == Cycle::LeaseLost {
+            self.leading = false;
+        }
         // The reports read the database outside the deadline: it bounds the
         // cycle, and a report must not turn its outcome into a timeout.
-        if let Some((step, head)) = self.failed.take() {
-            self.delivery_failed(step, head).await;
-        }
-        if matches!(cycle, Cycle::Forwarded { .. }) {
-            self.alert_stale().await;
-        }
+        self.report(cycle).await;
         if !matches!(cycle, Cycle::Failed(_)) {
             self.outage_logged = None;
         }
@@ -841,6 +856,7 @@ impl Forwarder {
             Ok(Lease::CursorMismatch) => return self.hand_over(deadline).await,
             Err(error) => return self.store(&error, "acquire"),
         };
+        self.leading = true;
         self.status
             .send_modify(|status| status.held(acked.sequence));
         let heartbeat = (Instant::now() >= self.next_heartbeat)
@@ -1111,10 +1127,14 @@ impl Forwarder {
 
     /// A failed batch: counts it, logs it, and logs the chain head at the
     /// first failure of an outage and every `repeat` during it.
-    async fn delivery_failed(&mut self, step: StepKind, head: Option<Bound>) {
+    fn delivery_failed(
+        &mut self,
+        step: StepKind,
+        head: Option<Bound>,
+        undelivered: Option<Undelivered>,
+    ) {
         self.status.send_modify(SinkStatus::failed);
         let status = self.status();
-        let undelivered = self.undelivered().await;
         tracing::error!(
             alert = "audit_sink.delivery_failed",
             step = step.as_str(),
@@ -1157,29 +1177,43 @@ impl Forwarder {
             .ok()?
     }
 
-    /// After the cursor advanced: alerts issuance records that stay
-    /// undelivered behind it, at their first sight and every `repeat`.
-    async fn alert_stale(&mut self) {
+    /// After a cycle: its delivery failure, if any, and the alerts on
+    /// undelivered issuance records, each at its first sight and every
+    /// `repeat`. While the cycle holds the lease, a backlog at half the
+    /// issuance bound; after the cursor advanced, records that stay
+    /// undelivered behind it. The records are read once for all of them.
+    async fn report(&mut self, cycle: Cycle) {
         let now = Instant::now();
-        if self
-            .stale_logged
-            .is_some_and(|at| now.duration_since(at) < self.settings.repeat)
-        {
-            return;
+        let repeat = self.settings.repeat;
+        let due =
+            |logged: Option<Instant>| logged.is_none_or(|at| now.duration_since(at) >= repeat);
+        let half_due = self.leading && due(self.half_bound_logged);
+        let stale_due = matches!(cycle, Cycle::Forwarded { .. }) && due(self.stale_logged);
+        let failed = self.failed.take();
+        let undelivered = if failed.is_some() || half_due || stale_due {
+            self.undelivered().await
+        } else {
+            None
+        };
+        if let Some((step, head)) = failed {
+            self.delivery_failed(step, head, undelivered);
         }
-        let Some(undelivered) = self.undelivered().await else {
+        let Some(undelivered) = undelivered else {
             return;
         };
-        if undelivered.oldest <= self.settings.stale_after {
-            return;
+        let bound = self.settings.bound;
+        if half_due && alert_half_bound(&undelivered, &bound) {
+            self.half_bound_logged = Some(now);
         }
-        self.stale_logged = Some(now);
-        tracing::warn!(
-            alert = "issuance_record.delivery_stale",
-            undelivered_records = undelivered.records,
-            undelivered_seconds = undelivered.oldest.as_secs(),
-            "audit sink: the cursor advances and issuance records stay undelivered"
-        );
+        if stale_due && undelivered.oldest > self.settings.stale_after {
+            self.stale_logged = Some(now);
+            tracing::warn!(
+                alert = "issuance_record.delivery_stale",
+                undelivered_records = undelivered.records,
+                undelivered_seconds = undelivered.oldest.as_secs(),
+                "audit sink: the cursor advances and issuance records stay undelivered"
+            );
+        }
     }
 
     fn store(&mut self, error: &StoreError, step: &'static str) -> Cycle {
