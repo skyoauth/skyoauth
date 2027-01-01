@@ -36,7 +36,10 @@
 //! after the head lock, takes `FOR KEY SHARE` on its tenant too). A caller
 //! that locked a tenant row `FOR UPDATE` before appending is still
 //! consistent with the tenant-then-head order; one that locks the head
-//! first and then a tenant row is not. Concurrent appenders queue on the
+//! first and then a tenant row is not. The sealer of issuance records locks
+//! them `FOR UPDATE` before it appends (`issuance_seal`), so a transaction
+//! that holds the head must not lock an issuance record (migrations README,
+//! "What 0022 adds"). Concurrent appenders queue on the
 //! head lock and each gets the committed head, so under `READ COMMITTED`
 //! every one of them succeeds. Under `REPEATABLE READ` or `SERIALIZABLE` a
 //! writer whose snapshot predates another's committed append fails with

@@ -7,8 +7,11 @@
 //! It looks for waiting records every [`SealTask::POLL`]. A full batch
 //! ([`SEAL_BATCH`]) is sealed at once, and the next right after it; a
 //! smaller one no sooner than [`SealTask::SMALL_BATCH_INTERVAL`] after this
-//! task's last seal. A failure raises `issuance_record.seal_failed`, and the
-//! task tries again after [`SealTask::SMALL_BATCH_INTERVAL`].
+//! task's last seal. A failure worth retrying (another write holding the
+//! chain's head, for one) is a WARN and is tried again after
+//! [`SealTask::POLL`]. Any other, and the [`SealTask::RETRIES`]th of those
+//! in a row, raises `issuance_record.seal_failed`, and the task tries again
+//! after [`SealTask::SMALL_BATCH_INTERVAL`].
 
 use std::{future::Future, time::Duration};
 
@@ -36,6 +39,9 @@ impl SealTask {
 
     /// The least time between a seal and a following smaller batch.
     pub const SMALL_BATCH_INTERVAL: Duration = Duration::from_secs(10);
+
+    /// How many retryable failures in a row raise the alert.
+    pub const RETRIES: u32 = 5;
 
     /// Spawns the task on `pool` (a handle of the server's runtime pool)
     /// and returns at once.
@@ -68,10 +74,16 @@ impl SealTask {
 async fn seal_until_dropped(pool: PgPool) {
     let ids = RandomIds::new();
     let mut last: Option<Instant> = None;
+    // Retryable failures in a row.
+    let mut retries = 0;
     loop {
         let due = last.is_none_or(|at| at.elapsed() >= SealTask::SMALL_BATCH_INTERVAL);
         let at_least = if due { 1 } else { SEAL_BATCH };
-        let wait = match seal_issuance_records(&pool, &ids, at_least).await {
+        let outcome = seal_issuance_records(&pool, &ids, at_least).await;
+        if outcome.is_ok() {
+            retries = 0;
+        }
+        let wait = match outcome {
             Ok(Some(sealed)) => {
                 last = Some(Instant::now());
                 if sealed == SEAL_BATCH {
@@ -81,7 +93,13 @@ async fn seal_until_dropped(pool: PgPool) {
                 }
             }
             Ok(None) => SealTask::POLL,
+            Err(err) if err.is_retry() && retries + 1 < SealTask::RETRIES => {
+                retries += 1;
+                tracing::warn!("{err}; trying again");
+                SealTask::POLL
+            }
             Err(err) => {
+                retries = 0;
                 tracing::error!(alert = "issuance_record.seal_failed", "{err}");
                 SealTask::SMALL_BATCH_INTERVAL
             }

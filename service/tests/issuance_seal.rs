@@ -201,6 +201,27 @@ async fn sealers_share_the_rows_and_seal_each_once() {
     db.drop([owner, runtime]).await;
 }
 
+/// While another write holds the chain's head, a batch is not sealed and
+/// the failure is one to retry.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_held_chain_head_is_a_failure_to_retry() {
+    let (db, owner, runtime) = migrated().await;
+    insert(&owner, "a", 1).await;
+    let mut held = owner.begin().await.unwrap();
+    sqlx::query("SELECT sequence FROM audit_chain_head FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let err = seal_issuance_records(&runtime, &RandomIds::new(), 1)
+        .await
+        .unwrap_err();
+    assert!(err.is_retry(), "{err}");
+    assert_eq!(unsealed(&owner).await, 1);
+    held.rollback().await.unwrap();
+    db.drop([owner, runtime]).await;
+}
+
 /// An insert of one record as the table's owner, with `id`, `issued_at`,
 /// `expires_at` and the run's integers as given.
 fn extreme(id: &str, issued_at: &str, expires_at: &str, run: &str) -> String {

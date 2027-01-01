@@ -3872,6 +3872,11 @@ nothing seals, delivers or prunes one.
   each filter on their own action and are unaffected; the partial index
   `audit_event_instance_action_object_id_sequence_idx` indexes seal events
   too.
+- **Lock order.** The sealer locks its batch's records `FOR UPDATE`, then
+  the audit chain's head (the append). So a transaction that holds the head
+  must not lock an issuance record, by an `UPDATE`, a `DELETE` or a locking
+  read: the delivery stamp (part 5c) and the pruning (5d) take their records
+  first, or append nothing.
 
 ## Stored constraint values
 

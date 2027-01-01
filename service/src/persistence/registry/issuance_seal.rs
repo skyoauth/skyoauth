@@ -8,15 +8,20 @@
 //!
 //! Up to [`SEAL_BATCH`] committed records without a `seal_sequence`, the
 //! smallest `id`s first, locked `FOR UPDATE SKIP LOCKED`: replicas sealing
-//! at once take different rows. The record rows are locked before the audit
-//! chain's head, which the append takes.
+//! at once take different rows.
+//!
+//! The transaction is `READ COMMITTED` whatever the database's default, and
+//! takes the record rows `FOR UPDATE` before the audit chain's head, which
+//! the append takes. So no transaction that holds the head may lock an
+//! issuance record.
 //!
 //! The order of the seal events is not the order of the `id`s: sealers at
 //! once take batches side by side and append in either order, and a record
 //! whose transaction commits late is sealed after records of larger `id`s.
 //! Only the records of one batch are in `id` order.
 //!
-//! No stored record can hold up the oldest batch by not encoding: the
+//! In a `UTF8` database, which the schema requires (migrations README), no
+//! stored record can hold up the oldest batch by not encoding: the
 //! `CHECK`s of `0022` keep both times in the years the canonical JSON
 //! writes and every integer within `2^53 - 1`, and every other column is
 //! text or a 32-byte digest.
@@ -35,7 +40,7 @@ use sqlx::{PgPool, Row, postgres::PgRow};
 
 use super::{
     NewAuditEvent, RegistryError, append_audit_event,
-    authority::BOUNDS,
+    authority::{BOUNDS, retried},
     events::AuditActor,
     issuance_record::{GithubRun, RecordColumns, SEAL_BATCH, canonical_json},
 };
@@ -67,6 +72,15 @@ pub enum SealError {
     Id(IdError),
     /// A statement failed, or a stored record cannot be encoded.
     Store(RegistryError),
+}
+
+impl SealError {
+    /// Whether to try the batch again soon: a serialization failure, a
+    /// deadlock, `lock_not_available` (`55P03`, the chain's head held by
+    /// another write) or `query_canceled` (`57014`).
+    pub fn is_retry(&self) -> bool {
+        matches!(self, Self::Store(err) if retried(err))
+    }
 }
 
 impl fmt::Display for SealError {
@@ -112,7 +126,9 @@ pub(crate) async fn seal_issuance_records(
     ids: &dyn IdGenerator,
     at_least: i64,
 ) -> Result<Option<i64>, SealError> {
-    let mut transaction = pool.begin().await?;
+    let mut transaction = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
     sqlx::query(BOUNDS).execute(&mut *transaction).await?;
     // A row lock writes to its row, so a batch still too small is counted,
     // not locked.

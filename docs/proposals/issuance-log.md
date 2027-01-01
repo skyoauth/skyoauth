@@ -1,8 +1,8 @@
 # Proposal: the signature issuance log (M2 WP19)
 
 Status: accepted by the owner on 2027-01-01, with every default under "For
-the owner"; part 5a is implemented ("Part 5a and the conditions of the later
-parts", at the end). It answers
+the owner"; parts 5a and 5b are implemented ("Part 5a and the conditions of
+the later parts", at the end). It answers
 [#585](https://github.com/skyoauth/skyoauth/issues/585) and comes before the
 signer (WP5). Every choice not in a ruling or a contract is labelled
 **(pick)** and may be changed by the lead or the owner. The choices that are
@@ -361,13 +361,17 @@ whatever the sink's configuration, on the runtime pool. It looks for
 waiting records every second, seals a full batch of 100 at once, and a
 smaller one no sooner than 10 seconds after its own last seal. A batch and
 its event are one transaction under the finalize transaction's time bounds;
-a failure raises `issuance_record.seal_failed` and is tried again after 10
-seconds. Until part 5c the forwarder sends a seal event without its records
+a failure worth retrying is tried again after a second, and any other, or
+the fifth in a row, raises `issuance_record.seal_failed` and is tried again
+after 10 seconds. The sealer locks its records before the audit chain's
+head, so the later parts must not lock records while they hold the head.
+Until part 5c the forwarder sends a seal event without its records
 (condition 4 keeps that from production). Seal events do not follow `id`
 order: concurrent sealers append their batches in either order, and a record
 committed late is sealed after records of larger `id`s; only the records of
-one batch are in `id` order. Every row the `CHECK`s of `0022` admit has a
-canonical JSON, so none can block the batch it is in.
+one batch are in `id` order. In a `UTF8` database, which the schema
+requires, every row the `CHECK`s of `0022` admit has a canonical JSON, so
+none can block the batch it is in.
 
 **Conditions of the later parts** (lead, with the owner's acceptance):
 
