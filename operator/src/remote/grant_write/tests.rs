@@ -11,12 +11,14 @@ fn revision(text: &str) -> ExpectedRevision {
 
 /// A create's `--body` file: a delegation grant, its lists unsorted, its
 /// constraints' members unsorted, an escape in a value.
-const CREATE_FILE: &[u8] = br#"{"name":"billing-delegate","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"delegation","scopes":["orders:read","orders:write"],"default_scopes":["orders:\u0072ead"],"resource_constraints":{"region":["eu"],"n":["100"],"limit":["1.5"]},"max_ttl":300,"valid_until":1798761600123456,"status":"enabled","activation_state":"not_required","allowed_binding_ids":["bnd_9","bnd_1"],"resource_server_ids":["rsrv_2","rsrv_1"]}"#;
+const CREATE_FILE: &[u8] = br#"{"name":"billing-delegate","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"delegation","scopes":["orders:read","orders:write"],"default_scopes":["orders:\u0072ead"],"resource_constraints":{"region":["eu"],"n":100,"limit":1.5},"max_ttl":300,"valid_until":1798761600123456,"status":"enabled","activation_state":"not_required","allowed_binding_ids":["bnd_9","bnd_1"],"resource_server_ids":["rsrv_2","rsrv_1"]}"#;
 
 /// The grant [`CREATE_FILE`] creates as the service answers it: the shared
 /// fixture's (`tests/fixtures/admin_bodies.v1.json`, `grant`, the
-/// service's serializer's text), its lists sorted.
-const CREATED: &str = r#"{"id":"grnt_1","tenant_id":"ten_a","name":"billing-delegate","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"delegation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{"limit":["1.5"],"n":["100"],"region":["eu"]},"max_ttl":300,"valid_until":1798761600123456,"status":"enabled","activation_state":"not_required","allowed_binding_ids":["bnd_1","bnd_9"],"resource_server_ids":["rsrv_1","rsrv_2"],"revision":1}"#;
+/// service's serializer's text), its lists sorted. Here and in the plans
+/// below, the grant's `limit` and `n` stay numbers, as a row stored before
+/// the service required lists of strings reads; the fixture has strings.
+const CREATED: &str = r#"{"id":"grnt_1","tenant_id":"ten_a","name":"billing-delegate","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"delegation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{"limit":1.5,"n":100,"region":["eu"]},"max_ttl":300,"valid_until":1798761600123456,"status":"enabled","activation_state":"not_required","allowed_binding_ids":["bnd_1","bnd_9"],"resource_server_ids":["rsrv_1","rsrv_2"],"revision":1}"#;
 
 /// The create of a dormant impersonation grant.
 const DORMANT_FILE: &[u8] = br#"{"name":"billing-as-wld","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"impersonation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{},"max_ttl":300,"valid_until":null,"status":"disabled","activation_state":"requires_reapproval","allowed_binding_ids":["bnd_1","bnd_9"],"resource_server_ids":["rsrv_1"]}"#;
@@ -26,7 +28,7 @@ const DORMANT_FILE: &[u8] = br#"{"name":"billing-as-wld","actor_principal_id":"w
 const DORMANT: &str = r#"{"id":"grnt_3","tenant_id":"ten_a","name":"billing-as-wld","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"impersonation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{},"max_ttl":300,"valid_until":null,"status":"disabled","activation_state":"requires_reapproval","allowed_binding_ids":["bnd_1","bnd_9"],"resource_server_ids":["rsrv_1"],"revision":1}"#;
 
 /// An update's `--body` file: the full replace of `grnt_1`, enabled.
-const UPDATE_FILE: &[u8] = br#"{"name":"billing-2","scopes":["orders:read"],"default_scopes":null,"resource_constraints":{"n":["100"]},"max_ttl":60,"valid_until":null,"status":"enabled","activation_state":"not_required"}"#;
+const UPDATE_FILE: &[u8] = br#"{"name":"billing-2","scopes":["orders:read"],"default_scopes":null,"resource_constraints":{"n":1e2},"max_ttl":60,"valid_until":null,"status":"enabled","activation_state":"not_required"}"#;
 
 /// The short disable's `--body` file.
 const SHORT_FILE: &[u8] = br#" {"status":"disabled"} "#;
@@ -55,10 +57,7 @@ fn updated() -> String {
                 r#""default_scopes":["orders:read"]"#,
                 r#""default_scopes":null"#,
             ),
-            (
-                r#"{"limit":["1.5"],"n":["100"],"region":["eu"]}"#,
-                r#"{"n":["100"]}"#,
-            ),
+            (r#"{"limit":1.5,"n":100,"region":["eu"]}"#, r#"{"n":100.0}"#),
             (r#""max_ttl":300"#, r#""max_ttl":60"#),
             (r#""valid_until":1798761600123456"#, r#""valid_until":null"#),
         ],
@@ -165,12 +164,12 @@ fn pending(operation: &str) -> Vec<u8> {
 /// `CreateGrantPlan::to_plan`), copied here as this file reads no file.
 /// Its lists as sent; its stored bindings, resource servers and service
 /// principal whole, by ID.
-const CREATE_PLAN_TEXT: &str = r#"{"activation_state":"not_required","actor_principal_id":"wld_1","allowed_binding_ids":["bnd_9","bnd_1"],"bindings":[{"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"id":"bnd_1","name":"deploy-bnd_1","profile":"generic_production","revision":3,"status":"enabled","tenant_id":"ten_a","trust_source_id":"tsrc_1","workload_principal_id":"wld_1"},{"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"id":"bnd_9","name":"deploy-bnd_9","profile":"generic_production","revision":1,"status":"enabled","tenant_id":"ten_a","trust_source_id":"tsrc_1","workload_principal_id":"wld_1"}],"default_scopes":["orders:read"],"grant_id":"grnt_1","max_ttl":300,"mode":"delegation","name":"billing-delegate","requester_credential_id":"crd_1","resource_constraints":"{\"limit\":[\"1.5\"],\"n\":[\"100\"],\"region\":[\"eu\"]}","resource_server_ids":["rsrv_2","rsrv_1"],"resource_servers":[{"allowed_profiles":["wif"],"audience":"https://one.example","constraint_versions":"[{\"v\":1},1e+20]","id":"rsrv_1","name":"API rsrv_1","revision":1,"scopes":["orders:read","orders:write"],"status":"enabled"},{"allowed_profiles":["wif"],"audience":"https://two.example","constraint_versions":"[{\"v\":1},1e+20]","id":"rsrv_2","name":"API rsrv_2","revision":2,"scopes":["orders:read","orders:write"],"status":"disabled"}],"scopes":["orders:read","orders:write"],"service_principal":{"created_at":1790000000123456,"id":"svc_1","kind":"service","name":"billing","revision":2,"status":"enabled","tenant_id":"ten_a"},"status":"enabled","target_service_id":"svc_1","valid_until":1798761600123456}"#;
+const CREATE_PLAN_TEXT: &str = r#"{"activation_state":"not_required","actor_principal_id":"wld_1","allowed_binding_ids":["bnd_9","bnd_1"],"bindings":[{"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"id":"bnd_1","name":"deploy-bnd_1","profile":"generic_production","revision":3,"status":"enabled","tenant_id":"ten_a","trust_source_id":"tsrc_1","workload_principal_id":"wld_1"},{"claim_match_policy":{"aud":"x","sub":"repo:o/r"},"id":"bnd_9","name":"deploy-bnd_9","profile":"generic_production","revision":1,"status":"enabled","tenant_id":"ten_a","trust_source_id":"tsrc_1","workload_principal_id":"wld_1"}],"default_scopes":["orders:read"],"grant_id":"grnt_1","max_ttl":300,"mode":"delegation","name":"billing-delegate","requester_credential_id":"crd_1","resource_constraints":"{\"limit\":1.5,\"n\":100,\"region\":[\"eu\"]}","resource_server_ids":["rsrv_2","rsrv_1"],"resource_servers":[{"allowed_profiles":["wif"],"audience":"https://one.example","constraint_versions":"[{\"v\":1},1e+20]","id":"rsrv_1","name":"API rsrv_1","revision":1,"scopes":["orders:read","orders:write"],"status":"enabled"},{"allowed_profiles":["wif"],"audience":"https://two.example","constraint_versions":"[{\"v\":1},1e+20]","id":"rsrv_2","name":"API rsrv_2","revision":2,"scopes":["orders:read","orders:write"],"status":"disabled"}],"scopes":["orders:read","orders:write"],"service_principal":{"created_at":1790000000123456,"id":"svc_1","kind":"service","name":"billing","revision":2,"status":"enabled","tenant_id":"ten_a"},"status":"enabled","target_service_id":"svc_1","valid_until":1798761600123456}"#;
 
 /// The plan of [`UPDATE_FILE`]'s pending update of `grnt_1`
 /// (`UpdateGrantPlan::to_plan`): the members that differ from the stored
 /// grant ([`CREATED`]'s values) in `changed` and `prior`.
-const UPDATE_PLAN_TEXT: &str = r#"{"activation_state":"not_required","changed":["default_scopes","max_ttl","name","resource_constraints","scopes","valid_until"],"default_scopes":null,"grant_id":"grnt_1","max_ttl":60,"name":"billing-2","prior":{"default_scopes":["orders:read"],"max_ttl":300,"name":"billing-delegate","resource_constraints":"{\"limit\":[\"1.5\"],\"n\":[\"100\"],\"region\":[\"eu\"]}","scopes":["orders:read","orders:write"],"valid_until":1798761600123456},"requester_credential_id":"crd_1","resource_constraints":"{\"n\":[\"100\"]}","scopes":["orders:read"],"status":"enabled","valid_until":null}"#;
+const UPDATE_PLAN_TEXT: &str = r#"{"activation_state":"not_required","changed":["default_scopes","max_ttl","name","resource_constraints","scopes","valid_until"],"default_scopes":null,"grant_id":"grnt_1","max_ttl":60,"name":"billing-2","prior":{"default_scopes":["orders:read"],"max_ttl":300,"name":"billing-delegate","resource_constraints":"{\"limit\":1.5,\"n\":100,\"region\":[\"eu\"]}","scopes":["orders:read","orders:write"],"valid_until":1798761600123456},"requester_credential_id":"crd_1","resource_constraints":"{\"n\":100.0}","scopes":["orders:read"],"status":"enabled","valid_until":null}"#;
 
 /// A disable-only update's plan: `status` alone changed, to `disabled`.
 /// The service applies such an update at once and never writes this plan.
@@ -178,7 +177,7 @@ const DISABLE_ONLY_PLAN: &str = r#"{"activation_state":"not_required","changed":
 
 /// `grnt_1` at revision 4 as a plan holds it: the shared fixture's
 /// pending audience addition's (`operation_service_grant_audience_add`).
-const PLANNED: &str = r#"{"activation_state":"not_required","actor_principal_id":"wld_1","allowed_binding_ids":["bnd_1","bnd_9"],"default_scopes":["orders:read"],"id":"grnt_1","max_ttl":300,"mode":"delegation","name":"billing-delegate","resource_constraints":"{\"limit\":[\"1.5\"],\"n\":[\"100\"],\"region\":[\"eu\"]}","resource_server_ids":["rsrv_1","rsrv_2"],"revision":4,"scopes":["orders:read","orders:write"],"status":"enabled","target_service_id":"svc_1","tenant_id":"ten_a","valid_until":1798761600123456}"#;
+const PLANNED: &str = r#"{"activation_state":"not_required","actor_principal_id":"wld_1","allowed_binding_ids":["bnd_1","bnd_9"],"default_scopes":["orders:read"],"id":"grnt_1","max_ttl":300,"mode":"delegation","name":"billing-delegate","resource_constraints":"{\"limit\":1.5,\"n\":100,\"region\":[\"eu\"]}","resource_server_ids":["rsrv_1","rsrv_2"],"revision":4,"scopes":["orders:read","orders:write"],"status":"enabled","target_service_id":"svc_1","tenant_id":"ten_a","valid_until":1798761600123456}"#;
 
 /// The plan of the pending delete of `grnt_1` at revision 4, `grant` the
 /// planned grant.
@@ -390,12 +389,12 @@ fn an_applied_create_is_the_grant_sent() {
             r#""default_scopes":["orders:read"]"#,
             r#""default_scopes":null"#,
         )],
-        vec![(r#""limit":["1.5"]"#, r#""limit":["1.6"]"#)],
-        vec![(r#""n":["100"]"#, r#""n":["100.5"]"#)],
+        vec![(r#""limit":1.5"#, r#""limit":1.6"#)],
+        vec![(r#""n":100"#, r#""n":100.5"#)],
         vec![(r#","region":["eu"]"#, "")],
         vec![(r#""region":["eu"]"#, r#""region":["eu"],"x":1"#)],
         vec![(
-            r#""resource_constraints":{"limit":["1.5"],"n":["100"],"region":["eu"]}"#,
+            r#""resource_constraints":{"limit":1.5,"n":100,"region":["eu"]}"#,
             r#""resource_constraints":null"#,
         )],
         vec![(r#""max_ttl":300"#, r#""max_ttl":299"#)],
@@ -491,13 +490,15 @@ fn an_applied_update_disable_or_removal_is_the_grant_at_the_next_revision() {
     let full = update(UPDATE_FILE, true);
     let good = updated();
     assert!(is_applied(&full, 200, &good));
+    // `1e2` is read as a binary64 and stored as `jsonb` keeps it.
+    assert!(is_applied(&full, 200, &good.replace("100.0", "1e2")));
     for object in [
         good.replace(r#""revision":5"#, r#""revision":4"#),
         good.replace(r#""revision":5"#, r#""revision":6"#),
         good.replace("grnt_1", "grnt_2"),
         good.replace("billing-2", "billing-3"),
         good.replace(r#""max_ttl":60"#, r#""max_ttl":61"#),
-        good.replace(r#"["100"]"#, r#"["101"]"#),
+        good.replace("100.0", "101"),
         good.replace(r#""valid_until":null"#, r#""valid_until":1"#),
         good.replace(r#""status":"enabled""#, r#""status":"disabled""#),
         good.replace("ten_a", "ten_b"),
@@ -514,7 +515,7 @@ fn an_applied_update_disable_or_removal_is_the_grant_at_the_next_revision() {
         "5",
         &[
             DISABLED,
-            (r#"{"limit":["1.5"],"n":["100"],"region":["eu"]}"#, "null"),
+            (r#"{"limit":1.5,"n":100,"region":["eu"]}"#, "null"),
         ],
     );
     for write in [disable(), update(SHORT_FILE, false)] {
@@ -540,7 +541,7 @@ fn an_applied_update_disable_or_removal_is_the_grant_at_the_next_revision() {
     assert!(is_applied(
         &removal,
         200,
-        &without_binding.replace(r#"{"limit":["1.5"],"n":["100"],"region":["eu"]}"#, "null")
+        &without_binding.replace(r#"{"limit":1.5,"n":100,"region":["eu"]}"#, "null")
     ));
     for object in [
         grant("5", &[]),
@@ -590,7 +591,7 @@ fn an_applied_delete_is_the_grant_as_it_was() {
             "4",
             &[
                 DISABLED,
-                (r#"{"limit":["1.5"],"n":["100"],"region":["eu"]}"#, "null"),
+                (r#"{"limit":1.5,"n":100,"region":["eu"]}"#, "null"),
             ],
         ),
     ] {
@@ -612,7 +613,7 @@ fn an_applied_addition_lists_the_id_added() {
         grant("5", &[]),
         grant("4", &[(r#""bnd_1","bnd_9""#, r#""bnd_1","bnd_5","bnd_9""#)]),
         good.replace("grnt_1", "grnt_2"),
-        good.replace(r#"{"limit":["1.5"],"n":["100"],"region":["eu"]}"#, "null"),
+        good.replace(r#"{"limit":1.5,"n":100,"region":["eu"]}"#, "null"),
         good.replace(r#""mode":"delegation""#, r#""mode":"impersonation""#),
     ] {
         assert_eq!(refused_as(&write, 200, &object), Some(SHAPE), "{object}");
@@ -670,7 +671,7 @@ fn a_pending_create_is_the_operation_of_the_write() {
         ),
         planned("billing-delegate", "billing-delegat"),
         planned(r#""max_ttl":300"#, r#""max_ttl":299"#),
-        planned(r#"\"n\":[\"100\"]"#, r#"\"n\":[\"101\"]"#),
+        planned(r#"\"n\":100"#, r#"\"n\":101"#),
         planned(r#""valid_until":1798761600123456"#, r#""valid_until":null"#),
         // The lists as sent, not sorted.
         planned(r#"["bnd_9","bnd_1"]"#, r#"["bnd_1","bnd_9"]"#),
@@ -951,21 +952,12 @@ fn a_success_to_a_body_the_service_refuses_is_a_contradiction() {
             r#""default_scopes":["x:y"]"#,
         ),
         (
-            r#""resource_constraints":{"region":["eu"],"n":["100"],"limit":["1.5"]}"#,
+            r#""resource_constraints":{"region":["eu"],"n":100,"limit":1.5}"#,
             r#""resource_constraints":[]"#,
         ),
         (
-            r#""resource_constraints":{"region":["eu"],"n":["100"],"limit":["1.5"]}"#,
+            r#""resource_constraints":{"region":["eu"],"n":100,"limit":1.5}"#,
             r#""resource_constraints":{"n":1e999}"#,
-        ),
-        // A number where a list of strings belongs.
-        (
-            r#""resource_constraints":{"region":["eu"],"n":["100"],"limit":["1.5"]}"#,
-            r#""resource_constraints":{"n":1e2}"#,
-        ),
-        (
-            r#""resource_constraints":{"region":["eu"],"n":["100"],"limit":["1.5"]}"#,
-            r#""resource_constraints":{"region":["eu",1]}"#,
         ),
         (r#""mode":"delegation""#, r#""mode":"direct""#),
         (r#""mode":"delegation""#, r#""mode":"other""#),
@@ -1081,7 +1073,7 @@ fn an_approve_answer_is_the_plan_applied() {
     for edits in [
         vec![("grnt_1", "grnt_2")],
         vec![(r#""revision":1"#, r#""revision":2"#)],
-        vec![(r#""limit":["1.5"]"#, r#""limit":["1.25"]"#)],
+        vec![(r#""limit":1.5"#, r#""limit":1.25"#)],
         vec![(r#""bnd_1","bnd_9""#, r#""bnd_9","bnd_1""#)],
         vec![(r#""rsrv_1","rsrv_2""#, r#""rsrv_1""#)],
         vec![("billing-delegate", "billing")],
@@ -1096,10 +1088,11 @@ fn an_approve_answer_is_the_plan_applied() {
 
     let update = parse(GRANT_UPDATE_KIND, UPDATE_PLAN_TEXT);
     assert!(update.is_applied(&parsed(&updated()), revision("4")));
+    assert!(update.is_applied(&parsed(&updated().replace("100.0", "100")), revision("4")));
     assert!(!update.is_applied(&parsed(&updated()), revision("5")));
     for object in [
         updated().replace("billing-2", "billing-3"),
-        updated().replace(r#"["100"]"#, r#"["100.5"]"#),
+        updated().replace("100.0", "100.5"),
         updated().replace(r#""status":"enabled""#, r#""status":"disabled""#),
         updated().replace("grnt_1", "grnt_2"),
     ] {
@@ -1116,7 +1109,7 @@ fn an_approve_answer_is_the_plan_applied() {
     assert!(!delete.is_applied(&parsed(&deleted), revision("3")));
     for object in [
         deleted.replace(r#""max_ttl":300"#, r#""max_ttl":299"#),
-        deleted.replace(r#""n":["100"]"#, r#""n":["99"]"#),
+        deleted.replace(r#""n":100"#, r#""n":99"#),
         deleted.replace(r#""rsrv_1","#, ""),
         deleted.replace(r#""revision":4"#, r#""revision":4,"x":1"#),
     ] {

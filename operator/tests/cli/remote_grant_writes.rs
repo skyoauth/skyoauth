@@ -414,7 +414,7 @@ mod unix {
     const DORMANT: &str = r#"{"id":"grnt_3","tenant_id":"ten_a","name":"billing-as-wld","actor_principal_id":"wld_1","target_service_id":"svc_1","mode":"impersonation","scopes":["orders:read","orders:write"],"default_scopes":["orders:read"],"resource_constraints":{},"max_ttl":300,"valid_until":null,"status":"disabled","activation_state":"requires_reapproval","allowed_binding_ids":["bnd_1","bnd_9"],"resource_server_ids":["rsrv_1"],"revision":1}"#;
 
     /// An update's file: the full replace, enabling.
-    const UPDATE_FILE: &str = r#"{"name":"billing-2","scopes":["orders:read"],"default_scopes":null,"resource_constraints":{"n":["100"]},"max_ttl":60,"valid_until":null,"status":"enabled","activation_state":"not_required"}"#;
+    const UPDATE_FILE: &str = r#"{"name":"billing-2","scopes":["orders:read"],"default_scopes":null,"resource_constraints":{"n":1e2},"max_ttl":60,"valid_until":null,"status":"enabled","activation_state":"not_required"}"#;
 
     /// The short disable, as an update's file.
     const SHORT_FILE: &str = r#"{"status":"disabled"}"#;
@@ -758,7 +758,7 @@ mod unix {
                             ),
                             (
                                 r#"{"limit":["1.5"],"n":["100"],"region":["eu"]}"#,
-                                r#"{"n":["100"]}"#,
+                                r#"{"n":100.0}"#,
                             ),
                             (r#""max_ttl":300"#, r#""max_ttl":60"#),
                             (r#""valid_until":1798761600123456"#, r#""valid_until":null"#),
