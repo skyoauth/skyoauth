@@ -1802,6 +1802,18 @@ jobs:
           fi
           echo "$count scenario tests ran on PostgreSQL 15." >> "$GITHUB_STEP_SUMMARY"
 
+      # The exchange's finalize transaction relies on PostgreSQL queueing a
+      # later shared advisory lock request behind a waiting exclusive one, so
+      # that later exchanges cannot hold a writer of the authority rows off
+      # (docs/proposals/m2-decision-record.md). `service-nextest` runs this
+      # test on PostgreSQL 17; this runs it on the minimum major. A filter
+      # that matches no test fails the step.
+      - name: Run the authority writer-queue test
+        run: >-
+          cargo nextest run --locked -p skyoauth-service --test registry_authority
+          --run-ignored all --no-tests=fail
+          -E 'test(=a_later_exchange_waits_behind_a_queued_writer)'
+
   # Environment `envoy-k3s`, leg string `scenarios-envoy-k3s/x86_64`
   # (docs/testing/conformance-layout.md §1.1): one k3s server in a container
   # with Envoy Gateway, every image and the chart pinned by digest
