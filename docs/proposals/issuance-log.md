@@ -74,9 +74,10 @@ it releases such a token.
 The record is part of the finalize transaction of WP6 and WP9, under the
 authority locks (AIP-0001, "Final issuance after a wait"):
 
-1. the signer picks the active key, whose `kid` goes into the header, and
-   the transaction locks that issuer key row until it ends, so a disable
-   does not overtake the signature;
+1. the transaction takes the instance's authority key shared, until it ends,
+   and only then reads the row of the active, enabled key, whose `kid` goes
+   into the header; a write of an issuer key holds that authority key
+   exclusive, so a disable does not overtake the signature;
 2. the record is inserted, with that `kid`, the proposed claims and the
    digest of their signing input;
 3. after all these waits, the final clock is sampled and the finalizer's
@@ -234,11 +235,9 @@ conditions of the later parts" says.
 The exchange role (Q-roles of the
 [runtime-role proposal](runtime-role-split.md)) may insert records and
 select only `id`, `issued_at` and `delivered_at`, for the bound. Its
-locks on the other authority rows of finalization are advisory and need no
-grant (the decision record, "Authority locks"); whether the issuer key is
-locked the same way is still to be settled, and a `FOR SHARE` lock of its
-row would need `UPDATE` on a column of that table that cannot change, an
-exception Q-roles would have to state. The runtime
+locks on the authority rows of finalization, the issuer key's included, are
+advisory and need no grant (the decision record, "Authority locks"), so the
+role needs no `UPDATE` for a row lock. The runtime
 role, in which the sealing loop and the forwarder run, may select records and
 update `seal_sequence` and `delivered_at`. A trigger lets `seal_sequence` be
 set where it is null, and cleared again only while `delivered_at` is null

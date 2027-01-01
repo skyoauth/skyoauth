@@ -656,7 +656,10 @@ use operator::insert_admin_credential;
 // Crate-private: `bootstrap` and `recovery` enroll an operator with the
 // creates, and `crate::admin::operator` calls them all from its audited,
 // authorized writes (S5b); tests reach them through `test_support`.
-pub use authority::{AuthorityError, AuthorityKeys, UploadedKey, read_authority};
+pub use authority::{
+    AuthorityError, AuthorityKeys, FINALIZE_DEADLINE, FINALIZE_STATEMENT_TIMEOUT, UploadedKey,
+    read_authority,
+};
 pub(crate) use authority_lock::{AuthorityScope, lock_authority_write};
 pub(crate) use grant::binding_profiles_of_source;
 pub use issuance_record::{
