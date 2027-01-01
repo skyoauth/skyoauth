@@ -69,13 +69,18 @@ impl SealTask {
     /// How often the task looks for a backlog no lease holder alerts.
     pub const HALF_BOUND_INTERVAL: Duration = Duration::from_secs(60);
 
-    /// Spawns the task on `pool` (a handle of the server's runtime pool)
-    /// and returns at once.
+    /// Spawns the task on `pool` (a handle of the server's runtime pool),
+    /// alerting at half of `bound`, the server's configured one, and
+    /// returns at once.
     ///
     /// # Panics
     ///
     /// Outside a `tokio` runtime.
-    pub fn spawn(pool: PgPool, shutdown: impl Future<Output = ()> + Send + 'static) -> Self {
+    pub fn spawn(
+        pool: PgPool,
+        bound: IssuanceBound,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
         let task = tokio::spawn(async move {
             tokio::select! {
                 biased;
@@ -84,7 +89,7 @@ impl SealTask {
                     tokio::join!(
                         seal_until_dropped(pool.clone()),
                         prune_until_dropped(pool.clone()),
-                        alert_unheld_until_dropped(pool),
+                        alert_unheld_until_dropped(pool, bound),
                     );
                 } => {}
             }
@@ -135,9 +140,7 @@ pub(super) async fn alert_unheld_backlog(pool: &PgPool, bound: &IssuanceBound) {
     }
 }
 
-async fn alert_unheld_until_dropped(pool: PgPool) {
-    // The default until the server takes a setting for the bound (WP6).
-    let bound = IssuanceBound::default();
+async fn alert_unheld_until_dropped(pool: PgPool, bound: IssuanceBound) {
     loop {
         alert_unheld_backlog(&pool, &bound).await;
         sleep(SealTask::HALF_BOUND_INTERVAL).await;

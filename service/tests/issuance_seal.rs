@@ -21,7 +21,8 @@ use skyoauth_service::{
     persistence::{
         self, PgPool,
         registry::{
-            ChainVerdict, SealError, test_support::seal_issuance_records, verify_audit_chain,
+            ChainVerdict, IssuanceBound, SealError, test_support::seal_issuance_records,
+            verify_audit_chain,
         },
     },
 };
@@ -361,7 +362,7 @@ async fn the_task_seals_a_small_batch_each_ten_seconds_and_a_full_one_at_once() 
     let (db, owner, runtime) = migrated().await;
     insert(&owner, "a", 1).await;
     let (stop, stopped) = oneshot::channel::<()>();
-    let task = SealTask::spawn(runtime.clone(), async {
+    let task = SealTask::spawn(runtime.clone(), IssuanceBound::default(), async {
         let _ = stopped.await;
     });
     assert!(waiting(&owner, 0, Duration::from_secs(5)).await);
@@ -411,7 +412,7 @@ async fn the_task_prunes_the_records_past_their_retention() {
     .await
     .unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
-    let task = SealTask::spawn(runtime.clone(), async {
+    let task = SealTask::spawn(runtime.clone(), IssuanceBound::default(), async {
         let _ = stopped.await;
     });
     let left = [("u".to_owned(), 3), ("y".to_owned(), 3)];

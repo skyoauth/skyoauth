@@ -29,7 +29,7 @@ use skyoauth_service::{
         self, ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR, DatabaseConfig, MIGRATE_URL_VAR, MigrateConfig,
         PgPool, SIGNATURE_ALGORITHMS_VAR,
         registry::{
-            self, IdentityKeyCounts, PolicyKeyCounts, RegistryError, Status,
+            self, IdentityKeyCounts, IssuanceBound, PolicyKeyCounts, RegistryError, Status,
             mirror::{
                 self, Acknowledgement, ConfiguredAlgorithms, Deployment, MirrorError, MirroredSink,
                 SyncOutcome,
@@ -424,6 +424,15 @@ async fn serve() -> Result<(), String> {
     };
     // Dropped together on every refusal below, which removes the socket.
     let listeners = (local, listener, admin);
+    // Read once: the forwarder and the sealing task alert at half of the
+    // bound issuance is refused past.
+    let issuance_bound = match IssuanceBound::from_lookup(|var| std::env::var_os(var)) {
+        Ok(bound) => bound,
+        Err(err) => {
+            pool.close().await;
+            return Err(format!("the server refuses to start: {err}"));
+        }
+    };
     // Read once: the mirror and the sink task see the same configuration.
     let sink_config = SinkConfig::from_env();
     let deployment = Deployment {
@@ -625,6 +634,7 @@ async fn serve() -> Result<(), String> {
                 sink,
                 previous,
                 mirrored_digest,
+                issuance_bound,
                 stopped(&stop),
             ) {
                 Ok(task) => {
@@ -662,7 +672,7 @@ async fn serve() -> Result<(), String> {
     }
     // The socket first, then the admin listener, then HTTP: nothing is
     // served before the checks, the mirror and the sink task's start.
-    let seal_task = SealTask::spawn(pool.clone(), stopped(&stop));
+    let seal_task = SealTask::spawn(pool.clone(), issuance_bound, stopped(&stop));
     let mut local_task = tokio::spawn(local.serve(stopped(&stop)));
     let mut admin_task = admin.map(|(admin, timeouts)| {
         let mut state =

@@ -105,9 +105,9 @@
 //! counts only. The lease holder also raises
 //! `issuance_record.backlog_half_bound` (error, every 60 seconds) while the
 //! undelivered records are at half the issuance bound
-//! ([`IssuanceBound`], its default until the server takes a setting for it),
-//! in number or in the oldest's age; a cycle that holds no lease raises
-//! none. While no lease is live, [`SealTask`](super::SealTask) raises it.
+//! ([`IssuanceBound`], as the server is configured), in number or in the
+//! oldest's age; a cycle that holds no lease raises none. While no lease is
+//! live, [`SealTask`](super::SealTask) raises it.
 
 use std::{
     fmt,
@@ -519,6 +519,13 @@ impl Forwarder {
             #[cfg(test)]
             record_faults: tests::RecordFaults::default(),
         })
+    }
+
+    /// This forwarder, alerting at half of `bound` instead of the default
+    /// one.
+    pub(super) fn issuance_bound(mut self, bound: IssuanceBound) -> Self {
+        self.settings.bound = bound;
+        self
     }
 
     /// This forwarder, draining to `previous`, the sink configured before

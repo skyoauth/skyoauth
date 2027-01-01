@@ -775,43 +775,24 @@ async fn the_writer_needs_a_sink_and_holds_the_backlog_to_its_bound() {
     .await
     .unwrap();
     tx.rollback().await.unwrap();
-    // Rows 1, 2 and the gap at 3 pass the check before the insert; the
-    // assigned id, 4, is past the third place. The insert is undone even
-    // though the caller commits.
-    let proposal = proposed("j5", fresh);
-    let mut tx = conn.begin().await.unwrap();
-    let refused = record_issuance(
-        &mut tx,
-        &NewIssuanceRecord {
-            proposed: &proposal,
-            snapshot: &snapshot,
-            kid: "key_1",
-            signing_input_sha256: &[0; 32],
-            github_run: None,
-        },
-        rows(3),
-    )
-    .await;
-    assert!(
-        matches!(refused, Err(IssuanceRecordError::Backlog(Backlog::Rows))),
-        "{refused:?}"
-    );
-    tx.commit().await.unwrap();
-    let recorded: i64 = sqlx::query_scalar("SELECT count(id) FROM issuance_record")
-        .fetch_one(&mut conn)
+    // Rows 1, 2 and the gap at 3 pass the check before the insert, which
+    // is the only one: the row is recorded with id 4.
+    let third = record(&mut conn, &proposed("j5", fresh), rows(3))
         .await
         .unwrap();
-    assert_eq!(recorded, 2);
-    // That insert took id 4 too, so the next is 5: the fifth place.
-    let fifth = record(&mut conn, &proposed("j6", fresh), rows(5))
+    assert_eq!(third, first + 3);
+    // A refusal takes no id, so refusals do not widen the gap.
+    for jti in ["j6", "j6b"] {
+        let refused = record(&mut conn, &proposed(jti, fresh), rows(4)).await;
+        assert!(
+            matches!(refused, Err(IssuanceRecordError::Backlog(Backlog::Rows))),
+            "{refused:?}"
+        );
+    }
+    let fifth = record(&mut conn, &proposed("j6c", fresh), rows(5))
         .await
         .unwrap();
     assert_eq!(fifth, first + 4);
-    let refused = record(&mut conn, &proposed("j6b", fresh), rows(5)).await;
-    assert!(
-        matches!(refused, Err(IssuanceRecordError::Backlog(Backlog::Rows))),
-        "{refused:?}"
-    );
 
     // Delivered rows no longer count.
     let mut sealing = runtime.acquire().await.unwrap();
@@ -884,9 +865,8 @@ async fn the_writer_needs_a_sink_and_holds_the_backlog_to_its_bound() {
     sqlx::query("SELECT 1").execute(&mut *tx).await.unwrap();
     tx.rollback().await.unwrap();
 
-    // An `iat` past the database's 300 seconds: the insert is refused, and
-    // its savepoint leaves the transaction usable, for the caller to roll
-    // back.
+    // An `iat` past the database's 300 seconds: the insert is refused and
+    // the transaction aborted, for the caller to roll back.
     let stale = proposed("j12", Duration::from_secs(301));
     let mut tx = conn.begin().await.unwrap();
     let refused = record_issuance(
@@ -908,7 +888,8 @@ async fn the_writer_needs_a_sink_and_holds_the_backlog_to_its_bound() {
         ),
         "{refused:?}"
     );
-    sqlx::query("SELECT 1").execute(&mut *tx).await.unwrap();
+    let aborted = sqlx::query("SELECT 1").execute(&mut *tx).await;
+    assert!(aborted.is_err(), "{aborted:?}");
     tx.rollback().await.unwrap();
     conn.close().await.unwrap();
     db.drop([owner, runtime]).await;

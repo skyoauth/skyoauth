@@ -27,6 +27,7 @@ use super::{
     config::{SinkConfig, SinkConfigError},
     forward::{ALERT_REPEAT, Forwarder, ForwarderInitError, SinkStatus},
 };
+use crate::persistence::registry::IssuanceBound;
 
 /// What the server's startup mirror did with the sink's configuration
 /// digest (S8; `docs/proposals/mirror-revision-rule.md`, O4), which decides
@@ -140,9 +141,12 @@ impl SinkTask {
         sink: SinkConfig,
         previous: Option<SinkConfig>,
         mirrored: MirroredDigest,
+        bound: IssuanceBound,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<Self, ForwarderInitError> {
-        let mut forwarder = Forwarder::new(pool, sink, false)?.recording(mirrored);
+        let mut forwarder = Forwarder::new(pool, sink, false)?
+            .recording(mirrored)
+            .issuance_bound(bound);
         if let Some(previous) = previous {
             forwarder = forwarder.previous(previous);
         }
