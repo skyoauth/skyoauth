@@ -1,8 +1,8 @@
 # Proposal: the signature issuance log (M2 WP19)
 
 Status: accepted by the owner on 2027-01-01, with every default under "For
-the owner"; parts 5a and 5b are implemented ("Part 5a and the conditions of
-the later parts", at the end). It answers
+the owner"; parts 5a, 5b and 5c are implemented ("Part 5a and the conditions
+of the later parts", at the end). It answers
 [#585](https://github.com/skyoauth/skyoauth/issues/585) and comes before the
 signer (WP5). Every choice not in a ruling or a contract is labelled
 **(pick)** and may be changed by the lead or the owner. The choices that are
@@ -134,6 +134,13 @@ complete batch for each seal event, which it deduplicates like any event
 before signing, the forwarder's framer checks it with the largest `sequence`
 and batch size, and a request whose record would not fit is refused.
 
+A row over that limit can only have been written past the writer. The
+forwarder sends it as a **stub**, MSGID `issuance` with MSG
+`{"batch_size":N,"id":I,"record_sha256":H,"seal_sequence":S}`, `H` the
+lowercase hex of the record's hash `hi`, so the digest still checks. The
+record survives at the sink only as that hash: a receiver keeps the stub and
+alerts on it.
+
 ## What this does not protect against
 
 The log **does not hold** against:
@@ -197,13 +204,11 @@ sink as not configured).
 
 **A changed sink** (amended: see condition 2 of "Part 5a and the conditions
 of the later parts"). The new sink's stream starts at the change event. The
-transaction that resets the cursor for it, after the old sink's best-effort
-drain, also:
-
-- sets `delivered_at` on the rows of the seal events the drain confirmed, and
-- clears `seal_sequence` on every other undelivered row sealed before the
-  change event, so it is sealed again and its record and a seal event reach
-  the new sink.
+old sink's best-effort drain sets `delivered_at` on the rows of each batch
+the old sink confirms, and the cursor is then reset for the new one. Every
+other undelivered row sealed before the change event is then behind the
+cursor, so the sealer seals it again and its record and a seal event reach
+the new sink.
 
 A restart at any point therefore finds no skipped seal marked delivered.
 Delivered rows are not sent again.
@@ -365,13 +370,34 @@ a failure worth retrying is tried again after a second, and any other, or
 the fifth in a row, raises `issuance_record.seal_failed` and is tried again
 after 10 seconds. The sealer locks its records before the audit chain's
 head, so the later parts must not lock records while they hold the head.
-Until part 5c the forwarder sends a seal event without its records
-(condition 4 keeps that from production). Seal events do not follow `id`
+Seal events do not follow `id`
 order: concurrent sealers append their batches in either order, and a record
 committed late is sealed after records of larger `id`s; only the records of
 one batch are in `id` order. In a `UTF8` database, which the schema
 requires, every row the `CHECK`s of `0022` admit has a canonical JSON, so
 none can block the batch it is in.
+
+**Part 5c** (implemented) is delivery. The forwarder sends a seal event's
+records before it, in `id` order, on one connection; records count toward the
+batch's 500 messages and 1 MiB, and a group is never split. The transaction
+that advances the cursor marks the records framed, and each batch of a
+handover's drain marks its own under the live lease. The sealer takes, before
+the unsealed rows, the undelivered rows whose `seal_sequence` is at or below
+the cursor's `acked_sequence` (migration `0023` indexes them): those a sink
+change skipped, those of an event a forwarder older than this part sent
+without them, and those past a group's 100. No step of the reset clears a
+seal. The forwarder alerts (the conditions below, as settled):
+
+- a group whose digest is not its event's, or with more than 100 records
+  (`issuance_record.seal_mismatch`, with the event's `sequence`, the records
+  framed and the stubs; the event carries no count of its own), and sends it;
+- a record without a frame (`issuance_record.unframeable`), which goes as a
+  stub and counts as delivered: left undelivered it would be sealed again
+  for ever and its age would stop issuance. It is pruned like any delivered
+  row, and the sink then holds only its hash;
+- the number and age of the undelivered rows with
+  `audit_sink.delivery_failed`, and `issuance_record.delivery_stale` while
+  the cursor advances and the oldest is more than 5 minutes old.
 
 **Conditions of the later parts** (lead, with the owner's acceptance):
 
@@ -381,13 +407,13 @@ none can block the batch it is in.
 2. At a sink change the reset does not clear every undelivered seal.
    Instead, the undelivered rows whose `seal_sequence` is at or below the
    cursor's `acked_sequence` may be sealed again, in batches of 100; the
-   old sink's drain passes its confirmed position to the reset, and each
-   seal group is written on one connection (5c).
+   old sink's drain marks the rows it confirmed, batch by batch (one update
+   at the reset could outlast its statement timeout and fail it for ever),
+   and each seal group is written on one connection (5c).
 3. The forwarder sends all the rows of a seal in `id` order and then the
-   event. On a mismatch (a missing row, a count that differs) it alerts
-   with the sequence and both counts and never stalls; a row it cannot
-   frame goes as a stub of its `id` and record hash; `delivered_at` is set
-   only on the rows actually framed (5c).
+   event. On a mismatch it alerts and never stalls; a row it cannot frame
+   goes as a stub of its `id` and record hash; `delivered_at` is set only
+   on the rows actually framed, a stub's included (5c).
 4. No production record is inserted until sealing and delivery are in and
    every forwarder older than them has drained.
 5. Alerts: the oldest undelivered row some minutes old while the cursor

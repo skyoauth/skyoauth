@@ -1266,7 +1266,7 @@ impl From<sqlx::Error> for RegistryError {
 impl RegistryError {
     /// The SQLSTATE of the database error wrapped by
     /// [`RegistryError::Retry`] or [`RegistryError::Other`].
-    fn sqlstate(&self) -> Option<Cow<'_, str>> {
+    pub(crate) fn sqlstate(&self) -> Option<Cow<'_, str>> {
         match self {
             Self::Retry(error) | Self::Other(error) => error.as_database_error()?.code(),
             _ => None,

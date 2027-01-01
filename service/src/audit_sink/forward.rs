@@ -58,6 +58,19 @@
 //! early close or reset leaves it, and the batch is sent again. Delivery is
 //! at least once, in order within one connection.
 //!
+//! # Issuance records
+//!
+//! An `issuance_record.seal` event goes with the records it sealed
+//! (`docs/proposals/issuance-log.md`, "Delivery and tamper detection"):
+//! their `issuance` frames in `id` order, then the event, on one
+//! connection. Records count toward the batch's limits, and a group that
+//! does not fit ends the batch before it; a batch with nothing yet takes it
+//! whole. The records are marked delivered in the transaction that advances
+//! the cursor past their event. A record without an `issuance` frame goes as
+//! a stub of its `id` and hash (`issuance_record.unframeable`), and a group
+//! whose digest is not its event's, or with more records than a seal's, is
+//! sent as read (`issuance_record.seal_mismatch`): neither stalls.
+//!
 //! # Stalls
 //!
 //! A stored event the envelope cannot encode, or whose frame would exceed
@@ -83,7 +96,13 @@
 //! and the failure count). The [`SinkTask`](super::SinkTask) adds
 //! `audit_sink.stop_timeout`, `audit_sink.task_failed` and, for a partial
 //! or invalid configuration (no forwarder then),
-//! `audit_sink.config_invalid`.
+//! `audit_sink.config_invalid`. Of the issuance records:
+//! `audit_sink.delivery_failed` carries the number and the age of the
+//! undelivered ones, `issuance_record.delivery_stale` (warn, every 60
+//! seconds) names them while the cursor advances and the oldest is more than
+//! 5 minutes old, and `issuance_record.unframeable` and
+//! `issuance_record.seal_mismatch` carry the seal event's `sequence` and
+//! counts only.
 
 use std::{
     fmt,
@@ -92,7 +111,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use tokio::{
     io::AsyncWriteExt as _,
     sync::watch,
@@ -109,11 +128,17 @@ use super::{
 };
 use crate::ids::RandomIds;
 use crate::persistence::registry::{
-    AuditEvent, first_oversized_event,
+    AuditEvent, Delivered, SEAL_BATCH, SealedRecord, Undelivered, batch_digest,
+    first_oversized_event,
     mirror::{self, MirrorError, Recorded, Validation},
-    read_events_after,
+    read_events_after, read_sealed_records, record_hash, undelivered_records,
 };
 
+/// The action of the events whose issuance records go with them.
+const SEAL_ACTION: &str = "issuance_record.seal";
+
+#[cfg(test)]
+mod delivery_tests;
 mod handover;
 
 /// How often a standing condition is logged again: the forwarder's
@@ -124,8 +149,11 @@ pub(super) const ALERT_REPEAT: Duration = Duration::from_secs(60);
 /// The forwarder's limits and deadlines (all picks of the proposal).
 #[derive(Debug, Clone, Copy)]
 struct Settings {
-    /// Events per batch.
+    /// Messages per batch: events, and the issuance records sent with them.
     batch_events: i64,
+    /// An undelivered issuance record older than this is alerted while the
+    /// cursor advances.
+    stale_after: Duration,
     /// Frame bytes per batch.
     batch_bytes: usize,
     /// The whole cycle, started before the lease acquire is sent.
@@ -163,6 +191,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             batch_events: 500,
+            stale_after: Duration::from_secs(300),
             batch_bytes: 1024 * 1024,
             batch_total: Duration::from_secs(60),
             connect: validate::CONNECT_DEADLINE,
@@ -371,6 +400,8 @@ pub struct Forwarder {
     /// When the outage's head line was last logged; `None` outside an
     /// outage.
     outage_logged: Option<Instant>,
+    /// When the stale issuance records were last logged.
+    stale_logged: Option<Instant>,
     /// Whether, and how, [`validate_then_run`](Self::validate_then_run)
     /// records its validations in the policy row (S8): what the startup
     /// mirror did with this sink's digest. `None` records nothing.
@@ -462,6 +493,7 @@ impl Forwarder {
             status: watch::Sender::new(SinkStatus::configured(validated)),
             standing: None,
             outage_logged: None,
+            stale_logged: None,
             recording: None,
             kept: None,
             previous: None,
@@ -769,7 +801,7 @@ impl Forwarder {
             Ok(cycle) => cycle,
             Err(_) => {
                 let cycle = Cycle::Failed(StepKind::Timeout);
-                self.delivery_failed(StepKind::Timeout, None);
+                self.delivery_failed(StepKind::Timeout, None).await;
                 cycle
             }
         };
@@ -803,7 +835,11 @@ impl Forwarder {
         let heartbeat = (Instant::now() >= self.next_heartbeat)
             .then(|| frame::heartbeat(head.sequence, head.hash.as_ref(), SystemTime::now()));
 
-        let Page { events, oversized } = match self.read(acked, head.sequence).await {
+        let Page {
+            events,
+            oversized,
+            batch,
+        } = match self.read(acked, head.sequence).await {
             Ok(page) => page,
             Err(error) => return self.store(&error, "read"),
         };
@@ -836,10 +872,12 @@ impl Forwarder {
 
         let Batch {
             mut frames,
+            events: sent,
             last,
             stall,
-        } = self.frames(&events, oversized);
-        let Some(last) = last else {
+            delivered,
+        } = batch;
+        let Some((last_sequence, last_hash)) = last else {
             let (sequence, reason) = stall.expect("a batch without a frame stalled");
             let stalled = Cycle::Stalled { sequence, reason };
             // Recorded before the heartbeat: a sink that is down must not
@@ -853,7 +891,6 @@ impl Forwarder {
         };
         self.standing = None;
 
-        let sent = frames.len();
         let beats = heartbeat.is_some();
         frames.extend(heartbeat);
         if let Err(step) = deliver(
@@ -865,7 +902,7 @@ impl Forwarder {
         )
         .await
         {
-            self.delivery_failed(step, Some(head));
+            self.delivery_failed(step, Some(head)).await;
             return Cycle::Failed(step);
         }
         if beats {
@@ -876,24 +913,26 @@ impl Forwarder {
             &self.pool,
             &self.holder,
             acked.sequence,
-            last.sequence,
-            &last.hash,
+            last_sequence,
+            &last_hash,
+            &delivered,
         )
         .await
         {
             Ok(true) => {
                 self.status
-                    .send_modify(|status| status.confirmed(last.sequence, head.sequence));
+                    .send_modify(|status| status.confirmed(last_sequence, head.sequence));
+                self.alert_stale().await;
                 Cycle::Forwarded {
-                    through: last.sequence,
+                    through: last_sequence,
                     events: sent,
-                    caught_up: last.sequence >= head.sequence,
+                    caught_up: last_sequence >= head.sequence,
                 }
             }
             Ok(false) => {
                 tracing::warn!(
                     alert = "audit_sink.lease_lost",
-                    sequence = last.sequence,
+                    sequence = last_sequence,
                     "audit sink: the batch was confirmed but the cursor did not advance"
                 );
                 Cycle::LeaseLost
@@ -924,20 +963,20 @@ impl Forwarder {
                 cycle
             }
             Err(step) => {
-                self.delivery_failed(step, Some(head));
+                self.delivery_failed(step, Some(head)).await;
                 Cycle::Failed(step)
             }
         }
     }
 
-    /// Up to a batch of events after `acked` and at most `bound` (the chain
-    /// head the acquire returned), in one short transaction, with plain
-    /// reads. Each row of the batch is first sized in SQL
-    /// ([`first_oversized_event`]): the read stops before the first row
-    /// whose stored content alone exceeds the frame limit, which is not
-    /// fetched, and reports its `sequence`.
+    /// The batch after `acked`: up to a batch of events at most `bound` (the
+    /// chain head the acquire returned) and the issuance records of the seal
+    /// events among them, in one short transaction, with plain reads. Each
+    /// row of the page is first sized in SQL ([`first_oversized_event`]):
+    /// the read stops before the first row whose stored content alone
+    /// exceeds the frame limit, which is not fetched, and reports its
+    /// `sequence`.
     async fn read(&self, acked: Acked, bound: i64) -> Result<Page, StoreError> {
-        let unreadable = |_| StoreError { sqlstate: None };
         let mut transaction = cursor::begin(&self.pool, self.settings.timeouts).await?;
         let oversized = first_oversized_event(
             &mut transaction,
@@ -946,34 +985,42 @@ impl Forwarder {
             self.settings.batch_events,
             MAX_ROW_BYTES,
         )
-        .await
-        .map_err(unreadable)?;
+        .await?;
         let events = read_events_after(
             &mut transaction,
             acked.sequence,
             oversized.map_or(bound, |sequence| sequence - 1),
             self.settings.batch_events,
         )
-        .await
-        .map_err(unreadable)?;
+        .await?;
+        let batch = self.batch(&mut transaction, &events, oversized).await?;
         transaction.commit().await?;
-        Ok(Page { events, oversized })
+        Ok(Page {
+            events,
+            oversized,
+            batch,
+        })
     }
 
     /// The frames of the batch, in order: up to the first event that
     /// cannot be framed (or, after the events read, the `oversized` one
-    /// the read did not fetch) and within the batch's byte limit, at
-    /// least one frame when the first event can be framed (see
-    /// [`Batch`]).
-    fn frames<'a>(
+    /// the read did not fetch) and within the batch's limits, at least one
+    /// event when the first one can be framed (see [`Batch`]). A seal
+    /// event comes after its records' frames, all of them in this batch or
+    /// none.
+    async fn batch(
         &self,
-        events: &'a [Result<AuditEvent, i64>],
+        connection: &mut PgConnection,
+        events: &[Result<AuditEvent, i64>],
         oversized: Option<i64>,
-    ) -> Batch<'a> {
+    ) -> Result<Batch, StoreError> {
+        let limit = usize::try_from(self.settings.batch_events).unwrap_or(usize::MAX);
         let mut batch = Batch {
             frames: Vec::new(),
+            events: 0,
             last: None,
             stall: None,
+            delivered: Vec::new(),
         };
         let mut bytes = 0;
         for event in events {
@@ -981,25 +1028,43 @@ impl Forwarder {
                 Ok(event) => event,
                 Err(sequence) => {
                     batch.stall = Some((*sequence, FrameError::Unencodable));
-                    return batch;
+                    return Ok(batch);
                 }
             };
             let frame = match frame::frame(event) {
                 Ok(frame) => frame,
                 Err(reason) => {
                     batch.stall = Some((event.sequence, reason));
-                    return batch;
+                    return Ok(batch);
                 }
             };
-            if !batch.frames.is_empty() && bytes + frame.len() > self.settings.batch_bytes {
-                return batch;
+            // A group past a full batch is not read.
+            if !batch.frames.is_empty() && batch.frames.len() >= limit {
+                return Ok(batch);
             }
-            bytes += frame.len();
+            let group = if event.action == SEAL_ACTION {
+                let records = read_sealed_records(connection, event.sequence).await?;
+                Some(seal_group(event, records))
+            } else {
+                None
+            };
+            let (records, delivered) = group.unwrap_or_default();
+            let size = frame.len() + records.iter().map(Vec::len).sum::<usize>();
+            if !batch.frames.is_empty()
+                && (batch.frames.len() + records.len() >= limit
+                    || bytes + size > self.settings.batch_bytes)
+            {
+                return Ok(batch);
+            }
+            bytes += size;
+            batch.frames.extend(records);
             batch.frames.push(frame);
-            batch.last = Some(event);
+            batch.events += 1;
+            batch.last = Some((event.sequence, event.hash));
+            batch.delivered.extend(delivered);
         }
         batch.stall = oversized.map(|sequence| (sequence, FrameError::TooLarge));
-        batch
+        Ok(batch)
     }
 
     /// Logs a standing condition at its start and every `repeat` after.
@@ -1036,14 +1101,17 @@ impl Forwarder {
 
     /// A failed batch: counts it, logs it, and logs the chain head at the
     /// first failure of an outage and every `repeat` during it.
-    fn delivery_failed(&mut self, step: StepKind, head: Option<Bound>) {
+    async fn delivery_failed(&mut self, step: StepKind, head: Option<Bound>) {
         self.status.send_modify(SinkStatus::failed);
         let status = self.status();
+        let undelivered = self.undelivered().await;
         tracing::error!(
             alert = "audit_sink.delivery_failed",
             step = step.as_str(),
             lag_events = status.lag_events,
             lag_seconds = status.lag_seconds,
+            undelivered_records = undelivered.map(|records| records.records),
+            undelivered_seconds = undelivered.map(|records| records.oldest.as_secs()),
             consecutive_failures = status.consecutive_failures,
             "audit sink delivery failed"
         );
@@ -1060,6 +1128,42 @@ impl Forwarder {
                 "audit sink outage: the database audit chain head"
             );
         }
+    }
+
+    /// The undelivered issuance records; `None` when there is none, or the
+    /// read failed (the failure being reported is then the news).
+    async fn undelivered(&self) -> Option<Undelivered> {
+        let mut transaction = cursor::begin(&self.pool, self.settings.timeouts)
+            .await
+            .ok()?;
+        let undelivered = undelivered_records(&mut transaction).await.ok()?;
+        transaction.commit().await.ok()?;
+        undelivered
+    }
+
+    /// After the cursor advanced: alerts issuance records that stay
+    /// undelivered behind it, at their first sight and every `repeat`.
+    async fn alert_stale(&mut self) {
+        let now = Instant::now();
+        if self
+            .stale_logged
+            .is_some_and(|at| now.duration_since(at) < self.settings.repeat)
+        {
+            return;
+        }
+        let Some(undelivered) = self.undelivered().await else {
+            return;
+        };
+        if undelivered.oldest <= self.settings.stale_after {
+            return;
+        }
+        self.stale_logged = Some(now);
+        tracing::warn!(
+            alert = "issuance_record.delivery_stale",
+            undelivered_records = undelivered.records,
+            undelivered_seconds = undelivered.oldest.as_secs(),
+            "audit sink: the cursor advances and issuance records stay undelivered"
+        );
     }
 
     fn store(&mut self, error: &StoreError, step: &'static str) -> Cycle {
@@ -1083,6 +1187,58 @@ fn store_failed(error: &StoreError, step: &'static str) {
 /// least once in its frame.
 const MAX_ROW_BYTES: i64 = frame::MAX_FRAME as i64;
 
+/// The frames of a seal's records, in `id` order, and what to mark once
+/// they are delivered. A record without an `issuance` frame goes as a stub
+/// of its `id` and hash and counts as delivered: left undelivered it would
+/// be sealed again for ever, and its age would stop issuance. The events'
+/// digest is checked over the records read; neither check stalls.
+fn seal_group(event: &AuditEvent, records: Vec<SealedRecord>) -> (Vec<Vec<u8>>, Option<Delivered>) {
+    let sequence = event.sequence;
+    let more = i64::try_from(records.len()).is_ok_and(|count| count > SEAL_BATCH);
+    let records = &records[..records.len() - usize::from(more)];
+    let count = i64::try_from(records.len()).unwrap_or(SEAL_BATCH);
+    let mut frames = Vec::with_capacity(records.len() + 1);
+    let mut hashes = Vec::with_capacity(records.len());
+    let mut stubbed = 0;
+    for record in records {
+        let hash = record.json.as_deref().map(record_hash);
+        let framed = record
+            .json
+            .as_deref()
+            .and_then(|json| frame::issuance_frame(json, record.issued_at, sequence, count).ok());
+        frames.push(framed.unwrap_or_else(|| {
+            stubbed += 1;
+            frame::issuance_stub_frame(record.id, hash.as_ref(), event.timestamp, sequence, count)
+        }));
+        hashes.extend(hash);
+    }
+    if stubbed > 0 {
+        tracing::error!(
+            alert = "issuance_record.unframeable",
+            sequence,
+            stubbed,
+            "audit sink: issuance records without a frame are sent as their hashes only"
+        );
+    }
+    let matches =
+        !more && hashes.len() == records.len() && batch_digest(&hashes) == event.object_id;
+    if !matches {
+        tracing::error!(
+            alert = "issuance_record.seal_mismatch",
+            sequence,
+            records = count,
+            stubbed,
+            more_than_a_seal = more,
+            "audit sink: the records of a seal event are not the ones it sealed"
+        );
+    }
+    let delivered = (!records.is_empty()).then(|| Delivered {
+        seal_sequence: sequence,
+        ids: records.iter().map(|record| record.id).collect(),
+    });
+    (frames, delivered)
+}
+
 /// What one read returned.
 struct Page {
     /// The events read, in order: each one, or the `sequence` of a row the
@@ -1091,15 +1247,23 @@ struct Page {
     /// The `sequence` of the row after the last one read whose stored
     /// content exceeds the frame limit; not fetched.
     oversized: Option<i64>,
+    /// The frames built from them.
+    batch: Batch,
 }
 
 /// The frames of one batch.
-struct Batch<'a> {
+struct Batch {
+    /// Events, each seal event after its records' frames.
     frames: Vec<Vec<u8>>,
-    /// The last event framed; `None` when the first event cannot be.
-    last: Option<&'a AuditEvent>,
+    /// The number of events framed.
+    events: usize,
+    /// The last event framed, by `sequence` and `hash`; `None` when the
+    /// first event cannot be.
+    last: Option<(i64, [u8; 32])>,
     /// The first event that cannot be framed, by `sequence`, and why.
     stall: Option<(i64, FrameError)>,
+    /// The issuance records the batch carries.
+    delivered: Vec<Delivered>,
 }
 
 /// Sends one batch on a connection of its own and confirms it (see the
@@ -1924,7 +2088,7 @@ mod tests {
         let second = append(pool, "success").await;
         // Without the lease.
         assert!(
-            !cursor::advance(pool, holder, 0, 1, &first.hash)
+            !cursor::advance(pool, holder, 0, 1, &first.hash, &[])
                 .await
                 .unwrap()
         );
@@ -1948,7 +2112,7 @@ mod tests {
         );
         // From a position the cursor is not at.
         assert!(
-            !cursor::advance(pool, holder, 1, 2, &second.hash)
+            !cursor::advance(pool, holder, 1, 2, &second.hash, &[])
                 .await
                 .unwrap()
         );
@@ -1959,7 +2123,7 @@ mod tests {
         )
         .await;
         assert!(
-            !cursor::advance(pool, holder, 0, 1, &first.hash)
+            !cursor::advance(pool, holder, 0, 1, &first.hash, &[])
                 .await
                 .unwrap()
         );
@@ -1972,7 +2136,7 @@ mod tests {
         )
         .await;
         assert!(
-            !cursor::advance(pool, holder, 0, 1, &first.hash)
+            !cursor::advance(pool, holder, 0, 1, &first.hash, &[])
                 .await
                 .unwrap()
         );
@@ -1980,13 +2144,13 @@ mod tests {
         // After the policy row's digest changed.
         policy(pool, Some([9; 32])).await;
         assert!(
-            !cursor::advance(pool, holder, 0, 1, &first.hash)
+            !cursor::advance(pool, holder, 0, 1, &first.hash, &[])
                 .await
                 .unwrap()
         );
         policy(pool, Some(holder.digest)).await;
         assert!(
-            cursor::advance(pool, holder, 0, 1, &first.hash)
+            cursor::advance(pool, holder, 0, 1, &first.hash, &[])
                 .await
                 .unwrap()
         );
@@ -2007,7 +2171,7 @@ mod tests {
             )
         );
         // The monotonic trigger refuses a cursor past the head.
-        let error = cursor::advance(pool, holder, 1, 3, &second.hash)
+        let error = cursor::advance(pool, holder, 1, 3, &second.hash, &[])
             .await
             .unwrap_err();
         assert_eq!(error.sqlstate.as_deref(), Some("SK001"));
@@ -2423,14 +2587,18 @@ mod tests {
         let mut forwarder = forwarder(&runtime, &fixture, acceptor.address, quick());
         policy(db.pool(), Some(forwarder.holder.digest)).await;
         append(db.pool(), "success").await;
+        super::delivery_tests::insert(db.pool(), "a", 1, "'https://api.example'").await;
+        // The sealer and the delivery mark run under the role too.
+        super::delivery_tests::seal(&runtime).await;
         assert_eq!(
             forwarder.run_once().await,
             Cycle::Forwarded {
-                through: 1,
-                events: 1,
+                through: 2,
+                events: 2,
                 caught_up: true
             }
         );
+        assert_eq!(super::delivery_tests::delivered(db.pool()).await, ["a1"]);
         forwarder.release().await;
         assert_eq!(cursor_row(db.pool()).await.lease_owner, None);
         // No INSERT or DELETE: the privilege refuses before any trigger.

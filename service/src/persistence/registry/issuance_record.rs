@@ -1,9 +1,9 @@
 //! The signature issuance record (M2 WP19, part 5a;
 //! `docs/proposals/issuance-log.md`; `0022`): [`record_issuance`] inserts
 //! the record of one token in the finalize transaction that signs it,
-//! before the token is signed. Nothing calls it yet: the token route and
-//! the forwarder's delivery are later parts, and no production record may be
-//! inserted before sealing (`issuance_seal`, which exists) and delivery do.
+//! before the token is signed. Nothing calls it yet: the token route is a
+//! later part, and no production record may be inserted until every
+//! forwarder has sealing (`issuance_seal`) and delivery.
 //!
 //! # The record
 //!
@@ -354,7 +354,7 @@ fn microseconds(seconds: &Seconds, field: &'static str) -> Result<i64, IssuanceR
 }
 
 /// The time `microseconds` since the epoch, which [`microseconds`] bounded.
-fn time_of(microseconds: i64) -> SystemTime {
+pub(super) fn time_of(microseconds: i64) -> SystemTime {
     let offset = Duration::from_micros(microseconds.unsigned_abs());
     if microseconds < 0 {
         UNIX_EPOCH - offset

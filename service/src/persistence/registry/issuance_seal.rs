@@ -6,9 +6,17 @@
 //!
 //! # The batch
 //!
-//! Up to [`SEAL_BATCH`] committed records without a `seal_sequence`, the
-//! smallest `id`s first, locked `FOR UPDATE SKIP LOCKED`: replicas sealing
-//! at once take different rows.
+//! Up to [`SEAL_BATCH`] committed records, locked `FOR UPDATE SKIP LOCKED`:
+//! replicas sealing at once take different rows. Two kinds wait:
+//!
+//! - records the sink's cursor passed without delivering them
+//!   (`delivered_at IS NULL` and `seal_sequence` at or below
+//!   `audit_sink_cursor.acked_sequence`), taken first and sealed again. The
+//!   forwarder marks what it sends delivered with the cursor's advance, so
+//!   such a record exists only where a sink change skipped its seal event,
+//!   a forwarder older than part 5c sent that event without its records, or
+//!   a seal named more records than one group carries;
+//! - records without a `seal_sequence`, the smallest `id`s first.
 //!
 //! The transaction is `READ COMMITTED` whatever the database's default, and
 //! takes the record rows `FOR UPDATE` before the audit chain's head, which
@@ -49,19 +57,54 @@ use crate::ids::{IdError, IdGenerator, IdKind};
 /// The domain of a batch's digest, its NUL included.
 const DIGEST_PREFIX: &[u8] = b"skyoauth.issuance.v1\0";
 
-/// How many records wait, counted up to `$1`, without locking them.
-const WAITING: &str = "SELECT count(*) FROM \
-     (SELECT FROM issuance_record WHERE seal_sequence IS NULL LIMIT $1) AS waiting";
-
-/// The next batch, at most `$1` rows. Times are read as microseconds since
-/// the Unix epoch.
-const BATCH: &str = "SELECT id, \
-         (extract(epoch FROM issued_at) * 1000000)::bigint AS issued_at, \
+/// A record's columns as [`record_json`] reads them, times as microseconds
+/// since the Unix epoch.
+macro_rules! record_columns {
+    () => {
+        "id, (extract(epoch FROM issued_at) * 1000000)::bigint AS issued_at, \
          (extract(epoch FROM expires_at) * 1000000)::bigint AS expires_at, \
          kid, jti, tenant_id, grant_id, mode, sub, act_sub, audience, policy_revision_id, \
-         signing_input_sha256, github_run_id, github_run_attempt \
-     FROM issuance_record WHERE seal_sequence IS NULL \
-     ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED";
+         signing_input_sha256, github_run_id, github_run_attempt"
+    };
+}
+pub(super) use record_columns;
+
+/// A sealed record the sink's cursor passed and that is not delivered.
+macro_rules! passed {
+    () => {
+        "delivered_at IS NULL \
+         AND seal_sequence <= (SELECT acked_sequence FROM audit_sink_cursor)"
+    };
+}
+
+/// How many records wait, each kind counted up to `$1`, without locking
+/// them. The records passed are ordered as [`PASSED`] takes them: unordered,
+/// the planner, which does not know the cursor's value, reads another index
+/// of the undelivered rows and filters the whole backlog.
+pub(crate) const WAITING: &str = concat!(
+    "SELECT count(*) FROM ( \
+         (SELECT FROM issuance_record WHERE seal_sequence IS NULL LIMIT $1) \
+         UNION ALL (SELECT FROM issuance_record WHERE ",
+    passed!(),
+    " ORDER BY seal_sequence, id LIMIT $1)) AS waiting"
+);
+
+/// The records to seal again, at most `$1`.
+pub(crate) const PASSED: &str = concat!(
+    "SELECT ",
+    record_columns!(),
+    " FROM issuance_record WHERE ",
+    passed!(),
+    " ORDER BY seal_sequence, id LIMIT $1 FOR UPDATE SKIP LOCKED"
+);
+
+/// The next records never sealed, at most `$1`.
+const UNSEALED: &str = concat!(
+    "SELECT ",
+    record_columns!(),
+    " FROM issuance_record WHERE seal_sequence IS NULL \
+     ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED"
+);
 
 const SEAL: &str = "UPDATE issuance_record SET seal_sequence = $1 WHERE id = ANY($2)";
 
@@ -146,31 +189,40 @@ pub(crate) async fn seal_issuance_records(
             return Ok(None);
         }
     }
-    let rows = sqlx::query(BATCH)
+    let mut rows = sqlx::query(PASSED)
         .bind(SEAL_BATCH)
         .fetch_all(&mut *transaction)
         .await?;
+    let room = SEAL_BATCH - i64::try_from(rows.len()).unwrap_or(SEAL_BATCH);
+    rows.extend(
+        sqlx::query(UNSEALED)
+            .bind(room)
+            .fetch_all(&mut *transaction)
+            .await?,
+    );
     let count = i64::try_from(rows.len()).unwrap_or(SEAL_BATCH);
     if count == 0 || count < at_least {
         transaction.rollback().await?;
         return Ok(None);
     }
-    let mut hasher = Sha256::new();
-    hasher.update(DIGEST_PREFIX);
-    let mut sealed = Vec::with_capacity(rows.len());
+    let mut records = Vec::with_capacity(rows.len());
     for row in &rows {
         let (id, json) = record_json(row)?;
-        hasher.update(Sha256::digest(json.as_bytes()));
-        sealed.push(id);
+        records.push((id, json.ok_or_else(unreadable)?));
     }
-    let digest: [u8; 32] = hasher.finalize().into();
+    // The digest takes the records in `id` order.
+    records.sort_unstable_by_key(|(id, _)| *id);
+    let (sealed, hashes): (Vec<i64>, Vec<[u8; 32]>) = records
+        .iter()
+        .map(|(id, json)| (*id, record_hash(json)))
+        .unzip();
     let event = NewAuditEvent {
         id: ids.new_id(IdKind::AuditEvent).map_err(SealError::Id)?,
         tenant_id: None,
         timestamp: SystemTime::now(),
         actor: AuditActor::System,
         action: "issuance_record.seal".into(),
-        object_id: crate::audit_sink::hex(&digest),
+        object_id: batch_digest(&hashes),
         previous_revision: None,
         new_revision: None,
         outcome: "success".into(),
@@ -185,8 +237,25 @@ pub(crate) async fn seal_issuance_records(
     Ok(Some(count))
 }
 
-/// The `id` and canonical JSON of a row of [`BATCH`].
-fn record_json(row: &PgRow) -> Result<(i64, String), sqlx::Error> {
+/// A record's hash: the SHA-256 of its canonical JSON.
+pub(crate) fn record_hash(json: &str) -> [u8; 32] {
+    Sha256::digest(json.as_bytes()).into()
+}
+
+/// A batch's digest, the seal event's `object_id`, over its records' hashes
+/// in `id` order.
+pub(crate) fn batch_digest(hashes: &[[u8; 32]]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(DIGEST_PREFIX);
+    for hash in hashes {
+        hasher.update(hash);
+    }
+    crate::audit_sink::hex(&hasher.finalize())
+}
+
+/// The `id` of a row of [`record_columns`] and its canonical JSON, `None`
+/// for a row that has none.
+pub(super) fn record_json(row: &PgRow) -> Result<(i64, Option<String>), sqlx::Error> {
     let id: i64 = row.try_get("id")?;
     let signing_input: Vec<u8> = row.try_get("signing_input_sha256")?;
     let signing_input = <[u8; 32]>::try_from(signing_input).map_err(|_| unreadable())?;
@@ -213,8 +282,7 @@ fn record_json(row: &PgRow) -> Result<(i64, String), sqlx::Error> {
         policy_revision_id: row.try_get("policy_revision_id")?,
         signing_input_sha256: &signing_input,
         github_run,
-    })
-    .ok_or_else(unreadable)?;
+    });
     Ok((id, json))
 }
 
