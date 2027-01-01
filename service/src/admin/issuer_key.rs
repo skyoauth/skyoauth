@@ -25,9 +25,9 @@
 //! (the decision record, "Authority locks") before its first lock on a row
 //! the exchange reads, so it waits for the exchanges that hold the key
 //! shared, and new ones wait for it: no issuance signs with a key while a
-//! write changes it. For that wait its transaction's `lock_timeout` and
+//! write changes it. For that wait alone its transaction's `lock_timeout` and
 //! `statement_timeout` are raised to [`KEY_WAIT_FLOOR`] where they are
-//! shorter.
+//! shorter or unset.
 //!
 //! # The audit sink (IR-053)
 //!
@@ -81,15 +81,17 @@ use crate::trust::write::in_savepoint;
 /// that leaves verifiers less than the 420 s.
 pub const PUBLICATION_WAIT: Duration = Duration::from_secs(450);
 
-/// The least `lock_timeout` and `statement_timeout` of a key's write: longer
-/// than a finalize transaction may take, so that a disable or a promotion is
-/// not given up while it waits for the exchanges admitted before it.
+/// The least `lock_timeout` and `statement_timeout` under which a key's write
+/// waits for the instance's authority key: longer than a finalize transaction
+/// may take, so that a disable or a promotion is not given up while it waits
+/// for the exchanges admitted before it.
 pub const KEY_WAIT_FLOOR: Duration = Duration::from_secs(5);
 
 /// Raises the transaction's `lock_timeout` and `statement_timeout` to `$1`
-/// milliseconds where they are shorter or unset (0); a longer one stays. The
-/// settings are read as `admin_http::write`'s are, without a relation lock.
-const FLOOR_TIMEOUTS: &str = "SELECT \
+/// milliseconds where they are shorter or unset (0), a longer one staying,
+/// and returns the values they had, in milliseconds. The settings are read as
+/// `admin_http::write`'s are, without a relation lock.
+const FLOOR_TIMEOUTS: &str = "SELECT l.setting, s.setting, \
        pg_catalog.set_config('lock_timeout', \
          (CASE WHEN l.setting::bigint = 0 THEN $1::bigint \
                ELSE greatest(l.setting::bigint, $1::bigint) END)::text || 'ms', true), \
@@ -100,18 +102,31 @@ const FLOOR_TIMEOUTS: &str = "SELECT \
      WHERE l.name = 'lock_timeout' AND l.unit = 'ms' \
        AND s.name = 'statement_timeout' AND s.unit = 'ms'";
 
+/// Sets the transaction's `lock_timeout` to `$1` and `statement_timeout` to
+/// `$2`, both in milliseconds.
+const RESTORE_TIMEOUTS: &str = "SELECT \
+       pg_catalog.set_config('lock_timeout', $1 || 'ms', true), \
+       pg_catalog.set_config('statement_timeout', $2 || 'ms', true)";
+
 /// Takes the instance's authority key for the rest of the transaction (see
-/// the module docs, "Against the exchange").
+/// the module docs, "Against the exchange"). The timeouts are raised for that
+/// wait only: the write's later waits keep the caller's bounds.
 async fn lock_key_write(
     transaction: &mut Transaction<'_, Postgres>,
 ) -> Result<(), AdminWriteError> {
     let floor = i64::try_from(KEY_WAIT_FLOOR.as_millis()).unwrap_or(i64::MAX);
     // One row, or the settings' unit is not `ms` and nothing is bounded.
-    sqlx::query(FLOOR_TIMEOUTS)
+    let (lock_timeout, statement_timeout): (String, String) = sqlx::query_as(FLOOR_TIMEOUTS)
         .bind(floor)
         .fetch_one(&mut **transaction)
         .await?;
     lock_authority_write(transaction, AuthorityScope::Instance).await?;
+    // A failed wait needs no restore: the write's savepoint rolls back.
+    sqlx::query(RESTORE_TIMEOUTS)
+        .bind(lock_timeout)
+        .bind(statement_timeout)
+        .execute(&mut **transaction)
+        .await?;
     Ok(())
 }
 

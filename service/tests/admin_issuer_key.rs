@@ -766,20 +766,26 @@ async fn a_write_of_a_key_waits_for_the_exchanges_in_progress() {
     db.drop([pool]).await;
 }
 
-/// A write of a key raises a shorter or unset `lock_timeout` and
-/// `statement_timeout` to [`KEY_WAIT_FLOOR`], and keeps a longer one.
+/// A write of a key waits for the instance's authority key under at least
+/// [`KEY_WAIT_FLOOR`]: a shorter `lock_timeout` or `statement_timeout` is
+/// raised for that wait and restored after it, a longer one stays, and an
+/// unset one is bounded.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
-async fn a_write_of_a_key_raises_its_timeouts_to_the_floor() {
+async fn a_write_of_a_key_waits_for_the_key_under_a_floor() {
     assert_eq!(KEY_WAIT_FLOOR, Duration::from_secs(5));
     let (db, pool) = seeded().await;
     set_sink(&pool, true, true).await;
     let ids = SequentialIds::default();
-    for (lock, statement, lock_then, statement_then) in [
-        ("100ms", "4999ms", "5s", "5s"),
-        ("0", "0", "5s", "5s"),
-        ("6s", "1min", "6s", "1min"),
+    // The caller's timeouts, how long the exchange holds the key once the
+    // write waits, and whether the write outlasts it.
+    let never = Duration::from_secs(30);
+    for (lock, statement, held_for, written) in [
+        ("900ms", "900ms", Duration::from_millis(1500), true),
+        ("7s", "1min", Duration::from_millis(5500), true),
+        ("0", "0", never, false),
     ] {
+        let held = holding_the_instance_key(&pool).await;
         let mut transaction = pool.begin().await.unwrap();
         sqlx::query(
             "SELECT set_config('lock_timeout', $1, true), \
@@ -795,20 +801,33 @@ async fn a_write_of_a_key_raises_its_timeouts_to_the_floor() {
             ids: &ids,
             now: at(0),
         };
-        enroll_issuer_key(&mut transaction, &request, &enrollment(Algorithm::Es256))
-            .await
-            .unwrap();
-        let settings: (String, String) = sqlx::query_as(
-            "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
-        )
-        .fetch_one(&mut *transaction)
+        let new = enrollment(Algorithm::Es256);
+        let release = async {
+            until_blocked(&pool).await;
+            tokio::time::sleep(held_for).await;
+            held.commit().await.unwrap();
+        };
+        let waiting = enroll_issuer_key(&mut transaction, &request, &new);
+        // The write that gives up ends first, and the hold with it.
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            if written {
+                tokio::join!(waiting, release).0
+            } else {
+                waiting.await
+            }
+        })
         .await
         .unwrap();
-        assert_eq!(
-            settings,
-            (lock_then.to_owned(), statement_then.to_owned()),
-            "{lock} {statement}"
-        );
+        assert_eq!(result.is_ok(), written, "{lock} {statement}: {result:?}");
+        if written {
+            let settings: (String, String) = sqlx::query_as(
+                "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
+            )
+            .fetch_one(&mut *transaction)
+            .await
+            .unwrap();
+            assert_eq!(settings, (lock.to_owned(), statement.to_owned()));
+        }
         transaction.rollback().await.unwrap();
     }
     db.drop([pool]).await;
