@@ -5,10 +5,10 @@
 use std::{
     os::unix::fs::PermissionsExt,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use sha2::{Digest, Sha256};
@@ -22,7 +22,7 @@ use skyoauth_core::{
 use skyoauth_service::{
     finalize::{Exchange, FinalizeError, Issuance, finalize},
     jwk::Algorithm,
-    persistence::registry::{IssuanceBound, IssuanceRecordError},
+    persistence::registry::{IssuanceBound, IssuanceRecordError, read_wif_audiences},
     signer::{KeyRegistration, SignedToken, SigningKey},
 };
 
@@ -202,8 +202,63 @@ async fn a_key_that_may_not_sign_gives_no_token() {
             "{then}: {err}"
         );
         assert_eq!(records(&db).await, 0);
+        assert_eq!(last_record_id(&db).await, None, "{then}");
         db.drop().await;
     }
+}
+
+/// The last record id the sequence gave, if it gave any.
+async fn last_record_id(db: &Db) -> Option<i64> {
+    sqlx::query_scalar(
+        "SELECT pg_sequence_last_value(pg_get_serial_sequence('issuance_record', 'id'))",
+    )
+    .fetch_one(&db.owner)
+    .await
+    .unwrap()
+}
+
+/// A token may name any enabled resource server that allows `wif`, and no
+/// other.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_signing_audiences_are_the_enabled_wif_servers() {
+    let db = Db::seeded().await;
+    run(
+        &db,
+        "INSERT INTO resource_server VALUES \
+             ('rs_off', 'api-off', 'Off', '[\"wif\"]', '[\"read\"]', '[]', 'disabled'), \
+             ('rs_human', 'api-human', 'Human', '[\"human_cli\"]', '[\"read\"]', '[]', 'enabled')",
+    )
+    .await;
+    let mut transaction = db.exchange.begin().await.unwrap();
+    let audiences = read_wif_audiences(&mut transaction).await.unwrap();
+    assert_eq!(audiences, ["api-1", "api-2"]);
+    drop(transaction);
+    db.drop().await;
+}
+
+/// The final clock is read once the record is written, after its waits.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_final_clock_is_read_after_the_record_is_written() {
+    let db = Db::seeded().await;
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reads);
+    let issuance = issuance(&db, move || {
+        seen.lock().unwrap().push(Instant::now());
+        SystemTime::now()
+    })
+    .await;
+    slow_records(&db, "slow_insert", false, "PERFORM pg_sleep(1)").await;
+    finalize(db.exchange.clone(), issuance, exchange(1))
+        .await
+        .unwrap();
+    {
+        let reads = reads.lock().unwrap();
+        assert_eq!(reads.len(), 2);
+        assert!(reads[1] - reads[0] >= Duration::from_secs(1));
+    }
+    db.drop().await;
 }
 
 fn set_key(change: &str) -> String {
@@ -337,8 +392,12 @@ async fn a_commit_past_the_deadline_gives_no_token() {
     let issuance = issuance(&db, SystemTime::now).await;
     // Each under the 3 s of one statement, together past the 4 s.
     slow_records(&db, "slow_insert", false, "PERFORM pg_sleep(2)").await;
-    slow_records(&db, "slow_commit", true, "PERFORM pg_sleep(2.5)").await;
+    slow_records(&db, "slow_commit", true, "PERFORM pg_sleep(2.8)").await;
+    let started = Instant::now();
     let err = refused(&db, &issuance, 1).await;
+    // Given up at the deadline, not when the commit answered, 4.8 s in.
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_millis(4600), "{waited:?}");
     assert!(matches!(err, FinalizeError::Deadline), "{err}");
     db.drop().await;
 }
@@ -350,16 +409,20 @@ async fn a_transaction_past_the_deadline_does_not_commit() {
     let db = Db::seeded().await;
     let reads = AtomicUsize::new(0);
     // The second read blocks the thread, so the deadline passes with no
-    // chance for its timer to cut the work off before the commit.
+    // chance for its timer to cut the work off before the commit. Each pause
+    // is under the server's 3 s, which would otherwise end the transaction.
     let issuance = issuance(&db, move || {
         if reads.fetch_add(1, Ordering::SeqCst) == 1 {
-            std::thread::sleep(Duration::from_millis(4100));
+            std::thread::sleep(Duration::from_millis(2200));
         }
         SystemTime::now()
     })
     .await;
+    slow_records(&db, "slow_insert", false, "PERFORM pg_sleep(2)").await;
     let err = refused(&db, &issuance, 1).await;
     assert!(matches!(err, FinalizeError::Deadline), "{err}");
+    // A commit already sent would have landed by now.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(records(&db).await, 0);
     db.drop().await;
 }

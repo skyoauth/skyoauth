@@ -489,4 +489,15 @@ the decision, the key check and the policy snapshot, runs in its own task so
 that a caller that leaves does not cancel it, and gives the token out only
 after a confirmed commit, within the client's 4 s deadline (conditions 11's
 first two parts). It retries nothing; the route that calls it bounds the
-retries.
+retries. Its signing audiences are the enabled resource servers that allow
+`wif`, read in the transaction, independently of the permit. The registry's
+writers of an issuer key hold the instance key exclusive; the database
+enforces that only from migration 0025, which comes before the route.
+
+**Conditions of the route that calls the finalize core** (lead):
+
+1. It bounds how many finalizations run at once.
+2. It begins no transaction for a caller that has already left.
+3. It derives `github_run` from the verified evidence, never from the
+   request.
+4. It throttles the `issuer_key.cannot_sign` alert.

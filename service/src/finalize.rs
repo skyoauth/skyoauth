@@ -16,14 +16,16 @@
 //! 2. the core's decision on it ([`decide_exchange`]);
 //! 3. the row of the loaded key: it must still be the active, enabled key,
 //!    in its validity ([`FinalizeError::KeyUnavailable`] otherwise, with an
-//!    alert). A write of a key holds the instance key exclusive, so the row
-//!    does not change before the commit;
+//!    alert). The registry's writers of a key hold the instance key
+//!    exclusive, so such a write does not land before the commit; the
+//!    database enforces that only from migration 0025;
 //! 4. the policy snapshot ([`resolve_policy_revision`]);
 //! 5. the issuance record ([`record_issuance`]), with the digest of the
 //!    signing input the token will have;
 //! 6. the key's row again, for a validity that ended during the waits above;
-//! 7. after all these waits, the final clock, the core's finalizer and the
-//!    signature, which the signer makes only of the recorded digest;
+//! 7. the signing audiences ([`read_wif_audiences`]);
+//!    then, after all these waits, the final clock, the core's finalizer and
+//!    the signature, which the signer makes only of the recorded digest;
 //! 8. the commit, unless the deadline has passed.
 //!
 //! # Bounds and outcomes
@@ -44,8 +46,7 @@ use std::{
 
 use skyoauth_core::{
     exchange::{
-        Authority, Decision, ExchangeRequest, Proof, Refusal, ReplayFacts, VerifiedEvidence,
-        decide_exchange,
+        Decision, ExchangeRequest, Proof, Refusal, ReplayFacts, VerifiedEvidence, decide_exchange,
     },
     finish::{FinishRefusal, finish_reusable},
     issuance::{SigningAlgorithm, SigningRules, Unsignable, check_signable},
@@ -59,7 +60,8 @@ use crate::{
     persistence::registry::{
         AuthorityError, AuthorityKeys, FINALIZE_DEADLINE, GithubRun, IssuanceBound,
         IssuanceRecordError, NewIssuanceRecord, PolicyRevisionError, UploadedKey,
-        issuer_key_may_sign, read_authority, record_issuance, resolve_policy_revision,
+        issuer_key_may_sign, read_authority, read_wif_audiences, record_issuance,
+        resolve_policy_revision,
     },
     signer::{EncodeError, SignError, SignedToken, SigningKey},
 };
@@ -285,9 +287,15 @@ async fn transact(
         Algorithm::Es384 => Some(SigningAlgorithm::Es384),
         _ => None,
     };
+    // Read on their own, not taken from the permit or its one resource server.
+    let audiences = read_wif_audiences(&mut transaction)
+        .await?
+        .into_iter()
+        .map(|audience| Opaque::new(audience.into_bytes()))
+        .collect();
     let rules = SigningRules {
         issuer,
-        audiences: audiences(&authority),
+        audiences,
         algorithm: algorithm().ok_or(FinalizeError::KeyUnavailable)?,
     };
     let permit = finish_reusable(
@@ -349,15 +357,6 @@ fn authority_keys(exchange: &Exchange) -> Result<AuthorityKeys<'_>, FinalizeErro
         audience: text(&exchange.request.audience.bytes)?,
         uploaded_key,
     })
-}
-
-/// The registered audiences a token may name: the read resource server's.
-fn audiences(authority: &Authority) -> Vec<skyoauth_core::opaque::Audience> {
-    authority
-        .resource_server
-        .iter()
-        .map(|server| Opaque::new(server.audience.bytes.clone()))
-        .collect()
 }
 
 /// The application's time. A clock before the Unix epoch is read as -1,

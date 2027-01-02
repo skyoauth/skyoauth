@@ -658,7 +658,7 @@ use operator::insert_admin_credential;
 // authorized writes (S5b); tests reach them through `test_support`.
 pub use authority::{
     AuthorityError, AuthorityKeys, FINALIZE_DEADLINE, FINALIZE_STATEMENT_TIMEOUT, UploadedKey,
-    read_authority,
+    read_authority, read_wif_audiences,
 };
 pub(crate) use authority_lock::{AuthorityScope, lock_authority_write};
 pub(crate) use grant::binding_profiles_of_source;

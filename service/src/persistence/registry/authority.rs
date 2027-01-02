@@ -315,6 +315,24 @@ const READ_LISTS: &str = "SELECT 0 AS list, binding_id AS member FROM service_gr
          WHERE tenant_id = $1 AND service_id = $3 \
      ORDER BY list, member";
 
+const READ_WIF_AUDIENCES: &str = "SELECT audience FROM resource_server \
+     WHERE status = 'enabled' AND allowed_profiles @> '[\"wif\"]' ORDER BY audience";
+
+/// The audiences an exchange's token may name, whatever the exchange: those
+/// of the enabled resource servers that allow `wif` (the decision record,
+/// WP5). Read after [`read_authority`], under the instance key it took.
+///
+/// # Errors
+///
+/// A failed statement.
+pub async fn read_wif_audiences(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(READ_WIF_AUDIENCES)
+        .fetch_all(&mut **transaction)
+        .await
+}
+
 /// Takes the authority locks of the source's tenant and reads the
 /// exchange's authority for `keys` in `transaction` (see the module docs
 /// for what is read, the locks and the values).
