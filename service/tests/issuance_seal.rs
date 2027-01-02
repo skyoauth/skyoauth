@@ -396,13 +396,13 @@ async fn hold_commits(owner: &PgPool, seconds: u32) {
 }
 
 /// Waits until a session of the database is held in its `COMMIT`.
-async fn a_commit_is_held(owner: &PgPool) {
+async fn a_commit_is_held(pool: &PgPool) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() \
                  AND wait_event = 'PgSleep' AND query = 'COMMIT')",
         )
-        .fetch_one(owner)
+        .fetch_one(pool)
         .await
         .unwrap()
         {
@@ -426,7 +426,8 @@ async fn a_stop_waits_for_a_commit_in_flight_at_most_the_grace() {
         let task = SealTask::spawn(runtime.clone(), IssuanceBound::default(), async {
             let _ = stopped.await;
         });
-        a_commit_is_held(&owner).await;
+        // Asked as the seal's login, which may read its sessions' queries.
+        a_commit_is_held(&runtime).await;
         stop.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(3), task.wait())
             .await
@@ -434,6 +435,20 @@ async fn a_stop_waits_for_a_commit_in_flight_at_most_the_grace() {
         assert_eq!(unsealed(&owner).await == 0, finishes, "held {held} s");
         db.drop([owner, runtime]).await;
     }
+}
+
+/// A task whose stop has come before it first runs starts no transaction.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_task_already_stopped_seals_nothing() {
+    let (db, owner, runtime) = migrated().await;
+    insert(&owner, "a", 1).await;
+    let stopped = std::future::ready(());
+    SealTask::spawn(runtime.clone(), IssuanceBound::default(), stopped)
+        .wait()
+        .await;
+    assert_eq!(unsealed(&owner).await, 1);
+    db.drop([owner, runtime]).await;
 }
 
 /// The `jti`s' first letters and counts of the records, by letter.

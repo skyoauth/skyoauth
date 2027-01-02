@@ -108,6 +108,10 @@ impl SealTask {
         let task = tokio::spawn(async move {
             let (stop, stopping) = watch::channel(());
             let loops = STOPPING.scope(stopping, async {
+                // Stopped before the first poll: nothing is started.
+                if STOPPING.with(|stopping| stopping.has_changed().is_err()) {
+                    return;
+                }
                 tokio::join!(
                     seal_until_dropped(pool.clone()),
                     prune_until_dropped(pool.clone()),
