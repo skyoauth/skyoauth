@@ -308,7 +308,9 @@ token-issuing replicas only (others answer 404), with
   are that URL, less a trailing `/`, followed by `/oauth/token` and
   `/.well-known/jwks.json`. An issuer URL with a path needs a proxy that takes
   the path off; the metadata is served at the well-known path followed by it
-  (RFC 8414, section 3.1) as well as without.
+  (RFC 8414, section 3.1), the hex digits of its percent escapes in either
+  case, as well as without. The server refuses to start on an issuer URL with
+  `[` or `]` in its path.
 - Every other answer at the well-known path or below it is `no-store`: 404 on
   a replica that issues no token and for a path that is not the issuer's, 405
   for a method other than `GET` and `HEAD`.

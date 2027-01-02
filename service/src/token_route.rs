@@ -72,7 +72,7 @@ const MAX_ISSUER_URL_BYTES: usize = 1024;
 /// tokens' `iss`: an `https` URL of at most 1024 bytes with a host, a port
 /// from 1 to 65535 if it names one, the characters of a URI (RFC 3986) and
 /// complete percent escapes, without user information, a query or a
-/// fragment.
+/// fragment, and with no `[` or `]` in its path.
 ///
 /// # Errors
 ///
@@ -102,6 +102,10 @@ pub fn issuer_url(value: Option<OsString>) -> Result<String, &'static str> {
     let normalized = url::Url::parse(&url).map_err(|_| "must be an https URL")?;
     if !url.starts_with("https://") || parsed.scheme() != Some(&Scheme::HTTPS) || host.is_empty() {
         return Err("must be an https URL");
+    }
+    // Only a host takes them (RFC 3986), and a client would escape them here.
+    if parsed.path().contains(['[', ']']) {
+        return Err("must have no [ or ] in its path");
     }
     // A client removes `.` and `..` segments, escaped ones too, and would ask
     // for another path than this one.
@@ -461,7 +465,8 @@ mod tests {
             "https://[::1]/",
             "https://[::1]:65535",
             "https://auth.example/a%20b",
-            "https://auth.example/a.b/..c/[d]",
+            "https://auth.example/a.b/..c/d",
+            "https://auth.example/caf%c3%a9",
         ] {
             assert_eq!(issuer_url(Some(url.into())).as_deref(), Ok(url));
         }
@@ -492,6 +497,8 @@ mod tests {
             "https://auth.example/a/%2e%2e/b",
             "https://auth.example/a/.",
             "https://auth.example\n",
+            "https://auth.example/a.b/..c/[d]",
+            "https://auth.example/]",
         ] {
             assert!(issuer_url(Some(url.into())).is_err(), "{url:?}");
         }
