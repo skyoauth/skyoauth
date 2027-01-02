@@ -27,6 +27,17 @@ struct Network {
     prefix: u8,
 }
 
+/// The ranges a listed network must lie inside: private and loopback ones.
+const LISTABLE: [(IpAddr, u8); 7] = [
+    (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8),
+    (IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12),
+    (IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16),
+    (IpAddr::V4(Ipv4Addr::new(100, 64, 0, 0)), 10),
+    (IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)), 8),
+    (IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7),
+    (IpAddr::V6(Ipv6Addr::LOCALHOST), 128),
+];
+
 /// An entry of a list of networks that is not one: its position, from 1.
 #[derive(Debug, PartialEq, Eq)]
 pub struct InvalidNetwork(pub usize);
@@ -35,8 +46,8 @@ impl std::fmt::Display for InvalidNetwork {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "entry {} is not a network such as 10.0.0.0/8 or fd00::/8, \
-             with a prefix of at least 1 and no bits set after it",
+            "entry {} is not a private or loopback network such as 10.0.0.0/8 \
+             or fd00::/8, with no bits set after its prefix",
             self.0
         )
     }
@@ -49,8 +60,9 @@ impl PrivateNetworks {
     ///
     /// # Errors
     ///
-    /// The first entry that is not `address/prefix`, whose prefix is 0 or
-    /// longer than the address, or whose address has bits set after it.
+    /// The first entry that is not `address/prefix`, whose prefix is longer
+    /// than the address, whose address has bits set after it, or that does
+    /// not lie inside a private or loopback range.
     pub fn parse(list: &str) -> Result<Self, InvalidNetwork> {
         if list.trim().is_empty() {
             return Ok(Self::default());
@@ -84,7 +96,14 @@ impl Network {
         };
         let (bits, width) = bits(network.address);
         let within = (1..=width).contains(&network.prefix);
-        (within && bits & !mask(network.prefix) == 0).then_some(network)
+        (within && bits & !mask(network.prefix) == 0 && network.is_listable()).then_some(network)
+    }
+
+    /// Whether every address of the network is in one of [`LISTABLE`].
+    fn is_listable(&self) -> bool {
+        LISTABLE.iter().any(|&(address, prefix)| {
+            self.prefix >= prefix && Self { address, prefix }.holds(self.address)
+        })
     }
 
     fn holds(&self, address: IpAddr) -> bool {
@@ -141,8 +160,14 @@ fn class_v6(address: Ipv6Addr) -> Class {
             Class::Private | Class::Never => Class::Never,
         }
     };
-    // The metadata service of EC2, inside the unique local range.
-    if address == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
+    // Cloud metadata and identity endpoints inside the unique local range:
+    // EC2's metadata and pod identity services, and Google's metadata.
+    let endpoints = [
+        Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254),
+        Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0023),
+        Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254),
+    ];
+    if endpoints.contains(&address) {
         return Class::Never;
     }
     if address.is_loopback() {
@@ -229,6 +254,8 @@ mod tests {
                     "::2",
                     "::127.0.0.1",
                     "fd00:ec2::254",
+                    "fd00:ec2::23",
+                    "fd20:ce::254",
                     "fe80::1",
                     "fec0::1",
                     "ff02::1",
@@ -254,9 +281,7 @@ mod tests {
 
     #[test]
     fn a_listed_network_permits_its_private_addresses_and_no_other() {
-        let listed =
-            PrivateNetworks::parse("10.1.0.0/16, ::1/128,169.254.0.0/16,fd00::/8,224.0.0.0/4,::/1")
-                .unwrap();
+        let listed = PrivateNetworks::parse("10.1.0.0/16, ::1/128,100.64.0.0/10,fc00::/7").unwrap();
         for (address, permitted) in [
             ("10.1.2.3", true),
             ("10.2.0.1", false),
@@ -267,6 +292,10 @@ mod tests {
             ("169.254.169.254", false),
             ("169.254.1.1", false),
             ("fd00:ec2::254", false),
+            ("fd00:ec2::23", false),
+            ("fd20:ce::254", false),
+            ("100.64.0.1", true),
+            ("100.100.100.200", false),
             ("224.0.0.1", false),
             ("::", false),
             ("::ffff:10.1.2.3", false),
@@ -292,6 +321,18 @@ mod tests {
             "10.0.0.0/",
             "localhost/8",
             "10.0.0.0/8/8",
+            // Not inside a private or loopback range.
+            "0.0.0.0/1",
+            "128.0.0.0/1",
+            "10.0.0.0/7",
+            "172.0.0.0/8",
+            "169.254.0.0/16",
+            "224.0.0.0/4",
+            "1.1.1.1/32",
+            "::/1",
+            "fc00::/6",
+            "::/127",
+            "::ffff:10.0.0.0/104",
         ] {
             assert_eq!(PrivateNetworks::parse(list).unwrap_err(), InvalidNetwork(1));
         }

@@ -128,6 +128,34 @@ async fn an_address_that_is_not_permitted_is_not_connected_to() {
 }
 
 #[tokio::test]
+async fn one_address_that_is_not_permitted_refuses_the_whole_answer() {
+    let server = server("server_localhost", ok("", b"{}")).await;
+    let permitted = SocketAddr::from(([127, 0, 0, 1], server.port));
+    let refused = SocketAddr::from(([10, 0, 0, 1], server.port));
+    for answer in [[permitted, refused], [refused, permitted]] {
+        let outcome = egress(LOOPBACK).connect(&answer).await.unwrap_err();
+        assert_eq!(outcome, EgressError::Address, "{answer:?}");
+    }
+    assert_eq!(server.connections.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_destination_that_gave_no_answer_is_told_from_a_refusal() {
+    for (error, unanswered) in [
+        (EgressError::Url, false),
+        (EgressError::Address, false),
+        (EgressError::Resolve, true),
+        (EgressError::Connect, true),
+        (EgressError::Tls, true),
+        (EgressError::Http, true),
+        (EgressError::Deadline, true),
+        (EgressError::TooLarge, false),
+    ] {
+        assert_eq!(error.unanswered(), unanswered, "{error}");
+    }
+}
+
+#[tokio::test]
 async fn a_certificate_the_roots_or_the_host_do_not_match_is_refused() {
     for certificate in ["server_wrong_name", "server_unrelated_ca", "server_expired"] {
         let mut server = server(certificate, ok("", b"{}")).await;
@@ -237,6 +265,10 @@ fn the_kept_time_is_max_age_or_none_to_keep() {
         (&["max-age=60", "no-store"][..], Some(0)),
         (&["no-cache, max-age=60"][..], Some(0)),
         (&["max-age=x"][..], None),
+        (&["max-age="][..], None),
+        (&["max-age=0"][..], Some(0)),
+        (&["max-age=18446744073709551615"][..], Some(86_400)),
+        (&["max-age=99999999999999999999"][..], Some(86_400)),
     ] {
         let mut headers = HeaderMap::new();
         for value in values {

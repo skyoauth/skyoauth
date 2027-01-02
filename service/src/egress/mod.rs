@@ -69,10 +69,14 @@ static RESOLUTIONS: LazyLock<Arc<Semaphore>> =
 #[derive(Debug)]
 pub struct Fetched {
     pub body: Vec<u8>,
-    /// How long the response's `Cache-Control` lets it be kept: `max-age`,
-    /// or nothing for `no-cache` and `no-store`.
+    /// How long the response's `Cache-Control` lets it be kept: `None` when
+    /// it says nothing of it, zero for `no-cache`, `no-store` and
+    /// `max-age=0`, and otherwise `max-age`, at most [`LONGEST_MAX_AGE`].
     pub max_age: Option<Duration>,
 }
+
+/// The longest [`Fetched::max_age`], so that a caller can add it to a time.
+pub const LONGEST_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Why a request brought nothing.
 #[derive(Debug, PartialEq, Eq)]
@@ -292,7 +296,11 @@ fn max_age(headers: &HeaderMap) -> Option<Duration> {
             return Some(Duration::ZERO);
         }
         if let Some(value) = directive.strip_prefix("max-age=") {
-            seconds = value.parse().ok().map(Duration::from_secs).or(seconds);
+            // Digits too many for a number are a long time all the same.
+            if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+                let age = Duration::from_secs(value.parse().unwrap_or(u64::MAX));
+                seconds = Some(age.min(LONGEST_MAX_AGE));
+            }
         }
     }
     seconds
