@@ -806,8 +806,8 @@ jobs:
   # verifies the crate and vstd, checks that every executable body is
   # verified and that the trusted items are the reviewed ones, and runs its
   # negative tests. The step only calls the script, which runs the same way
-  # locally. Not in `ci-passed`: a failure turns the run red but does not
-  # block a merge, until the job is made a required check.
+  # locally. It is required through `ci-passed` (AIP-0001 step 5); as a
+  # code job it is skipped for a docs-only change.
   verus-proof:
     name: Verus proof gate (x86_64)
     needs: changes
@@ -2358,6 +2358,7 @@ jobs:
       - typescript
       - typescript-coverage
       - verify-badges
+      - verus-proof
     runs-on: ubuntu-24.04
     steps:
       - name: Check job results
