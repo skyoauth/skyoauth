@@ -18,6 +18,7 @@ The proof check (`verus-proof`) is being added to `CI passed`, which you already
 
 - **Q. Re-exchange limit.** No number was specified. Default being built: the same proof may be exchanged 30 times in 60 seconds per server; after that it gets 429.
 
-## Stop-rule report (proofs)
+## Stop-rule report (proofs), WP6
 
-- Signing wiring, four PRs: no proof or core edit; each PR open to merge in 1 to 3 hours; CI 21 to 25 minutes. No time estimate without verification was recorded, so no ratio can be given for these figures. Nothing to decide unless you want a baseline set.
+- The token endpoint is merged (#684). From the signing wiring to the endpoint (#678 to #684, seven PRs besides the proof-check CI change): no proof or core edit. Open to merge ran 49 minutes to 3.5 hours; CI 21 to 25 minutes. Review findings were about timeouts, database behaviour and error answers, not about what the proofs cover.
+- No time estimate without verification was recorded, so no ratio against your 2x warning or 3x stop can be given. Earlier proof work (the core, before these PRs) is not in these figures. Nothing to decide unless you want a baseline set.
