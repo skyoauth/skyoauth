@@ -1258,7 +1258,13 @@ from `workflow_ref`, only if the binding pins it. A binding MAY pin
   - Disabling an entry fails closed for new fetches: no new discovery or JWKS
     fetch through it, and a TokenReview call through it is denied with no
     fallback. Cached JWKS stay usable until their bounded expiry. Dependent
-    sources are degraded.
+    sources are degraded. For an `oidc_discovery` source that expiry is the
+    refresh age of its cached keys, never the longer window in which they
+    serve while the issuer cannot be reached. Keys past their refresh age are
+    served only after a reading, at most 10 seconds old, that found both
+    entries enabled, whether or not the caller waited for the refresh, so a
+    disabled entry's keys can serve up to 10 seconds past that age, and none
+    past it are served while the allowlist cannot be read.
   - Degraded is a derived health signal, not a stored `TrustSource.status`
     value: source reads show it with a reason, it is a metric with an alert,
     and the audit event of the entry write lists the affected source IDs.

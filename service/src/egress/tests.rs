@@ -114,6 +114,8 @@ async fn a_permitted_destination_is_read() {
     );
     let host = format!("host: localhost:{}\r\n", server.port);
     assert!(request.contains(&host), "{request}");
+    let accept = "accept: application/json, application/jwk-set+json\r\n";
+    assert!(request.contains(accept), "{request}");
 }
 
 /// Asserts that `server` took no connection before this call, which makes
@@ -279,6 +281,8 @@ fn the_kept_time_is_max_age_or_none_to_keep() {
         (&["max-age=18446744073709551615"][..], Some(86_400)),
         (&["max-age=99999999999999999999"][..], Some(86_400)),
         (&["max-age=\"60\""][..], Some(60)),
+        (&["max-age=\"600"][..], None),
+        (&["max-age=600\""][..], None),
         (&["no-cache=\"set-cookie\""][..], Some(0)),
         // A comma in a quoted string ends no directive.
         (&["max-age=0, ext=\"a, max-age=600, b\""][..], Some(0)),

@@ -157,6 +157,8 @@ use serde_json::{Map, Value};
 pub use claims::MAX_NUMERIC_DATE;
 pub use header::{ACCEPTED_TYP, HEADER_MEMBERS, REFUSED_HEADER_MEMBERS};
 pub use json::MAX_DEPTH;
+// Crate-private: `crate::fetched_keys` reads an issuer's documents with it.
+pub(crate) use json::parse as parse_json;
 /// The signature check alone, for the signer's unit tests: an access token
 /// is no proof, so [`verify_proof`] refuses its `typ`.
 #[cfg(test)]

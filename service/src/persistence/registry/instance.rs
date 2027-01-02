@@ -14,8 +14,8 @@
 use sqlx::PgExecutor;
 
 use super::{
-    EgressAllowlistEntry, InstanceSecurityPolicy, NewEgressAllowlistEntry, Page, RegistryError,
-    Status, compare_and_set, list_page, micros, updated,
+    EgressAllowlistEntry, EgressPurpose, InstanceSecurityPolicy, NewEgressAllowlistEntry, Page,
+    RegistryError, Status, compare_and_set, list_page, micros, updated,
 };
 
 /// The columns of the instance security policy row, as
@@ -87,6 +87,22 @@ pub async fn get_egress_allowlist_entry<'e>(
     .fetch_optional(executor)
     .await?
     .ok_or(RegistryError::NotFound)
+}
+
+/// Whether an enabled entry of `purpose` names `destination`, byte for byte.
+pub(crate) async fn egress_destination_enabled<'e>(
+    executor: impl PgExecutor<'e>,
+    purpose: EgressPurpose,
+    destination: &str,
+) -> Result<bool, RegistryError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM egress_allowlist_entry \
+             WHERE purpose = $1 AND exact_destination = $2 AND status = 'enabled')",
+    )
+    .bind(purpose.as_str())
+    .bind(destination)
+    .fetch_one(executor)
+    .await?)
 }
 
 /// Lists egress allowlist entries by ID.
