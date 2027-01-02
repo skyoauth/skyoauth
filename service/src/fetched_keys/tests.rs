@@ -1,0 +1,320 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use tokio::time::{advance, sleep};
+
+use super::{Cache, Failure, KeySource, KeysError, Upstream, document};
+use crate::{egress::Fetched, persistence::registry::EgressPurpose};
+
+const ISSUER: &str = "https://issuer.example";
+const DISCOVERY: &str = "https://issuer.example/.well-known/openid-configuration";
+const JWKS: &str = "https://issuer.example/jwks";
+
+fn ed25519(kid: &str) -> Value {
+    json!({"kty": "OKP", "crv": "Ed25519", "kid": kid,
+           "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"})
+}
+
+fn p256(kid: &str) -> Value {
+    json!({"kty": "EC", "crv": "P-256", "kid": kid,
+           "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+           "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"})
+}
+
+fn body(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).unwrap()
+}
+
+fn set(keys: &[Value]) -> Vec<u8> {
+    body(&json!({ "keys": keys }))
+}
+
+/// A body and its `max-age`, or a failure.
+type Answer = Result<(Vec<u8>, Option<u64>), Failure>;
+
+#[derive(Default)]
+struct Answers {
+    by_url: HashMap<String, Answer>,
+    asked: Vec<String>,
+    delay: Duration,
+}
+
+/// An issuer that answers as the test sets it.
+#[derive(Clone, Default)]
+struct Issuer(Arc<Mutex<Answers>>);
+
+impl Issuer {
+    fn new() -> Self {
+        let issuer = Self::default();
+        let discovery = body(&json!({"issuer": ISSUER, "jwks_uri": JWKS}));
+        issuer.answer(DISCOVERY, Ok((discovery, None)));
+        issuer.answer(JWKS, Ok((set(&[ed25519("a")]), None)));
+        issuer
+    }
+
+    fn answer(&self, url: &str, answer: Answer) {
+        self.0.lock().unwrap().by_url.insert(url.into(), answer);
+    }
+
+    /// The requests since the last call.
+    fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut self.0.lock().unwrap().asked)
+    }
+}
+
+impl Upstream for Issuer {
+    async fn fetch(&self, url: &str, purpose: EgressPurpose) -> Result<Fetched, Failure> {
+        let expected = if url == DISCOVERY {
+            EgressPurpose::OidcDiscovery
+        } else {
+            EgressPurpose::Jwks
+        };
+        assert_eq!(purpose, expected, "{url}");
+        let (answer, delay) = {
+            let mut answers = self.0.lock().unwrap();
+            answers.asked.push(url.into());
+            (answers.by_url[url].clone(), answers.delay)
+        };
+        sleep(delay).await;
+        answer.map(|(body, max_age)| Fetched {
+            body,
+            max_age: max_age.map(Duration::from_secs),
+        })
+    }
+}
+
+fn source() -> KeySource {
+    KeySource {
+        id: "src_a".into(),
+        revision: 1,
+        exact_issuer: ISSUER.into(),
+        discovery_url: DISCOVERY.into(),
+    }
+}
+
+async fn kids(cache: &Cache<Issuer>, kid: &str) -> Result<Vec<String>, KeysError> {
+    let keys = cache.keys(&source(), kid).await?;
+    Ok(keys
+        .keys()
+        .iter()
+        .map(|key| key.kid().as_str().to_owned())
+        .collect())
+}
+
+fn seconds(count: u64) -> Duration {
+    Duration::from_secs(count)
+}
+
+const BOTH: [&str; 2] = [DISCOVERY, JWKS];
+
+#[tokio::test(start_paused = true)]
+async fn keys_are_kept_for_the_max_age_within_its_bounds() {
+    for (max_age, kept) in [
+        (None, 3600),
+        (Some(0), 60),
+        (Some(600), 600),
+        (Some(86_400), 3600),
+    ] {
+        let issuer = Issuer::new();
+        issuer.answer(JWKS, Ok((set(&[ed25519("a")]), max_age)));
+        let cache = Cache::new(issuer.clone(), 1);
+        assert_eq!(kids(&cache, "a").await.unwrap(), ["a"]);
+        assert_eq!(issuer.asked(), BOTH);
+        advance(seconds(kept - 1)).await;
+        kids(&cache, "a").await.unwrap();
+        assert!(issuer.asked().is_empty(), "{max_age:?}");
+        advance(seconds(1)).await;
+        kids(&cache, "a").await.unwrap();
+        assert_eq!(issuer.asked(), BOTH, "{max_age:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_kid_reads_the_set_again_once_a_minute() {
+    let issuer = Issuer::new();
+    let cache = Cache::new(issuer.clone(), 1);
+    kids(&cache, "a").await.unwrap();
+    issuer.asked();
+
+    issuer.answer(JWKS, Ok((set(&[ed25519("a"), p256("b")]), None)));
+    assert_eq!(kids(&cache, "b").await.unwrap(), ["a", "b"]);
+    assert_eq!(issuer.asked(), [JWKS]);
+
+    // Suppressed: the keys are given without the `kid`, which refuses it.
+    advance(seconds(59)).await;
+    assert_eq!(kids(&cache, "c").await.unwrap(), ["a", "b"]);
+    assert!(issuer.asked().is_empty());
+    advance(seconds(1)).await;
+    assert_eq!(kids(&cache, "c").await.unwrap(), ["a", "b"]);
+    assert_eq!(issuer.asked(), [JWKS]);
+
+    // The discovery document is still due when it was.
+    advance(seconds(3600 - 60)).await;
+    kids(&cache, "a").await.unwrap();
+    assert_eq!(issuer.asked(), BOTH);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_refresh_serves_the_old_keys_for_a_day() {
+    let issuer = Issuer::new();
+    let cache = Cache::new(issuer.clone(), 1);
+    kids(&cache, "a").await.unwrap();
+    issuer.asked();
+    issuer.answer(DISCOVERY, Err(Failure::Unanswered));
+
+    advance(seconds(3600)).await;
+    assert_eq!(kids(&cache, "a").await.unwrap(), ["a"]);
+    assert_eq!(issuer.asked(), [DISCOVERY]);
+    // No new attempt for 10 s.
+    advance(seconds(9)).await;
+    assert_eq!(kids(&cache, "a").await.unwrap(), ["a"]);
+    assert_eq!(kids(&cache, "b").await, Err(KeysError::Unavailable));
+    assert!(issuer.asked().is_empty());
+    advance(seconds(1)).await;
+    assert_eq!(kids(&cache, "b").await, Err(KeysError::Unavailable));
+    assert_eq!(issuer.asked(), [DISCOVERY]);
+
+    advance(seconds(86_400 - 3610 - 1)).await;
+    assert_eq!(kids(&cache, "a").await.unwrap(), ["a"]);
+    advance(seconds(1)).await;
+    assert_eq!(kids(&cache, "a").await, Err(KeysError::Unavailable));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disabled_entry_ends_the_keys_at_their_refresh_age() {
+    for url in BOTH {
+        let issuer = Issuer::new();
+        let cache = Cache::new(issuer.clone(), 1);
+        kids(&cache, "a").await.unwrap();
+        issuer.answer(url, Err(Failure::NotAllowed));
+        advance(seconds(3599)).await;
+        assert_eq!(kids(&cache, "a").await.unwrap(), ["a"]);
+        advance(seconds(1)).await;
+        assert_eq!(kids(&cache, "a").await, Err(KeysError::Refused));
+        // Not asked again at once, and no old keys.
+        assert_eq!(kids(&cache, "a").await, Err(KeysError::Unavailable));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_fetch_that_fails_says_why_and_is_not_repeated_at_once() {
+    for (failure, error) in [
+        (Failure::Unanswered, KeysError::Unavailable),
+        (Failure::Refused, KeysError::Refused),
+        (Failure::NotAllowed, KeysError::Refused),
+    ] {
+        let issuer = Issuer::new();
+        issuer.answer(DISCOVERY, Err(failure));
+        let cache = Cache::new(issuer.clone(), 1);
+        assert_eq!(kids(&cache, "a").await, Err(error));
+        assert_eq!(kids(&cache, "a").await, Err(KeysError::Unavailable));
+        assert_eq!(issuer.asked(), [DISCOVERY]);
+        advance(seconds(10)).await;
+        assert_eq!(kids(&cache, "a").await, Err(error));
+        assert_eq!(issuer.asked(), [DISCOVERY]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn callers_share_one_fetch_and_only_so_many_wait() {
+    let issuer = Issuer::new();
+    issuer.0.lock().unwrap().delay = seconds(1);
+    let cache = Cache::new(issuer.clone(), 2);
+    let (a, b, c) = tokio::join!(kids(&cache, "a"), kids(&cache, "a"), kids(&cache, "a"));
+    assert_eq!(
+        (a.unwrap(), b.unwrap()),
+        (vec!["a".into()], vec!["a".into()])
+    );
+    assert_eq!(c, Err(KeysError::Unavailable));
+    assert_eq!(issuer.asked(), BOTH);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_caller_that_leaves_does_not_end_the_fetch() {
+    let issuer = Issuer::new();
+    issuer.0.lock().unwrap().delay = seconds(1);
+    let cache = Cache::new(issuer.clone(), 1);
+    let left = tokio::time::timeout(Duration::from_millis(1), kids(&cache, "a")).await;
+    assert!(left.is_err());
+    sleep(seconds(3)).await;
+    assert_eq!(kids(&cache, "a").await.unwrap(), ["a"]);
+    assert_eq!(issuer.asked(), BOTH);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_revision_of_the_source_starts_afresh() {
+    let issuer = Issuer::new();
+    let cache = Cache::new(issuer.clone(), 1);
+    kids(&cache, "a").await.unwrap();
+    issuer.asked();
+    let revised = KeySource {
+        revision: 2,
+        ..source()
+    };
+    cache.keys(&revised, "a").await.unwrap();
+    assert_eq!(issuer.asked(), BOTH);
+}
+
+#[test]
+fn a_discovery_document_must_name_the_exact_issuer() {
+    let read = |document: Value| document::jwks_uri(&body(&document), ISSUER);
+    let good = json!({"issuer": ISSUER, "jwks_uri": JWKS, "other": [1]});
+    assert_eq!(read(good).as_deref(), Some(JWKS));
+    for document in [
+        json!({"issuer": "https://issuer.example/", "jwks_uri": JWKS}),
+        json!({"jwks_uri": JWKS}),
+        json!({"issuer": ISSUER}),
+        json!({"issuer": ISSUER, "jwks_uri": 1}),
+        json!([ISSUER, JWKS]),
+    ] {
+        assert_eq!(read(document.clone()), None, "{document}");
+    }
+}
+
+#[test]
+fn a_fetched_set_keeps_the_keys_that_can_verify() {
+    let with = |mut key: Value, member: &str, value: Value| {
+        key[member] = value;
+        key
+    };
+    // As GitHub and Entra send them: certificates beside the key.
+    let first = with(ed25519("a"), "x5c", json!(["MIIC"]));
+    let first = with(first, "x5t", json!("not-read"));
+    let keys = [
+        first,
+        with(p256("enc"), "use", json!("enc")),
+        with(p256("ops"), "key_ops", json!(["encrypt"])),
+        with(p256("alg"), "alg", json!("ES256K")),
+        with(p256("crv"), "crv", json!("secp256k1")),
+        json!({"kty": "unknown", "kid": "kty"}),
+        // An RSA key takes several algorithms, and this one names none.
+        // 2048 bits, all ones.
+        json!({"kty": "RSA", "kid": "rsa", "n": format!("{}_w", "_".repeat(340)), "e": "AQAB"}),
+        with(p256("b"), "use", json!("sig")),
+    ];
+    let read = document::keys(&body(&json!({"keys": keys, "other": 1}))).unwrap();
+    let kids: Vec<&str> = read.keys().iter().map(|key| key.kid().as_str()).collect();
+    assert_eq!(kids, ["a", "b"]);
+}
+
+#[test]
+fn a_fetched_set_that_breaks_a_rule_is_refused_whole() {
+    let mut private = p256("b");
+    private["d"] = json!("AA");
+    let mut off_the_curve = p256("b");
+    off_the_curve["y"] = off_the_curve["x"].clone();
+    for keys in [
+        vec![ed25519("a"), private],
+        vec![ed25519("a"), json!({"kty": "oct", "kid": "s", "k": "AA"})],
+        vec![ed25519("a"), off_the_curve],
+        vec![ed25519("a"), p256("a")],
+        vec![],
+    ] {
+        assert!(document::keys(&set(&keys)).is_none(), "{keys:?}");
+    }
+    assert!(document::keys(br#"{"keys": 1}"#).is_none());
+}

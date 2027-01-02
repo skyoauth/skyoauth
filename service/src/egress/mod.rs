@@ -142,6 +142,12 @@ pub struct Egress {
     private: PrivateNetworks,
 }
 
+impl fmt::Debug for Egress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Egress").finish_non_exhaustive()
+    }
+}
+
 impl Egress {
     /// Requests to servers whose certificates `roots` vouch for, at public
     /// addresses and those of `private`.
@@ -212,7 +218,8 @@ impl Egress {
         driver.spawn(connection);
         let request = Request::get(&url[Position::BeforePath..Position::AfterQuery])
             .header(HOST, &url[Position::BeforeHost..Position::AfterPort])
-            .header(ACCEPT, "application/json")
+            // Discovery documents and JWK Sets (RFC 7517, section 8.5).
+            .header(ACCEPT, "application/json, application/jwk-set+json")
             .header(USER_AGENT, "skyoauth")
             .body(Body::empty())
             .map_err(|_| EgressError::Url)?;
@@ -293,7 +300,12 @@ fn max_age(headers: &HeaderMap) -> Option<Duration> {
             if name.eq_ignore_ascii_case("no-cache") || name.eq_ignore_ascii_case("no-store") {
                 return Some(Duration::ZERO);
             }
-            let value = value.trim().trim_matches('"');
+            // A quoted value is read; one quote alone is no number.
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .unwrap_or(value);
             // Digits too many for a number are a long time all the same.
             if name.eq_ignore_ascii_case("max-age")
                 && !value.is_empty()

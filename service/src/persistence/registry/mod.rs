@@ -590,6 +590,8 @@ pub use instance::{
 // Crate-private: `crate::admin::egress` calls them from its audited,
 // authorized writes; tests reach them through `test_support`.
 pub(crate) use instance::{create_egress_allowlist_entry, update_egress_allowlist_entry};
+// Crate-private: `crate::fetched_keys` reads it before a request.
+pub(crate) use instance::egress_destination_enabled;
 // Crate-private: the admin API's tenant object reads the policy's two
 // mirrors with it (S10a-5).
 pub(crate) use instance::get_tenant_policy_mirrors;

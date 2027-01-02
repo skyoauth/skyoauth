@@ -347,6 +347,8 @@ pub use key::{
     PRIVATE_MEMBERS, PublicJwk, PublicKey, RSA_MAX_EXPONENT_BITS, RSA_MAX_MODULUS_BITS,
     RSA_MEMBERS, RSA_MIN_EXPONENT, RSA_MIN_MODULUS_BITS,
 };
+// Crate-private: `crate::fetched_keys` sorts out a fetched set's keys.
+pub(crate) use key::{Points, parse_jwk};
 pub use overlap::{
     KeysetVersion, LiveKey, OverlapError, VersionStatus, check_version_overlap, live_keys,
 };
