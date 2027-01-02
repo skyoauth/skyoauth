@@ -602,12 +602,21 @@ async fn a_github_exchange_records_the_run_its_claims_name() {
         github.evidence.claims.extend(claims);
         github
     };
-    let err = finalize(db.exchange.clone(), Arc::clone(&issuance), github(1), ())
+    // However often: a refusal of the claims is not counted against the proof.
+    for number in 1..=31 {
+        let err = finalize(
+            db.exchange.clone(),
+            Arc::clone(&issuance),
+            github(number),
+            (),
+        )
         .await
         .expect_err("no token");
-    assert!(matches!(err, FinalizeError::RunUnidentified), "{err}");
+        assert!(matches!(err, FinalizeError::RunUnidentified), "{err}");
+    }
     assert_eq!(records(&db).await, 0);
-    let mut run_of = github(2);
+    assert_eq!(last_record_id(&db).await, None);
+    let mut run_of = github(32);
     run_of
         .evidence
         .claims

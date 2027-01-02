@@ -28,10 +28,16 @@ const PROOFS: usize = 10_000;
 pub(crate) struct ReexchangeLimit(Mutex<HashMap<[u8; 32], VecDeque<Instant>>>);
 
 impl ReexchangeLimit {
-    /// Counts an exchange of `proof` at `now`, unless its window is full:
-    /// then the time until one is admitted again.
-    pub(crate) fn admit(&self, proof: [u8; 32], now: Instant) -> Result<(), Duration> {
+    /// Counts an exchange of `proof` at the time `clock` gives, unless its
+    /// window is full: then the time until one is admitted again. The clock
+    /// is read under the lock, so a proof's times are kept in order.
+    pub(crate) fn admit(
+        &self,
+        proof: [u8; 32],
+        clock: impl FnOnce() -> Instant,
+    ) -> Result<(), Duration> {
         let mut proofs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = clock();
         if proofs.len() >= PROOFS && !proofs.contains_key(&proof) {
             forget_one(&mut proofs, now);
         }
@@ -84,7 +90,7 @@ mod tests {
     fn a_proof_is_admitted_thirty_times_in_any_minute() {
         let limit = ReexchangeLimit::default();
         let start = Instant::now();
-        let at = |seconds| start + Duration::from_secs(seconds);
+        let at = |seconds| move || start + Duration::from_secs(seconds);
         for _ in 0..EXCHANGES {
             assert_eq!(limit.admit(proof(1), at(0)), Ok(()));
         }
@@ -92,6 +98,13 @@ mod tests {
         assert_eq!(limit.admit(proof(2), at(15)), Ok(()));
         // A refusal is not counted: the window frees as its exchanges age.
         assert_eq!(limit.admit(proof(1), at(60)), Ok(()));
+        // The clock is read under the lock, so no later exchange of the
+        // proof can be kept before an earlier one.
+        let read_locked = || {
+            assert!(limit.0.try_lock().is_err());
+            start
+        };
+        assert_eq!(limit.admit(proof(3), read_locked), Ok(()));
     }
 
     #[test]
@@ -101,17 +114,17 @@ mod tests {
         for number in 0..PROOFS {
             let at = start + Duration::from_micros(number as u64);
             for _ in 0..EXCHANGES {
-                assert_eq!(limit.admit(proof(number), at), Ok(()));
+                assert_eq!(limit.admit(proof(number), || at), Ok(()));
             }
         }
         let later = start + Duration::from_secs(1);
-        assert_eq!(limit.admit(proof(PROOFS), later), Ok(()));
+        assert_eq!(limit.admit(proof(PROOFS), || later), Ok(()));
         // Proof 1 is still counted; proof 0 was forgotten.
-        assert!(limit.admit(proof(1), later).is_err());
-        assert_eq!(limit.admit(proof(0), later), Ok(()));
+        assert!(limit.admit(proof(1), || later).is_err());
+        assert_eq!(limit.admit(proof(0), || later), Ok(()));
         // Past the window, everything unused is forgotten at once.
         let after = later + WINDOW;
-        assert_eq!(limit.admit(proof(PROOFS + 1), after), Ok(()));
+        assert_eq!(limit.admit(proof(PROOFS + 1), || after), Ok(()));
         assert_eq!(limit.0.lock().unwrap().len(), 1);
     }
 }
