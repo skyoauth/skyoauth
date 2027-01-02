@@ -3754,10 +3754,8 @@ Erratum: the `0020` comment (lines 9–13) says every issuance that signed
 with the key holds its row `FOR SHARE`. None does: an issuance holds the
 instance's authority key shared, and a write of a key holds it exclusive
 before it updates the row ("What 0021 adds"), so the conclusion stands: the
-stamp is taken after every such issuance has ended. No trigger enforces the
-writer's side for this table yet: it holds once every admin replica runs the
-release whose key writes take the key, until a later migration (`0025`) adds
-the guard. Nothing issues with these keys yet.
+stamp is taken after every such issuance has ended. `0025` enforces the
+writer's side for this table ("What 0025 adds").
 
 ## What 0021 adds
 
@@ -3917,6 +3915,23 @@ delete trigger limits it. Run `migrate`, with the runtime role configured,
 before restarting: a new server refuses to start on a database without
 `0024` or without the grant. `issuance_record.prune_failed` is for a failure
 while it runs, such as the grant revoked later.
+
+## What 0025 adds
+
+`0025_issuer_key_authority_guard.sql` puts the two triggers of `0021` on
+`issuer_key_version` ("What 0021 adds"), both `ENABLE ALWAYS`, with no
+tenant column: a key is the instance's, so a write of one holds the instance
+key exclusive, and an owner's manual statement takes it on its own. No
+table, column, function or grant changes. The finalize transaction reads the
+loaded key's row holding that key shared, so the row does not change before
+its commit.
+
+Rollout cost: an admin replica of a release older than the one whose issuer
+key writes take the instance key writes without it, so on a migrated
+database its key enrollments, promotions, retirements and disables fail
+(`SK001`), an emergency disable included, until it is upgraded. Such a
+release also refuses to start against the migrated database. Replace the
+old admin replicas before you need to change a key.
 
 ## Stored constraint values
 
