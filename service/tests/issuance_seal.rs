@@ -381,6 +381,76 @@ async fn the_task_seals_a_small_batch_each_ten_seconds_and_a_full_one_at_once() 
     db.drop([owner, runtime]).await;
 }
 
+/// Holds every seal's `COMMIT` for `seconds`, by a deferred trigger on its
+/// audit event.
+async fn hold_commits(owner: &PgPool, seconds: u32) {
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE FUNCTION test_hold_commit() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN PERFORM pg_sleep({seconds}); RETURN NULL; END $$; \
+         CREATE CONSTRAINT TRIGGER test_hold_commit AFTER INSERT ON audit_event \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_hold_commit();"
+    )))
+    .execute(owner)
+    .await
+    .unwrap();
+}
+
+/// Waits until a session of the database is held in its `COMMIT`.
+async fn a_commit_is_held(pool: &PgPool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() \
+                 AND wait_event = 'PgSleep' AND query = 'COMMIT')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no COMMIT was held");
+}
+
+/// A stop while a seal's `COMMIT` is in flight waits for its reply, so that
+/// no `ROLLBACK` follows it; one that takes longer than the grace is left.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_stop_waits_for_a_commit_in_flight_at_most_the_grace() {
+    for (held, finishes) in [(1, true), (4, false)] {
+        let (db, owner, runtime) = migrated().await;
+        hold_commits(&owner, held).await;
+        insert(&owner, "a", 1).await;
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = SealTask::spawn(runtime.clone(), IssuanceBound::default(), async {
+            let _ = stopped.await;
+        });
+        // Asked as the seal's login, which may read its sessions' queries.
+        a_commit_is_held(&runtime).await;
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), task.wait())
+            .await
+            .expect("the stop is bounded");
+        assert_eq!(unsealed(&owner).await == 0, finishes, "held {held} s");
+        db.drop([owner, runtime]).await;
+    }
+}
+
+/// A task whose stop has come before it first runs starts no transaction.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_task_already_stopped_seals_nothing() {
+    let (db, owner, runtime) = migrated().await;
+    insert(&owner, "a", 1).await;
+    let stopped = std::future::ready(());
+    SealTask::spawn(runtime.clone(), IssuanceBound::default(), stopped)
+        .wait()
+        .await;
+    assert_eq!(unsealed(&owner).await, 1);
+    db.drop([owner, runtime]).await;
+}
+
 /// The `jti`s' first letters and counts of the records, by letter.
 async fn kept(owner: &PgPool) -> Vec<(String, i64)> {
     sqlx::query_as("SELECT left(jti, 1), count(*) FROM issuance_record GROUP BY 1 ORDER BY 1")
