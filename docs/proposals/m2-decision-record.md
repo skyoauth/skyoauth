@@ -258,7 +258,8 @@ Lead decisions on the audit issues
   rules and the signer's limits; a map from requirement IDs to tests.
 - **Still open (#592).** OQ-ADR019-1, OQ-ADR019-2, OQ-ADR022-2 and OQ-GW-5
   are not settled here. WP11 settles OQ-ADR019-1 and OQ-GW-5 before its
-  `Check` is built.
+  `Check` is built. OQ-ADR019-2 has since been answered by the metadata
+  document (ADR-019).
 
 ## Gateways
 
@@ -679,4 +680,7 @@ Found while writing this; each needs a decision before the work package named.
    both cannot be met. M2 publishes `"response_types_supported": []`; the
    deviation ends when M3 or M4 adds `code`. The default for
    `token_endpoint_auth_methods_supported` is `client_secret_basic`, so M2
-   publishes `["none"]`.
+   publishes `["none"]`. A second deviation of the same kind:
+   `response_modes_supported` is omitted, although its default,
+   `["query", "fragment"]`, names modes of an authorization endpoint that M2
+   does not have.

@@ -170,6 +170,7 @@ async fn only_a_token_issuing_replica_serves_the_token_route() {
     assert!(answer.contains("cache-control: no-store"), "{answer}");
     let answer = answer_of(&lines, metadata);
     assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+    assert!(answer.contains("cache-control: no-store"), "{answer}");
     runtime.drop().await;
 }
 

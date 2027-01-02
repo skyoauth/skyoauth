@@ -95,12 +95,14 @@ pub fn issuer_url(value: Option<OsString>) -> Result<String, &'static str> {
     }
     let parsed: Uri = url.parse().map_err(|_| "must be an https URL")?;
     let host = parsed.host().unwrap_or_default();
-    if !url.starts_with("https://")
-        || parsed.scheme() != Some(&Scheme::HTTPS)
-        || host.is_empty()
-        || url::Url::parse(&url).is_err()
-    {
+    let normalized = url::Url::parse(&url).map_err(|_| "must be an https URL")?;
+    if !url.starts_with("https://") || parsed.scheme() != Some(&Scheme::HTTPS) || host.is_empty() {
         return Err("must be an https URL");
+    }
+    // A client removes `.` and `..` segments, escaped ones too, and would ask
+    // for another path than this one.
+    if normalized.path() != parsed.path() {
+        return Err("must have no . or .. path segment");
     }
     let authority = parsed
         .authority()
@@ -443,6 +445,7 @@ mod tests {
             "https://[::1]/",
             "https://[::1]:65535",
             "https://auth.example/a%20b",
+            "https://auth.example/a.b/..c/[d]",
         ] {
             assert_eq!(issuer_url(Some(url.into())).as_deref(), Ok(url));
         }
@@ -469,6 +472,9 @@ mod tests {
             "https://auth.example/?a=1",
             "https://auth.example/#",
             "https://auth.example/ a",
+            "https://auth.example/a/../b",
+            "https://auth.example/a/%2e%2e/b",
+            "https://auth.example/a/.",
             "https://auth.example\n",
         ] {
             assert!(issuer_url(Some(url.into())).is_err(), "{url:?}");

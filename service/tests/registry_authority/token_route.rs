@@ -180,6 +180,46 @@ async fn a_verified_proof_is_exchanged_for_a_recorded_token() {
     db.drop().await;
 }
 
+/// The claims of `token`, unverified.
+fn claims_of(token: &str) -> serde_json::Value {
+    const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let (mut bytes, mut bits, mut held) = (Vec::new(), 0_u32, 0);
+    for character in token.split('.').nth(1).unwrap().chars() {
+        bits = (bits << 6) | u32::try_from(ALPHABET.find(character).unwrap()).unwrap();
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            bytes.push(u8::try_from(bits >> held).unwrap());
+            bits &= (1 << held) - 1;
+        }
+    }
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_delegation_grant_is_exchanged_for_a_token_of_the_service() {
+    let (db, address, key) = served().await;
+    run(
+        &db,
+        "INSERT INTO service_grant_binding VALUES ('grt_deleg', 'bnd_3_up', 'ten_a', 'wld_a')",
+    )
+    .await;
+    let form = format!(
+        "grant_type=urn%3Askyoauth%3Aparams%3Aoauth%3Agrant-type%3Aservice-delegation\
+         &actor_token={}\
+         &actor_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Ajwt\
+         &skyoauth_trust_source=src_up&skyoauth_grant_id=grt_deleg&audience=api-1",
+        proof(&key)
+    );
+    let (status, _, body) = post(address, &form).await;
+    assert_eq!(status, 200, "{body}");
+    let claims = claims_of(body["access_token"].as_str().unwrap());
+    assert_eq!(claims["sub"], "svc_1", "{claims}");
+    assert_eq!(claims["act"]["sub"], "wld_a", "{claims}");
+    db.drop().await;
+}
+
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_refused_exchange_gets_its_error_and_no_record() {
