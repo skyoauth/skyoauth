@@ -19,14 +19,14 @@
 //!    alert). A write of a key holds the instance key exclusive, which
 //!    migration `0025` enforces, so the row does not change before the
 //!    commit;
-//!    then the re-exchange limit of the proof
-//!    ([`FinalizeError::RateLimited`]) and, for a GitHub binding, the run its
-//!    claims name ([`FinalizeError::RunUnidentified`] without one);
+//!    then, for a GitHub binding, the run its claims name
+//!    ([`FinalizeError::RunUnidentified`] without one), and the re-exchange
+//!    limit of the proof ([`FinalizeError::RateLimited`]);
 //! 4. the policy snapshot ([`resolve_policy_revision`]);
 //! 5. the issuance record ([`record_issuance`]), with the digest of the
 //!    signing input the token will have;
-//! 6. the key's row again, for a validity that ended during the waits above;
-//! 7. the signing audiences ([`read_wif_audiences`]);
+//! 6. the signing audiences ([`read_wif_audiences`]);
+//! 7. the key's row again, for a validity that ended during the waits above;
 //!    then, after all these waits, the final clock, the core's finalizer and
 //!    the signature, which the signer makes only of the recorded digest;
 //! 8. the commit, unless the deadline has passed.
@@ -308,17 +308,17 @@ async fn transact(
 
     let key = &issuance.key;
     check_key(&mut transaction, issuance).await?;
-    // Counted only for an exchange that would otherwise succeed, and before
-    // anything is written (ERR-013).
-    issuance
-        .reexchanges
-        .admit(exchange.proof_sha256, Instant::now())
-        .map_err(|retry_after| FinalizeError::RateLimited { retry_after })?;
     let github_run = github_run(
         &authority,
         candidate.dependencies(),
         &exchange.evidence.claims,
     )?;
+    // Counted only for an exchange that would otherwise succeed, so after the
+    // last refusal of its claims, and before anything is written (ERR-013).
+    issuance
+        .reexchanges
+        .admit(exchange.proof_sha256, Instant::now)
+        .map_err(|retry_after| FinalizeError::RateLimited { retry_after })?;
     let proposed = candidate.proposed();
     let snapshot = resolve_policy_revision(
         &mut transaction,
@@ -348,10 +348,6 @@ async fn transact(
     )
     .await
     .map_err(FinalizeError::Record)?;
-    // Again, at a later statement's time: the key's validity may have ended
-    // while the snapshot or the record waited.
-    check_key(&mut transaction, issuance).await?;
-
     let algorithm = || match key.algorithm() {
         Algorithm::Es256 => Some(SigningAlgorithm::Es256),
         Algorithm::Es384 => Some(SigningAlgorithm::Es384),
@@ -363,6 +359,9 @@ async fn transact(
         .into_iter()
         .map(|audience| Opaque::new(audience.into_bytes()))
         .collect();
+    // Again, after the last read: the key's validity may have ended while the
+    // snapshot, the record or the audiences waited.
+    check_key(&mut transaction, issuance).await?;
     let rules = SigningRules {
         issuer,
         audiences,
