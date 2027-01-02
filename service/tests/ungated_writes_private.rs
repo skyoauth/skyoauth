@@ -2164,7 +2164,7 @@ fn the_http_server_dependencies_are_pinned_in_the_service_manifest_only() {
     assert_eq!(
         dependency_lines(&service),
         [
-            r#"hyper = { version = "1.12.0", default-features = false, features = ["http1", "server"] }"#,
+            r#"hyper = { version = "1.12.0", default-features = false, features = ["client", "http1", "server"] }"#,
             r#"hyper-util = { version = "0.1.21", default-features = false, features = ["service", "tokio"] }"#,
         ],
     );
