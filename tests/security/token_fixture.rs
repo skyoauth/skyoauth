@@ -65,6 +65,7 @@ use tokio::{
 
 use super::{
     a48_server_start::{Server, launch},
+    grant_fixture::changes,
     selection_fixture::{A, B, Side},
     tls_fixture::{DEFAULT_BUNDLES, PrivateDir, listener_variables},
 };
@@ -670,6 +671,20 @@ async fn seed(pool: &PgPool, side: Side) {
         )
         .await;
     }
+}
+
+/// Sets the status of grant `base` of `side`, keeping its other fields, and
+/// returns the grant's new revision.
+pub(super) async fn set_grant_status(pool: &PgPool, side: Side, base: &str, status: Status) -> i64 {
+    let id = selector(side, base);
+    let now = registry::get_service_grant(pool, side.tenant, &id)
+        .await
+        .unwrap();
+    let changes = changes(&now, status, now.activation_state);
+    registry::test_support::update_service_grant(pool, side.tenant, &id, now.revision, &changes)
+        .await
+        .unwrap()
+        .revision
 }
 
 /// An enabled version `base` of the keyset of `side` holding `key`, with the

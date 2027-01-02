@@ -9,12 +9,12 @@
 //! (the tenant, source, keyset, resource server and assignment).
 
 use skyoauth_service::persistence::registry::{
-    self, PrincipalBindingChanges, PrincipalPatch, ServiceGrantChanges, Status,
+    self, PrincipalBindingChanges, PrincipalPatch, Status,
 };
 
 use super::{
     selection_fixture::{A, DIRECTIONS, Side},
-    token_fixture::{Exchange, JOB_A, Request, proof, selector},
+    token_fixture::{Exchange, JOB_A, Request, proof, set_grant_status},
 };
 
 /// A record the exchange of `grt_direct` through `bnd_a` stands on.
@@ -55,23 +55,7 @@ async fn set(exchange: &Exchange, side: Side, record: Stands, status: Status) {
                 .unwrap();
         }
         Stands::Grant => {
-            let id = selector(side, "grt_direct");
-            let now = registry::get_service_grant(pool, tenant, &id)
-                .await
-                .unwrap();
-            let changes = ServiceGrantChanges {
-                name: now.name,
-                scopes: now.scopes,
-                default_scopes: now.default_scopes,
-                resource_constraints: now.resource_constraints,
-                max_ttl: now.max_ttl,
-                valid_until: now.valid_until,
-                status,
-                activation_state: now.activation_state,
-            };
-            write::update_service_grant(pool, tenant, &id, now.revision, &changes)
-                .await
-                .unwrap();
+            set_grant_status(pool, side, "grt_direct", status).await;
         }
         Stands::Workload => {
             let id = side.id("wld_a");
