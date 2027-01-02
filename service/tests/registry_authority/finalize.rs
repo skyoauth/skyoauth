@@ -25,6 +25,7 @@ use skyoauth_service::{
     persistence::registry::{IssuanceBound, IssuanceRecordError, read_wif_audiences},
     signer::{KeyRegistration, SignedToken, SigningKey},
 };
+use sqlx::postgres::PgPoolOptions;
 
 use super::{
     Db, opaque,
@@ -99,12 +100,12 @@ async fn standby_issuance(
     .execute(&db.owner)
     .await
     .unwrap();
-    Arc::new(Issuance {
+    Arc::new(Issuance::new(
         key,
-        issuer: "https://identity.example.com".to_owned(),
-        bound: IssuanceBound::default(),
-        clock: Box::new(clock),
-    })
+        "https://identity.example.com".to_owned(),
+        IssuanceBound::default(),
+        Box::new(clock),
+    ))
 }
 
 /// The delegation of `grt_deleg` through `src_ci`, its proof good for ten
@@ -140,7 +141,7 @@ fn exchange(number: u32) -> Exchange {
         jti: opaque(&format!("jti_{number}")),
         snapshot_id: format!("pr_{number}"),
         skew: 60,
-        github_run: None,
+        proof_signing_input_sha256: [1; 32],
     }
 }
 
@@ -152,8 +153,13 @@ async fn records(db: &Db) -> i64 {
 }
 
 async fn refused(db: &Db, issuance: &Arc<Issuance>, number: u32) -> FinalizeError {
-    let result: Result<SignedToken, FinalizeError> =
-        finalize(db.exchange.clone(), Arc::clone(issuance), exchange(number)).await;
+    let result: Result<SignedToken, FinalizeError> = finalize(
+        db.exchange.clone(),
+        Arc::clone(issuance),
+        exchange(number),
+        (),
+    )
+    .await;
     result.expect_err("no token")
 }
 
@@ -165,7 +171,7 @@ async fn a_token_is_given_out_with_its_record_committed() {
     let db = Db::seeded().await;
     let issuance = issuance(&db, SystemTime::now).await;
     assert_eq!(issuance.key.algorithm(), Algorithm::Es256);
-    let token = finalize(db.exchange.clone(), Arc::clone(&issuance), exchange(1))
+    let token = finalize(db.exchange.clone(), Arc::clone(&issuance), exchange(1), ())
         .await
         .unwrap()
         .into_string();
@@ -250,7 +256,7 @@ async fn the_final_clock_is_read_after_the_record_is_written() {
     })
     .await;
     slow_records(&db, "slow_insert", false, "PERFORM pg_sleep(1)").await;
-    finalize(db.exchange.clone(), issuance, exchange(1))
+    finalize(db.exchange.clone(), issuance, exchange(1), ())
         .await
         .unwrap();
     {
@@ -310,7 +316,7 @@ async fn a_single_use_exchange_is_refused_before_any_write() {
     .await;
     let mut once = exchange(1);
     once.evidence.source_revision = Revision(2);
-    let err = finalize(db.exchange.clone(), issuance, once)
+    let err = finalize(db.exchange.clone(), issuance, once, ())
         .await
         .expect_err("no token");
     assert!(matches!(err, FinalizeError::SingleUse), "{err}");
@@ -456,12 +462,20 @@ async fn a_caller_that_leaves_does_not_cancel_the_transaction() {
     let db = Db::seeded().await;
     let issuance = issuance(&db, SystemTime::now).await;
     slow_records(&db, "slow_insert", false, "PERFORM pg_sleep(1)").await;
+    let held = Arc::new(());
     let waited = tokio::time::timeout(
         Duration::from_millis(500),
-        finalize(db.exchange.clone(), issuance, exchange(1)),
+        finalize(
+            db.exchange.clone(),
+            issuance,
+            exchange(1),
+            Arc::clone(&held),
+        ),
     )
     .await;
     assert!(waited.is_err());
+    // Held by the work, not by the caller that left.
+    assert_eq!(Arc::strong_count(&held), 2);
     let committed = async {
         while records(&db).await == 0 {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -470,5 +484,219 @@ async fn a_caller_that_leaves_does_not_cancel_the_transaction() {
     tokio::time::timeout(Duration::from_secs(20), committed)
         .await
         .expect("the record is committed");
+    let released = async {
+        while Arc::strong_count(&held) > 1 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), released)
+        .await
+        .expect("what the work held is dropped");
+    db.drop().await;
+}
+
+/// A caller that left while the work waited for a connection gets no
+/// transaction: nothing is inserted and no record id is taken.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_caller_that_left_before_the_transaction_gets_none() {
+    let db = Db::seeded().await;
+    let issuance = issuance(&db, SystemTime::now).await;
+    let one = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*db.exchange.connect_options()).clone())
+        .await
+        .unwrap();
+    let busy = one.acquire().await.unwrap();
+    let held = Arc::new(());
+    let waited = tokio::time::timeout(
+        Duration::from_millis(200),
+        finalize(one.clone(), issuance, exchange(1), Arc::clone(&held)),
+    )
+    .await;
+    assert!(waited.is_err());
+    drop(busy);
+    let released = async {
+        while Arc::strong_count(&held) > 1 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), released)
+        .await
+        .expect("the work ends");
+    assert_eq!(records(&db).await, 0);
+    assert_eq!(last_record_id(&db).await, None);
+    one.close().await;
+    db.drop().await;
+}
+
+/// The log lines of this test's thread, on which the finalize task runs.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(line);
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Past its limit a proof is refused before anything is written. A refused
+/// exchange is not counted towards it, and the alert of a key that may not
+/// sign is logged once for the exchanges that hit it.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_proof_exchanged_too_often_is_refused_before_any_write() {
+    let db = Db::seeded().await;
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _captured = tracing::subscriber::set_default(subscriber);
+    let issuance = standby_issuance(&db, "NULL", SystemTime::now).await;
+    for number in 101..=131 {
+        let err = refused(&db, &issuance, number).await;
+        assert!(matches!(err, FinalizeError::KeyUnavailable), "{err}");
+        let mut unbound = exchange(number + 100);
+        unbound.evidence.claims[0].value = opaque("repo:acme/other");
+        let err = finalize(db.exchange.clone(), Arc::clone(&issuance), unbound, ())
+            .await
+            .expect_err("no token");
+        assert!(matches!(err, FinalizeError::Refused(_)), "{err}");
+    }
+    let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        logged.matches("issuer_key.cannot_sign").count(),
+        1,
+        "{logged}"
+    );
+    run(&db, ACTIVATE).await;
+    for number in 1..=30 {
+        finalize(
+            db.exchange.clone(),
+            Arc::clone(&issuance),
+            exchange(number),
+            (),
+        )
+        .await
+        .unwrap();
+    }
+    let last_id = last_record_id(&db).await;
+    let err = refused(&db, &issuance, 31).await;
+    assert!(
+        matches!(err, FinalizeError::RateLimited { retry_after }
+            if retry_after <= Duration::from_secs(60)),
+        "{err}"
+    );
+    assert_eq!(records(&db).await, 30);
+    assert_eq!(last_record_id(&db).await, last_id);
+    db.drop().await;
+}
+
+/// The claims a `github_production` binding must match (0008).
+const MATCHED: [&str; 6] = [
+    "repository_owner_id",
+    "repository_id",
+    "event_name",
+    "ref",
+    "environment",
+    "workflow_ref",
+];
+
+/// Makes `binding` a `github_production` one.
+async fn make_github(db: &Db, binding: &str) {
+    let policy: Vec<String> = MATCHED
+        .iter()
+        .map(|name| format!("'{name}', 'x'"))
+        .collect();
+    run(
+        db,
+        &format!(
+            "ALTER TABLE principal_binding DISABLE TRIGGER USER; \
+             UPDATE principal_binding SET profile = 'github_production', \
+             claim_match_policy = claim_match_policy || jsonb_build_object({}) \
+             WHERE id = '{binding}'; \
+             ALTER TABLE principal_binding ENABLE TRIGGER USER",
+            policy.join(", ")
+        ),
+    )
+    .await;
+}
+
+/// Only the profile of the binding the decision selected asks for a run: a
+/// GitHub binding the grant also lists does not.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn another_bindings_profile_asks_for_no_run() {
+    let db = Db::seeded().await;
+    let issuance = issuance(&db, SystemTime::now).await;
+    make_github(&db, "bnd_3_up").await;
+    let mut direct = exchange(1);
+    direct.request.mode = ExchangeMode::Direct;
+    direct.request.grant = opaque("grt_direct");
+    direct.request.scope = ScopeRequest::Explicit(vec![opaque("read")]);
+    finalize(db.exchange.clone(), issuance, direct, ())
+        .await
+        .unwrap();
+    let run: Option<i64> = sqlx::query_scalar("SELECT github_run_id FROM issuance_record")
+        .fetch_one(&db.owner)
+        .await
+        .unwrap();
+    assert_eq!(run, None);
+    db.drop().await;
+}
+
+/// Through a GitHub binding the record names the run the claims name, and an
+/// exchange whose claims name none is refused.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_github_exchange_records_the_run_its_claims_name() {
+    let db = Db::seeded().await;
+    let issuance = issuance(&db, SystemTime::now).await;
+    make_github(&db, "bnd_1").await;
+    let claim = |name: &str, value: &str| Claim {
+        name: opaque(name),
+        value: opaque(value),
+    };
+    let github = |number| {
+        let mut github = exchange(number);
+        let claims = MATCHED.iter().map(|name| claim(name, "x"));
+        github.evidence.claims.extend(claims);
+        github
+    };
+    // However often: a refusal of the claims is not counted against the proof.
+    for number in 1..=31 {
+        let err = finalize(
+            db.exchange.clone(),
+            Arc::clone(&issuance),
+            github(number),
+            (),
+        )
+        .await
+        .expect_err("no token");
+        assert!(matches!(err, FinalizeError::RunUnidentified), "{err}");
+    }
+    assert_eq!(records(&db).await, 0);
+    assert_eq!(last_record_id(&db).await, None);
+    let mut run_of = github(32);
+    run_of
+        .evidence
+        .claims
+        .extend([claim("run_id", "7001"), claim("run_attempt", "2")]);
+    finalize(db.exchange.clone(), issuance, run_of, ())
+        .await
+        .unwrap();
+    let recorded: (i64, i64) =
+        sqlx::query_as("SELECT github_run_id, github_run_attempt FROM issuance_record")
+            .fetch_one(&db.owner)
+            .await
+            .unwrap();
+    assert_eq!(recorded, (7001, 2));
     db.drop().await;
 }

@@ -496,8 +496,19 @@ refuses a write without it (migration `0025`).
 
 **Conditions of the route that calls the finalize core** (lead):
 
-1. It bounds how many finalizations run at once.
-2. It begins no transaction for a caller that has already left.
+1. It bounds how many finalizations run at once. The core takes what the
+   caller holds for that bound and drops it when its task ends, not when the
+   caller leaves.
+2. It begins no transaction for a caller that has already left. The core
+   does this: a caller gone by the time a connection is acquired gets none.
 3. It derives `github_run` from the verified evidence, never from the
-   request.
-4. It throttles the `issuer_key.cannot_sign` alert.
+   request. The core does this: through a `github_production` binding the
+   `run_id` and `run_attempt` claims must each be a decimal number from 1 to
+   2^53 − 1, and an exchange without them is refused before the insert.
+4. It throttles the `issuer_key.cannot_sign` alert. The core logs it at most
+   once in 10 s, with the number of exchanges since the last line.
+
+The core also applies the limit on re-exchange of a proof (`public-api.md`),
+after the decision, the key check and the GitHub run and before the insert. An
+exchange that fails after it still counts. The authority read comes first, so
+a retry of that read is not counted twice.
