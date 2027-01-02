@@ -300,12 +300,26 @@ answer (`max-age` less `Age`). A verifier with a key cache duration of its
 own (Envoy's, for one) MUST fetch with no intermediary cache and keep the set
 for 300 s at most.
 
-`/.well-known/oauth-authorization-server` is not served yet (lead decision,
-2026-12-30): RFC 8414 requires `token_endpoint`, so the document, and the
-issuer identifier's deployment variable, come with the token endpoint's work
-package. That package is also to publish the private token-profile
-information of T20.1, proposed as `skyoauth_token_profiles_supported`
-(`["wif"]`) and `skyoauth_profile_versions_supported` (`[1]`).
+`/.well-known/oauth-authorization-server` is the RFC 8414 metadata, served by
+token-issuing replicas only (others answer 404), with
+`Cache-Control: public, max-age=300`:
+
+- `issuer` is `SKYOAUTH_ISSUER_URL` verbatim; `token_endpoint` and `jwks_uri`
+  are that URL, less a trailing `/`, followed by `/oauth/token` and
+  `/.well-known/jwks.json`. An issuer URL with a path needs a proxy that takes
+  the path off; the metadata is served at the well-known path followed by it
+  (RFC 8414, section 3.1) as well as without.
+- Every other answer at the well-known path or below it is `no-store`: 404 on
+  a replica that issues no token and for a path that is not the issuer's, 405
+  for a method other than `GET` and `HEAD`.
+- `grant_types_supported` holds the two grants implemented: token exchange
+  and `urn:skyoauth:params:oauth:grant-type:service-delegation`, a private
+  extension that is not two-token delegation (API-018).
+  `response_types_supported` is `[]` (the M2 decision record's stated
+  deviation) and `token_endpoint_auth_methods_supported` `["none"]`.
+- The private token-profile information of T20.1 is
+  `skyoauth_token_profiles_supported` (`["wif"]`) and
+  `skyoauth_profile_versions_supported` (`[1]`).
 
 ## 3. Application-origin endpoints
 
@@ -1316,11 +1330,9 @@ All other items are not resolved by this contract.
   `security_admin` may disable a tenant's origin or route is not stated.
 - **OQ-API-7 — Login-state readers.** `GET /admin/v1/tenants/{tenant}/login-state`
   is open to an "authorized scoped operator" without naming roles.
-- **OQ-API-8 — Metadata content.** The tasks matrix requires the metadata
-  document to "advertise implemented grants/profiles only", and design §5.7
-  forbids advertising the private grant as standard two-token delegation. The
-  metadata fields, and whether the private grant URI appears in
-  `grant_types_supported`, are not specified.
+- **OQ-API-8 — Metadata content.** **Decided** (M2 decision record). The
+  document lists only implemented grants, the private grant URI among them,
+  and nothing implies two-token delegation; section 2 gives the fields.
 - **OQ-API-9 — Revocation of access tokens.** `/oauth/revoke` is specified for
   refresh credentials. Whether it accepts access tokens or a
   `token_type_hint` (RFC 7009) is not stated.

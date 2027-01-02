@@ -1,8 +1,8 @@
 //! `GET /.well-known/jwks.json` on the public listener (M2 WP5, part 5c;
 //! tasks T20.1 and T20.2; public-api section 2, API-042 and API-043; TP-061):
 //! the public halves of the access-token signer's keys, and of no other key.
-//! The metadata document of RFC 8414 is not served: it comes with the token
-//! endpoint, which it must name.
+//! The metadata document of RFC 8414, which names this path, is
+//! [`metadata`](crate::metadata)'s.
 //!
 //! # What is published
 //!
