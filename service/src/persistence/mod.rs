@@ -119,9 +119,58 @@ pub use start_checks::{
     check_schema, connect_runtime, is_intended_writer, open_exchange, open_runtime,
 };
 
-use std::time::Duration;
+use std::{
+    sync::{LazyLock, Mutex, PoisonError},
+    time::Duration,
+};
 
-use sqlx::{migrate::Migrator, postgres::PgPoolOptions};
+use sqlx::{Postgres, migrate::Migrator, pool::PoolConnection, postgres::PgPoolOptions};
+use tokio::time::{Instant, timeout};
+
+use crate::http_bounds::Throttled;
+
+/// The longest a connection given back to its pool is tested before it is
+/// dropped. Well above the server's bounds, as the dropped connection frees
+/// its place in the pool.
+const RELEASE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Gives `connection` back to its pool, in a task of its own.
+///
+/// A plain drop pings the connection before its place in the pool is free,
+/// and waits for a lost reply as long as the operating system keeps the
+/// socket. Here a ping past [`RELEASE_DEADLINE`] drops the connection.
+///
+/// Used for the reads and transactions of the public routes. The admin
+/// writes and the other holders of a connection, a transaction begun on a
+/// pool (`pool.begin()`) among them, still drop plainly: a follow-up.
+pub(crate) fn release(mut connection: PoolConnection<Postgres>) {
+    release_in_place(&mut connection);
+}
+
+/// [`release`] for a holder that cannot move its connection out: it is left
+/// empty, and must not be used again.
+fn release_in_place(connection: &mut PoolConnection<Postgres>) {
+    // Hidden in sqlx's documentation; its version is pinned exactly.
+    let returned = connection.return_to_pool();
+    tokio::spawn(async move {
+        if timeout(RELEASE_DEADLINE, returned).await.is_ok() {
+            return;
+        }
+        let unlogged = TIMED_OUT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .note(Instant::now());
+        if let Some(unlogged) = unlogged {
+            tracing::warn!(
+                unlogged,
+                "a database connection was dropped: its pool's test of it got no reply in time"
+            );
+        }
+    });
+}
+
+/// For the log lines of releases past their deadline.
+static TIMED_OUT: LazyLock<Mutex<Throttled>> = LazyLock::new(Mutex::default);
 
 /// How long a `migrate` run waits for one lock before it fails.
 pub const MIGRATE_LOCK_WAIT: Duration = Duration::from_secs(60);

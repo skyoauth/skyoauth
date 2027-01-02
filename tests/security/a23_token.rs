@@ -12,7 +12,7 @@ use skyoauth_service::persistence::registry::{
 
 use super::{
     selection_fixture::{A, DIRECTIONS, Side},
-    token_fixture::{Exchange, JOB_A, Request, proof},
+    token_fixture::{Exchange, JOB_A, Request, proof, selector},
 };
 
 /// A record the exchange of `grt_direct` through `bnd_a` stands on.
@@ -53,7 +53,7 @@ async fn set(exchange: &Exchange, side: Side, record: Stands, status: Status) {
                 .unwrap();
         }
         Stands::Grant => {
-            let id = side.id("grt_direct");
+            let id = selector(side, "grt_direct");
             let now = registry::get_service_grant(pool, tenant, &id)
                 .await
                 .unwrap();

@@ -6,7 +6,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -180,6 +180,46 @@ async fn a_verified_proof_is_exchanged_for_a_recorded_token() {
     db.drop().await;
 }
 
+/// The claims of `token`, unverified.
+fn claims_of(token: &str) -> serde_json::Value {
+    const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let (mut bytes, mut bits, mut held) = (Vec::new(), 0_u32, 0);
+    for character in token.split('.').nth(1).unwrap().chars() {
+        bits = (bits << 6) | u32::try_from(ALPHABET.find(character).unwrap()).unwrap();
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            bytes.push(u8::try_from(bits >> held).unwrap());
+            bits &= (1 << held) - 1;
+        }
+    }
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_delegation_grant_is_exchanged_for_a_token_of_the_service() {
+    let (db, address, key) = served().await;
+    run(
+        &db,
+        "INSERT INTO service_grant_binding VALUES ('grt_deleg', 'bnd_3_up', 'ten_a', 'wld_a')",
+    )
+    .await;
+    let form = format!(
+        "grant_type=urn%3Askyoauth%3Aparams%3Aoauth%3Agrant-type%3Aservice-delegation\
+         &actor_token={}\
+         &actor_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Ajwt\
+         &skyoauth_trust_source=src_up&skyoauth_grant_id=grt_deleg&audience=api-1",
+        proof(&key)
+    );
+    let (status, _, body) = post(address, &form).await;
+    assert_eq!(status, 200, "{body}");
+    let claims = claims_of(body["access_token"].as_str().unwrap());
+    assert_eq!(claims["sub"], "svc_1", "{claims}");
+    assert_eq!(claims["act"]["sub"], "wld_a", "{claims}");
+    db.drop().await;
+}
+
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_refused_exchange_gets_its_error_and_no_record() {
@@ -294,8 +334,16 @@ async fn a_verification_that_waits_too_long_is_503() {
 }
 
 /// A way to the server of `db` whose open connections can be made to lose
-/// every reply, as on a network path that has died one way.
-async fn lossy_way(db: &Db) -> (SocketAddr, impl Fn() + use<>) {
+/// every reply, as on a network path that has died one way. The last of the
+/// three counts the connections it has carried: a pool over a Unix socket
+/// would not come this way, and its test would lose nothing.
+async fn lossy_way(
+    db: &Db,
+) -> (
+    SocketAddr,
+    impl Fn() + Send + Sync + use<>,
+    impl Fn() -> usize + use<>,
+) {
     let options = db.exchange.connect_options();
     let server = (options.get_host().to_owned(), options.get_port());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -326,12 +374,13 @@ async fn lossy_way(db: &Db) -> (SocketAddr, impl Fn() + use<>) {
             });
         }
     });
+    let counted = Arc::clone(&open);
     let lose = move || {
         for lost in open.lock().unwrap().iter() {
             lost.store(true, Ordering::SeqCst);
         }
     };
-    (address, lose)
+    (address, lose, move || counted.lock().unwrap().len())
 }
 
 /// A read whose replies stop coming is cut off by the client, its connection
@@ -340,10 +389,11 @@ async fn lossy_way(db: &Db) -> (SocketAddr, impl Fn() + use<>) {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_verification_with_no_reply_is_503_and_frees_the_pool() {
     let (db, issuance, key) = seeded().await;
-    let (way, lose) = lossy_way(&db).await;
+    let (way, lose, carried) = lossy_way(&db).await;
+    // The host name stays, which TLS checks the certificate against.
     let options = (*db.exchange.connect_options())
         .clone()
-        .host(&way.ip().to_string())
+        .hostaddr(way.ip())
         .port(way.port());
     // No ping at acquire: the reply is lost to the read itself.
     let one = PgPoolOptions::new()
@@ -352,6 +402,7 @@ async fn a_verification_with_no_reply_is_503_and_frees_the_pool() {
         .connect_with(options)
         .await
         .unwrap();
+    assert!(carried() > 0, "the pool did not come the lossy way");
     let address = serve(one.clone(), Some(issuance)).await;
     let form = form(&proof(&key), "grt_direct", "api-1");
     lose();
@@ -361,6 +412,155 @@ async fn a_verification_with_no_reply_is_503_and_frees_the_pool() {
     assert_eq!(status, 503, "{body}");
     let (status, _, body) = post(address, &form).await;
     assert_eq!(status, 200, "{body}");
+    one.close().await;
+    db.drop().await;
+}
+
+/// Loses the replies after the exchange's `nth` release of a connection, so
+/// the pool's test of that connection gets none, then exchanges twice.
+///
+/// With `acquire` the pool's timeout is that one, which a wait for the place
+/// can run out: an exchange is then 503 until the place is free.
+async fn exchange_past_a_lost_release(nth: usize, acquire: Option<Duration>) {
+    let (db, issuance, key) = seeded().await;
+    let (way, lose, carried) = lossy_way(&db).await;
+    let options = (*db.exchange.connect_options())
+        .clone()
+        .hostaddr(way.ip())
+        .port(way.port());
+    let armed = Arc::new(AtomicBool::new(false));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let (counting, counted) = (Arc::clone(&armed), Arc::clone(&releases));
+    let lose = Arc::new(lose);
+    let mut pool = PgPoolOptions::new().max_connections(1);
+    if let Some(acquire) = acquire {
+        pool = pool.acquire_timeout(acquire);
+    }
+    let one = pool
+        .after_release(move |_, _| {
+            if counting.load(Ordering::SeqCst) && counted.fetch_add(1, Ordering::SeqCst) + 1 == nth
+            {
+                lose();
+            }
+            Box::pin(async { Ok(true) })
+        })
+        .connect_with(options)
+        .await
+        .unwrap();
+    assert!(carried() > 0, "the pool did not come the lossy way");
+    // The release of the connection that opened the pool is not counted.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    armed.store(true, Ordering::SeqCst);
+    let address = serve(one.clone(), Some(issuance)).await;
+    let form = form(&proof(&key), "grt_direct", "api-1");
+    // A token already recorded is answered without waiting for the release.
+    let started = std::time::Instant::now();
+    let (status, _, body) = post(address, &form).await;
+    // The wait for the place and the release's deadline end together in the
+    // case with a timeout of 10 s, so either answer may be the first.
+    assert!(
+        status == 200 || (acquire.is_some() && status == 503),
+        "{status} {body}"
+    );
+    if nth == 2 {
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+    let served = async {
+        loop {
+            let (status, _, body) = post(address, &form).await;
+            if status == 200 {
+                break;
+            }
+            assert!(acquire.is_some() && status == 503, "{status} {body}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(25), served)
+        .await
+        .expect("the place is freed");
+    assert!(releases.load(Ordering::SeqCst) >= nth);
+    one.close().await;
+    db.drop().await;
+}
+
+/// The test of the connection the proof was read on gets no reply: the
+/// connection is dropped and its place is free for the transaction.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_read_connection_that_cannot_be_returned_frees_its_place() {
+    exchange_past_a_lost_release(1, None).await;
+}
+
+/// With the service's default acquire timeout, as long as the release's
+/// deadline.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_lost_release_is_recovered_from_with_the_default_acquire_timeout() {
+    exchange_past_a_lost_release(1, Some(Duration::from_secs(10))).await;
+}
+
+/// The same after the transaction: its token is answered, and the next
+/// exchange gets a new connection.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_transaction_connection_that_cannot_be_returned_frees_its_place() {
+    exchange_past_a_lost_release(2, None).await;
+}
+
+/// The status of the answer to `GET /.well-known/jwks.json`.
+async fn jwks(address: SocketAddr) -> u16 {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let request = "GET /.well-known/jwks.json HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n";
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    tokio::time::timeout(Duration::from_secs(20), stream.read_to_string(&mut answer))
+        .await
+        .expect("an answer")
+        .unwrap();
+    answer.split(' ').nth(1).unwrap().parse().unwrap()
+}
+
+/// The JWKS read gives its connection back in the same way.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_jwks_connection_that_cannot_be_returned_frees_its_place() {
+    let db = Db::seeded().await;
+    let (way, lose, carried) = lossy_way(&db).await;
+    let options = (*db.owner.connect_options())
+        .clone()
+        .hostaddr(way.ip())
+        .port(way.port());
+    let armed = Arc::new(AtomicBool::new(false));
+    let once = Arc::clone(&armed);
+    let lose = Arc::new(lose);
+    let one = PgPoolOptions::new()
+        .max_connections(1)
+        .after_release(move |_, _| {
+            if once.swap(false, Ordering::SeqCst) {
+                lose();
+            }
+            Box::pin(async { Ok(true) })
+        })
+        .connect_with(options)
+        .await
+        .unwrap();
+    assert!(carried() > 0, "the pool did not come the lossy way");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    armed.store(true, Ordering::SeqCst);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = skyoauth_service::app(one.clone());
+    tokio::spawn(public_http::serve(listener, app, std::future::pending()));
+    assert_eq!(jwks(address).await, 200);
+    let served = async {
+        while jwks(address).await != 200 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), served)
+        .await
+        .expect("the place is freed");
+    assert!(!armed.load(Ordering::SeqCst));
     one.close().await;
     db.drop().await;
 }

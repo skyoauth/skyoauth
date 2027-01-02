@@ -87,6 +87,16 @@ fn logged_address(line: &str) -> String {
 /// Starts the server with `variables` and no other environment: the server
 /// and the admin listener's address, once it is listening.
 pub(super) fn serve(variables: &HashMap<&'static str, OsString>) -> (Server, String) {
+    let (server, _, admin) = launch(variables, false);
+    (server, admin)
+}
+
+/// [`serve`], also giving the public listener's address when it was logged;
+/// with `public`, only once it was.
+pub(super) fn launch(
+    variables: &HashMap<&'static str, OsString>,
+    public: bool,
+) -> (Server, Option<String>, String) {
     let mut command = Command::new(service_bin());
     command
         .env_clear()
@@ -108,6 +118,7 @@ pub(super) fn serve(variables: &HashMap<&'static str, OsString>) -> (Server, Str
     // and never listens fails too; the last lines say why.
     let deadline = Instant::now() + START_GUARD;
     let mut log = VecDeque::new();
+    let (mut address, mut admin) = (None, None);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let read = match lines.recv_timeout(left) {
@@ -115,8 +126,14 @@ pub(super) fn serve(variables: &HashMap<&'static str, OsString>) -> (Server, Str
             _ => panic!("the server did not listen: {log:#?}"),
         };
         if read.contains("admin listener listening") {
-            let address = logged_address(&read);
-            return (server, address);
+            admin = Some(logged_address(&read));
+        } else if read.contains(" listening addr=") {
+            address = Some(logged_address(&read));
+        }
+        if let Some(admin) = &admin
+            && (!public || address.is_some())
+        {
+            return (server, address, admin.clone());
         }
         if log.len() == LOG_TAIL {
             log.pop_front();

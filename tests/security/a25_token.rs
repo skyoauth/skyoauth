@@ -9,7 +9,9 @@ use serde_json::Value;
 
 use super::{
     selection_fixture::{DIRECTIONS, Side},
-    token_fixture::{Exchange, JOB_A, JOB_B, KEY, Record, Request, audience, proof, proof_by},
+    token_fixture::{
+        Exchange, JOB_A, JOB_B, KEY, Record, Request, audience, proof, proof_by, selector,
+    },
 };
 
 /// A grant of the fixture: ID base, actor's proof subject, actor, binding
@@ -43,7 +45,7 @@ async fn a25_pos_each_grant_id_issues_for_its_own_actor_and_target() {
     let exchange = Exchange::start().await;
     for (side, _) in DIRECTIONS {
         for (grant, sub, actor, binding, target) in GRANTS {
-            let case = side.id(grant);
+            let case = selector(side, grant);
             let reply = exchange
                 .post(&request(side, grant, sub, target.is_some()))
                 .await;
@@ -59,7 +61,7 @@ async fn a25_pos_each_grant_id_issues_for_its_own_actor_and_target() {
                 exchange.record(&claims).await,
                 Record {
                     tenant_id: side.tenant.into(),
-                    grant_id: side.id(grant),
+                    grant_id: selector(side, grant),
                     mode: if target.is_some() {
                         "delegation"
                     } else {
@@ -70,7 +72,7 @@ async fn a25_pos_each_grant_id_issues_for_its_own_actor_and_target() {
                     act_sub: target.map(|_| side.id(actor)),
                     audience: audience(side, "rs_1"),
                     selected_binding_id: side.id(binding),
-                    revision_grant_id: side.id(grant),
+                    revision_grant_id: selector(side, grant),
                     effective_scopes: vec!["read".into()],
                 },
                 "{case}"
@@ -98,11 +100,13 @@ async fn a25_neg_selectors_that_cross_the_grant_are_invalid_grant() {
             let own = request(side, grant, sub, delegation);
             cases.push((
                 format!("{grant} of the other tenant"),
-                own.clone().with("skyoauth_grant_id", other.id(grant)),
+                own.clone()
+                    .with("skyoauth_grant_id", selector(other, grant)),
             ));
             cases.push((
                 format!("{grant} through the other tenant's source"),
-                own.clone().with("skyoauth_trust_source", other.id("src")),
+                own.clone()
+                    .with("skyoauth_trust_source", selector(other, "src")),
             ));
             cases.push((
                 format!("{grant} by name"),

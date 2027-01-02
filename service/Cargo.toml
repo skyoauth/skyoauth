@@ -43,7 +43,9 @@ ed25519-dalek = { version = "3.0.0", default-features = false }
 # `ring-sig-verify` would bring `untrusted` 0.7.1). No new locked package:
 # the lock file gains dependency edges only.
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
-# Exact pin: persistence::migrate calls the `#[doc(hidden)]` `Migrator::run_direct`.
+# Exact pin: persistence calls two `#[doc(hidden)]` methods,
+# `Migrator::run_direct` (migrate) and `PoolConnection::return_to_pool`
+# (release).
 # `json` decodes and binds the registry's jsonb columns.
 # `tls-rustls-aws-lc-rs`, never `tls-rustls`: that alias means the `ring`
 # provider, which sqlx prefers whenever both are on

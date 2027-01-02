@@ -1,20 +1,19 @@
 //! A38, part of stage M2 "metadata and issuance; a re-enable does not revive
 //! issuance-time dependency_revisions evidence", at `POST /oauth/token` of
-//! the built server (`token_fixture`): the device grant type and an
-//! impersonation grant issue nothing, and a token issued after a grant's
+//! the built server (`token_fixture`): the metadata advertises neither the
+//! device grant nor impersonation, their grant types issue nothing, and a token issued after a grant's
 //! disable and re-enable records the grant's new revision, the earlier
 //! evidence unchanged.
 //!
-//! Not covered: metadata (no route serves it yet), so neither "not
-//! advertised" nor a capability gain, and the refusal of the earlier
-//! evidence by a live check (none exists yet).
+//! Not covered: a capability gain that does not activate, and the refusal of
+//! the earlier evidence by a live check (none exists yet).
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use skyoauth_service::persistence::registry::{self, ServiceGrantChanges, Status};
 
 use super::{
     selection_fixture::{A, Side},
-    token_fixture::{Exchange, JOB_A, Request, proof},
+    token_fixture::{Exchange, ISSUER, JOB_A, Request, proof, selector},
 };
 
 const DEVICE: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -31,7 +30,7 @@ async fn evidence(exchange: &Exchange, claims: &Value) -> Value {
 
 /// The revision `evidence` records of the grant.
 fn grant_revision(evidence: &Value, side: Side) -> i64 {
-    let grant = side.id("grt_direct");
+    let grant = selector(side, "grt_direct");
     let entry = evidence.as_array().unwrap().iter();
     let mut grants = entry.filter(|entry| entry["id"] == grant.as_str());
     let revision = grants.next().expect("the grant")["revision"].as_i64();
@@ -40,7 +39,7 @@ fn grant_revision(evidence: &Value, side: Side) -> i64 {
 }
 
 async fn set_grant(exchange: &Exchange, status: Status) {
-    let id = A.id("grt_direct");
+    let id = selector(A, "grt_direct");
     let now = registry::get_service_grant(&exchange.pool, A.tenant, &id)
         .await
         .unwrap();
@@ -63,6 +62,27 @@ async fn set_grant(exchange: &Exchange, status: Status) {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn a38_neg_metadata_advertises_no_device_grant_or_impersonation() {
+    let exchange = Exchange::start().await;
+    let reply = exchange
+        .get("/.well-known/oauth-authorization-server")
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["issuer"], ISSUER);
+    // The exact lists, so that nothing else is among them.
+    assert_eq!(
+        reply.body["grant_types_supported"],
+        json!([
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+            "urn:skyoauth:params:oauth:grant-type:service-delegation",
+        ])
+    );
+    assert_eq!(reply.body["response_types_supported"], json!([]));
+    assert_eq!(reply.body.get("device_authorization_endpoint"), None);
+    exchange.finish().await;
 }
 
 #[tokio::test]

@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{
     selection_fixture::DIRECTIONS,
-    token_fixture::{Exchange, JOB_A, KEY, Request, create_version, proof_by},
+    token_fixture::{Exchange, JOB_A, KEY, Request, create_version, proof_by, selector},
 };
 
 const NEW: (u8, &str) = (8, "k2");
@@ -34,7 +34,7 @@ async fn a04_pos_old_and_new_keys_exchange_in_the_overlap() {
             let request = Request::direct(&proof_by(key, JOB_A), side, "grt_direct");
             let claims = exchange.post(&request).await.claims(key.1);
             let record = exchange.record(&claims).await;
-            assert_eq!(record.grant_id, side.id("grt_direct"));
+            assert_eq!(record.grant_id, selector(side, "grt_direct"));
             assert_eq!(record.selected_binding_id, side.id("bnd_a"));
         }
     }

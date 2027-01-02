@@ -39,7 +39,8 @@
 //! Not checked here: the tenant's status and the grant (the decision core,
 //! WP4), replay (WP6, WP9), and keys the signature algorithm policy blocks
 //! (WP17). The refusal reasons are for logs and audit: the token endpoint
-//! (WP6) answers them alike, and only [`VerifyError::Store`] as unavailable.
+//! (WP6) answers them alike, and only [`VerifyError::Store`] and
+//! [`VerifyError::Deadline`] as unavailable.
 //!
 //! Parsing a version costs point arithmetic per key, so a verifier keeps
 //! what a version's stored text parsed to, a refusal included, while the
@@ -73,7 +74,7 @@ use crate::{
     },
     operation::microseconds_since_epoch,
     persistence::{
-        PgPool,
+        self, PgPool,
         registry::{
             self, AssertionProfile, JsonObject, RegistryError, ReplayMode, SelectedVersion, Status,
             TrustKeyset, TrustSourceKind, TrustSourceText,
@@ -488,7 +489,10 @@ impl SourceVerifier {
             let mut connection = acquire.await?;
             let finished = timeout(READ_DEADLINE, read(&mut connection, source_id)).await;
             match finished {
-                Ok(selected) => selected?,
+                Ok(selected) => {
+                    persistence::release(connection);
+                    selected?
+                }
                 Err(_) => {
                     // It may be in the middle of a statement.
                     connection.close_on_drop();

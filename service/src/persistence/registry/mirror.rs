@@ -883,6 +883,13 @@ impl CloseUnlessKept {
     pub(super) fn keep(&mut self) {
         self.kept = true;
     }
+
+    /// [`keep`](Self::keep), and the connection given back now through
+    /// [`release_in_place`](crate::persistence::release_in_place).
+    pub(super) fn release(mut self) {
+        self.keep();
+        crate::persistence::release_in_place(&mut self.connection);
+    }
 }
 
 impl Drop for CloseUnlessKept {

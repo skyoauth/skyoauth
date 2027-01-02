@@ -872,6 +872,9 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a26_token::a26_pos_omitted_scope_issues_the_grants_explicit_defaults",
   "nextest:skyoauth-scenarios/pg/security::a26_token::a26_neg_refused_scopes_are_invalid_scope_and_issue_nothing",
   "nextest:skyoauth-scenarios/pg/security::a26_token::a26_neg_resource_audience_and_token_type_are_refused",
+  "nextest:skyoauth-scenarios/pg/security::a26_token::a26_neg_the_target_service_and_the_server_each_refuse_on_their_own",
+  "nextest:skyoauth-scenarios/pg/security::a26_token::a26_neg_an_earlier_error_answers_before_the_scope",
+  "nextest:skyoauth-scenarios/pg/security::a26_token::a26_neg_a_disabled_grant_or_assignment_issues_nothing",
 ]
 
 [[scenario]]
@@ -1244,6 +1247,7 @@ scope = "metadata and issuance; a re-enable does not revive issuance-time depend
 legs = ["scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"]
 status = "planned"
 tests = [
+  "nextest:skyoauth-scenarios/pg/security::a38_token::a38_neg_metadata_advertises_no_device_grant_or_impersonation",
   "nextest:skyoauth-scenarios/pg/security::a38_token::a38_neg_device_and_impersonation_requests_issue_nothing",
   "nextest:skyoauth-scenarios/pg/security::a38_token::a38_neg_a_reenable_records_new_evidence_and_keeps_the_old",
 ]
