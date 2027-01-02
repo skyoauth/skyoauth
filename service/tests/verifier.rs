@@ -236,11 +236,11 @@ async fn only_the_named_sources_keyset_verifies() {
     assert_eq!(evidence.source_id(), "src_a");
     assert_eq!(evidence.source_revision(), 1);
     assert_eq!(evidence.keyset_id(), "ks_a");
-    assert_eq!(evidence.keyset_revision(), 1);
+    assert_eq!(evidence.keyset_revision(), Some(1));
     assert_eq!(evidence.version_id(), "v_ks_a");
-    assert_eq!(evidence.version_revision(), 1);
+    assert_eq!(evidence.version_revision(), Some(1));
     assert_eq!(evidence.version_fingerprint(), "fp-v_ks_a");
-    assert_eq!(evidence.version_effective_at(), at(NOW - 10));
+    assert_eq!(evidence.version_effective_at(), Some(at(NOW - 10)));
     assert_eq!(evidence.version_expires_at(), None);
     assert_eq!(evidence.replay_mode(), ReplayMode::Reusable);
     assert_eq!(evidence.assertion_profile(), AssertionProfile::OnDemandJwt);
@@ -442,7 +442,7 @@ async fn a_key_in_two_versions_is_reported_in_one_order() {
             .unwrap();
         assert_eq!(evidence.version_id(), version_id);
         // The window is the reported version's.
-        assert_eq!(evidence.version_effective_at(), at(from));
+        assert_eq!(evidence.version_effective_at(), Some(at(from)));
         assert_eq!(evidence.version_expires_at(), Some(at(until)));
     }
 

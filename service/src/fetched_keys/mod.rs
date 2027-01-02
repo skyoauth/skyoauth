@@ -169,7 +169,7 @@ struct Good {
 #[derive(Default)]
 struct State {
     /// The newest revision of the source asked for, which all else is of but
-    /// `flight` and `logged`.
+    /// `flight`, `logged` and `alerted`.
     revision: i64,
     good: Option<Good>,
     /// The last fetch's failure, and when the next fetch may start.
@@ -181,19 +181,22 @@ struct State {
     /// The revision of the fetch in flight, and a channel signalled when it
     /// has read the entries and closed when it ends.
     flight: Option<(i64, watch::Receiver<()>)>,
-    /// The log lines of failed fetches.
+    /// The log lines of failed fetches, and of those that degrade the source,
+    /// which no other line holds back.
     logged: Throttled,
+    alerted: Throttled,
 }
 
 impl State {
     /// Starts afresh for `revision`, if it is newer than the one held. The
-    /// fetch in flight and the log's bound are the source's, and stay.
+    /// fetch in flight and the log's bounds are the source's, and stay.
     fn advance(&mut self, revision: i64) {
         if self.revision < revision {
             *self = Self {
                 revision,
                 flight: self.flight.take(),
                 logged: std::mem::take(&mut self.logged),
+                alerted: std::mem::take(&mut self.alerted),
                 ..Self::default()
             };
         }
@@ -201,7 +204,11 @@ impl State {
 
     /// Logs that a fetch of `source`'s keys ended in `failure`.
     fn report(&mut self, source: &str, failure: Failure) {
-        let Some(unlogged) = self.logged.note(Instant::now()) else {
+        let bound = match failure {
+            Failure::NotAllowed | Failure::Refused => &mut self.alerted,
+            Failure::Unanswered | Failure::Unread => &mut self.logged,
+        };
+        let Some(unlogged) = bound.note(Instant::now()) else {
             return;
         };
         match failure {

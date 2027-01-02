@@ -1,18 +1,25 @@
-//! The selected-source verifier for `uploaded_jwks` trust sources (T11.7,
-//! T24.1, T24.2): a presented proof is checked against the one source the
-//! caller names, and nothing else. The token route calls it.
+//! The selected-source verifier for `uploaded_jwks` and `oidc_discovery`
+//! trust sources (T11.4, T11.7, T24.1, T24.2): a presented proof is checked
+//! against the one source the caller names, and nothing else. The token
+//! route calls it.
 //!
 //! - **Selection.** [`SourceVerifier::verify`] takes the source's ID. The
-//!   tenant, the keyset, the issuer, the audiences and the algorithms all
-//!   come from that row. No source or key is looked for by the token's
-//!   `iss` or `kid`, so no other source is ever tried after a refusal.
-//! - **One snapshot.** The source, its parent keyset and the keyset's
-//!   enabled versions are read in one `REPEATABLE READ`, read-only
-//!   transaction, which ends before any key is parsed or signature checked.
-//! - **Usable.** The source is `enabled` and `uploaded_jwks`, its parent
+//!   tenant, the keyset or discovery URL, the issuer, the audiences and the
+//!   algorithms all come from that row. No source or key is looked for by
+//!   the token's `iss` or `kid`, so no other source is ever tried after a
+//!   refusal.
+//! - **One snapshot.** The source and, for an `uploaded_jwks` one, its
+//!   parent keyset and the keyset's enabled versions are read in one
+//!   `REPEATABLE READ`, read-only transaction, which ends before any key is
+//!   fetched or parsed or signature checked.
+//! - **Usable.** The source is `enabled`. An `uploaded_jwks` one's parent
 //!   keyset is `enabled` (identity-registry IR-052), and at least one
 //!   enabled version's window `[effective_at, expires_at)` holds `now`. A
 //!   window has no clock skew: it is the operator's, not the issuer's.
+//! - **Fetched keys.** An `oidc_discovery` source's keys are its issuer's
+//!   ([`FetchedKeys`]), asked for only once the proof's form and header
+//!   pass; a verifier given none refuses such a source. Its proof is checked
+//!   as below, and its evidence names no key version.
 //! - **Proof.** The keys of those versions, each version parsed in full
 //!   ([`parse_jwk_set`], every point check) and merged by [`live_keys`]:
 //!   one `kid` with two keys or algorithms, or one key under two `kid`s,
@@ -39,8 +46,9 @@
 //! Not checked here: the tenant's status and the grant (the decision core,
 //! WP4), replay (WP6, WP9), and keys the signature algorithm policy blocks
 //! (WP17). The refusal reasons are for logs and audit: the token endpoint
-//! (WP6) answers them alike, and only [`VerifyError::Store`] and
-//! [`VerifyError::Deadline`] as unavailable.
+//! (WP6) answers them alike, and only [`VerifyError::Store`],
+//! [`VerifyError::Deadline`] and [`VerifyError::KeysUnavailable`] as
+//! unavailable.
 //!
 //! Parsing a version costs point arithmetic per key, so a verifier keeps
 //! what a version's stored text parsed to, a refusal included, while the
@@ -64,6 +72,7 @@ use sqlx::{Connection as _, PgConnection, Postgres, pool::PoolConnection};
 use tokio::{sync::OnceCell, time::timeout};
 
 use crate::{
+    fetched_keys::{FetchedKeys, KeySource, KeysError},
     jwk::{
         Algorithm, JwkSet, KNOWN_ALGORITHMS, KeysetVersion, PublicJwk, VersionStatus, live_keys,
         parse_jwk_set, parse_stored,
@@ -77,7 +86,7 @@ use crate::{
         self, PgPool,
         registry::{
             self, AssertionProfile, JsonObject, RegistryError, ReplayMode, SelectedVersion, Status,
-            TrustKeyset, TrustSourceKind, TrustSourceText,
+            TrustKeyset, TrustSource, TrustSourceKind, TrustSourceText,
         },
     },
 };
@@ -119,8 +128,14 @@ pub enum VerifyError {
     UnknownSource,
     /// The source is disabled.
     SourceDisabled,
-    /// The source is not an `uploaded_jwks` one.
+    /// The source holds no uploaded keys, and none are fetched for its
+    /// kind.
     NotUploadedKeys,
+    /// The issuer's keys cannot be had for now (errors-retry ERR-024).
+    KeysUnavailable,
+    /// The issuer's destination is not allowed, or what it answered is
+    /// refused.
+    KeysRefused,
     /// The source's `proof_bounds` is not as IR-153 has it.
     ProofBounds,
     /// The source's parent keyset is disabled.
@@ -146,6 +161,8 @@ impl fmt::Display for VerifyError {
             Self::UnknownSource => f.write_str("no such trust source"),
             Self::SourceDisabled => f.write_str("the trust source is disabled"),
             Self::NotUploadedKeys => f.write_str("the trust source holds no uploaded keys"),
+            Self::KeysUnavailable => f.write_str("the issuer's keys cannot be had"),
+            Self::KeysRefused => f.write_str("the issuer's keys are refused"),
             Self::ProofBounds => f.write_str("the trust source's proof_bounds is not valid"),
             Self::KeysetDisabled => f.write_str("the trust source's keyset is disabled"),
             Self::NoActiveVersion => f.write_str("the keyset has no active version"),
@@ -179,16 +196,23 @@ pub struct SourceEvidence {
     tenant_id: String,
     source_id: String,
     source_revision: i64,
-    keyset_id: String,
-    keyset_revision: i64,
-    version_id: String,
-    version_revision: i64,
-    version_fingerprint: String,
-    version_effective_at: SystemTime,
-    version_expires_at: Option<SystemTime>,
+    /// `None` where the keys were fetched.
+    version: Option<UploadedVersion>,
     replay_mode: ReplayMode,
     assertion_profile: AssertionProfile,
     proof: VerifiedProof,
+}
+
+/// The uploaded version whose key verified a proof.
+#[derive(Debug, Clone)]
+struct UploadedVersion {
+    keyset_id: String,
+    keyset_revision: i64,
+    id: String,
+    revision: i64,
+    fingerprint: String,
+    effective_at: SystemTime,
+    expires_at: Option<SystemTime>,
 }
 
 impl SourceEvidence {
@@ -205,35 +229,38 @@ impl SourceEvidence {
         self.source_revision
     }
 
+    /// The keyset of [`version_id`](Self::version_id); empty where the keys
+    /// were fetched, as the other texts of a version are.
     pub fn keyset_id(&self) -> &str {
-        &self.keyset_id
+        self.version.as_ref().map_or("", |v| &v.keyset_id)
     }
 
-    pub fn keyset_revision(&self) -> i64 {
-        self.keyset_revision
+    pub fn keyset_revision(&self) -> Option<i64> {
+        self.version.as_ref().map(|v| v.keyset_revision)
     }
 
-    /// The version whose key verified the proof.
+    /// The uploaded version whose key verified the proof.
     pub fn version_id(&self) -> &str {
-        &self.version_id
+        self.version.as_ref().map_or("", |v| &v.id)
     }
 
-    pub fn version_revision(&self) -> i64 {
-        self.version_revision
+    pub fn version_revision(&self) -> Option<i64> {
+        self.version.as_ref().map(|v| v.revision)
     }
 
     pub fn version_fingerprint(&self) -> &str {
-        &self.version_fingerprint
+        self.version.as_ref().map_or("", |v| &v.fingerprint)
     }
 
     /// The start of the version's window `[effective_at, expires_at)`.
-    pub fn version_effective_at(&self) -> SystemTime {
-        self.version_effective_at
+    pub fn version_effective_at(&self) -> Option<SystemTime> {
+        self.version.as_ref().map(|v| v.effective_at)
     }
 
-    /// The end of the version's window; `None` for one that never expires.
+    /// The end of the version's window; `None` for one that never expires,
+    /// and where there is no version.
     pub fn version_expires_at(&self) -> Option<SystemTime> {
-        self.version_expires_at
+        self.version.as_ref().and_then(|v| v.expires_at)
     }
 
     pub fn replay_mode(&self) -> ReplayMode {
@@ -250,8 +277,8 @@ impl SourceEvidence {
 
     /// The evidence as the core's decision takes it (see the module docs,
     /// "The core's evidence"): the source, its tenant and revision, the
-    /// string claims, and a token with its `exp`, its `jti` and the key
-    /// version that verified it.
+    /// string claims, and a token with its `exp`, its `jti` and, for uploaded
+    /// keys, the version that verified it.
     ///
     /// # Errors
     ///
@@ -261,15 +288,33 @@ impl SourceEvidence {
     pub fn to_core(&self) -> Result<VerifiedEvidence, CoreEvidenceError> {
         let tenant = id(&self.tenant_id, "tenant")?;
         let source = id(&self.source_id, "source")?;
-        let keyset = id(&self.keyset_id, "keyset")?;
-        let version = id(&self.version_id, "version")?;
-        let fingerprint = id(&self.version_fingerprint, "fingerprint")?;
-        let exp = seconds(self.proof.expires_at(), "exp")?;
-        let effective_at = microseconds(self.version_effective_at, "effective_at")?;
-        let expires_at = self
-            .version_expires_at
-            .map(|end| microseconds(end, "expires_at"))
+        let ids = self
+            .version
+            .as_ref()
+            .map(|v| {
+                Ok((
+                    id(&v.keyset_id, "keyset")?,
+                    id(&v.id, "version")?,
+                    id(&v.fingerprint, "fingerprint")?,
+                ))
+            })
             .transpose()?;
+        let exp = seconds(self.proof.expires_at(), "exp")?;
+        let key_version = match (&self.version, ids) {
+            (Some(v), Some((keyset, id, fingerprint))) => Some(KeyVersion {
+                keyset,
+                keyset_revision: Revision(v.keyset_revision),
+                id,
+                revision: Revision(v.revision),
+                fingerprint,
+                effective_at: microseconds(v.effective_at, "effective_at")?,
+                expires_at: v
+                    .expires_at
+                    .map(|end| microseconds(end, "expires_at"))
+                    .transpose()?,
+            }),
+            _ => None,
+        };
         let claims = self
             .proof
             .claims()
@@ -292,15 +337,7 @@ impl SourceEvidence {
                     .proof
                     .jti()
                     .map(|jti| Opaque::new(jti.as_bytes().to_vec())),
-                key_version: Some(KeyVersion {
-                    keyset,
-                    keyset_revision: Revision(self.keyset_revision),
-                    id: version,
-                    revision: Revision(self.version_revision),
-                    fingerprint,
-                    effective_at,
-                    expires_at,
-                }),
+                key_version,
             }),
         })
     }
@@ -356,8 +393,8 @@ fn microseconds(time: SystemTime, name: &'static str) -> Result<Microseconds, Co
 /// The rows of one snapshot.
 struct Selected {
     source: TrustSourceText,
-    keyset: TrustKeyset,
-    versions: Vec<SelectedVersion>,
+    /// The keyset and its versions; `None` for an `oidc_discovery` source.
+    uploaded: Option<(TrustKeyset, Vec<SelectedVersion>)>,
 }
 
 /// A version's stored text and, once parsed, its keys; `None` for text that
@@ -422,16 +459,25 @@ fn parse_in_full(stored: &str) -> Option<JwkSet> {
     parse_jwk_set(&value, &KNOWN_ALGORITHMS).ok()
 }
 
-/// Verifies proofs against selected `uploaded_jwks` sources; holds the
-/// parsed key versions.
+/// Verifies proofs against selected sources; holds the parsed key versions
+/// and the fetched keys.
 #[derive(Default)]
 pub struct SourceVerifier {
     cache: KeyCache,
+    fetched: Option<FetchedKeys>,
 }
 
 impl SourceVerifier {
+    /// A verifier of uploaded keys alone.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Also verifies `oidc_discovery` sources, with the keys of `fetched`.
+    #[must_use]
+    pub fn with_fetched_keys(mut self, fetched: FetchedKeys) -> Self {
+        self.fetched = Some(fetched);
+        self
     }
 
     /// Verifies `token` against the trust source `source_id` at `now`, with
@@ -482,8 +528,7 @@ impl SourceVerifier {
                     source,
                     proof_bounds,
                 },
-            keyset,
-            versions,
+            uploaded,
         } = {
             // Given back before any key is parsed.
             let mut connection = acquire.await?;
@@ -501,7 +546,10 @@ impl SourceVerifier {
             }
         };
         let max_lifetime = max_lifetime(&proof_bounds)?;
-        if keyset.status != Status::Enabled {
+        if uploaded
+            .as_ref()
+            .is_some_and(|(keyset, _)| keyset.status != Status::Enabled)
+        {
             return Err(VerifyError::KeysetDisabled);
         }
         // A name this build does not know accepts nothing.
@@ -511,10 +559,31 @@ impl SourceVerifier {
             .flatten()
             .filter_map(|name| Algorithm::from_name(name))
             .collect();
-        // Before any key is parsed: a malformed token, or one of an
-        // algorithm the source does not accept, costs no point arithmetic.
-        // The `kid` is matched against the parsed keys.
-        jws::check_header(token, &algorithms).map_err(VerifyError::Proof)?;
+        // Before any key is fetched or parsed: a malformed token, or one of
+        // an algorithm the source does not accept, costs no request and no
+        // point arithmetic. The `kid` is matched against the keys.
+        let kid = jws::check_header(token, &algorithms).map_err(VerifyError::Proof)?;
+        let rules = ProofRules {
+            issuer: &source.exact_issuer,
+            audiences: &source.audiences,
+            algorithms: &algorithms,
+            skew,
+            max_lifetime,
+        };
+        let Some((keyset, versions)) = uploaded else {
+            let proof = self
+                .verify_fetched(&source, &kid, token, &rules, now)
+                .await?;
+            return Ok(SourceEvidence {
+                tenant_id: source.tenant_id,
+                source_id: source.id,
+                source_revision: source.revision,
+                version: None,
+                replay_mode: source.replay_mode,
+                assertion_profile: source.assertion_profile,
+                proof,
+            });
+        };
         let mut active = Vec::new();
         for row in versions {
             if holds(&row, now) {
@@ -529,13 +598,6 @@ impl SourceVerifier {
         if active.is_empty() {
             return Err(VerifyError::NoActiveVersion);
         }
-        let rules = ProofRules {
-            issuer: &source.exact_issuer,
-            audiences: &source.audiences,
-            algorithms: &algorithms,
-            skew,
-            max_lifetime,
-        };
         let versions: Vec<KeysetVersion<'_>> = active
             .iter()
             .map(|(row, keys)| KeysetVersion {
@@ -574,17 +636,47 @@ impl SourceVerifier {
             tenant_id: source.tenant_id,
             source_id: source.id,
             source_revision: source.revision,
-            keyset_id: keyset.id,
-            keyset_revision: keyset.revision,
-            version_id: row.version.id,
-            version_revision: row.version.revision,
-            version_fingerprint: row.fingerprint,
-            version_effective_at: row.version.effective_at,
-            version_expires_at: row.version.expires_at,
+            version: Some(UploadedVersion {
+                keyset_id: keyset.id,
+                keyset_revision: keyset.revision,
+                id: row.version.id,
+                revision: row.version.revision,
+                fingerprint: row.fingerprint,
+                effective_at: row.version.effective_at,
+                expires_at: row.version.expires_at,
+            }),
             replay_mode: source.replay_mode,
             assertion_profile: source.assertion_profile,
             proof,
         })
+    }
+
+    /// [`jws::verify_proof`] with the keys of `source`'s issuer.
+    async fn verify_fetched(
+        &self,
+        source: &TrustSource,
+        kid: &str,
+        token: &str,
+        rules: &ProofRules<'_>,
+        now: SystemTime,
+    ) -> Result<VerifiedProof, VerifyError> {
+        let fetched = self.fetched.as_ref().ok_or(VerifyError::NotUploadedKeys)?;
+        // The schema holds that such a source has one.
+        let discovery_url = source
+            .discovery_url
+            .clone()
+            .ok_or(VerifyError::StoredData)?;
+        let asked = KeySource {
+            id: source.id.clone(),
+            revision: source.revision,
+            exact_issuer: source.exact_issuer.clone(),
+            discovery_url,
+        };
+        let keys = fetched.keys(&asked, kid).await.map_err(|err| match err {
+            KeysError::Unavailable => VerifyError::KeysUnavailable,
+            KeysError::Refused => VerifyError::KeysRefused,
+        })?;
+        jws::verify_proof(token, keys.keys(), rules, now).map_err(VerifyError::Proof)
     }
 }
 
@@ -606,21 +698,22 @@ async fn read(connection: &mut PgConnection, source_id: &str) -> Result<Selected
     if row.status != Status::Enabled {
         return Err(VerifyError::SourceDisabled);
     }
-    let (TrustSourceKind::UploadedJwks, Some(keyset_id)) = (row.kind, &row.jwks_keyset_id) else {
-        return Err(VerifyError::NotUploadedKeys);
+    let uploaded = match (row.kind, &row.jwks_keyset_id) {
+        (TrustSourceKind::OidcDiscovery, _) => None,
+        (TrustSourceKind::UploadedJwks, Some(keyset_id)) => {
+            let keyset =
+                match registry::get_trust_keyset(&mut *snapshot, &row.tenant_id, keyset_id).await {
+                    Err(RegistryError::NotFound) => return Err(VerifyError::StoredData),
+                    keyset => keyset?,
+                };
+            let versions =
+                registry::read_selected_versions(&mut *snapshot, &row.tenant_id, keyset_id).await?;
+            Some((keyset, versions))
+        }
+        _ => return Err(VerifyError::NotUploadedKeys),
     };
-    let keyset = match registry::get_trust_keyset(&mut *snapshot, &row.tenant_id, keyset_id).await {
-        Err(RegistryError::NotFound) => return Err(VerifyError::StoredData),
-        keyset => keyset?,
-    };
-    let versions =
-        registry::read_selected_versions(&mut *snapshot, &row.tenant_id, keyset_id).await?;
     snapshot.commit().await?;
-    Ok(Selected {
-        source,
-        keyset,
-        versions,
-    })
+    Ok(Selected { source, uploaded })
 }
 
 /// Whether `row`'s window `[effective_at, expires_at)` holds `now`.
@@ -744,13 +837,15 @@ mod tests {
             tenant_id: "ten_a".into(),
             source_id: "src_1".into(),
             source_revision: 3,
-            keyset_id: "ks_1".into(),
-            keyset_revision: 4,
-            version_id: "ver_1".into(),
-            version_revision: 5,
-            version_fingerprint: "fp_1".into(),
-            version_effective_at: at(1_700_000_000_000_001),
-            version_expires_at: Some(at(1_900_000_000_000_000)),
+            version: Some(UploadedVersion {
+                keyset_id: "ks_1".into(),
+                keyset_revision: 4,
+                id: "ver_1".into(),
+                revision: 5,
+                fingerprint: "fp_1".into(),
+                effective_at: at(1_700_000_000_000_001),
+                expires_at: Some(at(1_900_000_000_000_000)),
+            }),
             replay_mode: ReplayMode::Reusable,
             assertion_profile: AssertionProfile::ReusableJwt,
             proof,
@@ -835,7 +930,7 @@ mod tests {
 
         // No `jti`, and a version that never expires.
         let mut never = source_evidence(verified(&[]));
-        never.version_expires_at = None;
+        version_of(&mut never).expires_at = None;
         let core = never.to_core().unwrap();
         let Proof::Token(token) = &core.proof else {
             panic!("an uploaded key's evidence is a token");
@@ -844,12 +939,24 @@ mod tests {
         assert!(token.key_version.as_ref().unwrap().expires_at.is_none());
         // The epoch itself is a time of the core.
         let mut epoch = source_evidence(verified(&[]));
-        epoch.version_effective_at = std::time::UNIX_EPOCH;
+        version_of(&mut epoch).effective_at = std::time::UNIX_EPOCH;
         let core = epoch.to_core().unwrap();
         let Proof::Token(token) = &core.proof else {
             panic!("an uploaded key's evidence is a token");
         };
         assert_eq!(token.key_version.as_ref().unwrap().effective_at.0, 0);
+        // Fetched keys have no version.
+        let mut fetched = source_evidence(verified(&[]));
+        fetched.version = None;
+        let core = fetched.to_core().unwrap();
+        let Proof::Token(token) = &core.proof else {
+            panic!("a fetched key's evidence is a token");
+        };
+        assert!(token.key_version.is_none());
+    }
+
+    fn version_of(evidence: &mut SourceEvidence) -> &mut UploadedVersion {
+        evidence.version.as_mut().unwrap()
     }
 
     /// A value with no value of the core's type refuses, naming it: an
@@ -866,23 +973,29 @@ mod tests {
         let refused: [(Change, CoreEvidenceError); 7] = [
             (|e| e.tenant_id.clear(), CoreEvidenceError::Empty("tenant")),
             (|e| e.source_id.clear(), CoreEvidenceError::Empty("source")),
-            (|e| e.keyset_id.clear(), CoreEvidenceError::Empty("keyset")),
             (
-                |e| e.version_id.clear(),
+                |e| version_of(e).keyset_id.clear(),
+                CoreEvidenceError::Empty("keyset"),
+            ),
+            (
+                |e| version_of(e).id.clear(),
                 CoreEvidenceError::Empty("version"),
             ),
             (
-                |e| e.version_fingerprint.clear(),
+                |e| version_of(e).fingerprint.clear(),
                 CoreEvidenceError::Empty("fingerprint"),
             ),
             (
                 // Past `i64::MAX` microseconds.
-                |e| e.version_effective_at = UNIX_EPOCH + Duration::from_secs(9_300_000_000_000),
+                |e| {
+                    version_of(e).effective_at =
+                        UNIX_EPOCH + Duration::from_secs(9_300_000_000_000);
+                },
                 CoreEvidenceError::Time("effective_at"),
             ),
             (
                 |e| {
-                    e.version_expires_at =
+                    version_of(e).expires_at =
                         Some(UNIX_EPOCH + Duration::from_secs(9_300_000_000_000));
                 },
                 CoreEvidenceError::Time("expires_at"),
@@ -896,8 +1009,8 @@ mod tests {
         }
         // A window from before the epoch keeps its signed start.
         let mut early = source_evidence(proof.clone());
-        early.version_effective_at = UNIX_EPOCH - Duration::from_micros(1);
-        early.version_expires_at = None;
+        version_of(&mut early).effective_at = UNIX_EPOCH - Duration::from_micros(1);
+        version_of(&mut early).expires_at = None;
         let core = early.to_core().unwrap();
         let Proof::Token(token) = core.proof else {
             panic!("a token");
@@ -908,7 +1021,7 @@ mod tests {
         // The first value refuses: the tenant before the times.
         let mut both = source_evidence(proof);
         both.tenant_id.clear();
-        both.version_effective_at = UNIX_EPOCH + Duration::from_secs(9_300_000_000_000);
+        version_of(&mut both).effective_at = UNIX_EPOCH + Duration::from_secs(9_300_000_000_000);
         assert_eq!(
             both.to_core().err(),
             Some(CoreEvidenceError::Empty("tenant"))

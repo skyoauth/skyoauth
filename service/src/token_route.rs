@@ -5,13 +5,15 @@
 //! One request: its body is read, under the listener's bounds; then a permit
 //! is taken, so a client that sends slowly holds none; the request is parsed
 //! ([`crate::oauth_token`]); the proof is verified at the selected source
-//! ([`SourceVerifier`], which takes `uploaded_jwks` sources only); and
+//! ([`SourceVerifier`], which takes `uploaded_jwks` and `oidc_discovery`
+//! sources, the latter's keys fetched); and
 //! [`finalize`](crate::finalize::finalize) decides, records and signs.
 //!
 //! As many exchanges run at once as the exchange pool has connections; one
-//! past that is 503 at once. The read of the proof's source and the
+//! past that is 503 at once. The verification of the proof and the
 //! transaction each run in a task of their own that holds the permit until it
-//! ends, also when the caller leaves.
+//! ends, also when the caller leaves. A quarter of the permits, one at least,
+//! may wait for the fetch of one source's keys.
 //!
 //! A transaction that had inserted its record is not retried. One whose
 //! authority read failed as a retry is retried once.
@@ -43,6 +45,8 @@ use tokio::{
 };
 
 use crate::{
+    egress::Egress,
+    fetched_keys::FetchedKeys,
     finalize::{Exchange, FinalizeError, Issuance, Issued, finalize_until},
     http_bounds::Throttled,
     ids::{IdGenerator, IdKind, RandomIds},
@@ -137,14 +141,16 @@ struct TokenRoute {
 }
 
 /// The router of [`PATH`], exchanging on `pool`, the exchange role's, as
-/// many at once as it has connections.
-pub fn router(pool: PgPool, issuance: Option<Arc<Issuance>>) -> Router {
+/// many at once as it has connections, with issuers' keys fetched with
+/// `egress`.
+pub fn router(pool: PgPool, issuance: Option<Arc<Issuance>>, egress: Egress) -> Router {
     let concurrent = pool.options().get_max_connections() as usize;
+    let fetched = FetchedKeys::new(pool.clone(), egress, (concurrent / 4).max(1));
     let route = TokenRoute {
         pool,
         issuance,
         permits: Arc::new(Semaphore::new(concurrent)),
-        verifier: SourceVerifier::new(),
+        verifier: SourceVerifier::new().with_fetched_keys(fetched),
         ids: RandomIds::new(),
         full: Mutex::default(),
         unrecorded: Mutex::default(),
@@ -348,6 +354,11 @@ fn unverified(err: &VerifyError) -> TokenError {
             tracing::warn!("no token: {err}");
             UNAVAILABLE
         }
+        // The fetch logs its failures, once per source and interval.
+        VerifyError::KeysUnavailable => {
+            tracing::debug!("no token: {err}");
+            UNAVAILABLE
+        }
         VerifyError::StoredData => {
             tracing::warn!("no token: {err}");
             TokenError::InvalidGrant
@@ -412,6 +423,11 @@ mod tests {
             assert_eq!(refused(&err), UNAVAILABLE, "{err}");
         }
         assert_eq!(unverified(&VerifyError::from(store())), UNAVAILABLE);
+        assert_eq!(unverified(&VerifyError::KeysUnavailable), UNAVAILABLE);
+        assert_eq!(
+            unverified(&VerifyError::KeysRefused),
+            TokenError::InvalidGrant
+        );
         for (err, answer) in [
             (
                 FinalizeError::Finish(FinishRefusal::Target),

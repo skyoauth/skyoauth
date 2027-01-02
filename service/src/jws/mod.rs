@@ -580,9 +580,9 @@ struct Parsed<'t> {
 /// The rules of `token` that need no key: its size, form and encodings,
 /// and its header against the `allowed` algorithms. A caller with a cost
 /// in getting the keys applies them first; [`verify_proof`] applies them
-/// too.
-pub(crate) fn check_header(token: &str, allowed: &[Algorithm]) -> Result<(), JwsError> {
-    parse(token, allowed).map(|_| ())
+/// too. Gives the header's `kid`, which names no key until one verifies.
+pub(crate) fn check_header(token: &str, allowed: &[Algorithm]) -> Result<String, JwsError> {
+    parse(token, allowed).map(|parsed| parsed.header.kid)
 }
 
 fn parse<'t>(token: &'t str, allowed: &[Algorithm]) -> Result<Parsed<'t>, JwsError> {
