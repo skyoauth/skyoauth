@@ -59,7 +59,7 @@ use skyoauth_core::{
     exchange::{KeyVersion, Proof, VerifiedEvidence, VerifiedToken},
     opaque::{Microseconds, Opaque, Revision, Seconds},
 };
-use sqlx::{Connection as _, PgConnection};
+use sqlx::{Connection as _, PgConnection, Postgres, pool::PoolConnection};
 use tokio::sync::OnceCell;
 
 use crate::{
@@ -76,7 +76,7 @@ use crate::{
         PgPool,
         registry::{
             self, AssertionProfile, JsonObject, RegistryError, ReplayMode, SelectedVersion, Status,
-            TrustKeyset, TrustSourceKind, TrustSourceText, mirror::CloseUnlessKept,
+            TrustKeyset, TrustSourceKind, TrustSourceText,
         },
     },
 };
@@ -443,6 +443,21 @@ impl SourceVerifier {
         now: SystemTime,
         skew: ClockSkew,
     ) -> Result<SourceEvidence, VerifyError> {
+        self.verify_acquired(pool.acquire(), source_id, token, now, skew)
+            .await
+    }
+
+    /// [`verify`](Self::verify) on the connection `acquire` gives, which is
+    /// awaited only once the token and the ID can name a row, so a caller
+    /// can end the wait for it and not the read.
+    pub(crate) async fn verify_acquired(
+        &self,
+        acquire: impl Future<Output = Result<PoolConnection<Postgres>, sqlx::Error>>,
+        source_id: &str,
+        token: &str,
+        now: SystemTime,
+        skew: ClockSkew,
+    ) -> Result<SourceEvidence, VerifyError> {
         if token.len() > MAX_TOKEN_BYTES {
             return Err(VerifyError::Proof(JwsError::TooLarge(Part::Token)));
         }
@@ -459,7 +474,11 @@ impl SourceVerifier {
                 },
             keyset,
             versions,
-        } = read(pool, source_id).await?;
+        } = {
+            // Given back before any key is parsed.
+            let mut connection = acquire.await?;
+            read(&mut connection, source_id).await?
+        };
         let max_lifetime = max_lifetime(&proof_bounds)?;
         if keyset.status != Status::Enabled {
             return Err(VerifyError::KeysetDisabled);
@@ -550,19 +569,13 @@ impl SourceVerifier {
 
 /// The rows the verification of `source_id` reads, in one snapshot; the
 /// source is refused here when it is absent, disabled or of another kind,
-/// before anything else is read.
+/// before anything else is read. The server bounds each statement and wait
+/// ([`READ_BOUNDS`]).
 ///
-/// Cancel-safe: a caller that stops waiting closes the connection, rather
-/// than return it to the pool, which would wait for the statement under way.
-async fn read(pool: &PgPool, source_id: &str) -> Result<Selected, VerifyError> {
-    let mut guard = CloseUnlessKept::acquire(pool).await?;
-    let selected = read_on(guard.connection(), source_id).await;
-    guard.keep();
-    selected
-}
-
-/// [`read`] on its connection.
-async fn read_on(connection: &mut PgConnection, source_id: &str) -> Result<Selected, VerifyError> {
+/// Not to be cancelled by a caller that bounds its connections: dropped in
+/// a statement, the connection is pinged before its pool takes it back, and
+/// the statement goes on until then.
+async fn read(connection: &mut PgConnection, source_id: &str) -> Result<Selected, VerifyError> {
     let mut snapshot = connection.begin_with(BEGIN_SNAPSHOT).await?;
     sqlx::query(READ_BOUNDS).execute(&mut *snapshot).await?;
     let source = registry::read_selected_source(&mut *snapshot, source_id)

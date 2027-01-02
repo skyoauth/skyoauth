@@ -297,6 +297,43 @@ async fn the_stated_lifetime_is_what_is_left_after_the_commit() {
     }
 }
 
+/// `exp` is whole seconds: a grant of one second gives its token until that
+/// second ends, and not from then on.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_one_second_token_is_given_out_within_its_second() {
+    // How long after the decision, made 100 ms into a second, the commit is
+    // seen.
+    for (millis, left) in [(899, Some(1)), (900, None)] {
+        let db = Db::seeded().await;
+        run(
+            &db,
+            "ALTER TABLE service_grant DISABLE TRIGGER USER; \
+             UPDATE service_grant SET max_ttl = 1 WHERE id = 'grt_deleg'; \
+             ALTER TABLE service_grant ENABLE TRIGGER USER",
+        )
+        .await;
+        let second = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let decided = UNIX_EPOCH + Duration::from_millis(second * 1000 + 100);
+        let reads = AtomicUsize::new(0);
+        let issuance = issuance(&db, move || {
+            let after = reads.fetch_add(1, Ordering::SeqCst) >= 2;
+            decided + Duration::from_millis(if after { millis } else { 0 })
+        })
+        .await;
+        let result = finalize(db.exchange.clone(), issuance, exchange(1), ()).await;
+        match (result, left) {
+            (Ok(issued), Some(left)) => assert_eq!(issued.expires_in, left),
+            (Err(FinalizeError::Expired), None) => {}
+            (result, _) => panic!("{millis}: {result:?}"),
+        }
+        db.drop().await;
+    }
+}
+
 fn set_key(change: &str) -> String {
     format!("UPDATE issuer_key_version SET {change}, revision = revision + 1")
 }
@@ -545,15 +582,16 @@ async fn a_caller_that_left_before_the_transaction_gets_none() {
     )
     .await;
     assert!(waited.is_err());
-    drop(busy);
+    // While the connection is still taken: the wait for it ends too.
     let released = async {
         while Arc::strong_count(&held) > 1 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(20), released)
+    tokio::time::timeout(Duration::from_secs(5), released)
         .await
         .expect("the work ends");
+    drop(busy);
     assert_eq!(records(&db).await, 0);
     assert_eq!(last_record_id(&db).await, None);
     one.close().await;

@@ -223,8 +223,8 @@ impl From<sqlx::Error> for FinalizeError {
 pub struct Issued {
     /// The token.
     pub token: SignedToken,
-    /// The whole seconds of its lifetime left after the commit, at least 1
-    /// (RFC 6749, section 5.1: counted from the answer).
+    /// `exp` less the later of `iat` and the clock's second after the
+    /// commit, at least 1 (RFC 6749, section 5.1: counted from the answer).
     pub expires_in: i64,
     /// Its scopes, as signed.
     pub scopes: Vec<ScopeToken>,
@@ -255,7 +255,8 @@ pub async fn finalize<H: Send + 'static>(
 ) -> Result<Issued, FinalizeError> {
     let (reply, answer) = oneshot::channel();
     tokio::spawn(async move {
-        let result = bounded(&pool, &issuance, exchange, &reply).await;
+        let mut reply = reply;
+        let result = bounded(&pool, &issuance, exchange, &mut reply).await;
         drop(held);
         // A caller that left gets nothing.
         let _ = reply.send(result);
@@ -265,17 +266,19 @@ pub async fn finalize<H: Send + 'static>(
 
 /// The transaction on one connection of `pool`, under the client's deadline.
 /// A connection cut off by it is closed: it may be in the middle of a
-/// statement. None begins once `reply` shows the caller left.
+/// statement. None begins once `reply` shows the caller left, which also
+/// ends the wait for a connection.
 async fn bounded(
     pool: &PgPool,
     issuance: &Issuance,
     exchange: Exchange,
-    reply: &oneshot::Sender<Result<Issued, FinalizeError>>,
+    reply: &mut oneshot::Sender<Result<Issued, FinalizeError>>,
 ) -> Result<Issued, FinalizeError> {
-    let mut connection = pool.acquire().await?;
-    if reply.is_closed() {
-        return Err(FinalizeError::Abandoned);
-    }
+    let mut connection = tokio::select! {
+        biased;
+        () = reply.closed() => return Err(FinalizeError::Abandoned),
+        connection = pool.acquire() => connection?,
+    };
     let deadline = Instant::now() + FINALIZE_DEADLINE;
     let finished = before(
         deadline,
@@ -402,7 +405,7 @@ async fn transact(
     .map_err(FinalizeError::Finish)?;
     let signable = check_signable(permit, &rules).map_err(FinalizeError::Unsignable)?;
     let claims = signable.claims();
-    let expires_at = claims.exp.0.saturating_mul(1_000_000);
+    let (issued_at, expires_at) = (claims.iat.0, claims.exp.0);
     let scopes = claims
         .scope
         .iter()
@@ -418,10 +421,11 @@ async fn transact(
         return Err(FinalizeError::Deadline);
     }
     transaction.commit().await.map_err(FinalizeError::Commit)?;
-    // Read anew: the waits above are part of the lifetime already.
-    let expires_in = expires_at
-        .saturating_sub(now(issuance)?.0)
-        .div_euclid(1_000_000);
+    // Read anew: the waits above are part of the lifetime already. In whole
+    // seconds, as the core counts `exp`, so a grant of one second still
+    // gives its token in the second it was decided.
+    let second = now(issuance)?.0.div_euclid(1_000_000);
+    let expires_in = expires_at.saturating_sub(second.max(issued_at));
     if expires_in < 1 {
         return Err(FinalizeError::Expired);
     }

@@ -290,6 +290,84 @@ async fn a_verification_that_waits_too_long_is_503() {
     db.drop().await;
 }
 
+/// A wait for a connection ends inside the listener's time for a handler, with
+/// the route's own answer, and frees the permit.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_wait_for_a_connection_is_503_within_the_budget() {
+    let (db, issuance, key) = seeded().await;
+    let one = one_connection(&db).await;
+    let address = serve(one.clone(), Some(issuance)).await;
+    let form = form(&proof(&key), "grt_direct", "api-1");
+    let busy = one.acquire().await.unwrap();
+    let (status, head, body) = post(address, &form).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"], "temporarily_unavailable");
+    assert!(head.contains("retry-after: 1"), "{head}");
+    // The wait for the connection ends with the request, just after it.
+    let freed = async {
+        while post(address, "").await.0 != 400 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), freed)
+        .await
+        .expect("the permit is freed while the connection is taken");
+    drop(busy);
+    assert_eq!(post(address, &form).await.0, 200);
+    one.close().await;
+    db.drop().await;
+}
+
+/// The whole answer to `request`, which the server may close before it has
+/// read it all.
+async fn answer_to(address: SocketAddr, request: String) -> String {
+    let (mut read, mut write) = TcpStream::connect(address).await.unwrap().into_split();
+    let sent = tokio::spawn(async move {
+        let _ = write.write_all(request.as_bytes()).await;
+        write
+    });
+    let mut answer = Vec::new();
+    let mut part = [0; 4096];
+    let reading = async {
+        while let Ok(length @ 1..) = read.read(&mut part).await {
+            answer.extend_from_slice(&part[..length]);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), reading)
+        .await
+        .expect("an answer");
+    drop(sent.await.unwrap());
+    String::from_utf8(answer).unwrap()
+}
+
+/// A body over 64 KiB: one that declares its length gets the listener's 413;
+/// one that streams past it is refused as an empty one is, `resource` in the
+/// query first.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_oversized_body_is_refused() {
+    let db = Db::seeded().await;
+    let address = serve(db.exchange.clone(), None).await;
+    let head = |query: &str, framing: &str| {
+        format!(
+            "POST /oauth/token{query} HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\
+             content-type: application/x-www-form-urlencoded\r\n{framing}\r\n\r\n"
+        )
+    };
+    let chunk = "a".repeat(65_537);
+    for (query, code) in [("", "invalid_request"), ("?resource=x", "invalid_target")] {
+        let declared = answer_to(address, head(query, "content-length: 65537")).await;
+        assert!(declared.starts_with("HTTP/1.1 413 "), "{declared}");
+        let streamed =
+            head(query, "transfer-encoding: chunked") + &format!("10001\r\n{chunk}\r\n0\r\n\r\n");
+        let streamed = answer_to(address, streamed).await;
+        assert!(streamed.starts_with("HTTP/1.1 400 "), "{streamed}");
+        assert!(streamed.contains(code), "{streamed}");
+    }
+    db.drop().await;
+}
+
 /// With no sink no token is recorded, which says nothing of the proof.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
@@ -391,11 +469,12 @@ async fn a_slow_body_holds_no_permit() {
 }
 
 /// An exchange past the bound is 503 at once. A client that disconnects
-/// while its proof is being verified frees the permit and the connection,
-/// also while the read still waits, and begins no transaction.
+/// while its proof is being verified leaves the read its permit until the
+/// server ends it, so clients that leave cannot have the server at work for
+/// more of them than the pool holds, and no transaction begins.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
-async fn the_permit_is_freed_when_the_client_disconnects() {
+async fn a_client_that_leaves_cannot_outrun_the_pool() {
     let (db, issuance, key) = seeded().await;
     let one = one_connection(&db).await;
     let backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -422,21 +501,34 @@ async fn the_permit_is_freed_when_the_client_disconnects() {
     // 503 while it is held, and 400 once it is free.
     assert_eq!(post(address, "").await.0, 503);
     drop(first);
-    // Well inside the database's statement timeout, which would free the
-    // permit too.
+    for _ in 0..20 {
+        let mut next = TcpStream::connect(address).await.unwrap();
+        next.write_all(request.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(next);
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&db.owner)
+        .await
+        .unwrap();
+        assert!(waiting <= 1, "{waiting} backends wait");
+    }
+    // The server ends the read while the lock is still held.
     let freed = async {
         while post(address, "").await.0 != 400 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(1), freed)
+    tokio::time::timeout(Duration::from_secs(10), freed)
         .await
-        .expect("the request ended with its connection");
-    let query = sqlx::query("SELECT 1").execute(&one);
-    tokio::time::timeout(Duration::from_secs(1), query)
+        .expect("the read ended");
+    let same: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&one)
         .await
-        .expect("the pool does not wait for the abandoned read")
         .unwrap();
+    assert_eq!(same, backend, "the connection was given back, not closed");
     locked.rollback().await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(records(&db).await, 0);

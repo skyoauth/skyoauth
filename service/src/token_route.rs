@@ -9,8 +9,9 @@
 //! [`finalize`] decides, records and signs.
 //!
 //! As many exchanges run at once as the exchange pool has connections; one
-//! past that is 503 at once. The permit is held until the transaction's own
-//! task ends, also when the caller leaves.
+//! past that is 503 at once. The read of the proof's source and the
+//! transaction each run in a task of their own that holds the permit until it
+//! ends, also when the caller leaves.
 //!
 //! A transaction that had inserted its record is not retried. One whose
 //! authority read failed as a retry is retried once.
@@ -18,6 +19,7 @@
 use std::{
     ffi::OsString,
     sync::{Arc, Mutex, PoisonError},
+    time::{Duration, SystemTime},
 };
 
 use aws_lc_rs::digest::{SHA256, digest};
@@ -35,16 +37,22 @@ use axum::{
 };
 use skyoauth_core::{finish::FinishRefusal, opaque::Opaque};
 use sqlx::PgPool;
-use tokio::{sync::Semaphore, time::Instant};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
+    time::{Instant, timeout},
+};
 
 use crate::{
     finalize::{Exchange, FinalizeError, Issuance, Issued, finalize},
     http_bounds::Throttled,
     ids::{IdGenerator, IdKind, RandomIds},
     jws::ClockSkew,
-    oauth_token::{MAX_BODY_BYTES, RetryAfter, TokenError, TokenResponse, parse_exchange_request},
+    oauth_token::{
+        ExchangeRequest, MAX_BODY_BYTES, RetryAfter, TokenError, TokenResponse,
+        parse_exchange_request,
+    },
     persistence::registry::IssuanceRecordError,
-    verifier::{SourceVerifier, VerifyError},
+    verifier::{SourceEvidence, SourceVerifier, VerifyError},
 };
 
 /// The route's path.
@@ -144,7 +152,7 @@ pub fn router(pool: PgPool, issuance: Option<Arc<Issuance>>) -> Router {
         .with_state(Arc::new(route))
 }
 
-/// 405 for another method, not to be stored either (ERR-004).
+/// 405 for another method, not to be stored either (ERR-051).
 async fn not_post() -> impl IntoResponse {
     (
         StatusCode::METHOD_NOT_ALLOWED,
@@ -171,12 +179,17 @@ async fn exchange(State(route): State<Arc<TokenRoute>>, request: Request) -> Res
     }
 }
 
+/// The longest an exchange waits for its verification and transactions,
+/// their connections included. With the body's 10 s it stays inside the
+/// public listener's 30 s for a handler, so the answer is the route's own.
+const EXCHANGE_BUDGET: Duration = Duration::from_secs(15);
+
 /// 503, to be tried again after a second.
 const UNAVAILABLE: TokenError = TokenError::TemporarilyUnavailable(RetryAfter::MIN);
 
 impl TokenRoute {
     async fn answer(
-        &self,
+        self: &Arc<Self>,
         headers: &HeaderMap,
         query: Option<&str>,
         body: &[u8],
@@ -190,18 +203,65 @@ impl TokenRoute {
         let permit = Arc::new(permit);
         let request = parse_exchange_request(headers, query, body)?;
         let issuance = self.issuance.as_ref().ok_or(UNAVAILABLE)?;
-        let skew = ClockSkew::DEFAULT;
-        let verified = self
-            .verifier
-            .verify(
-                &self.pool,
-                request.trust_source(),
-                request.proof(),
-                (issuance.clock)(),
-                skew,
-            )
+        // Dropped at the budget, the exchange gives up its wait for a
+        // connection; a transaction already begun goes on, with the permit.
+        timeout(EXCHANGE_BUDGET, self.issue(&request, issuance, &permit))
             .await
-            .map_err(|err| unverified(&err))?;
+            .unwrap_or_else(|_| {
+                tracing::warn!("no token: the exchange passed its time budget");
+                Err(UNAVAILABLE)
+            })
+    }
+
+    /// Verifies the request's proof at its source, in a task of its own with
+    /// the permit: a caller that leaves does not cut the read off, which
+    /// would free the permit while the server still works on it. The wait
+    /// for a connection does end.
+    async fn verified(
+        self: &Arc<Self>,
+        request: &ExchangeRequest,
+        now: SystemTime,
+        permit: &Arc<OwnedSemaphorePermit>,
+    ) -> Result<SourceEvidence, TokenError> {
+        let (mut reply, answer) = oneshot::channel();
+        let route = Arc::clone(self);
+        let source = request.trust_source().to_owned();
+        let proof = request.proof().to_owned();
+        let permit = Arc::clone(permit);
+        tokio::spawn(async move {
+            let acquire = async {
+                tokio::select! {
+                    biased;
+                    () = reply.closed() => Err(sqlx::Error::PoolClosed),
+                    connection = route.pool.acquire() => connection,
+                }
+            };
+            let verified = route
+                .verifier
+                .verify_acquired(acquire, &source, &proof, now, ClockSkew::DEFAULT)
+                .await;
+            drop(permit);
+            // A caller that left gets nothing.
+            let _ = reply.send(verified);
+        });
+        answer
+            .await
+            .map_err(|_| {
+                tracing::error!("no token: the verification was stopped");
+                UNAVAILABLE
+            })?
+            .map_err(|err| unverified(&err))
+    }
+
+    /// Verifies the request's proof and finalizes the exchange.
+    async fn issue(
+        self: &Arc<Self>,
+        request: &ExchangeRequest,
+        issuance: &Arc<Issuance>,
+        permit: &Arc<OwnedSemaphorePermit>,
+    ) -> Result<TokenResponse, TokenError> {
+        let skew = ClockSkew::DEFAULT;
+        let verified = self.verified(request, (issuance.clock)(), permit).await?;
         let proof_signing_input_sha256 = signing_input_sha256(request.proof());
         let mut retried = false;
         loop {
@@ -217,7 +277,7 @@ impl TokenRoute {
                 self.pool.clone(),
                 Arc::clone(issuance),
                 exchange,
-                Arc::clone(&permit),
+                Arc::clone(permit),
             )
             .await;
             match finalized {
@@ -292,6 +352,9 @@ fn refused(err: &FinalizeError) -> TokenError {
     let answer = match err {
         FinalizeError::Refused(refusal) => TokenError::for_refusal(refusal).unwrap_or(UNAVAILABLE),
         FinalizeError::Finish(FinishRefusal::Target) => TokenError::InvalidTarget,
+        // The token's own lifetime passed while it waited, not the proof's
+        // or the grant's, which are refused before it.
+        FinalizeError::Finish(FinishRefusal::Expired) => UNAVAILABLE,
         FinalizeError::Finish(_) | FinalizeError::SingleUse | FinalizeError::RunUnidentified => {
             TokenError::InvalidGrant
         }
@@ -313,7 +376,7 @@ fn refused(err: &FinalizeError) -> TokenError {
 
 #[cfg(test)]
 mod tests {
-    use skyoauth_core::finish::FinishRefusal;
+    use skyoauth_core::{exchange::GrantRefusal, finish::FinishRefusal};
 
     use super::{
         FinalizeError, IssuanceRecordError, TokenError, UNAVAILABLE, VerifyError, issuer_url,
@@ -344,6 +407,11 @@ mod tests {
             ),
             (FinalizeError::SingleUse, TokenError::InvalidGrant),
             (FinalizeError::RunUnidentified, TokenError::InvalidGrant),
+            (FinalizeError::Finish(FinishRefusal::Expired), UNAVAILABLE),
+            (
+                FinalizeError::Finish(FinishRefusal::Grant(GrantRefusal::Expired)),
+                TokenError::InvalidGrant,
+            ),
         ] {
             assert_eq!(refused(&err), answer, "{err}");
         }

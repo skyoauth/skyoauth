@@ -515,7 +515,10 @@ a retry of that read is not counted twice.
 
 The route runs as many exchanges at once as the exchange pool has
 connections, answering 503 past that. It takes a permit once the request's
-body is read, so a client that sends slowly holds none. It retries nothing
+body is read, so a client that sends slowly holds none. The read of the
+proof's source keeps it until that read ends, also when the caller leaves. The
+route gives up on an exchange after 15 s, inside the listener's bound, and
+with it on any wait for a connection. It retries nothing
 after an insert; an authority read that failed as a retry is run once more.
 
 Follow-up: each replica takes `iss` from its own `SKYOAUTH_ISSUER_URL`, and
