@@ -171,3 +171,4 @@ Nothing was built. Not checked: hosted-runner feasibility of the Envoy/k3s leg, 
 - #677 merged (5d prune + half-bound alert). Signature log parts 1-5 done. Next: wiring PR (conditions 8-10, issuer-key lock, finalize bound), then 6b /oauth/token (stop-rule report due; verus-proof required). Owner should hear: lead amendment to condition 5 (every replica alerts while no lease is live).
 - #678 merged (wiring PR1, writers' lock, 8 s floor). #679 (PR2 bound) in fixes; then PR3 finalize core, PR4 guard 0025 (before 6b route).
 - #679 merged (wiring PR2, bound conditions 8-10). Next PR3 finalize core (grant diffs OK'd), PR4 guard 0025, 6b.
+- #680 merged (wiring PR3, finalize core, unrouted). Next PR4 guard 0025, then 6b /oauth/token (stop-rule report to owner; verus-proof required = owner action).
