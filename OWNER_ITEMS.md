@@ -4,6 +4,10 @@ Kept by the lead session. Resolved items are not listed here. Last updated 2027-
 
 The proof check (`verus-proof`) is being added to `CI passed`, which you already require, so no ruleset change is needed from you.
 
+## GitHub logins (M2)
+
+- **R. Public certificate authorities.** Approve `webpki-roots` as a direct dependency of the server (recommended; already in the lock file, updated only by rebuilding). The alternative is `rustls-native-certs` (reads the system's list; a new package). Until you answer, the server trusts only a CA file you configure.
+
 ## Actions only you can do (you agreed to all three on 2027-01-01)
 
 - **C. Private vulnerability reporting (#584).** Turn it on under Settings, Code security. Still off. The security policy PR (#639) waits for it.
