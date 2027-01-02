@@ -174,3 +174,4 @@ Nothing was built. Not checked: hosted-runner feasibility of the Envoy/k3s leg, 
 - #680 merged (wiring PR3, finalize core, unrouted). Next PR4 guard 0025, then 6b /oauth/token (stop-rule report to owner; verus-proof required = owner action).
 - #681 merged (wiring PR4, guard 0025) and #682 (verus-proof in CI passed). Wiring done. Next: 6b-1/6b-2 /oauth/token, then 6c metadata, 7/8 before WP6 gate. TEST P3: assert verus gate step has no if:.
 - #683 merged (6b-1). Next 6b-2 route (check: body read before permit, signing-input digest, SKYOAUTH_ISSUER_URL), then 6c metadata.
+- #684 merged (6b-2 /oauth/token). Follow-ups: pool release helper PR (+ hostaddr test, verifier doc), issuer pinning across replicas, 6c metadata, TEST conformance scenarios A04 A23 A25 A26 A29 A38 A50.
