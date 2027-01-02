@@ -181,3 +181,4 @@ Nothing was built. Not checked: hosted-runner feasibility of the Envoy/k3s leg, 
 - #687 merged (T5 batch 1: A25/A26/A29/A50 M2). Open: batch 2 (A04/A23/A38, fixture doc nit); C7 7a-7c (design approved 2027-01-02: disabled entry -> cached keys only until refresh age; private networks opt-in via SKYOAUTH_EGRESS_PRIVATE_NETWORKS/CA_FILE; webpki-roots awaits owner; #686 P3 issuer path in 7c).
 - #688 merged (C7 7a egress fetcher). Next: SealTask shutdown-race fix PR, then 7b cache, 7c wiring.
 - #689 merged (T5 batch 2: A04 implemented, A23/A38 partial). Follow-ups: A38 compare snapshots with registry grant revision; shared grant-update helper; 7b takes #688's two P3s (matched quote pair; Accept jwk-set+json).
+- #692 (7b key cache) under review. Follow-up (not M2): IdPs whose JWKS RSA keys omit alg (e.g. Microsoft Entra) get no usable key; revisit with the source's algorithm list.
