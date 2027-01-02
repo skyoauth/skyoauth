@@ -6,8 +6,7 @@
 //! takes, so that no admin write can change a row between the read and the
 //! signing of the token. The policy snapshot is resolved after it
 //! ([`resolve_policy_revision`](super::resolve_policy_revision)). Both are
-//! parts of [`crate::finalize`], which nothing calls yet: the token route is
-//! a later change.
+//! parts of [`crate::finalize`].
 //!
 //! The core's decision and finalizer leave to their callers that the
 //! authority was read "completely, by one tenant", and "the locks, their
@@ -205,7 +204,7 @@ pub(super) fn retried(err: &RegistryError) -> bool {
 /// The longest the client gives a finalize transaction, from its `BEGIN` to
 /// its `COMMIT`. A write of an issuer key waits longer than this
 /// ([`KEY_WAIT_FLOOR`](crate::admin::issuer_key::KEY_WAIT_FLOOR)). The
-/// finalize core, which keeps it, is a later part (M2 WP6).
+/// finalize core ([`crate::finalize`]) keeps it.
 pub const FINALIZE_DEADLINE: Duration = Duration::from_secs(4);
 
 /// The finalize transaction's `statement_timeout`, and so the longest a

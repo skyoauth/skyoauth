@@ -1,0 +1,643 @@
+//! `POST /oauth/token` ([`skyoauth_service::token_route`]) on the public
+//! listener's serve loop, on the exchange login. A part of
+//! `registry_authority.rs`, whose seed it exchanges on.
+
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
+use skyoauth_service::{finalize::Issuance, persistence::PgPool, public_http, token_route};
+use sqlx::postgres::PgPoolOptions;
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{TcpListener, TcpStream},
+};
+
+use super::{
+    Db,
+    finalizing::{issuance, records, run},
+    wait_until_blocked,
+};
+
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let mut group = [0; 4];
+        group[1..=chunk.len()].copy_from_slice(chunk);
+        let group = u32::from_be_bytes(group);
+        for index in 0..=chunk.len() {
+            text.push(char::from(
+                ALPHABET[(group >> (18 - 6 * index)) as usize & 63],
+            ));
+        }
+    }
+    text
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// A proof of `src_up` for `bnd_3_up`, signed by `key`.
+fn proof(key: &Ed25519KeyPair) -> String {
+    let header = r#"{"alg":"EdDSA","kid":"k1"}"#;
+    let now = now();
+    let claims = format!(
+        r#"{{"iss":"https://jobs.example.com","aud":"https://identity.example.com","sub":"job","iat":{now},"exp":{}}}"#,
+        now + 600
+    );
+    let input = format!(
+        "{}.{}",
+        base64url(header.as_bytes()),
+        base64url(claims.as_bytes())
+    );
+    let signature = key.sign(input.as_bytes());
+    format!("{input}.{}", base64url(signature.as_ref()))
+}
+
+/// Makes `src_up` a reusable source of `key`, which the seed's is not.
+async fn enrol(db: &Db, key: &Ed25519KeyPair) {
+    let x = base64url(key.public_key().as_ref());
+    run(
+        db,
+        &format!(
+            "ALTER TABLE trust_source DISABLE TRIGGER USER; \
+             UPDATE trust_source SET algorithms = '[\"EdDSA\"]', \
+                 assertion_profile = 'reusable_jwt', replay_mode = 'reusable' \
+                 WHERE id = 'src_up'; \
+             ALTER TABLE trust_source ENABLE TRIGGER USER; \
+             ALTER TABLE trust_keyset_version DISABLE TRIGGER USER; \
+             UPDATE trust_keyset_version SET public_jwks = \
+                 '{{\"keys\": [{{\"kty\": \"OKP\", \"crv\": \"Ed25519\", \"kid\": \"k1\", \
+                 \"x\": \"{x}\"}}]}}' WHERE id = 'ksv_1'; \
+             ALTER TABLE trust_keyset_version ENABLE TRIGGER USER"
+        ),
+    )
+    .await;
+}
+
+/// The route served by the public listener, until the test ends.
+async fn serve(pool: PgPool, issuance: Option<Arc<Issuance>>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = token_route::router(pool, issuance);
+    tokio::spawn(public_http::serve(listener, router, std::future::pending()));
+    address
+}
+
+/// The seed with an enrolled key, and the issuance of the route.
+async fn seeded() -> (Db, Arc<Issuance>, Ed25519KeyPair) {
+    let db = Db::seeded().await;
+    let issuance = issuance(&db, SystemTime::now).await;
+    let key = Ed25519KeyPair::generate().unwrap();
+    enrol(&db, &key).await;
+    (db, issuance, key)
+}
+
+/// [`seeded`], served on the exchange login's pool.
+async fn served() -> (Db, SocketAddr, Ed25519KeyPair) {
+    let (db, issuance, key) = seeded().await;
+    let address = serve(db.exchange.clone(), Some(issuance)).await;
+    (db, address, key)
+}
+
+/// A pool of one connection of the exchange login, so one exchange at once.
+async fn one_connection(db: &Db) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*db.exchange.connect_options()).clone())
+        .await
+        .unwrap()
+}
+
+/// The form of a direct exchange of `proof` through `grant` for `audience`.
+fn form(proof: &str, grant: &str, audience: &str) -> String {
+    format!(
+        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange\
+         &subject_token={proof}\
+         &subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Ajwt\
+         &skyoauth_trust_source=src_up&skyoauth_grant_id={grant}&audience={audience}\
+         &scope=read"
+    )
+}
+
+/// The head of a request that declares `length` body bytes.
+fn head(length: usize) -> String {
+    format!(
+        "POST /oauth/token HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\
+         content-type: application/x-www-form-urlencoded\r\ncontent-length: {length}\r\n\r\n"
+    )
+}
+
+/// The status, the head and the body of the answer to `form`.
+async fn post(address: SocketAddr, form: &str) -> (u16, String, serde_json::Value) {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let request = head(form.len()) + form;
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    tokio::time::timeout(Duration::from_secs(20), stream.read_to_string(&mut answer))
+        .await
+        .expect("an answer")
+        .unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, head.to_owned(), serde_json::from_str(body).unwrap())
+}
+
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_verified_proof_is_exchanged_for_a_recorded_token() {
+    let (db, address, key) = served().await;
+    let (status, head, body) = post(address, &form(&proof(&key), "grt_direct", "api-1")).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("cache-control: no-store"), "{head}");
+    assert_eq!(body["token_type"], "Bearer");
+    assert_eq!(
+        body["issued_token_type"],
+        "urn:ietf:params:oauth:token-type:access_token"
+    );
+    assert_eq!(body["scope"], "read");
+    let expires_in = body["expires_in"].as_u64().unwrap();
+    assert!((1..=300).contains(&expires_in), "{expires_in}");
+    assert_eq!(body["access_token"].as_str().unwrap().split('.').count(), 3);
+    let (jti, snapshot): (String, String) =
+        sqlx::query_as("SELECT jti, policy_revision_id FROM issuance_record")
+            .fetch_one(&db.owner)
+            .await
+            .unwrap();
+    assert!(jti.starts_with("jti_"), "{jti}");
+    assert!(snapshot.starts_with("prv_"), "{snapshot}");
+    db.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_refused_exchange_gets_its_error_and_no_record() {
+    let (db, address, key) = served().await;
+    let other = Ed25519KeyPair::generate().unwrap();
+    let good = proof(&key);
+    for (form, code) in [
+        (form(&proof(&other), "grt_direct", "api-1"), "invalid_grant"),
+        (form(&good, "grt_none", "api-1"), "invalid_grant"),
+        (form(&good, "grt_direct", "api-none"), "invalid_target"),
+        (
+            form(&good, "grt_direct", "api-1").replace("scope=read", "scope=write"),
+            "invalid_scope",
+        ),
+        (
+            form(&good, "grt_direct", "api-1") + "&resource=x",
+            "invalid_target",
+        ),
+        ("grant_type=password".to_owned(), "unsupported_grant_type"),
+        (String::new(), "invalid_request"),
+    ] {
+        let (status, _, body) = post(address, &form).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (400, Some(code)),
+            "{form}"
+        );
+    }
+    assert_eq!(records(&db).await, 0);
+    db.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_replica_without_a_key_answers_503() {
+    let db = Db::seeded().await;
+    let address = serve(db.exchange.clone(), None).await;
+    let (status, head, body) = post(address, &form("a.b.c", "grt_direct", "api-1")).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"], "temporarily_unavailable");
+    assert!(head.contains("retry-after: 1"), "{head}");
+    db.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_proof_past_its_limit_is_answered_429() {
+    let (db, address, key) = served().await;
+    let form = form(&proof(&key), "grt_direct", "api-1");
+    for _ in 0..30 {
+        assert_eq!(post(address, &form).await.0, 200);
+    }
+    let (status, head, body) = post(address, &form).await;
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(body["error"], "rate_limited");
+    assert!(head.contains("retry-after: "), "{head}");
+    assert_eq!(records(&db).await, 30);
+    db.drop().await;
+}
+
+/// The status and head of the answer to a request of `method` without a body.
+async fn send(address: SocketAddr, method: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let request = format!("{method} /oauth/token HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    tokio::time::timeout(Duration::from_secs(20), stream.read_to_string(&mut answer))
+        .await
+        .expect("an answer")
+        .unwrap();
+    let status = answer.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, answer)
+}
+
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn another_method_is_405_and_not_stored() {
+    let db = Db::seeded().await;
+    let address = serve(db.exchange.clone(), None).await;
+    for method in ["GET", "HEAD", "PUT", "OPTIONS"] {
+        let (status, head) = send(address, method).await;
+        assert_eq!(status, 405, "{method}");
+        assert!(head.contains("cache-control: no-store"), "{head}");
+        assert!(head.contains("allow: POST"), "{head}");
+    }
+    db.drop().await;
+}
+
+/// The server ends a verification that waits for a lock, so the client gets
+/// its answer and no permit stays taken.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_verification_that_waits_too_long_is_503() {
+    let (db, issuance, key) = seeded().await;
+    let one = one_connection(&db).await;
+    let address = serve(one.clone(), Some(issuance)).await;
+    let form = form(&proof(&key), "grt_direct", "api-1");
+    let mut locked = db.owner.begin().await.unwrap();
+    sqlx::query("LOCK TABLE trust_source IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locked)
+        .await
+        .unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(10), post(address, &form));
+    let (status, head, body) = answer.await.expect("the read is bounded");
+    assert_eq!(status, 503, "{body}");
+    assert!(head.contains("retry-after: 1"), "{head}");
+    assert_eq!(post(address, "").await.0, 400);
+    locked.rollback().await.unwrap();
+    assert_eq!(post(address, &form).await.0, 200);
+    one.close().await;
+    db.drop().await;
+}
+
+/// A way to the server of `db` whose open connections can be made to lose
+/// every reply, as on a network path that has died one way.
+async fn lossy_way(db: &Db) -> (SocketAddr, impl Fn() + use<>) {
+    let options = db.exchange.connect_options();
+    let server = (options.get_host().to_owned(), options.get_port());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let open = Arc::new(Mutex::new(Vec::<Arc<AtomicBool>>::new()));
+    let accepted = Arc::clone(&open);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let upstream = TcpStream::connect((server.0.as_str(), server.1))
+                .await
+                .unwrap();
+            let lost = Arc::new(AtomicBool::new(false));
+            accepted.lock().unwrap().push(Arc::clone(&lost));
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = upstream.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+            });
+            tokio::spawn(async move {
+                let mut part = [0; 4096];
+                while let Ok(length @ 1..) = from_server.read(&mut part).await {
+                    if !lost.load(Ordering::SeqCst)
+                        && to_client.write_all(&part[..length]).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let lose = move || {
+        for lost in open.lock().unwrap().iter() {
+            lost.store(true, Ordering::SeqCst);
+        }
+    };
+    (address, lose)
+}
+
+/// A read whose replies stop coming is cut off by the client, its connection
+/// closed, and the next exchange gets a new one.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_verification_with_no_reply_is_503_and_frees_the_pool() {
+    let (db, issuance, key) = seeded().await;
+    let (way, lose) = lossy_way(&db).await;
+    let options = (*db.exchange.connect_options())
+        .clone()
+        .host(&way.ip().to_string())
+        .port(way.port());
+    // No ping at acquire: the reply is lost to the read itself.
+    let one = PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let address = serve(one.clone(), Some(issuance)).await;
+    let form = form(&proof(&key), "grt_direct", "api-1");
+    lose();
+    // Short of the route's 15 s, which would answer and leave the read.
+    let answer = tokio::time::timeout(Duration::from_secs(14), post(address, &form));
+    let (status, _, body) = answer.await.expect("the client bounds the read");
+    assert_eq!(status, 503, "{body}");
+    let (status, _, body) = post(address, &form).await;
+    assert_eq!(status, 200, "{body}");
+    one.close().await;
+    db.drop().await;
+}
+
+/// A wait for a connection ends inside the listener's time for a handler, with
+/// the route's own answer, and frees the permit.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_wait_for_a_connection_is_503_within_the_budget() {
+    let (db, issuance, key) = seeded().await;
+    let one = one_connection(&db).await;
+    let address = serve(one.clone(), Some(issuance)).await;
+    let form = form(&proof(&key), "grt_direct", "api-1");
+    let busy = one.acquire().await.unwrap();
+    let (status, head, body) = post(address, &form).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"], "temporarily_unavailable");
+    assert!(head.contains("retry-after: 1"), "{head}");
+    // The wait for the connection ends with the request, just after it.
+    let freed = async {
+        while post(address, "").await.0 != 400 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), freed)
+        .await
+        .expect("the permit is freed while the connection is taken");
+    drop(busy);
+    assert_eq!(post(address, &form).await.0, 200);
+    one.close().await;
+    db.drop().await;
+}
+
+/// A transaction begun inside the budget is waited for past it: its record
+/// is not left with a token that no one got.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_transaction_begun_in_time_is_answered_past_the_budget() {
+    let (db, issuance, key) = seeded().await;
+    let one = one_connection(&db).await;
+    let address = serve(one.clone(), Some(issuance)).await;
+    let form = form(&proof(&key), "grt_direct", "api-1");
+    // Read by the transaction, not by the verifier.
+    let mut locked = db.owner.begin().await.unwrap();
+    sqlx::query("LOCK TABLE service_grant IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locked)
+        .await
+        .unwrap();
+    let busy = one.acquire().await.unwrap();
+    // The connection comes 1 s inside the budget of 15 s, and the
+    // transaction's wait for the lock, 2 s at most, ends 0.5 s past it.
+    let released = async {
+        tokio::time::sleep(Duration::from_secs(14)).await;
+        drop(busy);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        locked.rollback().await.unwrap();
+    };
+    let ((status, _, body), ()) = tokio::join!(post(address, &form), released);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(records(&db).await, 1);
+    one.close().await;
+    db.drop().await;
+}
+
+/// The whole answer to `request`, which the server may close before it has
+/// read it all.
+async fn answer_to(address: SocketAddr, request: String) -> String {
+    let (mut read, mut write) = TcpStream::connect(address).await.unwrap().into_split();
+    let sent = tokio::spawn(async move {
+        let _ = write.write_all(request.as_bytes()).await;
+        write
+    });
+    let mut answer = Vec::new();
+    let mut part = [0; 4096];
+    let reading = async {
+        while let Ok(length @ 1..) = read.read(&mut part).await {
+            answer.extend_from_slice(&part[..length]);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), reading)
+        .await
+        .expect("an answer");
+    drop(sent.await.unwrap());
+    String::from_utf8(answer).unwrap()
+}
+
+/// A body over 64 KiB: one that declares its length gets the listener's 413;
+/// one that streams past it is refused as an empty one is, `resource` in the
+/// query first.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_oversized_body_is_refused() {
+    let db = Db::seeded().await;
+    let address = serve(db.exchange.clone(), None).await;
+    let head = |query: &str, framing: &str| {
+        format!(
+            "POST /oauth/token{query} HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\
+             content-type: application/x-www-form-urlencoded\r\n{framing}\r\n\r\n"
+        )
+    };
+    let chunk = "a".repeat(65_537);
+    for (query, code) in [("", "invalid_request"), ("?resource=x", "invalid_target")] {
+        let declared = answer_to(address, head(query, "content-length: 65537")).await;
+        assert!(declared.starts_with("HTTP/1.1 413 "), "{declared}");
+        let streamed =
+            head(query, "transfer-encoding: chunked") + &format!("10001\r\n{chunk}\r\n0\r\n\r\n");
+        let streamed = answer_to(address, streamed).await;
+        assert!(streamed.starts_with("HTTP/1.1 400 "), "{streamed}");
+        assert!(streamed.contains(code), "{streamed}");
+    }
+    db.drop().await;
+}
+
+/// With no sink no token is recorded, which says nothing of the proof.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_exchange_with_no_sink_is_503() {
+    let (db, address, key) = served().await;
+    run(
+        &db,
+        "UPDATE instance_security_policy SET audit_sink_config_digest = NULL",
+    )
+    .await;
+    let (status, _, body) = post(address, &form(&proof(&key), "grt_direct", "api-1")).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(records(&db).await, 0);
+    db.drop().await;
+}
+
+/// An authority read that a lock held too long is read once more.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_retryable_authority_read_is_run_once_more() {
+    let (db, address, key) = served().await;
+    let form = form(&proof(&key), "grt_direct", "api-1");
+    // Read by the authority read, not by the verifier.
+    let mut locked = db.owner.begin().await.unwrap();
+    sqlx::query("LOCK TABLE service_grant IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locked)
+        .await
+        .unwrap();
+    // Past the first read's wait for the lock, 2 s, and short of the second's.
+    let released = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        locked.rollback().await.unwrap();
+    };
+    let ((status, _, body), ()) = tokio::join!(post(address, &form), released);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(records(&db).await, 1);
+    db.drop().await;
+}
+
+/// The permit of an exchange whose client left stays with the transaction
+/// that goes on.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_transaction_keeps_its_permit_when_the_client_leaves() {
+    let (db, issuance, key) = seeded().await;
+    let one = one_connection(&db).await;
+    let backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&one)
+        .await
+        .unwrap();
+    let address = serve(one.clone(), Some(issuance)).await;
+    let form = form(&proof(&key), "grt_direct", "api-1");
+    let mut locked = db.owner.begin().await.unwrap();
+    sqlx::query("LOCK TABLE service_grant IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locked)
+        .await
+        .unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *locked)
+        .await
+        .unwrap();
+    let mut first = TcpStream::connect(address).await.unwrap();
+    let request = head(form.len()) + &form;
+    first.write_all(request.as_bytes()).await.unwrap();
+    wait_until_blocked(&db.owner, backend, holder).await;
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(post(address, "").await.0, 503);
+    locked.rollback().await.unwrap();
+    let freed = async {
+        while post(address, "").await.0 != 400 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), freed)
+        .await
+        .expect("the transaction ended");
+    one.close().await;
+    db.drop().await;
+}
+
+/// A client that has sent its head and part of its body holds no permit.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_slow_body_holds_no_permit() {
+    let (db, issuance, key) = seeded().await;
+    let one = one_connection(&db).await;
+    let address = serve(one.clone(), Some(issuance)).await;
+    let form = form(&proof(&key), "grt_direct", "api-1");
+    let mut slow = TcpStream::connect(address).await.unwrap();
+    let begun = head(form.len()) + &form[..10];
+    slow.write_all(begun.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (status, _, body) = post(address, &form).await;
+    assert_eq!(status, 200, "{body}");
+    drop(slow);
+    one.close().await;
+    db.drop().await;
+}
+
+/// An exchange past the bound is 503 at once. A client that disconnects
+/// while its proof is being verified leaves the read its permit until the
+/// server ends it, so clients that leave cannot have the server at work for
+/// more of them than the pool holds, and no transaction begins.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_client_that_leaves_cannot_outrun_the_pool() {
+    let (db, issuance, key) = seeded().await;
+    let one = one_connection(&db).await;
+    let backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&one)
+        .await
+        .unwrap();
+    let address = serve(one.clone(), Some(issuance)).await;
+    let form = form(&proof(&key), "grt_direct", "api-1");
+    // The verifier waits for the source's table.
+    let mut locked = db.owner.begin().await.unwrap();
+    sqlx::query("LOCK TABLE trust_source IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locked)
+        .await
+        .unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *locked)
+        .await
+        .unwrap();
+    let mut first = TcpStream::connect(address).await.unwrap();
+    let request = head(form.len()) + &form;
+    first.write_all(request.as_bytes()).await.unwrap();
+    wait_until_blocked(&db.owner, backend, holder).await;
+    // The permit is taken before the request is parsed: an empty form is
+    // 503 while it is held, and 400 once it is free.
+    assert_eq!(post(address, "").await.0, 503);
+    drop(first);
+    for _ in 0..20 {
+        let mut next = TcpStream::connect(address).await.unwrap();
+        next.write_all(request.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(next);
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&db.owner)
+        .await
+        .unwrap();
+        assert!(waiting <= 1, "{waiting} backends wait");
+    }
+    // The server ends the read while the lock is still held.
+    let freed = async {
+        while post(address, "").await.0 != 400 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), freed)
+        .await
+        .expect("the read ended");
+    let same: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&one)
+        .await
+        .unwrap();
+    assert_eq!(same, backend, "the connection was given back, not closed");
+    locked.rollback().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(records(&db).await, 0);
+    one.close().await;
+    db.drop().await;
+}

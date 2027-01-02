@@ -3,8 +3,8 @@
 //! decisions)"; token-profiles TP-001, TP-004, TP-012, TP-014 and TP-031 to
 //! TP-046): the library that loads an issuer key's private half and signs
 //! what the core's [`check_signable`] let through. The server's start loads
-//! the active key when `SKYOAUTH_SIGNING_KEY_DIR` is set; no route signs with
-//! it yet.
+//! the active key when `SKYOAUTH_SIGNING_KEY_DIR` is set, and the token
+//! route ([`crate::token_route`]) signs with it.
 //!
 //! # The key
 //!

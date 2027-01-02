@@ -189,11 +189,15 @@ pub enum IdKind {
     /// ruling, 2026-12-19, OQ-WR-2), generated for each tenant create and
     /// never taken from a request.
     TenantSecretNamespace,
+    /// An access token's `jti`.
+    AccessToken,
+    /// `policy_revision.id`, of a snapshot the token route inserts.
+    PolicyRevision,
 }
 
 impl IdKind {
     /// Every kind, in declaration order.
-    pub const ALL: [IdKind; 22] = [
+    pub const ALL: [IdKind; 24] = [
         IdKind::Tenant,
         IdKind::HumanPrincipal,
         IdKind::WorkloadPrincipal,
@@ -216,6 +220,8 @@ impl IdKind {
         IdKind::AdminRoleBinding,
         IdKind::AdministrativeOperation,
         IdKind::TenantSecretNamespace,
+        IdKind::AccessToken,
+        IdKind::PolicyRevision,
     ];
 
     /// The cosmetic prefix of this kind's IDs: three or four lowercase ASCII
@@ -248,6 +254,8 @@ impl IdKind {
             IdKind::AdministrativeOperation => "oper",
             // Named by the lead with S10a-6 (OQ-WR-2).
             IdKind::TenantSecretNamespace => "tns",
+            IdKind::AccessToken => "jti",
+            IdKind::PolicyRevision => "prv",
         }
     }
 
@@ -847,11 +855,11 @@ mod tests {
                 }
             }
             assert_eq!(seen.len(), 20 * IdKind::ALL.len());
-            // 55,000 bits (20 of each of the 22 kinds): half are ones, give
-            // or take far fewer than the 2,750 (23 standard deviations) the
+            // 60,000 bits (20 of each of the 24 kinds): half are ones, give
+            // or take far fewer than the 3,000 (24 standard deviations) the
             // bounds allow.
-            assert_eq!(bits, 20 * 22 * 125);
-            assert_eq!(IdKind::ALL.len(), 22);
+            assert_eq!(bits, 20 * 24 * 125);
+            assert_eq!(IdKind::ALL.len(), 24);
             assert!(
                 (bits * 45 / 100..=bits * 55 / 100).contains(&ones),
                 "{ones} of {bits} bits are ones"

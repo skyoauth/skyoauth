@@ -4,7 +4,7 @@
 //! the M2 decision record, OQ-ERR-7): the strict parser of the request
 //! ([`parse_exchange_request`]), the error answers ([`TokenError`]) and the
 //! success answer ([`TokenResponse`]). Pure: it reads nothing, writes
-//! nothing and serves nothing. No route uses it yet.
+//! nothing and serves nothing; the route is [`crate::token_route`].
 //!
 //! # The check order (ERR-024)
 //!

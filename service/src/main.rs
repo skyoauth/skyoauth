@@ -15,6 +15,7 @@ use std::{
 #[cfg(unix)]
 use skyoauth_service::{
     admin_http::{AdminListener, AdminState, AdminTimeouts},
+    finalize::Issuance,
     local_transport::{self, LocalListener, LocalTransport, SOCKET_PATH_VAR},
     operation::SystemClock,
     replay_keys::{REPLAY_KEYS_FILE_VAR, ReplayKeys},
@@ -37,6 +38,7 @@ use skyoauth_service::{
         },
     },
     runtime::server_runtime,
+    token_route,
 };
 use tokio::{net::TcpListener, signal, sync::watch};
 use tracing_subscriber::EnvFilter;
@@ -113,7 +115,10 @@ const USAGE: &str = "usage: skyoauth-service [migrate]
                 and $SKYOAUTH_ISSUANCE_MAX_BACKLOG_SECONDS (default 86400)
                 and refuses to start on a value that is not a number in
                 range; with $SKYOAUTH_SIGNING_KEY_DIR set (an
-                absolute path), requires the exchange role's
+                absolute path), serves the token exchange at
+                POST /oauth/token, and requires the issuer URL of
+                $SKYOAUTH_ISSUER_URL (https, no query or fragment; the
+                tokens' iss) and the exchange role's
                 $SKYOAUTH_DATABASE_EXCHANGE_URL
                 ($SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS, default 10),
                 expects $SKYOAUTH_DATABASE_EXCHANGE_ROLE, when set, to
@@ -308,12 +313,25 @@ async fn serve() -> Result<(), String> {
     // bound issuance is refused past.
     let issuance_bound = IssuanceBound::from_lookup(|var| std::env::var_os(var))
         .map_err(|err| format!("the server refuses to start: {err}"))?;
-    // A token-issuing replica also connects as the exchange role.
-    let exchange = match signing_key_dir {
-        None => None,
-        Some(_) => Some(
-            DatabaseConfig::exchange_from_env()
-                .map_err(|err| format!("the server refuses to start: {err}"))?,
+    // A token-issuing replica also names its issuer and connects as the
+    // exchange role.
+    let (issuer, exchange) = match signing_key_dir {
+        None => (None, None),
+        Some(_) => (
+            Some(
+                token_route::issuer_url(std::env::var_os(token_route::ISSUER_URL_VAR)).map_err(
+                    |err| {
+                        format!(
+                            "the server refuses to start: {} {err}",
+                            token_route::ISSUER_URL_VAR
+                        )
+                    },
+                )?,
+            ),
+            Some(
+                DatabaseConfig::exchange_from_env()
+                    .map_err(|err| format!("the server refuses to start: {err}"))?,
+            ),
         ),
     };
     tracing::info!(database = ?config, "connecting");
@@ -347,7 +365,6 @@ async fn serve() -> Result<(), String> {
     // audit sink.
     let jwks_pool = runtime.side_pool(skyoauth_service::JWKS_POOL_SIZE);
     let pool = runtime.into_pool();
-    // Held while the server runs; no route exchanges yet (M2 WP6).
     // The exchange group role, where the deployment names it: then the only
     // expected writer. Otherwise a token-issuing replica takes the roles of
     // its exchange login.
@@ -355,7 +372,7 @@ async fn serve() -> Result<(), String> {
         .into_iter()
         .filter(|role| !role.is_empty())
         .collect();
-    let _exchange_pool = match exchange {
+    let exchange_pool = match exchange {
         None => None,
         Some(exchange) => {
             let opened = tokio::select! {
@@ -575,8 +592,7 @@ async fn serve() -> Result<(), String> {
         pool.close().await;
         return Ok(());
     };
-    // Held while the server runs; no route signs yet (M2 WP6).
-    let _signing_key = match signing_key_dir {
+    let signing_key = match signing_key_dir {
         None => None,
         Some(dir) => {
             let loaded = tokio::select! {
@@ -688,6 +704,17 @@ async fn serve() -> Result<(), String> {
     });
     // Both pools stay open while serving.
     let app = skyoauth_service::app(jwks_pool.clone());
+    // Only a token-issuing replica serves the token route.
+    let app = match (&exchange_pool, issuer) {
+        (Some(exchange_pool), Some(issuer)) => {
+            let issuance = signing_key.map(|key| {
+                let clock = Box::new(SystemTime::now);
+                Arc::new(Issuance::new(key, issuer, issuance_bound, clock))
+            });
+            app.merge(token_route::router(exchange_pool.clone(), issuance))
+        }
+        _ => app.merge(token_route::unserved()),
+    };
     let http = listen(listener, app, stopped(&stop));
     let (result, local_joined, admin_joined) =
         until_stopped(http, &mut shutdown, &mut local_task, &mut admin_task, stop).await;
@@ -716,6 +743,16 @@ async fn serve() -> Result<(), String> {
     };
     tokio::join!(local_done, admin_done, sink_done, seal_task.wait());
     jwks_pool.close().await;
+    // Waits for the exchanges whose callers left: the server bounds the
+    // verifier's read, and a finalize has a deadline. The wait is bounded
+    // here too, so a connection that does not answer cannot hold the stop.
+    if let Some(exchange_pool) = exchange_pool
+        && tokio::time::timeout(Duration::from_secs(10), exchange_pool.close())
+            .await
+            .is_err()
+    {
+        tracing::warn!("the exchange pool did not close in 10 s");
+    }
     pool.close().await;
     result
 }

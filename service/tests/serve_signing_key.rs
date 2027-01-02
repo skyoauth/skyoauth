@@ -17,6 +17,8 @@ mod runtime_server;
 mod signing_fixture;
 
 use std::{
+    io::{Read as _, Write as _},
+    net::TcpStream,
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -88,6 +90,76 @@ fn a_relative_signing_key_directory_refuses_the_start() {
         text.contains("SKYOAUTH_SIGNING_KEY_DIR must be an absolute path"),
         "{text}"
     );
+}
+
+/// A token-issuing replica names its issuer: without one, or with one that
+/// is no `https` URL, the start is refused.
+#[test]
+fn a_signing_key_directory_without_an_issuer_url_refuses_the_start() {
+    // Refused before the database is reached: nothing listens on port 1.
+    for (issuer, why) in [
+        (None, "is required"),
+        (Some("http://a.example"), "https URL"),
+    ] {
+        let mut command = server_command(Some("postgres://nobody@127.0.0.1:1/none"));
+        command.env(DIR_VAR, "/nonexistent/keys");
+        match issuer {
+            None => command.env_remove("SKYOAUTH_ISSUER_URL"),
+            Some(issuer) => command.env("SKYOAUTH_ISSUER_URL", issuer),
+        };
+        let output = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let text = runtime_server::all_output(&output);
+        assert!(
+            text.contains("SKYOAUTH_ISSUER_URL") && text.contains(why),
+            "{text}"
+        );
+    }
+}
+
+/// The answer to an empty `POST /oauth/token` of the server whose output is
+/// `lines`.
+fn empty_exchange(lines: &str) -> String {
+    let (_, rest) = lines
+        .lines()
+        .find(|line| line.contains("listening") && !line.contains("admin listener"))
+        .and_then(|line| line.split_once("addr="))
+        .unwrap();
+    let mut stream = TcpStream::connect(rest.split_whitespace().next().unwrap()).unwrap();
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    stream
+        .write_all(
+            b"POST /oauth/token HTTP/1.1\r\nhost: a\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+        )
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+/// Only a token-issuing replica serves the token route.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn only_a_token_issuing_replica_serves_the_token_route() {
+    let mut runtime = RuntimeDb::create().await;
+    let exchange = runtime.exchange_url().await;
+    let dir = KeyDir::new();
+    let mut command = server_command(Some(&runtime.url));
+    command.env(DIR_VAR, &dir.0).env(EXCHANGE_VAR, &exchange);
+    let (server, lines) = spawn_until_listening(command);
+    let answer = empty_exchange(&lines);
+    assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+    assert!(answer.contains("cache-control: no-store"), "{answer}");
+    drop(server);
+    let (_server, lines) = spawn_until_listening(server_command(Some(&runtime.url)));
+    let answer = empty_exchange(&lines);
+    assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+    assert!(answer.contains("cache-control: no-store"), "{answer}");
+    runtime.drop().await;
 }
 
 #[tokio::test]

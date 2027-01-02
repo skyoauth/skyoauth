@@ -1,6 +1,6 @@
 //! The selected-source verifier for `uploaded_jwks` trust sources (T11.7,
 //! T24.1, T24.2): a presented proof is checked against the one source the
-//! caller names, and nothing else. No route calls it yet.
+//! caller names, and nothing else. The token route calls it.
 //!
 //! - **Selection.** [`SourceVerifier::verify`] takes the source's ID. The
 //!   tenant, the keyset, the issuer, the audiences and the algorithms all
@@ -50,7 +50,7 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{Arc, Mutex, PoisonError},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use serde_json::Value;
@@ -59,7 +59,8 @@ use skyoauth_core::{
     exchange::{KeyVersion, Proof, VerifiedEvidence, VerifiedToken},
     opaque::{Microseconds, Opaque, Revision, Seconds},
 };
-use tokio::sync::OnceCell;
+use sqlx::{Connection as _, PgConnection, Postgres, pool::PoolConnection};
+use tokio::{sync::OnceCell, time::timeout};
 
 use crate::{
     jwk::{
@@ -96,6 +97,19 @@ const CACHED_VERSIONS: usize = 1024;
 /// The snapshot the rows are read in.
 const BEGIN_SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 
+/// The read's time bounds on the server, those of the finalize transaction:
+/// the wait for a lock, one statement, and a pause between statements. A
+/// read that passes one is [`VerifyError::Store`].
+const READ_BOUNDS: &str = "SELECT set_config('lock_timeout', '2s', true), \
+     set_config('statement_timeout', '3s', true), \
+     set_config('idle_in_transaction_session_timeout', '3s', true)";
+
+/// The client's deadline for the read, for replies that stop coming, which
+/// the server's bounds cannot end. It is well above them: a connection that
+/// passes it is closed, which frees its place in the pool, so it must not cut
+/// off a read that the server still works on.
+const READ_DEADLINE: Duration = Duration::from_secs(10);
+
 /// Why a proof was not verified. No variant holds a value of the token or
 /// of a key.
 #[derive(Debug)]
@@ -118,6 +132,8 @@ pub enum VerifyError {
     Proof(JwsError),
     /// The store could not be read.
     Store(RegistryError),
+    /// The read passed the client's deadline.
+    Deadline,
     /// A stored row breaks the rules it was written under: an active
     /// version's keys do not parse, or the parent keyset is missing.
     StoredData,
@@ -135,6 +151,7 @@ impl fmt::Display for VerifyError {
             Self::ConflictingKeys => f.write_str("the keyset's active versions conflict"),
             Self::Proof(err) => write!(f, "the proof was refused: {err}"),
             Self::Store(err) => write!(f, "the trust source could not be read: {err}"),
+            Self::Deadline => f.write_str("the trust source was not read in time"),
             Self::StoredData => f.write_str("the stored keyset could not be read"),
         }
     }
@@ -435,6 +452,21 @@ impl SourceVerifier {
         now: SystemTime,
         skew: ClockSkew,
     ) -> Result<SourceEvidence, VerifyError> {
+        self.verify_acquired(pool.acquire(), source_id, token, now, skew)
+            .await
+    }
+
+    /// [`verify`](Self::verify) on the connection `acquire` gives, which is
+    /// awaited only once the token and the ID can name a row, so a caller
+    /// can end the wait for it and not the read.
+    pub(crate) async fn verify_acquired(
+        &self,
+        acquire: impl Future<Output = Result<PoolConnection<Postgres>, sqlx::Error>>,
+        source_id: &str,
+        token: &str,
+        now: SystemTime,
+        skew: ClockSkew,
+    ) -> Result<SourceEvidence, VerifyError> {
         if token.len() > MAX_TOKEN_BYTES {
             return Err(VerifyError::Proof(JwsError::TooLarge(Part::Token)));
         }
@@ -451,7 +483,19 @@ impl SourceVerifier {
                 },
             keyset,
             versions,
-        } = read(pool, source_id).await?;
+        } = {
+            // Given back before any key is parsed.
+            let mut connection = acquire.await?;
+            let finished = timeout(READ_DEADLINE, read(&mut connection, source_id)).await;
+            match finished {
+                Ok(selected) => selected?,
+                Err(_) => {
+                    // It may be in the middle of a statement.
+                    connection.close_on_drop();
+                    return Err(VerifyError::Deadline);
+                }
+            }
+        };
         let max_lifetime = max_lifetime(&proof_bounds)?;
         if keyset.status != Status::Enabled {
             return Err(VerifyError::KeysetDisabled);
@@ -542,9 +586,15 @@ impl SourceVerifier {
 
 /// The rows the verification of `source_id` reads, in one snapshot; the
 /// source is refused here when it is absent, disabled or of another kind,
-/// before anything else is read.
-async fn read(pool: &PgPool, source_id: &str) -> Result<Selected, VerifyError> {
-    let mut snapshot = pool.begin_with(BEGIN_SNAPSHOT).await?;
+/// before anything else is read. The server bounds each statement and wait
+/// ([`READ_BOUNDS`]).
+///
+/// Not to be cancelled by a caller that bounds its connections: dropped in
+/// a statement, the connection is pinged before its pool takes it back, and
+/// the statement goes on until then.
+async fn read(connection: &mut PgConnection, source_id: &str) -> Result<Selected, VerifyError> {
+    let mut snapshot = connection.begin_with(BEGIN_SNAPSHOT).await?;
+    sqlx::query(READ_BOUNDS).execute(&mut *snapshot).await?;
     let source = registry::read_selected_source(&mut *snapshot, source_id)
         .await?
         .ok_or(VerifyError::UnknownSource)?;

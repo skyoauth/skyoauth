@@ -3,9 +3,10 @@
 //! whose seed it finalizes on.
 
 use std::{
+    cell::RefCell,
     os::unix::fs::PermissionsExt,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Once,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -20,10 +21,10 @@ use skyoauth_core::{
     scope::ScopeRequest,
 };
 use skyoauth_service::{
-    finalize::{Exchange, FinalizeError, Issuance, finalize},
+    finalize::{Exchange, FinalizeError, Issuance, Issued, finalize},
     jwk::Algorithm,
     persistence::registry::{IssuanceBound, IssuanceRecordError, read_wif_audiences},
-    signer::{KeyRegistration, SignedToken, SigningKey},
+    signer::{KeyRegistration, SigningKey},
 };
 use sqlx::postgres::PgPoolOptions;
 
@@ -53,7 +54,7 @@ fn signing_key() -> (SigningKey, Vec<u8>) {
     (key.unwrap(), spki)
 }
 
-async fn run(db: &Db, sql: &str) {
+pub(super) async fn run(db: &Db, sql: &str) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
         .execute(&db.owner)
         .await
@@ -62,7 +63,7 @@ async fn run(db: &Db, sql: &str) {
 
 /// The seed with a sink and a new active key, and the issuance that signs
 /// with it under `clock`.
-async fn issuance(
+pub(super) async fn issuance(
     db: &Db,
     clock: impl Fn() -> SystemTime + Send + Sync + 'static,
 ) -> Arc<Issuance> {
@@ -145,7 +146,7 @@ fn exchange(number: u32) -> Exchange {
     }
 }
 
-async fn records(db: &Db) -> i64 {
+pub(super) async fn records(db: &Db) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM issuance_record")
         .fetch_one(&db.owner)
         .await
@@ -153,7 +154,7 @@ async fn records(db: &Db) -> i64 {
 }
 
 async fn refused(db: &Db, issuance: &Arc<Issuance>, number: u32) -> FinalizeError {
-    let result: Result<SignedToken, FinalizeError> = finalize(
+    let result: Result<Issued, FinalizeError> = finalize(
         db.exchange.clone(),
         Arc::clone(issuance),
         exchange(number),
@@ -171,10 +172,12 @@ async fn a_token_is_given_out_with_its_record_committed() {
     let db = Db::seeded().await;
     let issuance = issuance(&db, SystemTime::now).await;
     assert_eq!(issuance.key.algorithm(), Algorithm::Es256);
-    let token = finalize(db.exchange.clone(), Arc::clone(&issuance), exchange(1), ())
+    let issued = finalize(db.exchange.clone(), Arc::clone(&issuance), exchange(1), ())
         .await
-        .unwrap()
-        .into_string();
+        .unwrap();
+    assert!((1..=300).contains(&issued.expires_in));
+    assert!(!issued.scopes.is_empty());
+    let token = issued.token.into_string();
     let (input, _) = token.rsplit_once('.').unwrap();
     let (kid, jti, digest): (String, String, Vec<u8>) =
         sqlx::query_as("SELECT kid, jti, signing_input_sha256 FROM issuance_record")
@@ -261,10 +264,74 @@ async fn the_final_clock_is_read_after_the_record_is_written() {
         .unwrap();
     {
         let reads = reads.lock().unwrap();
-        assert_eq!(reads.len(), 2);
+        // The decision's, the finalizer's, and the one after the commit.
+        assert_eq!(reads.len(), 3);
         assert!(reads[1] - reads[0] >= Duration::from_secs(1));
     }
     db.drop().await;
+}
+
+/// The lifetime an answer states is what is left once the commit is
+/// confirmed; a token with none left is not given out, its record kept.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_stated_lifetime_is_what_is_left_after_the_commit() {
+    // The clock of the decision and of the finalizer reads the time; the one
+    // after the commit is `late` seconds on.
+    for (late, left) in [(100, Some(1..=20)), (3600, None)] {
+        let db = Db::seeded().await;
+        let reads = AtomicUsize::new(0);
+        let issuance = issuance(&db, move || {
+            let after = reads.fetch_add(1, Ordering::SeqCst) >= 2;
+            SystemTime::now() + Duration::from_secs(if after { late } else { 0 })
+        })
+        .await;
+        let result = finalize(db.exchange.clone(), issuance, exchange(1), ()).await;
+        match (result, left) {
+            (Ok(issued), Some(left)) => assert!(left.contains(&issued.expires_in)),
+            (Err(FinalizeError::Expired), None) => {}
+            (result, _) => panic!("{late}: {result:?}"),
+        }
+        assert_eq!(records(&db).await, 1);
+        db.drop().await;
+    }
+}
+
+/// `exp` is whole seconds: a grant of one second gives its token until that
+/// second ends, and not from then on.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_one_second_token_is_given_out_within_its_second() {
+    // How long after the decision, made 100 ms into a second, the commit is
+    // seen.
+    for (millis, left) in [(899, Some(1)), (900, None)] {
+        let db = Db::seeded().await;
+        run(
+            &db,
+            "ALTER TABLE service_grant DISABLE TRIGGER USER; \
+             UPDATE service_grant SET max_ttl = 1 WHERE id = 'grt_deleg'; \
+             ALTER TABLE service_grant ENABLE TRIGGER USER",
+        )
+        .await;
+        let second = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let decided = UNIX_EPOCH + Duration::from_millis(second * 1000 + 100);
+        let reads = AtomicUsize::new(0);
+        let issuance = issuance(&db, move || {
+            let after = reads.fetch_add(1, Ordering::SeqCst) >= 2;
+            decided + Duration::from_millis(if after { millis } else { 0 })
+        })
+        .await;
+        let result = finalize(db.exchange.clone(), issuance, exchange(1), ()).await;
+        match (result, left) {
+            (Ok(issued), Some(left)) => assert_eq!(issued.expires_in, left),
+            (Err(FinalizeError::Expired), None) => {}
+            (result, _) => panic!("{millis}: {result:?}"),
+        }
+        db.drop().await;
+    }
 }
 
 fn set_key(change: &str) -> String {
@@ -515,34 +582,52 @@ async fn a_caller_that_left_before_the_transaction_gets_none() {
     )
     .await;
     assert!(waited.is_err());
-    drop(busy);
+    // While the connection is still taken: the wait for it ends too.
     let released = async {
         while Arc::strong_count(&held) > 1 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(20), released)
+    tokio::time::timeout(Duration::from_secs(5), released)
         .await
         .expect("the work ends");
+    drop(busy);
     assert_eq!(records(&db).await, 0);
     assert_eq!(last_record_id(&db).await, None);
     one.close().await;
     db.drop().await;
 }
 
-/// The log lines of this test's thread, on which the finalize task runs.
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+thread_local! {
+    static LOGGED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
-impl std::io::Write for Log {
+/// Writes to the buffer of the thread that logs.
+struct ThreadLog;
+
+impl std::io::Write for ThreadLog {
     fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(line);
+        LOGGED.with_borrow_mut(|logged| logged.extend_from_slice(line));
         Ok(line.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Logs into each thread's buffer, for the whole test binary. Not a
+/// subscriber of one thread: a callsite first reached on another test's
+/// thread, which has none, can then stay disabled.
+fn capture_logs() {
+    static CAPTURE: Once = Once::new();
+    CAPTURE.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(|| ThreadLog)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+    });
 }
 
 /// Past its limit a proof is refused before anything is written. A refused
@@ -552,13 +637,7 @@ impl std::io::Write for Log {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_proof_exchanged_too_often_is_refused_before_any_write() {
     let db = Db::seeded().await;
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _captured = tracing::subscriber::set_default(subscriber);
+    capture_logs();
     let issuance = standby_issuance(&db, "NULL", SystemTime::now).await;
     for number in 101..=131 {
         let err = refused(&db, &issuance, number).await;
@@ -570,7 +649,8 @@ async fn a_proof_exchanged_too_often_is_refused_before_any_write() {
             .expect_err("no token");
         assert!(matches!(err, FinalizeError::Refused(_)), "{err}");
     }
-    let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    // The finalize task runs on this test's thread.
+    let logged = LOGGED.with_borrow(|logged| String::from_utf8(logged.clone()).unwrap());
     assert_eq!(
         logged.matches("issuer_key.cannot_sign").count(),
         1,

@@ -2,7 +2,7 @@
 //! record, "Authority locks"; `docs/proposals/issuance-log.md`, "Issuance"):
 //! [`finalize`] decides, records and signs one access token on the exchange
 //! role's pool, and gives the token out only after a confirmed commit.
-//! Nothing calls it yet: the token route is a later change.
+//! The token route ([`crate::token_route`]) calls it.
 //!
 //! It finishes reusable exchanges only: a single-use proof is consumed and
 //! finished by a later part (WP9).
@@ -56,7 +56,7 @@ use skyoauth_core::{
     },
     finish::{FinishRefusal, finish_reusable},
     issuance::{SigningAlgorithm, SigningRules, Unsignable, check_signable},
-    opaque::{Jti, Microseconds, Opaque},
+    opaque::{Jti, Microseconds, Opaque, ScopeToken},
 };
 use sqlx::{Connection, PgConnection, PgPool};
 use tokio::{
@@ -164,11 +164,15 @@ pub enum FinalizeError {
     Stopped,
     /// The caller stopped waiting before a transaction began.
     Abandoned,
+    /// No transaction was begun in the time its caller had for one.
+    Late,
     /// The proof was exchanged too often; one is admitted again after
     /// `retry_after`.
     RateLimited { retry_after: Duration },
     /// A GitHub exchange whose claims name no run.
     RunUnidentified,
+    /// The token expired while its record was committed, which it was.
+    Expired,
 }
 
 impl FinalizeError {
@@ -190,8 +194,10 @@ impl FinalizeError {
             Self::Deadline => "the finalize transaction passed its deadline",
             Self::Stopped => "the finalize transaction was stopped",
             Self::Abandoned => "the caller left before a transaction began",
+            Self::Late => "no transaction was begun in time",
             Self::RateLimited { .. } => "the proof was exchanged too often",
             Self::RunUnidentified => "the claims of a GitHub exchange name no run",
+            Self::Expired => "the token expired before it could be given",
         }
     }
 }
@@ -216,6 +222,23 @@ impl From<sqlx::Error> for FinalizeError {
     }
 }
 
+/// A signed access token and what an answer says of it.
+pub struct Issued {
+    /// The token.
+    pub token: SignedToken,
+    /// `exp` less the later of `iat` and the clock's second after the
+    /// commit, at least 1 (RFC 6749, section 5.1: counted from the answer).
+    pub expires_in: i64,
+    /// Its scopes, as signed.
+    pub scopes: Vec<ScopeToken>,
+}
+
+impl fmt::Debug for Issued {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Issued").finish_non_exhaustive()
+    }
+}
+
 /// Finalizes `exchange` on `pool`, the exchange role's, and returns its
 /// signed token once the transaction that recorded it has committed (see the
 /// module docs).
@@ -232,10 +255,24 @@ pub async fn finalize<H: Send + 'static>(
     issuance: Arc<Issuance>,
     exchange: Exchange,
     held: H,
-) -> Result<SignedToken, FinalizeError> {
+) -> Result<Issued, FinalizeError> {
+    finalize_until(None, pool, issuance, exchange, held).await
+}
+
+/// [`finalize`], with no transaction begun after `begin_by`
+/// ([`FinalizeError::Late`]). One begun before it runs to its own deadline,
+/// so a caller that bounds its wait does not drop a token already recorded.
+pub(crate) async fn finalize_until<H: Send + 'static>(
+    begin_by: Option<Instant>,
+    pool: PgPool,
+    issuance: Arc<Issuance>,
+    exchange: Exchange,
+    held: H,
+) -> Result<Issued, FinalizeError> {
     let (reply, answer) = oneshot::channel();
     tokio::spawn(async move {
-        let result = bounded(&pool, &issuance, exchange, &reply).await;
+        let mut reply = reply;
+        let result = bounded(&pool, &issuance, exchange, begin_by, &mut reply).await;
         drop(held);
         // A caller that left gets nothing.
         let _ = reply.send(result);
@@ -245,14 +282,27 @@ pub async fn finalize<H: Send + 'static>(
 
 /// The transaction on one connection of `pool`, under the client's deadline.
 /// A connection cut off by it is closed: it may be in the middle of a
-/// statement. None begins once `reply` shows the caller left.
+/// statement. None begins once `reply` shows the caller left or `begin_by`
+/// has passed, which also ends the wait for a connection.
 async fn bounded(
     pool: &PgPool,
     issuance: &Issuance,
     exchange: Exchange,
-    reply: &oneshot::Sender<Result<SignedToken, FinalizeError>>,
-) -> Result<SignedToken, FinalizeError> {
-    let mut connection = pool.acquire().await?;
+    begin_by: Option<Instant>,
+    reply: &mut oneshot::Sender<Result<Issued, FinalizeError>>,
+) -> Result<Issued, FinalizeError> {
+    let acquire = async {
+        match begin_by {
+            Some(by) => before(by, pool.acquire()).await,
+            None => Some(pool.acquire().await),
+        }
+    };
+    let mut connection = tokio::select! {
+        biased;
+        () = reply.closed() => return Err(FinalizeError::Abandoned),
+        connection = acquire => connection.ok_or(FinalizeError::Late)??,
+    };
+    // It may have left while the connection was taken.
     if reply.is_closed() {
         return Err(FinalizeError::Abandoned);
     }
@@ -285,7 +335,7 @@ async fn transact(
     issuance: &Issuance,
     exchange: Exchange,
     deadline: Instant,
-) -> Result<SignedToken, FinalizeError> {
+) -> Result<Issued, FinalizeError> {
     let mut transaction = connection
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
@@ -381,6 +431,13 @@ async fn transact(
     )
     .map_err(FinalizeError::Finish)?;
     let signable = check_signable(permit, &rules).map_err(FinalizeError::Unsignable)?;
+    let claims = signable.claims();
+    let (issued_at, expires_at) = (claims.iat.0, claims.exp.0);
+    let scopes = claims
+        .scope
+        .iter()
+        .map(|scope| Opaque::new(scope.bytes.clone()))
+        .collect();
     let token = key
         .encode(signable)
         .map_err(FinalizeError::Encode)?
@@ -391,7 +448,19 @@ async fn transact(
         return Err(FinalizeError::Deadline);
     }
     transaction.commit().await.map_err(FinalizeError::Commit)?;
-    Ok(token)
+    // Read anew: the waits above are part of the lifetime already. In whole
+    // seconds, as the core counts `exp`, so a grant of one second still
+    // gives its token in the second it was decided.
+    let second = now(issuance)?.0.div_euclid(1_000_000);
+    let expires_in = expires_at.saturating_sub(second.max(issued_at));
+    if expires_in < 1 {
+        return Err(FinalizeError::Expired);
+    }
+    Ok(Issued {
+        token,
+        expires_in,
+        scopes,
+    })
 }
 
 /// The loaded key is still the one that may sign, at this statement's time.

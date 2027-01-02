@@ -26,7 +26,7 @@ pub mod jws;
 // Unix-domain sockets: see the module docs, "Security".
 #[cfg(unix)]
 pub mod local_transport;
-// The request and answer shapes of `POST /oauth/token`; no route yet.
+// The request and answer shapes of `POST /oauth/token`.
 pub mod oauth_token;
 pub mod operation;
 pub mod persistence;
@@ -37,6 +37,7 @@ mod reexchange_limit;
 pub mod replay_keys;
 pub mod runtime;
 pub mod signer;
+pub mod token_route;
 pub mod trust;
 pub mod verifier;
 

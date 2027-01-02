@@ -120,6 +120,8 @@ pub fn server_command(url: Option<&str>) -> Command {
         .env_remove("PGHOSTADDR")
         .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "30")
         .env("SKYOAUTH_ADDR", "127.0.0.1:0")
+        // Read only by a server with a signing key directory.
+        .env("SKYOAUTH_ISSUER_URL", "https://identity.example.com")
         .env("SKYOAUTH_LOCAL_SOCKET", fresh_socket_path())
         .env("RUST_LOG", "info")
         .env("NO_COLOR", "1");
