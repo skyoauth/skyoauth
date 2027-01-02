@@ -259,7 +259,8 @@ pub(crate) async fn list_published_issuer_keys(
     .fetch_all(&mut *transaction)
     .await?;
     transaction.commit().await?;
-    guard.keep();
+    // The JWKS is public: a lost reply must not hold its pool's place.
+    guard.release();
     Ok(keys)
 }
 
