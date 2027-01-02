@@ -175,7 +175,7 @@ impl Request {
 
 /// The source and the grants, whose IDs a request names: each has the ID the
 /// service's generator gives it (API-011), the same on every run.
-const SELECTORS: [(IdKind, &str); 9] = [
+const SELECTORS: [(IdKind, &str); 10] = [
     (IdKind::TrustSource, "src"),
     (IdKind::ServiceGrant, "grt_direct"),
     (IdKind::ServiceGrant, "grt_svc1"),
@@ -186,6 +186,7 @@ const SELECTORS: [(IdKind, &str); 9] = [
     (IdKind::ServiceGrant, "grt_both"),
     (IdKind::ServiceGrant, "grt_match"),
     (IdKind::ServiceGrant, "grt_multi"),
+    (IdKind::ServiceGrant, "grt_imp"),
 ];
 
 /// The generated ID of the source or grant `base` of `side`.

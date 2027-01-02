@@ -1,10 +1,12 @@
 //! A23, part of stage M2 "full row", at `POST /oauth/token` of the built
 //! server (`token_fixture`), for an `uploaded_jwks` source: a reusable proof
-//! used twice gives two tokens with their own `jti`, and once any record it
-//! stands on is disabled the same proof gets `invalid_grant`.
+//! used twice gives two tokens with their own `jti`, and once its binding,
+//! grant, workload or key version is disabled the same proof gets
+//! `invalid_grant`.
 //!
 //! Not covered: a GitHub OIDC or TokenReview source, which the route does
-//! not verify yet.
+//! not verify yet, and disabling the other records the exchange stands on
+//! (the tenant, source, keyset, resource server and assignment).
 
 use skyoauth_service::persistence::registry::{
     self, PrincipalBindingChanges, PrincipalPatch, ServiceGrantChanges, Status,
