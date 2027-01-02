@@ -31,6 +31,9 @@ mod common;
 mod finalizing;
 #[cfg(unix)]
 mod signing_fixture;
+#[cfg(unix)]
+#[path = "registry_authority/token_route.rs"]
+mod token_routing;
 
 use std::time::Duration;
 

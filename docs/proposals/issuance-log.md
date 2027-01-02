@@ -483,8 +483,8 @@ server's configured bound (condition 10).
     the commit, and bounds the retries of a transaction that had inserted:
     each rolled-back insert leaves a gap the bound counts.
 
-**The finalize core** (implemented, `service/src/finalize.rs`; no endpoint
-calls it) is "Issuance" for a reusable exchange: it inserts the record after
+**The finalize core** (implemented, `service/src/finalize.rs`; the token
+route, `service/src/token_route.rs`, calls it) is "Issuance" for a reusable exchange: it inserts the record after
 the decision, the key check and the policy snapshot, runs in its own task so
 that a caller that leaves does not cancel it, and gives the token out only
 after a confirmed commit, within the client's 4 s deadline (conditions 11's
@@ -510,3 +510,8 @@ refuses a write without it (migration `0025`).
 
 The core also applies the limit on re-exchange of a proof (`public-api.md`),
 after the decision and the key check and before the insert.
+
+The route runs as many exchanges at once as the exchange pool has
+connections, answering 503 past that. It takes a permit once the request's
+body is read, so a client that sends slowly holds none. It retries nothing
+after an insert; an authority read that failed as a retry is run once more.

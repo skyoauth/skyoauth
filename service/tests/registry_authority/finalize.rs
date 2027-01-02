@@ -20,10 +20,10 @@ use skyoauth_core::{
     scope::ScopeRequest,
 };
 use skyoauth_service::{
-    finalize::{Exchange, FinalizeError, Issuance, finalize},
+    finalize::{Exchange, FinalizeError, Issuance, Issued, finalize},
     jwk::Algorithm,
     persistence::registry::{IssuanceBound, IssuanceRecordError, read_wif_audiences},
-    signer::{KeyRegistration, SignedToken, SigningKey},
+    signer::{KeyRegistration, SigningKey},
 };
 use sqlx::postgres::PgPoolOptions;
 
@@ -53,7 +53,7 @@ fn signing_key() -> (SigningKey, Vec<u8>) {
     (key.unwrap(), spki)
 }
 
-async fn run(db: &Db, sql: &str) {
+pub(super) async fn run(db: &Db, sql: &str) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
         .execute(&db.owner)
         .await
@@ -62,7 +62,7 @@ async fn run(db: &Db, sql: &str) {
 
 /// The seed with a sink and a new active key, and the issuance that signs
 /// with it under `clock`.
-async fn issuance(
+pub(super) async fn issuance(
     db: &Db,
     clock: impl Fn() -> SystemTime + Send + Sync + 'static,
 ) -> Arc<Issuance> {
@@ -145,7 +145,7 @@ fn exchange(number: u32) -> Exchange {
     }
 }
 
-async fn records(db: &Db) -> i64 {
+pub(super) async fn records(db: &Db) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM issuance_record")
         .fetch_one(&db.owner)
         .await
@@ -153,7 +153,7 @@ async fn records(db: &Db) -> i64 {
 }
 
 async fn refused(db: &Db, issuance: &Arc<Issuance>, number: u32) -> FinalizeError {
-    let result: Result<SignedToken, FinalizeError> = finalize(
+    let result: Result<Issued, FinalizeError> = finalize(
         db.exchange.clone(),
         Arc::clone(issuance),
         exchange(number),
@@ -171,10 +171,12 @@ async fn a_token_is_given_out_with_its_record_committed() {
     let db = Db::seeded().await;
     let issuance = issuance(&db, SystemTime::now).await;
     assert_eq!(issuance.key.algorithm(), Algorithm::Es256);
-    let token = finalize(db.exchange.clone(), Arc::clone(&issuance), exchange(1), ())
+    let issued = finalize(db.exchange.clone(), Arc::clone(&issuance), exchange(1), ())
         .await
-        .unwrap()
-        .into_string();
+        .unwrap();
+    assert!((1..=300).contains(&issued.expires_in));
+    assert!(!issued.scopes.is_empty());
+    let token = issued.token.into_string();
     let (input, _) = token.rsplit_once('.').unwrap();
     let (kid, jti, digest): (String, String, Vec<u8>) =
         sqlx::query_as("SELECT kid, jti, signing_input_sha256 FROM issuance_record")

@@ -79,8 +79,16 @@ replica, enroll it, promote it once its `activate_after` has passed, then
 restart those replicas; a replica holds the key it loaded until it restarts.
 When the active key does not load, or is past its `valid_until`, the server
 logs the alert `issuer_key.signing_key_unavailable` and serves all the same;
-when its row cannot be read, the server refuses to start. No route signs a
-token yet (M2 WP6).
+when its row cannot be read, the server refuses to start.
+
+A token-issuing replica serves the workload token exchange at
+`POST /oauth/token` on its public listener
+([public API](docs/contracts/public-api.md), section 2.1), for reusable
+proofs of `uploaded_jwks` trust sources only so far. It needs
+`SKYOAUTH_ISSUER_URL`, an `https` URL with no query or fragment, which the
+tokens carry verbatim as `iss`; the server refuses to start without it. Set
+the same value on every token-issuing replica. A replica whose key did not
+load answers 503.
 
 A token-issuing replica also connects as a separate **exchange role**, with
 `SKYOAUTH_DATABASE_EXCHANGE_URL` (its pool size is
@@ -186,6 +194,7 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
 | `SKYOAUTH_DATABASE_MIGRATE_URL`          | The migrate role's URL, read by `migrate` only; when set and nonempty, `migrate` uses it and applies the runtime role's grants                                     |
 | `SKYOAUTH_DATABASE_RUNTIME_ROLE`         | The runtime group role, read by `migrate` only; required, with no default, whenever `SKYOAUTH_DATABASE_MIGRATE_URL` is set                                         |
 | `SKYOAUTH_DATABASE_EXCHANGE_URL`         | The exchange role's URL, read by the server only, and required by it when `SKYOAUTH_SIGNING_KEY_DIR` is set |
+| `SKYOAUTH_ISSUER_URL`                    | The instance's issuer URL, the tokens' `iss`: `https`, no query or fragment; required by the server when `SKYOAUTH_SIGNING_KEY_DIR` is set |
 | `SKYOAUTH_DATABASE_EXCHANGE_ROLE`        | The exchange group role; `migrate` grants it the exchange privileges when `SKYOAUTH_DATABASE_MIGRATE_URL` is set, and the server takes the inserts its exchange privileges list as expected |
 | `SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS` | Size of the exchange pool, 1 to 100, default 10 |
 | `SKYOAUTH_DATABASE_MAX_CONNECTIONS`      | Pool size, 1 to 100, default 10                                                                                                                                    |

@@ -2,7 +2,7 @@
 //! record, "Authority locks"; `docs/proposals/issuance-log.md`, "Issuance"):
 //! [`finalize`] decides, records and signs one access token on the exchange
 //! role's pool, and gives the token out only after a confirmed commit.
-//! Nothing calls it yet: the token route is a later change.
+//! The token route ([`crate::token_route`]) calls it.
 //!
 //! It finishes reusable exchanges only: a single-use proof is consumed and
 //! finished by a later part (WP9).
@@ -56,7 +56,7 @@ use skyoauth_core::{
     },
     finish::{FinishRefusal, finish_reusable},
     issuance::{SigningAlgorithm, SigningRules, Unsignable, check_signable},
-    opaque::{Jti, Microseconds, Opaque},
+    opaque::{Jti, Microseconds, Opaque, ScopeToken},
 };
 use sqlx::{Connection, PgConnection, PgPool};
 use tokio::{
@@ -214,6 +214,22 @@ impl From<sqlx::Error> for FinalizeError {
     }
 }
 
+/// A signed access token and what an answer says of it.
+pub struct Issued {
+    /// The token.
+    pub token: SignedToken,
+    /// Its lifetime, `exp` less `iat`, in seconds.
+    pub expires_in: i64,
+    /// Its scopes, as signed.
+    pub scopes: Vec<ScopeToken>,
+}
+
+impl fmt::Debug for Issued {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Issued").finish_non_exhaustive()
+    }
+}
+
 /// Finalizes `exchange` on `pool`, the exchange role's, and returns its
 /// signed token once the transaction that recorded it has committed (see the
 /// module docs).
@@ -230,7 +246,7 @@ pub async fn finalize<H: Send + 'static>(
     issuance: Arc<Issuance>,
     exchange: Exchange,
     held: H,
-) -> Result<SignedToken, FinalizeError> {
+) -> Result<Issued, FinalizeError> {
     let (reply, answer) = oneshot::channel();
     tokio::spawn(async move {
         let result = bounded(&pool, &issuance, exchange, &reply).await;
@@ -248,8 +264,8 @@ async fn bounded(
     pool: &PgPool,
     issuance: &Issuance,
     exchange: Exchange,
-    reply: &oneshot::Sender<Result<SignedToken, FinalizeError>>,
-) -> Result<SignedToken, FinalizeError> {
+    reply: &oneshot::Sender<Result<Issued, FinalizeError>>,
+) -> Result<Issued, FinalizeError> {
     let mut connection = pool.acquire().await?;
     if reply.is_closed() {
         return Err(FinalizeError::Abandoned);
@@ -283,7 +299,7 @@ async fn transact(
     issuance: &Issuance,
     exchange: Exchange,
     deadline: Instant,
-) -> Result<SignedToken, FinalizeError> {
+) -> Result<Issued, FinalizeError> {
     let mut transaction = connection
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
@@ -378,6 +394,13 @@ async fn transact(
     )
     .map_err(FinalizeError::Finish)?;
     let signable = check_signable(permit, &rules).map_err(FinalizeError::Unsignable)?;
+    let claims = signable.claims();
+    let expires_in = claims.exp.0 - claims.iat.0;
+    let scopes = claims
+        .scope
+        .iter()
+        .map(|scope| Opaque::new(scope.bytes.clone()))
+        .collect();
     let token = key
         .encode(signable)
         .map_err(FinalizeError::Encode)?
@@ -388,7 +411,11 @@ async fn transact(
         return Err(FinalizeError::Deadline);
     }
     transaction.commit().await.map_err(FinalizeError::Commit)?;
-    Ok(token)
+    Ok(Issued {
+        token,
+        expires_in,
+        scopes,
+    })
 }
 
 /// The loaded key is still the one that may sign, at this statement's time.
