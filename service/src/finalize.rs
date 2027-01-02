@@ -296,7 +296,7 @@ async fn bounded(
 ) -> Result<Issued, FinalizeError> {
     let acquire = async {
         match begin_by {
-            Some(by) => before(by, pool.acquire()).await,
+            Some(by) => timeout_at(by, pool.acquire()).await.ok(),
             None => Some(pool.acquire().await),
         }
     };
@@ -305,9 +305,18 @@ async fn bounded(
         () = reply.closed() => return Err(FinalizeError::Abandoned),
         connection = acquire => connection.ok_or(FinalizeError::Late)??,
     };
-    // It may have left while the connection was taken.
-    if reply.is_closed() {
-        return Err(FinalizeError::Abandoned);
+    // The caller may have left, or `begin_by` passed, while the connection
+    // was taken; one not used is given back like one that was.
+    let unused = if reply.is_closed() {
+        Some(FinalizeError::Abandoned)
+    } else if begin_by.is_some_and(|by| Instant::now() >= by) {
+        Some(FinalizeError::Late)
+    } else {
+        None
+    };
+    if let Some(error) = unused {
+        persistence::release(connection);
+        return Err(error);
     }
     let deadline = Instant::now() + FINALIZE_DEADLINE;
     let finished = before(

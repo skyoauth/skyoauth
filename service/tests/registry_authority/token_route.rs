@@ -368,7 +368,10 @@ async fn a_verification_with_no_reply_is_503_and_frees_the_pool() {
 
 /// Loses the replies after the exchange's `nth` release of a connection, so
 /// the pool's test of that connection gets none, then exchanges twice.
-async fn exchange_past_a_lost_release(nth: usize) {
+///
+/// With `acquire` the pool's timeout is that one, which a wait for the place
+/// can run out: an exchange is then 503 until the place is free.
+async fn exchange_past_a_lost_release(nth: usize, acquire: Option<Duration>) {
     let (db, issuance, key) = seeded().await;
     let (way, lose) = lossy_way(&db).await;
     let options = (*db.exchange.connect_options())
@@ -379,8 +382,11 @@ async fn exchange_past_a_lost_release(nth: usize) {
     let releases = Arc::new(AtomicUsize::new(0));
     let (counting, counted) = (Arc::clone(&armed), Arc::clone(&releases));
     let lose = Arc::new(lose);
-    let one = PgPoolOptions::new()
-        .max_connections(1)
+    let mut pool = PgPoolOptions::new().max_connections(1);
+    if let Some(acquire) = acquire {
+        pool = pool.acquire_timeout(acquire);
+    }
+    let one = pool
         .after_release(move |_, _| {
             if counting.load(Ordering::SeqCst) && counted.fetch_add(1, Ordering::SeqCst) + 1 == nth
             {
@@ -396,10 +402,28 @@ async fn exchange_past_a_lost_release(nth: usize) {
     armed.store(true, Ordering::SeqCst);
     let address = serve(one.clone(), Some(issuance)).await;
     let form = form(&proof(&key), "grt_direct", "api-1");
-    for _ in 0..2 {
-        let (status, _, body) = post(address, &form).await;
+    // A token already recorded is answered without waiting for the release.
+    let started = std::time::Instant::now();
+    let (status, _, body) = post(address, &form).await;
+    if acquire.is_none() {
         assert_eq!(status, 200, "{body}");
     }
+    if nth == 2 {
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+    let served = async {
+        loop {
+            let (status, _, body) = post(address, &form).await;
+            if status == 200 {
+                break;
+            }
+            assert!(acquire.is_some() && status == 503, "{status} {body}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(25), served)
+        .await
+        .expect("the place is freed");
     assert!(releases.load(Ordering::SeqCst) >= nth);
     one.close().await;
     db.drop().await;
@@ -410,7 +434,15 @@ async fn exchange_past_a_lost_release(nth: usize) {
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_read_connection_that_cannot_be_returned_frees_its_place() {
-    exchange_past_a_lost_release(1).await;
+    exchange_past_a_lost_release(1, None).await;
+}
+
+/// With the service's default acquire timeout, as long as the release's
+/// deadline.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_lost_release_is_recovered_from_with_the_default_acquire_timeout() {
+    exchange_past_a_lost_release(1, Some(Duration::from_secs(10))).await;
 }
 
 /// The same after the transaction: its token is answered, and the next
@@ -418,7 +450,7 @@ async fn a_read_connection_that_cannot_be_returned_frees_its_place() {
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_transaction_connection_that_cannot_be_returned_frees_its_place() {
-    exchange_past_a_lost_release(2).await;
+    exchange_past_a_lost_release(2, None).await;
 }
 
 /// The status of the answer to `GET /.well-known/jwks.json`.
