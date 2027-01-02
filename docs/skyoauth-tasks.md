@@ -590,6 +590,8 @@ Only confirmed old-UID absence permits retired and exception removal; transport 
 
 Carried to the `/oauth/token` route (M2 WP6; lead review, 2026-12-31). The verifier's and the store's waits stay well under the listener's 30 s handler timeout. The RFC 8414 metadata publishes `token_endpoint_auth_methods_supported` `["none"]`. The parsed request is never logged, not even its `Debug`, which prints the selectors. `expires_in` is the signed token's `exp` less its `iat`, or less the clock's second after the commit when that is later (RFC 6749, section 5.1); a token with no second left is not given out. A value taken from the token is refused if it holds a NUL before it reaches SQL. The form parser is a fuzz target (T21.7). Route tests cover a declared and a streamed oversized body, each with and without `resource` in the query.
 
+Follow-up (M2 WP6; lead review, 2027-01-02). The reads and transactions of the public routes give their connections back under a time limit (`persistence::release`). The admin writes and the other holders of a connection, transactions begun on a pool (`pool.begin()`) among them, still drop plainly, so a reply lost at the drop holds the pool's place until the socket is given up.
+
 ### T22 — Mandatory GitHub Actions
 
 - [ ] **T22.1** Tenant-owned GitHub discovery source with explicit audience/algorithms/assertion profile/replay capability; instance audience assignment governs output separately from proof audience.
