@@ -5,10 +5,10 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use tokio::time::{advance, sleep};
+use tokio::time::{Instant, advance, sleep};
 
 use super::{Cache, Failure, KeySource, KeysError, Upstream, document};
-use crate::{egress::Fetched, persistence::registry::EgressPurpose};
+use crate::{egress::Fetched, jwk::JwkSet, persistence::registry::EgressPurpose};
 
 const ISSUER: &str = "https://issuer.example";
 const DISCOVERY: &str = "https://issuer.example/.well-known/openid-configuration";
@@ -41,6 +41,7 @@ struct Answers {
     by_url: HashMap<String, Answer>,
     asked: Vec<String>,
     delay: Duration,
+    panics: bool,
 }
 
 /// An issuer that answers as the test sets it.
@@ -67,19 +68,28 @@ impl Issuer {
 }
 
 impl Upstream for Issuer {
-    async fn fetch(&self, url: &str, purpose: EgressPurpose) -> Result<Fetched, Failure> {
+    /// A URL answered with [`Failure::NotAllowed`] has no enabled entry.
+    async fn allowed(&self, url: &str, purpose: EgressPurpose) -> Result<(), Failure> {
         let expected = if url == DISCOVERY {
             EgressPurpose::OidcDiscovery
         } else {
             EgressPurpose::Jwks
         };
         assert_eq!(purpose, expected, "{url}");
-        let (answer, delay) = {
+        match self.0.lock().unwrap().by_url[url] {
+            Err(Failure::NotAllowed) => Err(Failure::NotAllowed),
+            _ => Ok(()),
+        }
+    }
+
+    async fn get(&self, url: &str) -> Result<Fetched, Failure> {
+        let (answer, delay, panics) = {
             let mut answers = self.0.lock().unwrap();
             answers.asked.push(url.into());
-            (answers.by_url[url].clone(), answers.delay)
+            (answers.by_url[url].clone(), answers.delay, answers.panics)
         };
         sleep(delay).await;
+        assert!(!panics, "the fetch is made to panic");
         answer.map(|(body, max_age)| Fetched {
             body,
             max_age: max_age.map(Duration::from_secs),
@@ -210,13 +220,123 @@ async fn a_first_fetch_that_fails_says_why_and_is_not_repeated_at_once() {
         let issuer = Issuer::new();
         issuer.answer(DISCOVERY, Err(failure));
         let cache = Cache::new(issuer.clone(), 1);
+        // No request is made for a URL with no entry.
+        let requests = usize::from(failure != Failure::NotAllowed);
         assert_eq!(kids(&cache, "a").await, Err(error));
         assert_eq!(kids(&cache, "a").await, Err(KeysError::Unavailable));
-        assert_eq!(issuer.asked(), [DISCOVERY]);
+        assert_eq!(issuer.asked().len(), requests);
         advance(seconds(10)).await;
         assert_eq!(kids(&cache, "a").await, Err(error));
-        assert_eq!(issuer.asked(), [DISCOVERY]);
+        assert_eq!(issuer.asked().len(), requests);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disabled_jwks_entry_is_seen_though_discovery_does_not_answer() {
+    let issuer = Issuer::new();
+    let cache = Cache::new(issuer.clone(), 1);
+    kids(&cache, "a").await.unwrap();
+    issuer.asked();
+    issuer.answer(DISCOVERY, Err(Failure::Unanswered));
+    issuer.answer(JWKS, Err(Failure::NotAllowed));
+    advance(seconds(3600)).await;
+    assert_eq!(kids(&cache, "a").await, Err(KeysError::Refused));
+    assert!(issuer.asked().is_empty());
+}
+
+/// So does a fetch an unknown `kid` started: a disabled entry's keys are not
+/// kept for their age.
+#[tokio::test(start_paused = true)]
+async fn a_forced_fetch_that_finds_the_entry_disabled_drops_the_keys() {
+    let issuer = Issuer::new();
+    let cache = Cache::new(issuer.clone(), 1);
+    kids(&cache, "a").await.unwrap();
+    issuer.answer(JWKS, Err(Failure::NotAllowed));
+    assert_eq!(kids(&cache, "b").await, Err(KeysError::Refused));
+    assert_eq!(kids(&cache, "a").await, Err(KeysError::Unavailable));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_issuer_does_not_hold_the_callers_of_cached_keys() {
+    let issuer = Issuer::new();
+    let cache = Cache::new(issuer.clone(), 1);
+    kids(&cache, "a").await.unwrap();
+    issuer.answer(DISCOVERY, Err(Failure::Unanswered));
+    advance(seconds(3600)).await;
+    kids(&cache, "a").await.unwrap();
+
+    issuer.0.lock().unwrap().delay = seconds(5);
+    // Long after the last reading of the entries, the wait is for a new one
+    // and not for the issuer.
+    advance(seconds(60)).await;
+    let before = Instant::now();
+    assert_eq!(kids(&cache, "a").await.unwrap(), ["a"]);
+    assert_eq!(before.elapsed(), Duration::ZERO);
+    // A caller of another `kid` takes the one place to wait in; the callers
+    // of the cached one need none.
+    let (unknown, first, second) = tokio::join!(kids(&cache, "b"), kids(&cache, "a"), async {
+        let keys = kids(&cache, "a").await;
+        (keys, before.elapsed())
+    });
+    assert_eq!(unknown, Err(KeysError::Unavailable));
+    assert_eq!(first.unwrap(), ["a"]);
+    assert_eq!(second, (Ok(vec!["a".into()]), Duration::ZERO));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shorter_max_age_read_for_an_unknown_kid_is_kept_to() {
+    let issuer = Issuer::new();
+    let cache = Cache::new(issuer.clone(), 1);
+    kids(&cache, "a").await.unwrap();
+    advance(seconds(10)).await;
+    issuer.answer(JWKS, Ok((set(&[ed25519("a"), p256("b")]), Some(60))));
+    kids(&cache, "b").await.unwrap();
+    issuer.asked();
+    advance(seconds(59)).await;
+    kids(&cache, "a").await.unwrap();
+    assert!(issuer.asked().is_empty());
+    advance(seconds(1)).await;
+    kids(&cache, "a").await.unwrap();
+    assert_eq!(issuer.asked(), BOTH);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_caller_with_an_older_revision_does_not_replace_the_entry() {
+    let issuer = Issuer::new();
+    let cache = Cache::new(issuer.clone(), 1);
+    let newer = KeySource {
+        revision: 2,
+        ..source()
+    };
+    cache.keys(&newer, "a").await.unwrap();
+    assert_eq!(issuer.asked(), BOTH);
+    kids(&cache, "a").await.unwrap();
+    assert_eq!(issuer.asked(), BOTH);
+    cache.keys(&newer, "a").await.unwrap();
+    assert!(issuer.asked().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetch_that_panics_is_a_failed_one() {
+    let issuer = Issuer::new();
+    let cache = Cache::new(issuer.clone(), 1);
+    kids(&cache, "a").await.unwrap();
+    issuer.0.lock().unwrap().panics = true;
+    advance(seconds(3600)).await;
+    assert_eq!(kids(&cache, "a").await.unwrap(), ["a"]);
+    assert_eq!(kids(&cache, "b").await, Err(KeysError::Unavailable));
+    advance(seconds(86_400)).await;
+    assert_eq!(kids(&cache, "a").await, Err(KeysError::Unavailable));
+}
+
+#[tokio::test(start_paused = true)]
+async fn keys_that_did_not_change_are_not_parsed_again() {
+    let issuer = Issuer::new();
+    let cache = Cache::new(issuer.clone(), 1);
+    let first = cache.keys(&source(), "a").await.unwrap();
+    advance(seconds(3600)).await;
+    let second = cache.keys(&source(), "a").await.unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
 }
 
 #[tokio::test(start_paused = true)]
@@ -259,6 +379,11 @@ async fn a_new_revision_of_the_source_starts_afresh() {
     assert_eq!(issuer.asked(), BOTH);
 }
 
+/// The keys a fetched set gives.
+fn read_keys(body: &[u8]) -> Option<JwkSet> {
+    document::parse(&document::usable_keys(body)?)
+}
+
 #[test]
 fn a_discovery_document_must_name_the_exact_issuer() {
     let read = |document: Value| document::jwks_uri(&body(&document), ISSUER);
@@ -296,7 +421,7 @@ fn a_fetched_set_keeps_the_keys_that_can_verify() {
         json!({"kty": "RSA", "kid": "rsa", "n": format!("{}_w", "_".repeat(340)), "e": "AQAB"}),
         with(p256("b"), "use", json!("sig")),
     ];
-    let read = document::keys(&body(&json!({"keys": keys, "other": 1}))).unwrap();
+    let read = read_keys(&body(&json!({"keys": keys, "other": 1}))).unwrap();
     let kids: Vec<&str> = read.keys().iter().map(|key| key.kid().as_str()).collect();
     assert_eq!(kids, ["a", "b"]);
 }
@@ -314,7 +439,7 @@ fn a_fetched_set_that_breaks_a_rule_is_refused_whole() {
         vec![ed25519("a"), p256("a")],
         vec![],
     ] {
-        assert!(document::keys(&set(&keys)).is_none(), "{keys:?}");
+        assert!(read_keys(&set(&keys)).is_none(), "{keys:?}");
     }
-    assert!(document::keys(br#"{"keys": 1}"#).is_none());
+    assert!(read_keys(br#"{"keys": 1}"#).is_none());
 }

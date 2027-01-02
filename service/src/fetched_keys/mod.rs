@@ -5,19 +5,28 @@
 //! - **Where requests go.** A URL is requested only while it equals, byte for
 //!   byte, an enabled egress allowlist entry of its purpose, read at that
 //!   time: the source's `discovery_url` an `oidc_discovery` one, the
-//!   document's `jwks_uri` a `jwks` one (identity-registry IR-152).
+//!   document's `jwks_uri` a `jwks` one (identity-registry IR-152). A refresh
+//!   reads both entries, that of the `jwks_uri` last used, before it makes
+//!   any request.
 //! - **Age.** Keys are fetched again once older than the JWK Set's
 //!   `max-age`, taken as no less than [`MIN_AGE`] and no more than
 //!   [`MAX_AGE`], when they are next asked for. While the issuer does not
 //!   answer, or answers with what cannot be used, the keys last read serve
-//!   for up to [`OUTAGE_WINDOW`] after they were read. A refresh that finds
-//!   an allowlist entry gone or disabled drops them: a disabled entry's keys
-//!   serve to their refresh age and no longer.
+//!   for up to [`OUTAGE_WINDOW`] after they were read. A fetch that finds an
+//!   allowlist entry gone or disabled drops them.
+//! - **A silent issuer.** Once a refresh has gone unanswered, a caller whose
+//!   `kid` is cached does not wait for the next one's requests: it gets the
+//!   old keys as soon as both entries have been read enabled, and the
+//!   requests go on without it. Past their age, keys are so given only on
+//!   such a reading at most [`RETRY_INTERVAL`] old, or after the wait for a
+//!   refresh: a disabled entry's keys can serve that long past their age.
 //! - **An unknown `kid`** fetches the JWK Set again at once, at most once per
 //!   [`FORCED_INTERVAL`] for a source.
-//! - **Bounds.** One fetch per source at a time, in a task of its own that
-//!   its callers' leaving does not end. After a failed one, none is started
-//!   for [`RETRY_INTERVAL`]. A bounded number of callers wait for it.
+//! - **Bounds.** One fetch per source revision at a time, in a task of its
+//!   own that its callers' leaving does not end. After a failed one, none is
+//!   started for [`RETRY_INTERVAL`], counted from its start where there are
+//!   keys to serve and from its end where there are none. A bounded number of
+//!   callers wait for it.
 //!
 //! No database connection is held while a request is out.
 
@@ -27,6 +36,7 @@ use std::{
     time::Duration,
 };
 
+use serde_json::Value;
 use tokio::{
     sync::{Semaphore, watch},
     time::{Instant, timeout},
@@ -50,7 +60,8 @@ pub const MAX_AGE: Duration = Duration::from_secs(60 * 60);
 pub const OUTAGE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 /// The least time between two fetches an unknown `kid` starts.
 pub const FORCED_INTERVAL: Duration = Duration::from_secs(60);
-/// How long after a failed fetch no other starts.
+/// How long after a failed fetch no other starts, and how old an allowlist
+/// reading may be for keys past their age to be given without waiting.
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The longest a fetch takes, the allowlist reads and both requests.
@@ -85,18 +96,21 @@ enum Failure {
     NotAllowed,
 }
 
-/// The requests the cache makes.
+/// The allowlist and the requests the cache makes.
 trait Upstream: Send + Sync + 'static {
-    /// The answer of `url`, if an enabled allowlist entry of `purpose` names
-    /// it.
-    fn fetch(
+    /// Reads whether an enabled allowlist entry of `purpose` names `url`:
+    /// [`Failure::NotAllowed`] if none does.
+    fn allowed(
         &self,
         url: &str,
         purpose: EgressPurpose,
-    ) -> impl Future<Output = Result<Fetched, Failure>> + Send;
+    ) -> impl Future<Output = Result<(), Failure>> + Send;
+
+    /// The answer of `url`.
+    fn get(&self, url: &str) -> impl Future<Output = Result<Fetched, Failure>> + Send;
 }
 
-/// The egress fetcher, behind the allowlist the pool's database holds.
+/// The egress fetcher, and the allowlist the pool's database holds.
 #[derive(Debug)]
 struct Outbound {
     pool: PgPool,
@@ -104,13 +118,16 @@ struct Outbound {
 }
 
 impl Upstream for Outbound {
-    async fn fetch(&self, url: &str, purpose: EgressPurpose) -> Result<Fetched, Failure> {
+    async fn allowed(&self, url: &str, purpose: EgressPurpose) -> Result<(), Failure> {
         let read = registry::egress_destination_enabled(&self.pool, purpose, url);
         match timeout(READ_DEADLINE, read).await {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => return Err(Failure::NotAllowed),
-            Ok(Err(_)) | Err(_) => return Err(Failure::Unanswered),
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(Failure::NotAllowed),
+            Ok(Err(_)) | Err(_) => Err(Failure::Unanswered),
         }
+    }
+
+    async fn get(&self, url: &str) -> Result<Fetched, Failure> {
         self.egress.get(url).await.map_err(|error| {
             if error.unanswered() {
                 Failure::Unanswered
@@ -125,6 +142,8 @@ impl Upstream for Outbound {
 #[derive(Debug, Clone)]
 struct Good {
     keys: Arc<JwkSet>,
+    /// What `keys` was parsed from.
+    usable: Arc<Value>,
     jwks_uri: String,
     read_at: Instant,
     /// When the discovery document and the keys are due to be read again.
@@ -134,12 +153,59 @@ struct Good {
 #[derive(Debug, Default)]
 struct State {
     good: Option<Good>,
-    /// The last fetch's failure, and when it ended.
+    /// The last fetch's failure, and when the next fetch may start.
     failed: Option<(Failure, Instant)>,
+    /// When a fetch last read the entries of `good` enabled.
+    enabled_at: Option<Instant>,
     /// When an unknown `kid` last started a fetch.
     forced_at: Option<Instant>,
-    /// Closed when the fetch in flight ends.
+    /// Signalled when the fetch in flight has read the entries, and closed
+    /// when it ends.
     flight: Option<watch::Receiver<()>>,
+}
+
+impl State {
+    /// The keys, if they hold `kid` and are within the outage window.
+    fn usable(&self, kid: &str, now: Instant) -> Option<Arc<JwkSet>> {
+        let good = self.good.as_ref()?;
+        (now < good.read_at + OUTAGE_WINDOW && good.keys.get(kid).is_some())
+            .then(|| Arc::clone(&good.keys))
+    }
+
+    /// [`State::usable`], if the entries were read enabled lately.
+    fn lately_enabled(&self, kid: &str, now: Instant) -> Option<Arc<JwkSet>> {
+        self.enabled_at
+            .is_some_and(|at| now <= at + RETRY_INTERVAL)
+            .then(|| self.usable(kid, now))
+            .flatten()
+    }
+
+    /// The keys a caller gets without waiting for a refresh's requests: those
+    /// of [`State::lately_enabled`], once one has gone unanswered.
+    fn at_once(&self, kid: &str, now: Instant) -> Option<Arc<JwkSet>> {
+        matches!(self.failed, Some((Failure::Unanswered, _)))
+            .then(|| self.lately_enabled(kid, now))
+            .flatten()
+    }
+
+    /// What a caller gets once the fetch it waited for is over.
+    fn answer(&self, kid: &str, now: Instant) -> Result<Arc<JwkSet>, KeysError> {
+        if let Some(keys) = self.usable(kid, now) {
+            return Ok(keys);
+        }
+        let expired = self
+            .good
+            .as_ref()
+            .is_some_and(|good| now >= good.read_at + OUTAGE_WINDOW);
+        match (self.failed, &self.good) {
+            // Read, and without the `kid`.
+            (None, Some(good)) if !expired => Ok(Arc::clone(&good.keys)),
+            (Some((Failure::Refused | Failure::NotAllowed, _)), _) if !expired => {
+                Err(KeysError::Refused)
+            }
+            _ => Err(KeysError::Unavailable),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -171,18 +237,24 @@ impl<U: Upstream> Cache<U> {
         }
     }
 
+    /// The entry of `source`. A caller with an older revision than the one
+    /// kept gets an entry of its own, which is not kept.
     fn entry(&self, source: &KeySource) -> Arc<Entry> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((revision, entry)) = entries.get(&source.id)
+        let kept = entries.get(&source.id);
+        if let Some((revision, entry)) = kept
             && *revision == source.revision
         {
             return Arc::clone(entry);
         }
+        let older = kept.is_some_and(|(revision, _)| *revision > source.revision);
         let entry = Arc::new(Entry {
             state: Mutex::default(),
             waiters: Semaphore::new(self.max_waiters),
         });
-        entries.insert(source.id.clone(), (source.revision, Arc::clone(&entry)));
+        if !older {
+            entries.insert(source.id.clone(), (source.revision, Arc::clone(&entry)));
+        }
         entry
     }
 
@@ -191,135 +263,172 @@ impl<U: Upstream> Cache<U> {
         let mut flight = {
             let mut state = entry.state();
             let now = Instant::now();
-            // The keys to read again alone, for an unknown `kid`.
-            let mut known = None;
+            // The keys, while they are not yet due to be read again.
+            let mut fresh = None;
             if let Some(good) = &state.good
                 && now < good.fresh_until
             {
                 if good.keys.get(kid).is_some() {
                     return Ok(Arc::clone(&good.keys));
                 }
-                known = Some(good.clone());
+                fresh = Some(Arc::clone(&good.keys));
             }
-            // A sender dropped without a word is a fetch that is over.
-            match state.flight.clone().filter(|f| f.has_changed().is_ok()) {
+            // A sender dropped is a fetch that is over.
+            let flight = match state.flight.clone().filter(|f| f.has_changed().is_ok()) {
                 Some(flight) => flight,
                 None => {
-                    if let Some(good) = &known
+                    if let Some(keys) = &fresh
                         && state.forced_at.is_some_and(|at| now < at + FORCED_INTERVAL)
                     {
                         // The keys do not hold the `kid`, which refuses it.
-                        return Ok(Arc::clone(&good.keys));
+                        return Ok(Arc::clone(keys));
                     }
-                    if state
-                        .failed
-                        .is_some_and(|(_, at)| now < at + RETRY_INTERVAL)
-                    {
-                        return usable(&state, kid, now).ok_or(KeysError::Unavailable);
+                    if state.failed.is_some_and(|(_, retry_at)| now < retry_at) {
+                        return state.lately_enabled(kid, now).ok_or(KeysError::Unavailable);
                     }
-                    if known.is_some() {
+                    let forced = fresh.is_some();
+                    if forced {
                         state.forced_at = Some(now);
                     }
-                    let flight = self.start(Arc::clone(&entry), source.clone(), known);
+                    let known = state.good.clone();
+                    let flight = self.start(Arc::clone(&entry), source.clone(), known, forced);
                     state.flight = Some(flight.clone());
                     flight
                 }
+            };
+            if let Some(keys) = state.at_once(kid, now) {
+                return Ok(keys);
             }
+            flight
         };
-        let _waiter = entry
-            .waiters
-            .try_acquire()
-            .map_err(|_| KeysError::Unavailable)?;
-        // Only the sender's drop ends this: nothing is ever sent.
-        let _ = flight.changed().await;
-        let state = entry.state();
-        let now = Instant::now();
-        if let Some(keys) = usable(&state, kid, now) {
-            return Ok(keys);
-        }
-        let expired = state
-            .good
-            .as_ref()
-            .is_some_and(|good| now >= good.read_at + OUTAGE_WINDOW);
-        match (state.failed, &state.good) {
-            // Read, and without the `kid`.
-            (None, Some(good)) => Ok(Arc::clone(&good.keys)),
-            (Some((Failure::Refused | Failure::NotAllowed, _)), _) if !expired => {
-                Err(KeysError::Refused)
+        let Ok(_waiter) = entry.waiters.try_acquire() else {
+            return entry
+                .state()
+                .at_once(kid, Instant::now())
+                .ok_or(KeysError::Unavailable);
+        };
+        loop {
+            // Nothing is sent but the word that the entries were read.
+            let over = flight.changed().await.is_err();
+            let state = entry.state();
+            let now = Instant::now();
+            if over {
+                return state.answer(kid, now);
             }
-            _ => Err(KeysError::Unavailable),
+            if let Some(keys) = state.at_once(kid, now) {
+                return Ok(keys);
+            }
         }
     }
 
-    /// Starts the fetch of `source`'s keys, of the JWK Set alone where
-    /// `known` names it.
+    /// Starts a fetch of `source`'s keys. `known` are the keys last read; a
+    /// `forced` fetch reads their JWK Set alone.
     fn start(
         &self,
         entry: Arc<Entry>,
         source: KeySource,
         known: Option<Good>,
+        forced: bool,
     ) -> watch::Receiver<()> {
         let (done, flight) = watch::channel(());
+        let done = Arc::new(done);
         let upstream = Arc::clone(&self.upstream);
         tokio::spawn(async move {
-            let forced = known.is_some();
-            let read = timeout(FETCH_DEADLINE, read(&*upstream, &source, known))
-                .await
-                .unwrap_or(Err(Failure::Unanswered));
+            let started = Instant::now();
+            let reading = {
+                let (entry, done) = (Arc::clone(&entry), Arc::clone(&done));
+                let enabled = move || {
+                    entry.state().enabled_at = Some(started);
+                    let _ = done.send(());
+                };
+                let read = read(upstream, source, known, forced, enabled);
+                // A task of its own, so that a panic is a failure too.
+                tokio::spawn(timeout(FETCH_DEADLINE, read))
+            };
+            let read = match reading.await {
+                Ok(Ok(read)) => read,
+                Ok(Err(_)) | Err(_) => Err(Failure::Unanswered),
+            };
             let mut state = entry.state();
             match read {
                 Ok(good) => {
                     state.good = Some(good);
+                    state.enabled_at = Some(started);
                     state.failed = None;
                 }
                 Err(failure) => {
-                    if failure == Failure::NotAllowed && !forced {
+                    if failure == Failure::NotAllowed {
                         state.good = None;
                     }
-                    state.failed = Some((failure, Instant::now()));
+                    let from = if state.good.is_some() {
+                        started
+                    } else {
+                        Instant::now()
+                    };
+                    state.failed = Some((failure, from + RETRY_INTERVAL));
                 }
             }
             state.flight = None;
-            drop(done);
         });
         flight
     }
 }
 
-/// The keys `state` holds, if they hold `kid` and are within the outage
-/// window.
-fn usable(state: &State, kid: &str, now: Instant) -> Option<Arc<JwkSet>> {
-    let good = state.good.as_ref()?;
-    (now < good.read_at + OUTAGE_WINDOW && good.keys.get(kid).is_some())
-        .then(|| Arc::clone(&good.keys))
-}
-
-async fn read(
-    upstream: &impl Upstream,
-    source: &KeySource,
+/// Reads `source`'s keys. Where keys are known, `enabled` is called once the
+/// entries of both their URLs have been read enabled.
+async fn read<U: Upstream>(
+    upstream: Arc<U>,
+    source: KeySource,
     known: Option<Good>,
+    forced: bool,
+    enabled: impl FnOnce(),
 ) -> Result<Good, Failure> {
-    let (jwks_uri, fresh_until) = match known {
-        // The refresh of the discovery document stays due when it was.
-        Some(good) => (good.jwks_uri, Some(good.fresh_until)),
-        None => {
-            let fetched = upstream
-                .fetch(&source.discovery_url, EgressPurpose::OidcDiscovery)
-                .await?;
+    let discovery = &source.discovery_url;
+    upstream
+        .allowed(discovery, EgressPurpose::OidcDiscovery)
+        .await?;
+    if let Some(known) = &known {
+        upstream
+            .allowed(&known.jwks_uri, EgressPurpose::Jwks)
+            .await?;
+        enabled();
+    }
+    let (jwks_uri, fresh_until) = match &known {
+        // The discovery document stays due when it was.
+        Some(known) if forced => (known.jwks_uri.clone(), Some(known.fresh_until)),
+        _ => {
+            let fetched = upstream.get(discovery).await?;
             let jwks_uri =
                 document::jwks_uri(&fetched.body, &source.exact_issuer).ok_or(Failure::Refused)?;
+            if known
+                .as_ref()
+                .is_none_or(|known| known.jwks_uri != jwks_uri)
+            {
+                upstream.allowed(&jwks_uri, EgressPurpose::Jwks).await?;
+            }
             (jwks_uri, None)
         }
     };
-    let fetched = upstream.fetch(&jwks_uri, EgressPurpose::Jwks).await?;
-    let keys = document::keys(&fetched.body).ok_or(Failure::Refused)?;
+    let fetched = upstream.get(&jwks_uri).await?;
+    let usable = document::usable_keys(&fetched.body).ok_or(Failure::Refused)?;
+    // The same keys as before are not parsed again.
+    let (keys, usable) = match &known {
+        Some(known) if *known.usable == usable => {
+            (Arc::clone(&known.keys), Arc::clone(&known.usable))
+        }
+        _ => {
+            let keys = document::parse(&usable).ok_or(Failure::Refused)?;
+            (Arc::new(keys), Arc::new(usable))
+        }
+    };
     let now = Instant::now();
     let age = fetched.max_age.unwrap_or(MAX_AGE).clamp(MIN_AGE, MAX_AGE);
     Ok(Good {
-        keys: Arc::new(keys),
+        keys,
+        usable,
         jwks_uri,
         read_at: now,
-        fresh_until: fresh_until.unwrap_or(now + age),
+        fresh_until: fresh_until.map_or(now + age, |due| due.min(now + age)),
     })
 }
 

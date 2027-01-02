@@ -4,7 +4,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::{
-    jwk::{JwkError, JwkSet, KNOWN_ALGORITHMS, PRIVATE_MEMBERS, Points, parse_jwk, parse_jwk_set},
+    jwk::{Algorithm, JwkSet, KNOWN_ALGORITHMS, PRIVATE_MEMBERS, parse_jwk_set},
     jws::parse_json,
 };
 
@@ -25,12 +25,34 @@ pub(super) fn jwks_uri(body: &[u8], exact_issuer: &str) -> Option<String> {
     member("jwks_uri").map(str::to_owned)
 }
 
-/// The keys of the JWK Set `body` that can verify a proof. A key of another
-/// use, type, curve or algorithm is left out, as is one without a `kid` or,
-/// where its type takes several algorithms, without an `alg`. The set is
-/// refused if any key holds a private member, if nothing is left, and if what
-/// is left breaks a rule of [`parse_jwk_set`].
-pub(super) fn keys(body: &[u8]) -> Option<JwkSet> {
+/// Whether `key` says it is one that could verify a proof: a key type and
+/// curve of the platform's, a signing use, and an algorithm where its type
+/// takes several. A key without a `kid` cannot be chosen.
+fn can_verify(key: &Map<String, Value>) -> bool {
+    let string = |name: &str| key.get(name).and_then(Value::as_str);
+    let curve = string("crv");
+    let usable_type = match string("kty") {
+        // Every RSA key takes several algorithms.
+        Some("RSA") => key.contains_key("alg"),
+        Some("EC") => matches!(curve, Some("P-256" | "P-384" | "P-521")),
+        Some("OKP") => curve == Some("Ed25519"),
+        _ => false,
+    };
+    usable_type
+        && key.contains_key("kid")
+        && key.get("use").is_none_or(|value| value == "sig")
+        && key
+            .get("key_ops")
+            .is_none_or(|ops| *ops == json!(["verify"]))
+        && key
+            .get("alg")
+            .is_none_or(|alg| alg.as_str().and_then(Algorithm::from_name).is_some())
+}
+
+/// The keys of the JWK Set `body` that can verify a proof ([`can_verify`]),
+/// each with its [`READ_MEMBERS`] alone, as a set of their own. `None` if
+/// `body` is no set or any key holds a private member.
+pub(super) fn usable_keys(body: &[u8]) -> Option<Value> {
     let document = parse_json(body).ok()?;
     let mut usable = Vec::new();
     for key in document.get("keys")?.as_array()? {
@@ -41,25 +63,19 @@ pub(super) fn keys(body: &[u8]) -> Option<JwkSet> {
         {
             return None;
         }
-        let read: Map<String, Value> = READ_MEMBERS
-            .iter()
-            .filter_map(|&member| Some((member.to_owned(), key.get(member)?.clone())))
-            .collect();
-        // The points are checked once, by the parse of the whole set.
-        match parse_jwk(&read, &KNOWN_ALGORITHMS, Points::Skip) {
-            Err(
-                JwkError::UnsupportedKeyType
-                | JwkError::UnsupportedCurve
-                | JwkError::UnsupportedAlgorithm
-                | JwkError::ForbiddenAlgorithm
-                | JwkError::AlgorithmRequired
-                | JwkError::NoAllowedAlgorithm
-                | JwkError::Use
-                | JwkError::KeyOps
-                | JwkError::MissingMember("kid"),
-            ) => {}
-            _ => usable.push(Value::Object(read)),
+        if can_verify(key) {
+            let read: Map<String, Value> = READ_MEMBERS
+                .iter()
+                .filter_map(|&member| Some((member.to_owned(), key.get(member)?.clone())))
+                .collect();
+            usable.push(Value::Object(read));
         }
     }
-    parse_jwk_set(&json!({ "keys": usable }), &KNOWN_ALGORITHMS).ok()
+    Some(json!({ "keys": usable }))
+}
+
+/// The set of [`usable_keys`], parsed in full; refused if it is empty or a
+/// key breaks a rule of [`parse_jwk_set`].
+pub(super) fn parse(usable: &Value) -> Option<JwkSet> {
+    parse_jwk_set(usable, &KNOWN_ALGORITHMS).ok()
 }
