@@ -124,9 +124,11 @@ pub struct Exchange {
     pub snapshot_id: String,
     /// The clock skew, in seconds.
     pub skew: i64,
-    /// The SHA-256 of the presented proof, which its re-exchanges are
-    /// counted by.
-    pub proof_sha256: [u8; 32],
+    /// The SHA-256 of the presented proof's JWS signing input, its
+    /// `header.payload` as sent, which its re-exchanges are counted by. Not
+    /// of the whole proof: a signature has more than one accepted form
+    /// (ECDSA's high and low `s`), which would give its holder two counts.
+    pub proof_signing_input_sha256: [u8; 32],
 }
 
 /// Why no token was given out. Neither `Display` nor `Debug` names a value
@@ -313,11 +315,13 @@ async fn transact(
         candidate.dependencies(),
         &exchange.evidence.claims,
     )?;
-    // Counted only for an exchange that would otherwise succeed, so after the
-    // last refusal of its claims, and before anything is written (ERR-013).
+    // After the last refusal of the exchange's claims, so such a refusal is
+    // not counted and stays its own answer, and before anything is written
+    // (ERR-013). A later failure still counts. The authority read is above,
+    // so a caller that retries its retryable failure is counted once.
     issuance
         .reexchanges
-        .admit(exchange.proof_sha256, Instant::now)
+        .admit(exchange.proof_signing_input_sha256, Instant::now)
         .map_err(|retry_after| FinalizeError::RateLimited { retry_after })?;
     let proposed = candidate.proposed();
     let snapshot = resolve_policy_revision(

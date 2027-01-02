@@ -1,9 +1,9 @@
 //! The limit on reusable re-exchange of one proof (ADR-016 item 5; T21.2):
 //! at most [`EXCHANGES`] exchanges of one proof in any [`WINDOW`], counted in
-//! this replica's memory by the proof's SHA-256. At most [`PROOFS`] proofs
-//! are remembered: past it, those with no exchange in the window are
-//! forgotten, and if none, the one whose last exchange is oldest, whose
-//! count then starts again.
+//! this replica's memory by the SHA-256 of the proof's JWS signing input.
+//! At most [`PROOFS`] proofs are remembered: past it, those with no exchange
+//! in the window are forgotten, and if none, the one whose last exchange is
+//! oldest, whose count then starts again.
 
 use std::{
     collections::{HashMap, VecDeque},

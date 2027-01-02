@@ -509,4 +509,6 @@ refuses a write without it (migration `0025`).
    once in 10 s, with the number of exchanges since the last line.
 
 The core also applies the limit on re-exchange of a proof (`public-api.md`),
-after the decision and the key check and before the insert.
+after the decision, the key check and the GitHub run and before the insert. An
+exchange that fails after it still counts. The authority read comes first, so
+a retry of that read is not counted twice.

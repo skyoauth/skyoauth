@@ -141,7 +141,7 @@ fn exchange(number: u32) -> Exchange {
         jti: opaque(&format!("jti_{number}")),
         snapshot_id: format!("pr_{number}"),
         skew: 60,
-        proof_sha256: [1; 32],
+        proof_signing_input_sha256: [1; 32],
     }
 }
 
@@ -530,12 +530,53 @@ async fn a_caller_that_left_before_the_transaction_gets_none() {
     db.drop().await;
 }
 
-/// Past its limit a proof is refused before anything is written.
+/// The log lines of this test's thread, on which the finalize task runs.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(line);
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Past its limit a proof is refused before anything is written. A refused
+/// exchange is not counted towards it, and the alert of a key that may not
+/// sign is logged once for the exchanges that hit it.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_proof_exchanged_too_often_is_refused_before_any_write() {
     let db = Db::seeded().await;
-    let issuance = issuance(&db, SystemTime::now).await;
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _captured = tracing::subscriber::set_default(subscriber);
+    let issuance = standby_issuance(&db, "NULL", SystemTime::now).await;
+    for number in 101..=131 {
+        let err = refused(&db, &issuance, number).await;
+        assert!(matches!(err, FinalizeError::KeyUnavailable), "{err}");
+        let mut unbound = exchange(number + 100);
+        unbound.evidence.claims[0].value = opaque("repo:acme/other");
+        let err = finalize(db.exchange.clone(), Arc::clone(&issuance), unbound, ())
+            .await
+            .expect_err("no token");
+        assert!(matches!(err, FinalizeError::Refused(_)), "{err}");
+    }
+    let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        logged.matches("issuer_key.cannot_sign").count(),
+        1,
+        "{logged}"
+    );
+    run(&db, ACTIVATE).await;
     for number in 1..=30 {
         finalize(
             db.exchange.clone(),
@@ -558,6 +599,59 @@ async fn a_proof_exchanged_too_often_is_refused_before_any_write() {
     db.drop().await;
 }
 
+/// The claims a `github_production` binding must match (0008).
+const MATCHED: [&str; 6] = [
+    "repository_owner_id",
+    "repository_id",
+    "event_name",
+    "ref",
+    "environment",
+    "workflow_ref",
+];
+
+/// Makes `binding` a `github_production` one.
+async fn make_github(db: &Db, binding: &str) {
+    let policy: Vec<String> = MATCHED
+        .iter()
+        .map(|name| format!("'{name}', 'x'"))
+        .collect();
+    run(
+        db,
+        &format!(
+            "ALTER TABLE principal_binding DISABLE TRIGGER USER; \
+             UPDATE principal_binding SET profile = 'github_production', \
+             claim_match_policy = claim_match_policy || jsonb_build_object({}) \
+             WHERE id = '{binding}'; \
+             ALTER TABLE principal_binding ENABLE TRIGGER USER",
+            policy.join(", ")
+        ),
+    )
+    .await;
+}
+
+/// Only the profile of the binding the decision selected asks for a run: a
+/// GitHub binding the grant also lists does not.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn another_bindings_profile_asks_for_no_run() {
+    let db = Db::seeded().await;
+    let issuance = issuance(&db, SystemTime::now).await;
+    make_github(&db, "bnd_3_up").await;
+    let mut direct = exchange(1);
+    direct.request.mode = ExchangeMode::Direct;
+    direct.request.grant = opaque("grt_direct");
+    direct.request.scope = ScopeRequest::Explicit(vec![opaque("read")]);
+    finalize(db.exchange.clone(), issuance, direct, ())
+        .await
+        .unwrap();
+    let run: Option<i64> = sqlx::query_scalar("SELECT github_run_id FROM issuance_record")
+        .fetch_one(&db.owner)
+        .await
+        .unwrap();
+    assert_eq!(run, None);
+    db.drop().await;
+}
+
 /// Through a GitHub binding the record names the run the claims name, and an
 /// exchange whose claims name none is refused.
 #[tokio::test]
@@ -565,31 +659,7 @@ async fn a_proof_exchanged_too_often_is_refused_before_any_write() {
 async fn a_github_exchange_records_the_run_its_claims_name() {
     let db = Db::seeded().await;
     let issuance = issuance(&db, SystemTime::now).await;
-    // The claims a `github_production` binding must match (0008).
-    const MATCHED: [&str; 6] = [
-        "repository_owner_id",
-        "repository_id",
-        "event_name",
-        "ref",
-        "environment",
-        "workflow_ref",
-    ];
-    let policy: Vec<String> = MATCHED
-        .iter()
-        .map(|name| format!("'{name}', 'x'"))
-        .collect();
-    run(
-        &db,
-        &format!(
-            "ALTER TABLE principal_binding DISABLE TRIGGER USER; \
-             UPDATE principal_binding SET profile = 'github_production', \
-             claim_match_policy = claim_match_policy || jsonb_build_object({}) \
-             WHERE id = 'bnd_1'; \
-             ALTER TABLE principal_binding ENABLE TRIGGER USER",
-            policy.join(", ")
-        ),
-    )
-    .await;
+    make_github(&db, "bnd_1").await;
     let claim = |name: &str, value: &str| Claim {
         name: opaque(name),
         value: opaque(value),
