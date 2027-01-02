@@ -124,6 +124,14 @@ fn a_signing_key_directory_without_an_issuer_url_refuses_the_start() {
 /// The answer to an empty `POST /oauth/token` of the server whose output is
 /// `lines`.
 fn empty_exchange(lines: &str) -> String {
+    answer_of(
+        lines,
+        "POST /oauth/token HTTP/1.1\r\nhost: a\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+    )
+}
+
+/// The answer to `request` of the server whose output is `lines`.
+fn answer_of(lines: &str, request: &str) -> String {
     let (_, rest) = lines
         .lines()
         .find(|line| line.contains("listening") && !line.contains("admin listener"))
@@ -131,11 +139,7 @@ fn empty_exchange(lines: &str) -> String {
         .unwrap();
     let mut stream = TcpStream::connect(rest.split_whitespace().next().unwrap()).unwrap();
     stream.set_read_timeout(Some(DEADLINE)).unwrap();
-    stream
-        .write_all(
-            b"POST /oauth/token HTTP/1.1\r\nhost: a\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
-        )
-        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     response
@@ -154,11 +158,18 @@ async fn only_a_token_issuing_replica_serves_the_token_route() {
     let answer = empty_exchange(&lines);
     assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
     assert!(answer.contains("cache-control: no-store"), "{answer}");
+    let metadata = "GET /.well-known/oauth-authorization-server HTTP/1.1\r\nhost: a\r\n\
+                    connection: close\r\n\r\n";
+    let answer = answer_of(&lines, metadata);
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    assert!(answer.contains("\"token_endpoint\":\"https://"), "{answer}");
     drop(server);
     let (_server, lines) = spawn_until_listening(server_command(Some(&runtime.url)));
     let answer = empty_exchange(&lines);
     assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
     assert!(answer.contains("cache-control: no-store"), "{answer}");
+    let answer = answer_of(&lines, metadata);
+    assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
     runtime.drop().await;
 }
 

@@ -300,12 +300,21 @@ answer (`max-age` less `Age`). A verifier with a key cache duration of its
 own (Envoy's, for one) MUST fetch with no intermediary cache and keep the set
 for 300 s at most.
 
-`/.well-known/oauth-authorization-server` is not served yet (lead decision,
-2026-12-30): RFC 8414 requires `token_endpoint`, so the document, and the
-issuer identifier's deployment variable, come with the token endpoint's work
-package. That package is also to publish the private token-profile
-information of T20.1, proposed as `skyoauth_token_profiles_supported`
-(`["wif"]`) and `skyoauth_profile_versions_supported` (`[1]`).
+`/.well-known/oauth-authorization-server` is the RFC 8414 metadata, served by
+token-issuing replicas only (others answer 404), with
+`Cache-Control: public, max-age=300`:
+
+- `issuer` is `SKYOAUTH_ISSUER_URL` verbatim; `token_endpoint` and `jwks_uri`
+  are that URL, less a trailing `/`, followed by `/oauth/token` and
+  `/.well-known/jwks.json`. An issuer URL with a path needs a proxy that takes
+  the path off; the metadata is served at the well-known path followed by it
+  (RFC 8414, section 3.1) as well as without.
+- `grant_types_supported` holds token exchange only, the one grant
+  implemented; `response_types_supported` is `[]` (the M2 decision record's
+  stated deviation) and `token_endpoint_auth_methods_supported` `["none"]`.
+- The private token-profile information of T20.1 is
+  `skyoauth_token_profiles_supported` (`["wif"]`) and
+  `skyoauth_profile_versions_supported` (`[1]`).
 
 ## 3. Application-origin endpoints
 

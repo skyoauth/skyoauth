@@ -26,6 +26,7 @@ use skyoauth_service::{
     algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey},
     audit_sink::{self, MirroredDigest, SealTask, SinkConfig, SinkTask},
     ids::RandomIds,
+    metadata,
     persistence::{
         self, ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR, DatabaseConfig, MIGRATE_URL_VAR, MigrateConfig,
         PgPool, SIGNATURE_ALGORITHMS_VAR,
@@ -704,9 +705,11 @@ async fn serve() -> Result<(), String> {
     });
     // Both pools stay open while serving.
     let app = skyoauth_service::app(jwks_pool.clone());
-    // Only a token-issuing replica serves the token route.
+    // Only a token-issuing replica serves the token route and the metadata
+    // that names it.
     let app = match (&exchange_pool, issuer) {
         (Some(exchange_pool), Some(issuer)) => {
+            let app = app.merge(metadata::router(&issuer));
             let issuance = signing_key.map(|key| {
                 let clock = Box::new(SystemTime::now);
                 Arc::new(Issuance::new(key, issuer, issuance_bound, clock))
