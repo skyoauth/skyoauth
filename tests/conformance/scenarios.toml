@@ -136,8 +136,12 @@ tests = [
 milestone = "M2"
 scope = "exchange through the overlap, and keys outside their window"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
-tests = []
+status = "implemented"
+implemented_sha256 = "ba3a310c71d190dbe6006d9426f575514c86c0e6a958c1548960543039757632"
+tests = [
+  "nextest:skyoauth-scenarios/pg/security::a04_token::a04_pos_old_and_new_keys_exchange_in_the_overlap",
+  "nextest:skyoauth-scenarios/pg/security::a04_token::a04_neg_a_key_outside_its_window_is_invalid_grant",
+]
 
 [[scenario]]
 id = "A05"
@@ -748,7 +752,10 @@ milestone = "M2"
 scope = "full row"
 legs = ["scenarios-pg/x86_64"]
 status = "planned"
-tests = []
+tests = [
+  "nextest:skyoauth-scenarios/pg/security::a23_token::a23_pos_a_reusable_proof_used_twice_gets_two_jtis",
+  "nextest:skyoauth-scenarios/pg/security::a23_token::a23_neg_a_repeat_after_revocation_is_invalid_grant",
+]
 
 [[scenario]]
 id = "A24"
@@ -1236,7 +1243,10 @@ milestone = "M2"
 scope = "metadata and issuance; a re-enable does not revive issuance-time dependency_revisions evidence (tasks §3)"
 legs = ["scenarios-hermetic/x86_64", "scenarios-hermetic/aarch64", "scenarios-pg/x86_64"]
 status = "planned"
-tests = []
+tests = [
+  "nextest:skyoauth-scenarios/pg/security::a38_token::a38_neg_device_and_impersonation_requests_issue_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a38_token::a38_neg_a_reenable_records_new_evidence_and_keeps_the_old",
+]
 
 [[scenario]]
 id = "A39"
