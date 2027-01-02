@@ -1961,6 +1961,15 @@ describe('the resolution check in operator and the recovery-offline chain', () =
     assert.ok(needsOf(jobs().get('ci-passed')).includes('operator'));
   });
 
+  test('verus-proof: gated on code changes like the other code jobs, and required through ci-passed', () => {
+    const body = jobs().get('verus-proof');
+    assert.deepEqual(needsOf(body), ['changes']);
+    assert.equal(jobIf(body), "needs.changes.outputs.code == 'true'");
+    assert.doesNotMatch(body, /continue-on-error/);
+    assert.match(body, /^ {8}run: bash scripts\/ci\/verus-gate\.sh$/m);
+    assert.ok(needsOf(jobs().get('ci-passed')).includes('verus-proof'), 'ci-passed needs verus-proof');
+  });
+
   test('recovery-offline: runs after both earlier jobs, fails unless both passed, and checks its own list', () => {
     const body = jobs().get('recovery-offline');
     const check = checkOf('recovery-offline');
