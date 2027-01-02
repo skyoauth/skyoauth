@@ -3927,11 +3927,23 @@ loaded key's row holding that key shared, so the row does not change before
 its commit.
 
 Rollout cost: an admin replica of a release older than the one whose issuer
-key writes take the instance key writes without it, so on a migrated
-database its key enrollments, promotions, retirements and disables fail
-(`SK001`), an emergency disable included, until it is upgraded. Such a
-release also refuses to start against the migrated database. Replace the
-old admin replicas before you need to change a key.
+key writes take the instance key writes without it. On a migrated database
+the database refuses those writes (`SK001`), and the replica answers 409
+`conflict` to every key enrollment, promotion, retirement and disable, an
+emergency disable included. Retrying never helps: only upgrading that
+replica does. Such a release also refuses to start against the migrated
+database. Avoid this by running a release whose key writes take the instance
+key on every admin replica before this migration is applied.
+
+Upgrade in this order, so that an emergency disable stays available:
+
+1. Replace every admin replica whose issuer key writes do not take the
+   instance key, before this migration is applied.
+2. Apply the migration and start the replicas of this release. Keep an old
+   replica that takes the key running until one of them is ready: it goes on
+   writing keys on the migrated database, but cannot restart against it,
+   because it does not know this migration.
+3. Replace the remaining old replicas.
 
 ## Stored constraint values
 

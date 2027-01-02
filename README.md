@@ -130,7 +130,8 @@ a pending `service_grant_create`: a distinct approver and an open, verified
 operation, each dependency step in the service's lock order, and the written
 row and its audit records to commit. No production caller uses it yet.
 Ordinary `cargo` builds and tests it without the verifier. The CI job
-`verus-proof` runs the proof gate, which also runs locally (Linux x86_64,
+`verus-proof` runs the proof gate and is required through `CI passed`. The
+gate also runs locally (Linux x86_64,
 7 to 17 minutes on 4 cores, most of it building Verus and the proof):
 
 ```bash
