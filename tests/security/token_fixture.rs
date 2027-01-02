@@ -12,11 +12,11 @@
 //! active issuer key before the start, the audit sink digest after it, and
 //! the records through the bare registry writers.
 //!
-//! The source and grant IDs are the service's generated ones ([`selector`]).
-//!
 //! Both tenants have the same object graph, their sources the same issuer,
-//! audience and key, so only the tenant tells their records apart. Every ID
-//! carries the tenant's suffix ([`Side::id`]). Per tenant:
+//! audience and key, so only the tenant tells their records apart. The source
+//! and grant IDs are the service's generated ones: [`selector`] gives the ID
+//! of the name used below. Every other ID carries the tenant's suffix
+//! ([`Side::id`]). Per tenant:
 //!
 //! - workloads `wld_a` and `wld_b`, services `svc_1` and `svc_2` with their
 //!   identities (at most `read` and `write`, on `rs_1`);
@@ -175,7 +175,7 @@ impl Request {
 
 /// The source and the grants, whose IDs a request names: each has the ID the
 /// service's generator gives it (API-011), the same on every run.
-const SELECTORS: [(IdKind, &str); 9] = [
+const SELECTORS: [(IdKind, &str); 10] = [
     (IdKind::TrustSource, "src"),
     (IdKind::ServiceGrant, "grt_direct"),
     (IdKind::ServiceGrant, "grt_svc1"),
@@ -186,6 +186,7 @@ const SELECTORS: [(IdKind, &str); 9] = [
     (IdKind::ServiceGrant, "grt_both"),
     (IdKind::ServiceGrant, "grt_match"),
     (IdKind::ServiceGrant, "grt_multi"),
+    (IdKind::ServiceGrant, "grt_imp"),
 ];
 
 /// The generated ID of the source or grant `base` of `side`.
@@ -393,12 +394,23 @@ impl Exchange {
     /// Posts `request` to the public listener.
     pub(super) async fn post(&self, request: &Request) -> Reply {
         let body = request.body();
-        let mut stream = TcpStream::connect(&self.address).await.unwrap();
         let message = format!(
             "POST /oauth/token HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\
              content-type: application/x-www-form-urlencoded\r\ncontent-length: {}\r\n\r\n{body}",
             body.len()
         );
+        self.send(&message).await
+    }
+
+    /// Gets `path` of the public listener.
+    pub(super) async fn get(&self, path: &str) -> Reply {
+        let message = format!("GET {path} HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n");
+        self.send(&message).await
+    }
+
+    /// Sends `message` on its own connection and reads the answer.
+    async fn send(&self, message: &str) -> Reply {
+        let mut stream = TcpStream::connect(&self.address).await.unwrap();
         stream.write_all(message.as_bytes()).await.unwrap();
         let mut answer = String::new();
         tokio::time::timeout(GUARD, stream.read_to_string(&mut answer))
