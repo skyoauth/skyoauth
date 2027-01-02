@@ -172,3 +172,4 @@ Nothing was built. Not checked: hosted-runner feasibility of the Envoy/k3s leg, 
 - #678 merged (wiring PR1, writers' lock, 8 s floor). #679 (PR2 bound) in fixes; then PR3 finalize core, PR4 guard 0025 (before 6b route).
 - #679 merged (wiring PR2, bound conditions 8-10). Next PR3 finalize core (grant diffs OK'd), PR4 guard 0025, 6b.
 - #680 merged (wiring PR3, finalize core, unrouted). Next PR4 guard 0025, then 6b /oauth/token (stop-rule report to owner; verus-proof required = owner action).
+- #681 merged (wiring PR4, guard 0025) and #682 (verus-proof in CI passed). Wiring done. Next: 6b-1/6b-2 /oauth/token, then 6c metadata, 7/8 before WP6 gate. TEST P3: assert verus gate step has no if:.
