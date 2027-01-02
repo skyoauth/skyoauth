@@ -61,6 +61,10 @@ skyoauth-service = { path = "../service", features = ["test-support"] }
 # versions as the service's.
 axum = "0.8.9"
 tower = { version = "0.5.3", features = ["util"] }
+# The issuer key the token-route scenarios generate for the server they start
+# (`security/token_fixture.rs`): the same version and features as the
+# service's.
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 # The A32 tests sign recovery challenges with test keys, as the workstation
 # would: `restore_operator` verifies the Ed25519 signature itself
 # (docs/proposals/recovery-verified-response.md). The same version and

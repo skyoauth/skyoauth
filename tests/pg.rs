@@ -198,6 +198,11 @@
 //! (no database needed). Their tests are not scenario tests, no name in them matches `a\d\d_`, and the registry
 //! (`tests/conformance/scenarios.toml`) does not list them.
 //!
+//! The `_token` modules (`security::a25_token`, `a26_token`, `a29_token`
+//! and `a50_token`; Linux on x86_64, aarch64 and riscv64) are the M2
+//! "exchange" stages of their scenarios at `POST /oauth/token` of the built
+//! server, on `security::token_fixture`.
+//!
 //! The `demo` layer (`tests/demo/`) holds the demo walk-through journeys
 //! (docs/proposals/demo-walkthroughs.md §2): `demo::runner`, the journey
 //! runner (the typed transcript, its format check, the copy to
@@ -502,10 +507,43 @@ mod security {
     mod a24;
     #[path = "a25.rs"]
     mod a25;
+    // The built server's starts: the same targets as `a48_server_start`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a25_token.rs"]
+    mod a25_token;
     #[path = "a26.rs"]
     mod a26;
+    // The built server's starts: the same targets as `a48_server_start`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a26_token.rs"]
+    mod a26_token;
     #[path = "a29.rs"]
     mod a29;
+    // The built server's starts: the same targets as `a48_server_start`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a29_token.rs"]
+    mod a29_token;
     #[path = "a32.rs"]
     mod a32;
     // Run the built operator binary against the local transport and the
@@ -697,6 +735,17 @@ mod security {
     mod a49_workload_wire;
     #[path = "a50.rs"]
     mod a50;
+    // The built server's starts: the same targets as `a48_server_start`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a50_token.rs"]
+    mod a50_token;
     #[path = "a53.rs"]
     mod a53;
     #[path = "a53_migration.rs"]
@@ -828,6 +877,17 @@ mod security {
     pub(crate) mod source_rows;
     #[path = "tls_fixture.rs"]
     pub(crate) mod tls_fixture;
+    // The built server's starts: the same targets as `a48_server_start`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "token_fixture.rs"]
+    mod token_fixture;
     #[path = "wire_fixture.rs"]
     pub(crate) mod wire_fixture;
 }
