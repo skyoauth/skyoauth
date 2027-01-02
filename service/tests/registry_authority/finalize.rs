@@ -4,7 +4,6 @@
 
 use std::{
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -12,10 +11,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use aws_lc_rs::{
-    encoding::AsDer,
-    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
-};
 use sha2::{Digest, Sha256};
 use skyoauth_core::{
     binding::Claim,
@@ -31,58 +26,22 @@ use skyoauth_service::{
     signer::{KeyRegistration, SignedToken, SigningKey},
 };
 
-use super::{Db, opaque};
+use super::{
+    Db, opaque,
+    signing_fixture::{KeyDir, generate},
+};
 
 const KID: &str = "ikey_1";
 
-/// `bytes` in the standard base64 of a PEM body.
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut text = String::new();
-    for chunk in bytes.chunks(3) {
-        let mut group = [0; 3];
-        group[..chunk.len()].copy_from_slice(chunk);
-        let value = u32::from_be_bytes([0, group[0], group[1], group[2]]);
-        for digit in 0..4 {
-            text.push(if digit <= chunk.len() {
-                char::from(ALPHABET[(value >> (18 - 6 * digit)) as usize & 63])
-            } else {
-                '='
-            });
-        }
-    }
-    text
-}
-
 /// A new P-256 key, loaded from a file, and its public key's DER.
 fn signing_key() -> (SigningKey, Vec<u8>) {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
-    let spki = pair.public_key().as_der().unwrap().as_ref().to_vec();
-    let body = base64(pair.to_pkcs8v1().unwrap().as_ref());
-    let lines: Vec<&str> = body
-        .as_bytes()
-        .chunks(64)
-        .map(|line| std::str::from_utf8(line).unwrap())
-        .collect();
-    let directory: PathBuf = std::env::temp_dir().join(format!(
-        "skyoauth-finalize-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
-    let path = directory.join("issuer.pem");
-    std::fs::write(
-        &path,
-        format!(
-            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
-            lines.join("\n")
-        ),
-    )
-    .unwrap();
+    let (pem, spki) = generate();
+    let directory = KeyDir::new();
+    let path = directory.0.join("issuer.pem");
+    std::fs::write(&path, pem).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let key = SigningKey::load(
-        &directory,
+        &directory.0,
         &KeyRegistration {
             kid: KID,
             algorithm: "ES256",
@@ -90,7 +49,6 @@ fn signing_key() -> (SigningKey, Vec<u8>) {
             signing_key_reference: "issuer.pem",
         },
     );
-    std::fs::remove_dir_all(&directory).unwrap();
     (key.unwrap(), spki)
 }
 
@@ -382,6 +340,48 @@ async fn a_commit_past_the_deadline_gives_no_token() {
     slow_records(&db, "slow_commit", true, "PERFORM pg_sleep(2.5)").await;
     let err = refused(&db, &issuance, 1).await;
     assert!(matches!(err, FinalizeError::Deadline), "{err}");
+    db.drop().await;
+}
+
+/// A token signed after the client's deadline is not committed.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_transaction_past_the_deadline_does_not_commit() {
+    let db = Db::seeded().await;
+    let reads = AtomicUsize::new(0);
+    // The second read blocks the thread, so the deadline passes with no
+    // chance for its timer to cut the work off before the commit.
+    let issuance = issuance(&db, move || {
+        if reads.fetch_add(1, Ordering::SeqCst) == 1 {
+            std::thread::sleep(Duration::from_millis(4100));
+        }
+        SystemTime::now()
+    })
+    .await;
+    let err = refused(&db, &issuance, 1).await;
+    assert!(matches!(err, FinalizeError::Deadline), "{err}");
+    assert_eq!(records(&db).await, 0);
+    db.drop().await;
+}
+
+/// A key whose validity ends while the record is written gives no token.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_key_that_expires_while_the_record_waits_gives_no_token() {
+    let db = Db::seeded().await;
+    let issuance = standby_issuance(&db, "now() + interval '2 seconds'", SystemTime::now).await;
+    run(&db, ACTIVATE).await;
+    slow_records(
+        &db,
+        "outlast_key",
+        false,
+        "PERFORM pg_sleep_until(valid_until + interval '100 milliseconds') \
+         FROM issuer_key_version",
+    )
+    .await;
+    let err = refused(&db, &issuance, 1).await;
+    assert!(matches!(err, FinalizeError::KeyUnavailable), "{err}");
+    assert_eq!(records(&db).await, 0);
     db.drop().await;
 }
 

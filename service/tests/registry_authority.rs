@@ -29,6 +29,8 @@ mod common;
 #[cfg(unix)]
 #[path = "registry_authority/finalize.rs"]
 mod finalizing;
+#[cfg(unix)]
+mod signing_fixture;
 
 use std::time::Duration;
 

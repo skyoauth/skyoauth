@@ -21,16 +21,18 @@
 //! 4. the policy snapshot ([`resolve_policy_revision`]);
 //! 5. the issuance record ([`record_issuance`]), with the digest of the
 //!    signing input the token will have;
-//! 6. after all these waits, the final clock, the core's finalizer and the
+//! 6. the key's row again, for a validity that ended during the waits above;
+//! 7. after all these waits, the final clock, the core's finalizer and the
 //!    signature, which the signer makes only of the recorded digest;
-//! 7. the commit.
+//! 8. the commit, unless the deadline has passed.
 //!
 //! # Bounds and outcomes
 //!
 //! The client gives the transaction [`FINALIZE_DEADLINE`], from its `BEGIN`
 //! to its `COMMIT`; the authority read bounds each statement and pause on
 //! the server. A token whose commit was not confirmed, by an error or by the
-//! deadline, is dropped: the record may exist, which over-reports. The work
+//! deadline, is dropped: the record may exist, which over-reports. So is one
+//! confirmed after the deadline. The work
 //! runs in its own task, so a caller that stops waiting does not cancel it
 //! between the insert and the commit.
 
@@ -50,6 +52,7 @@ use skyoauth_core::{
     opaque::{Jti, Microseconds, Opaque},
 };
 use sqlx::{Connection, PgConnection, PgPool};
+use tokio::time::{Instant, timeout_at};
 
 use crate::{
     jwk::Algorithm,
@@ -190,18 +193,26 @@ async fn bounded(
     exchange: Exchange,
 ) -> Result<SignedToken, FinalizeError> {
     let mut connection = pool.acquire().await?;
-    let finished = tokio::time::timeout(
-        FINALIZE_DEADLINE,
-        transact(&mut connection, issuance, exchange),
+    let deadline = Instant::now() + FINALIZE_DEADLINE;
+    let finished = before(
+        deadline,
+        transact(&mut connection, issuance, exchange, deadline),
     )
     .await;
-    match finished {
-        Ok(result) => result,
-        Err(_) => {
-            connection.close_on_drop();
-            Err(FinalizeError::Deadline)
-        }
-    }
+    finished.unwrap_or_else(|| {
+        connection.close_on_drop();
+        Err(FinalizeError::Deadline)
+    })
+}
+
+/// What `work` gave, if it finished before `deadline`. The clock is read
+/// again once it has: `timeout_at` polls the work before its timer, so a late
+/// finish, a late commit reply among them, can win over the deadline.
+async fn before<T>(deadline: Instant, work: impl Future<Output = T>) -> Option<T> {
+    timeout_at(deadline, work)
+        .await
+        .ok()
+        .filter(|_| Instant::now() < deadline)
 }
 
 /// The transaction (see the module docs, "The order"). On an error it is
@@ -210,6 +221,7 @@ async fn transact(
     connection: &mut PgConnection,
     issuance: &Issuance,
     exchange: Exchange,
+    deadline: Instant,
 ) -> Result<SignedToken, FinalizeError> {
     let mut transaction = connection
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -234,14 +246,7 @@ async fn transact(
     };
 
     let key = &issuance.key;
-    if !issuer_key_may_sign(&mut *transaction, key.kid()).await? {
-        tracing::error!(
-            alert = "issuer_key.cannot_sign",
-            kid = key.kid(),
-            "the loaded signing key is not the active, enabled key in its validity"
-        );
-        return Err(FinalizeError::KeyUnavailable);
-    }
+    check_key(&mut transaction, key).await?;
     let proposed = candidate.proposed();
     let snapshot = resolve_policy_revision(
         &mut transaction,
@@ -271,6 +276,9 @@ async fn transact(
     )
     .await
     .map_err(FinalizeError::Record)?;
+    // Again, at a later statement's time: the key's validity may have ended
+    // while the snapshot or the record waited.
+    check_key(&mut transaction, key).await?;
 
     let algorithm = || match key.algorithm() {
         Algorithm::Es256 => Some(SigningAlgorithm::Es256),
@@ -297,8 +305,25 @@ async fn transact(
         .map_err(FinalizeError::Encode)?
         .sign(&digest)
         .map_err(FinalizeError::Sign)?;
+    // No record is committed for a token that is already too late to give.
+    if Instant::now() >= deadline {
+        return Err(FinalizeError::Deadline);
+    }
     transaction.commit().await.map_err(FinalizeError::Commit)?;
     Ok(token)
+}
+
+/// `key` is still the one that may sign, at this statement's time.
+async fn check_key(connection: &mut PgConnection, key: &SigningKey) -> Result<(), FinalizeError> {
+    if issuer_key_may_sign(connection, key.kid()).await? {
+        return Ok(());
+    }
+    tracing::error!(
+        alert = "issuer_key.cannot_sign",
+        kid = key.kid(),
+        "the loaded signing key is not the active, enabled key in its validity"
+    );
+    Err(FinalizeError::KeyUnavailable)
 }
 
 /// What the request and the evidence name, for the authority read. A name
@@ -343,4 +368,21 @@ fn now(issuance: &Issuance) -> Result<Microseconds, FinalizeError> {
         .ok()
         .and_then(|since| i64::try_from(since.as_micros()).ok());
     Ok(Microseconds(micros.unwrap_or(-1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{Instant, before};
+
+    #[tokio::test]
+    async fn work_that_finishes_after_the_deadline_is_discarded() {
+        let deadline = Instant::now() + Duration::from_millis(20);
+        // Blocks the thread, so the work is ready and the timer due at once.
+        let late = async { std::thread::sleep(Duration::from_millis(40)) };
+        assert_eq!(before(deadline, late).await, None);
+        let soon = Instant::now() + Duration::from_secs(5);
+        assert_eq!(before(soon, async { 1 }).await, Some(1));
+    }
 }
