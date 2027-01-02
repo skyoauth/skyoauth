@@ -41,6 +41,8 @@ struct Answers {
     by_url: HashMap<String, Answer>,
     asked: Vec<String>,
     delay: Duration,
+    /// How long an allowlist read takes.
+    read_delay: Duration,
     panics: bool,
 }
 
@@ -77,6 +79,8 @@ impl Upstream for Issuer {
             EgressPurpose::Jwks
         };
         assert_eq!(purpose, expected, "{url}");
+        let delay = self.0.lock().unwrap().read_delay;
+        sleep(delay).await;
         match self.0.lock().unwrap().by_url[url] {
             Err(failure @ (Failure::NotAllowed | Failure::Unread)) => Err(failure),
             _ => Ok(()),
@@ -331,7 +335,70 @@ async fn a_hanging_refresh_reads_the_entries_again_as_it_ends() {
             }
         });
         assert_eq!(got, answer, "{entry:?}");
-        assert_eq!(before.elapsed(), seconds(15));
+        assert_eq!(before.elapsed(), seconds(12));
+    }
+}
+
+/// Slow allowlist reads do not carry a fetch past its deadline.
+#[tokio::test(start_paused = true)]
+async fn the_last_reading_is_within_the_fetch_deadline() {
+    let (issuer, cache) = hanging().await;
+    let before = Instant::now();
+    let (got, ()) = tokio::join!(kids(&cache, "a"), async {
+        sleep(seconds(1)).await;
+        issuer.0.lock().unwrap().read_delay = seconds(2);
+    });
+    assert_eq!(got, Err(KeysError::Unavailable));
+    assert_eq!(before.elapsed(), seconds(15));
+}
+
+/// A failure soon after the entries were read does not leave that reading
+/// standing once they cannot be read.
+#[tokio::test(start_paused = true)]
+async fn an_allowlist_unreadable_as_a_fetch_fails_ends_the_keys() {
+    let (issuer, cache) = hanging().await;
+    issuer.answer(DISCOVERY, Err(Failure::Unanswered));
+    issuer.0.lock().unwrap().delay = seconds(5);
+    let (got, ()) = tokio::join!(kids(&cache, "a"), async {
+        sleep(seconds(1)).await;
+        issuer.answer(JWKS, Err(Failure::Unread));
+    });
+    assert_eq!(got, Err(KeysError::Unavailable));
+    assert_eq!(kids(&cache, "a").await, Err(KeysError::Unavailable));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_entry_disabled_while_discovery_is_out_is_not_requested() {
+    let (issuer, cache) = hanging().await;
+    issuer.asked();
+    issuer.0.lock().unwrap().delay = seconds(5);
+    let (got, ()) = tokio::join!(kids(&cache, "a"), async {
+        sleep(seconds(1)).await;
+        issuer.answer(JWKS, Err(Failure::NotAllowed));
+    });
+    assert_eq!(got, Err(KeysError::Refused));
+    assert_eq!(issuer.asked(), [DISCOVERY]);
+}
+
+/// Keys read too long ago by the time a waiter looks are not given, with its
+/// `kid` or without.
+#[tokio::test(start_paused = true)]
+async fn a_late_waiter_gets_no_keys_past_their_age() {
+    for kid in ["a", "b"] {
+        let issuer = Issuer::new();
+        issuer.answer(JWKS, Ok((set(&[ed25519("a")]), Some(60))));
+        issuer.0.lock().unwrap().delay = seconds(1);
+        let cache = Cache::new(issuer.clone(), 1);
+        let waiter = kids(&cache, kid);
+        tokio::pin!(waiter);
+        // Polled once to start the fetch, and again only after the keys' age.
+        tokio::select! {
+            biased;
+            _ = waiter.as_mut() => panic!("the fetch takes a second"),
+            () = std::future::ready(()) => {}
+        }
+        sleep(seconds(70)).await;
+        assert_eq!(waiter.await, Err(KeysError::Unavailable), "{kid}");
     }
 }
 

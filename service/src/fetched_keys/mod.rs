@@ -42,7 +42,7 @@ use std::{
 use serde_json::Value;
 use tokio::{
     sync::{Semaphore, watch},
-    time::{Instant, timeout},
+    time::{Instant, timeout, timeout_at},
 };
 
 use crate::{
@@ -67,7 +67,9 @@ pub const FORCED_INTERVAL: Duration = Duration::from_secs(60);
 /// reading may be for keys past their age to be given without waiting.
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
-/// The longest a fetch takes, the allowlist reads and both requests.
+/// The longest a fetch takes, the allowlist reads and both requests. The
+/// requests are cut off [`READ_DEADLINE`] before it, for the reading that
+/// follows a failed one.
 const FETCH_DEADLINE: Duration = Duration::from_secs(15);
 /// The longest an allowlist read takes.
 const READ_DEADLINE: Duration = Duration::from_secs(3);
@@ -176,14 +178,19 @@ impl State {
         self.enabled_at.is_some_and(|at| now <= at + RETRY_INTERVAL)
     }
 
-    /// The keys, if they hold `kid` and may be given: within the outage
-    /// window, and past their age only if the entries were read lately.
-    fn usable(&self, kid: &str, now: Instant) -> Option<Arc<JwkSet>> {
+    /// The keys, if they may be given: within the outage window, and past
+    /// their age only if the entries were read lately.
+    fn givable(&self, now: Instant) -> Option<&Arc<JwkSet>> {
         let good = self.good.as_ref()?;
-        (now < good.read_at + OUTAGE_WINDOW
-            && (now < good.fresh_until || self.read_lately(now))
-            && good.keys.get(kid).is_some())
-        .then(|| Arc::clone(&good.keys))
+        (now < good.read_at + OUTAGE_WINDOW && (now < good.fresh_until || self.read_lately(now)))
+            .then_some(&good.keys)
+    }
+
+    /// [`State::givable`], if they hold `kid`.
+    fn usable(&self, kid: &str, now: Instant) -> Option<Arc<JwkSet>> {
+        self.givable(now)
+            .filter(|keys| keys.get(kid).is_some())
+            .map(Arc::clone)
     }
 
     /// [`State::usable`], if the entries were read lately.
@@ -203,17 +210,18 @@ impl State {
 
     /// What a caller gets once the fetch it waited for is over.
     fn answer(&self, kid: &str, now: Instant) -> Result<Arc<JwkSet>, KeysError> {
-        if let Some(keys) = self.usable(kid, now) {
-            return Ok(keys);
+        // Keys just read are given without the `kid` too, which refuses it.
+        if let Some(keys) = self.givable(now)
+            && (self.failed.is_none() || keys.get(kid).is_some())
+        {
+            return Ok(Arc::clone(keys));
         }
         let expired = self
             .good
             .as_ref()
             .is_some_and(|good| now >= good.read_at + OUTAGE_WINDOW);
-        match (self.failed, &self.good) {
-            // Read, and without the `kid`.
-            (None, Some(good)) if !expired => Ok(Arc::clone(&good.keys)),
-            (Some((Failure::Refused | Failure::NotAllowed, _)), _) if !expired => {
+        match self.failed {
+            Some((Failure::Refused | Failure::NotAllowed, _)) if !expired => {
                 Err(KeysError::Refused)
             }
             _ => Err(KeysError::Unavailable),
@@ -344,6 +352,7 @@ impl<U: Upstream> Cache<U> {
         let upstream = Arc::clone(&self.upstream);
         tokio::spawn(async move {
             let started = Instant::now();
+            let deadline = started + FETCH_DEADLINE;
             let reading = {
                 let (entry, done) = (Arc::clone(&entry), Arc::clone(&done));
                 let enabled = move || {
@@ -358,7 +367,8 @@ impl<U: Upstream> Cache<U> {
                     enabled,
                 );
                 // A task of its own, so that a panic is a failure too.
-                tokio::spawn(timeout(FETCH_DEADLINE, read))
+                // Time is left to read the entries again.
+                tokio::spawn(timeout_at(deadline - READ_DEADLINE, read))
             };
             let mut read = match reading.await {
                 Ok(Ok(read)) => read,
@@ -371,11 +381,11 @@ impl<U: Upstream> Cache<U> {
                 && let Some(jwks_uri) = kept
             {
                 let at = Instant::now();
-                match entries_enabled(&*upstream, &source.discovery_url, &jwks_uri).await {
-                    Ok(()) => entry.state().enabled_at = Some(at),
-                    Err(Failure::NotAllowed) => read = Err(Failure::NotAllowed),
-                    // What was read before stands, as long as it is recent.
-                    Err(_) => {}
+                let enabled = entries_enabled(&*upstream, &source.discovery_url, &jwks_uri);
+                match timeout_at(deadline, enabled).await {
+                    Ok(Ok(())) => entry.state().enabled_at = Some(at),
+                    Ok(Err(failure)) => read = Err(failure),
+                    Err(_) => read = Err(Failure::Unread),
                 }
             }
             let mut state = entry.state();
@@ -386,8 +396,11 @@ impl<U: Upstream> Cache<U> {
                     state.failed = None;
                 }
                 Err(failure) => {
-                    if failure == Failure::NotAllowed {
-                        state.good = None;
+                    match failure {
+                        Failure::NotAllowed => state.good = None,
+                        // No earlier reading stands for what cannot be read.
+                        Failure::Unread => state.enabled_at = None,
+                        Failure::Unanswered | Failure::Refused => {}
                     }
                     let from = if state.good.is_some() {
                         started
@@ -440,12 +453,8 @@ async fn read<U: Upstream>(
             let fetched = upstream.get(discovery).await?;
             let jwks_uri =
                 document::jwks_uri(&fetched.body, &source.exact_issuer).ok_or(Failure::Refused)?;
-            if known
-                .as_ref()
-                .is_none_or(|known| known.jwks_uri != jwks_uri)
-            {
-                upstream.allowed(&jwks_uri, EgressPurpose::Jwks).await?;
-            }
+            // Read again even where unchanged: the document took its time.
+            upstream.allowed(&jwks_uri, EgressPurpose::Jwks).await?;
             (jwks_uri, None)
         }
     };
