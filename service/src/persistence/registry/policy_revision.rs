@@ -4,8 +4,7 @@
 //! live `policy_revision` row of a decision's snapshot, or inserts it, and
 //! reads it back by its ID as the core's [`PolicySnapshot`], which no
 //! writer changes until the transaction ends. Its caller is
-//! [`crate::finalize`], which nothing calls yet: the token route is a later
-//! change.
+//! [`crate::finalize`].
 //!
 //! # The row
 //!

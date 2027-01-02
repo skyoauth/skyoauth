@@ -15,26 +15,35 @@
 //! A transaction that had inserted its record is not retried. One whose
 //! authority read failed as a retry is retried once.
 
-use std::{ffi::OsString, sync::Arc};
+use std::{
+    ffi::OsString,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use aws_lc_rs::digest::{SHA256, digest};
 use axum::{
     Router,
     body::to_bytes,
     extract::{Request, State},
-    http::{HeaderMap, Uri, uri::Scheme},
+    http::{
+        HeaderMap, StatusCode, Uri,
+        header::{ALLOW, CACHE_CONTROL},
+        uri::Scheme,
+    },
     response::{IntoResponse, Response},
     routing::post,
 };
 use skyoauth_core::{finish::FinishRefusal, opaque::Opaque};
 use sqlx::PgPool;
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, time::Instant};
 
 use crate::{
     finalize::{Exchange, FinalizeError, Issuance, Issued, finalize},
+    http_bounds::Throttled,
     ids::{IdGenerator, IdKind, RandomIds},
     jws::ClockSkew,
     oauth_token::{MAX_BODY_BYTES, RetryAfter, TokenError, TokenResponse, parse_exchange_request},
+    persistence::registry::IssuanceRecordError,
     verifier::{SourceVerifier, VerifyError},
 };
 
@@ -44,9 +53,14 @@ pub const PATH: &str = "/oauth/token";
 /// The setting of the instance's issuer URL.
 pub const ISSUER_URL_VAR: &str = "SKYOAUTH_ISSUER_URL";
 
+/// The longest issuer URL.
+const MAX_ISSUER_URL_BYTES: usize = 1024;
+
 /// The issuer URL of the value of [`ISSUER_URL_VAR`], used verbatim as the
-/// tokens' `iss`: an `https` URL with a host, without user information, a
-/// query or a fragment.
+/// tokens' `iss`: an `https` URL of at most 1024 bytes with a host, a port
+/// from 1 to 65535 if it names one, the characters of a URI (RFC 3986) and
+/// complete percent escapes, without user information, a query or a
+/// fragment.
 ///
 /// # Errors
 ///
@@ -57,22 +71,43 @@ pub fn issuer_url(value: Option<OsString>) -> Result<String, &'static str> {
         .ok_or("is required with a signing key directory")?
         .into_string()
         .map_err(|_| "must be an https URL")?;
-    if !url.bytes().all(|byte| (0x21..=0x7E).contains(&byte)) {
-        return Err("must be an https URL");
+    if url.len() > MAX_ISSUER_URL_BYTES {
+        return Err("must be at most 1024 bytes");
     }
     if url.contains(['?', '#']) {
         return Err("must have no query or fragment");
     }
-    let parsed: Uri = url.parse().map_err(|_| "must be an https URL")?;
-    let host = parsed.host().unwrap_or_default();
-    if !url.starts_with("https://") || parsed.scheme() != Some(&Scheme::HTTPS) || host.is_empty() {
+    let of_a_uri =
+        |byte: u8| byte.is_ascii_alphanumeric() || b"-._~:/[]@!$&'()*+,;=%".contains(&byte);
+    let escapes_complete = url.split('%').skip(1).all(|after| {
+        after.len() >= 2 && after.bytes().take(2).all(|byte| byte.is_ascii_hexdigit())
+    });
+    if !url.bytes().all(of_a_uri) || !escapes_complete {
         return Err("must be an https URL");
     }
-    if parsed
-        .authority()
-        .is_some_and(|authority| authority.as_str().contains('@'))
+    let parsed: Uri = url.parse().map_err(|_| "must be an https URL")?;
+    let host = parsed.host().unwrap_or_default();
+    if !url.starts_with("https://")
+        || parsed.scheme() != Some(&Scheme::HTTPS)
+        || host.is_empty()
+        || url::Url::parse(&url).is_err()
     {
+        return Err("must be an https URL");
+    }
+    let authority = parsed
+        .authority()
+        .map_or("", |authority| authority.as_str());
+    if authority.contains('@') {
         return Err("must have no user information");
+    }
+    // `Uri` takes any text after the host's colon, and `Url` takes none and 0.
+    let port = authority.strip_prefix(host).unwrap_or(authority);
+    let numbered = |digits: &str| {
+        digits.bytes().all(|byte| byte.is_ascii_digit())
+            && digits.parse::<u16>().is_ok_and(|port| port > 0)
+    };
+    if !port.is_empty() && !port.strip_prefix(':').is_some_and(numbered) {
+        return Err("must have a port from 1 to 65535");
     }
     Ok(url)
 }
@@ -85,21 +120,44 @@ struct TokenRoute {
     permits: Arc<Semaphore>,
     verifier: SourceVerifier,
     ids: RandomIds,
+    /// For the log lines of exchanges past the bound, and of records not
+    /// written for want of a sink or for its backlog.
+    full: Mutex<Throttled>,
+    unrecorded: Mutex<Throttled>,
 }
 
-/// The router of [`PATH`], exchanging on `pool`, the exchange role's, at
-/// most `concurrent` at once.
-pub fn router(pool: PgPool, concurrent: u32, issuance: Option<Arc<Issuance>>) -> Router {
+/// The router of [`PATH`], exchanging on `pool`, the exchange role's, as
+/// many at once as it has connections.
+pub fn router(pool: PgPool, issuance: Option<Arc<Issuance>>) -> Router {
+    let concurrent = pool.options().get_max_connections() as usize;
     let route = TokenRoute {
         pool,
         issuance,
-        permits: Arc::new(Semaphore::new(concurrent as usize)),
+        permits: Arc::new(Semaphore::new(concurrent)),
         verifier: SourceVerifier::new(),
         ids: RandomIds::new(),
+        full: Mutex::default(),
+        unrecorded: Mutex::default(),
     };
     Router::new()
-        .route(PATH, post(exchange))
+        .route(PATH, post(exchange).fallback(not_post))
         .with_state(Arc::new(route))
+}
+
+/// 405 for another method, not to be stored either (ERR-004).
+async fn not_post() -> impl IntoResponse {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(ALLOW, "POST"), (CACHE_CONTROL, "no-store")],
+    )
+}
+
+/// [`Throttled::note`] of an occurrence now.
+fn note(occurrences: &Mutex<Throttled>) -> Option<u64> {
+    occurrences
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .note(Instant::now())
 }
 
 async fn exchange(State(route): State<Arc<TokenRoute>>, request: Request) -> Response {
@@ -123,9 +181,12 @@ impl TokenRoute {
         query: Option<&str>,
         body: &[u8],
     ) -> Result<TokenResponse, TokenError> {
-        let permit = Arc::clone(&self.permits)
-            .try_acquire_owned()
-            .map_err(|_| UNAVAILABLE)?;
+        let permit = Arc::clone(&self.permits).try_acquire_owned().map_err(|_| {
+            if let Some(unlogged) = note(&self.full) {
+                tracing::warn!(unlogged, "no token: as many exchanges run as may at once");
+            }
+            UNAVAILABLE
+        })?;
         let permit = Arc::new(permit);
         let request = parse_exchange_request(headers, query, body)?;
         let issuance = self.issuance.as_ref().ok_or(UNAVAILABLE)?;
@@ -163,6 +224,16 @@ impl TokenRoute {
                 Ok(issued) => return answered(issued),
                 Err(FinalizeError::Authority(err)) if err.is_retry() && !retried => {
                     retried = true;
+                }
+                // No sink, or its backlog is full: every exchange is refused
+                // until an operator acts, so one line names which.
+                Err(FinalizeError::Record(
+                    err @ (IssuanceRecordError::NoSink | IssuanceRecordError::Backlog(_)),
+                )) => {
+                    if let Some(unlogged) = note(&self.unrecorded) {
+                        tracing::error!(unlogged, "no token: {err}");
+                    }
+                    return Err(UNAVAILABLE);
                 }
                 Err(err) => return Err(refused(&err)),
             }
@@ -242,7 +313,41 @@ fn refused(err: &FinalizeError) -> TokenError {
 
 #[cfg(test)]
 mod tests {
-    use super::{issuer_url, signing_input_sha256};
+    use skyoauth_core::finish::FinishRefusal;
+
+    use super::{
+        FinalizeError, IssuanceRecordError, TokenError, UNAVAILABLE, VerifyError, issuer_url,
+        refused, signing_input_sha256, unverified,
+    };
+
+    /// A fault of the server's is never the proof's: `invalid_grant` would
+    /// tell the client to discard a good one.
+    #[test]
+    fn each_failure_has_its_answer() {
+        let store = || sqlx::Error::PoolTimedOut;
+        for err in [
+            FinalizeError::KeyUnavailable,
+            FinalizeError::Record(IssuanceRecordError::NoSink),
+            FinalizeError::Store(store()),
+            FinalizeError::Commit(store()),
+            FinalizeError::Deadline,
+            FinalizeError::Stopped,
+            FinalizeError::Expired,
+        ] {
+            assert_eq!(refused(&err), UNAVAILABLE, "{err}");
+        }
+        assert_eq!(unverified(&VerifyError::from(store())), UNAVAILABLE);
+        for (err, answer) in [
+            (
+                FinalizeError::Finish(FinishRefusal::Target),
+                TokenError::InvalidTarget,
+            ),
+            (FinalizeError::SingleUse, TokenError::InvalidGrant),
+            (FinalizeError::RunUnidentified, TokenError::InvalidGrant),
+        ] {
+            assert_eq!(refused(&err), answer, "{err}");
+        }
+    }
 
     /// Two forms of one proof's signature are one proof to the limit.
     #[test]
@@ -258,6 +363,8 @@ mod tests {
             "https://auth.example",
             "https://auth.example:8443/tenant/",
             "https://[::1]/",
+            "https://[::1]:65535",
+            "https://auth.example/a%20b",
         ] {
             assert_eq!(issuer_url(Some(url.into())).as_deref(), Ok(url));
         }
@@ -268,6 +375,17 @@ mod tests {
             "HTTPS://auth.example",
             "https://",
             "https://:443",
+            "https://auth.example:abc",
+            "https://auth.example:65536",
+            "https://auth.example:",
+            "https://auth.example:0",
+            "https://auth.example:+1",
+            "https://[::1]:",
+            "https://auth.example/a%2",
+            "https://auth.example/%zz",
+            "https://auth.example/<a>",
+            "https://auth.example/\"",
+            "https://auth.example\\a",
             "https://user@auth.example",
             "https://auth.example?",
             "https://auth.example/?a=1",
@@ -277,6 +395,8 @@ mod tests {
         ] {
             assert!(issuer_url(Some(url.into())).is_err(), "{url:?}");
         }
+        let long = format!("https://auth.example/{}", "a".repeat(1004));
+        assert!(issuer_url(Some(long.into())).is_err());
         assert!(issuer_url(None).is_err());
     }
 }

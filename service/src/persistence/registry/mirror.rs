@@ -862,25 +862,26 @@ async fn append_mirror_event(
 /// dropped in the middle of a statement (a stop signal, a timeout) would
 /// otherwise go back to the pool, which pings it and so waits for that
 /// statement to end (as the start checks' guard). Also the guard of the
-/// start's flagged-key count (`count_keyset_versions_by_policy_key`).
-pub(super) struct CloseUnlessKept {
+/// start's flagged-key count (`count_keyset_versions_by_policy_key`), and of
+/// the verifier's read, which a client that leaves drops.
+pub(crate) struct CloseUnlessKept {
     connection: PoolConnection<Postgres>,
     kept: bool,
 }
 
 impl CloseUnlessKept {
-    pub(super) async fn acquire(pool: &PgPool) -> Result<Self, sqlx::Error> {
+    pub(crate) async fn acquire(pool: &PgPool) -> Result<Self, sqlx::Error> {
         Ok(Self {
             connection: pool.acquire().await?,
             kept: false,
         })
     }
 
-    pub(super) fn connection(&mut self) -> &mut PgConnection {
+    pub(crate) fn connection(&mut self) -> &mut PgConnection {
         &mut self.connection
     }
 
-    pub(super) fn keep(&mut self) {
+    pub(crate) fn keep(&mut self) {
         self.kept = true;
     }
 }

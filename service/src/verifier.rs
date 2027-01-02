@@ -1,6 +1,6 @@
 //! The selected-source verifier for `uploaded_jwks` trust sources (T11.7,
 //! T24.1, T24.2): a presented proof is checked against the one source the
-//! caller names, and nothing else. No route calls it yet.
+//! caller names, and nothing else. The token route calls it.
 //!
 //! - **Selection.** [`SourceVerifier::verify`] takes the source's ID. The
 //!   tenant, the keyset, the issuer, the audiences and the algorithms all
@@ -59,6 +59,7 @@ use skyoauth_core::{
     exchange::{KeyVersion, Proof, VerifiedEvidence, VerifiedToken},
     opaque::{Microseconds, Opaque, Revision, Seconds},
 };
+use sqlx::{Connection as _, PgConnection};
 use tokio::sync::OnceCell;
 
 use crate::{
@@ -75,7 +76,7 @@ use crate::{
         PgPool,
         registry::{
             self, AssertionProfile, JsonObject, RegistryError, ReplayMode, SelectedVersion, Status,
-            TrustKeyset, TrustSourceKind, TrustSourceText,
+            TrustKeyset, TrustSourceKind, TrustSourceText, mirror::CloseUnlessKept,
         },
     },
 };
@@ -95,6 +96,13 @@ const CACHED_VERSIONS: usize = 1024;
 
 /// The snapshot the rows are read in.
 const BEGIN_SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+
+/// The read's time bounds on the server, those of the finalize transaction:
+/// the wait for a lock, one statement, and a pause between statements. A
+/// read that passes one is [`VerifyError::Store`].
+const READ_BOUNDS: &str = "SELECT set_config('lock_timeout', '2s', true), \
+     set_config('statement_timeout', '3s', true), \
+     set_config('idle_in_transaction_session_timeout', '3s', true)";
 
 /// Why a proof was not verified. No variant holds a value of the token or
 /// of a key.
@@ -543,8 +551,20 @@ impl SourceVerifier {
 /// The rows the verification of `source_id` reads, in one snapshot; the
 /// source is refused here when it is absent, disabled or of another kind,
 /// before anything else is read.
+///
+/// Cancel-safe: a caller that stops waiting closes the connection, rather
+/// than return it to the pool, which would wait for the statement under way.
 async fn read(pool: &PgPool, source_id: &str) -> Result<Selected, VerifyError> {
-    let mut snapshot = pool.begin_with(BEGIN_SNAPSHOT).await?;
+    let mut guard = CloseUnlessKept::acquire(pool).await?;
+    let selected = read_on(guard.connection(), source_id).await;
+    guard.keep();
+    selected
+}
+
+/// [`read`] on its connection.
+async fn read_on(connection: &mut PgConnection, source_id: &str) -> Result<Selected, VerifyError> {
+    let mut snapshot = connection.begin_with(BEGIN_SNAPSHOT).await?;
+    sqlx::query(READ_BOUNDS).execute(&mut *snapshot).await?;
     let source = registry::read_selected_source(&mut *snapshot, source_id)
         .await?
         .ok_or(VerifyError::UnknownSource)?;

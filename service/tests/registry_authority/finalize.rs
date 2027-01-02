@@ -3,9 +3,10 @@
 //! whose seed it finalizes on.
 
 use std::{
+    cell::RefCell,
     os::unix::fs::PermissionsExt,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Once,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -263,10 +264,37 @@ async fn the_final_clock_is_read_after_the_record_is_written() {
         .unwrap();
     {
         let reads = reads.lock().unwrap();
-        assert_eq!(reads.len(), 2);
+        // The decision's, the finalizer's, and the one after the commit.
+        assert_eq!(reads.len(), 3);
         assert!(reads[1] - reads[0] >= Duration::from_secs(1));
     }
     db.drop().await;
+}
+
+/// The lifetime an answer states is what is left once the commit is
+/// confirmed; a token with none left is not given out, its record kept.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_stated_lifetime_is_what_is_left_after_the_commit() {
+    // The clock of the decision and of the finalizer reads the time; the one
+    // after the commit is `late` seconds on.
+    for (late, left) in [(100, Some(1..=20)), (3600, None)] {
+        let db = Db::seeded().await;
+        let reads = AtomicUsize::new(0);
+        let issuance = issuance(&db, move || {
+            let after = reads.fetch_add(1, Ordering::SeqCst) >= 2;
+            SystemTime::now() + Duration::from_secs(if after { late } else { 0 })
+        })
+        .await;
+        let result = finalize(db.exchange.clone(), issuance, exchange(1), ()).await;
+        match (result, left) {
+            (Ok(issued), Some(left)) => assert!(left.contains(&issued.expires_in)),
+            (Err(FinalizeError::Expired), None) => {}
+            (result, _) => panic!("{late}: {result:?}"),
+        }
+        assert_eq!(records(&db).await, 1);
+        db.drop().await;
+    }
 }
 
 fn set_key(change: &str) -> String {
@@ -532,19 +560,36 @@ async fn a_caller_that_left_before_the_transaction_gets_none() {
     db.drop().await;
 }
 
-/// The log lines of this test's thread, on which the finalize task runs.
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+thread_local! {
+    static LOGGED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
-impl std::io::Write for Log {
+/// Writes to the buffer of the thread that logs.
+struct ThreadLog;
+
+impl std::io::Write for ThreadLog {
     fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(line);
+        LOGGED.with_borrow_mut(|logged| logged.extend_from_slice(line));
         Ok(line.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Logs into each thread's buffer, for the whole test binary. Not a
+/// subscriber of one thread: a callsite first reached on another test's
+/// thread, which has none, can then stay disabled.
+fn capture_logs() {
+    static CAPTURE: Once = Once::new();
+    CAPTURE.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(|| ThreadLog)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+    });
 }
 
 /// Past its limit a proof is refused before anything is written. A refused
@@ -554,13 +599,7 @@ impl std::io::Write for Log {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_proof_exchanged_too_often_is_refused_before_any_write() {
     let db = Db::seeded().await;
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _captured = tracing::subscriber::set_default(subscriber);
+    capture_logs();
     let issuance = standby_issuance(&db, "NULL", SystemTime::now).await;
     for number in 101..=131 {
         let err = refused(&db, &issuance, number).await;
@@ -572,7 +611,8 @@ async fn a_proof_exchanged_too_often_is_refused_before_any_write() {
             .expect_err("no token");
         assert!(matches!(err, FinalizeError::Refused(_)), "{err}");
     }
-    let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    // The finalize task runs on this test's thread.
+    let logged = LOGGED.with_borrow(|logged| String::from_utf8(logged.clone()).unwrap());
     assert_eq!(
         logged.matches("issuer_key.cannot_sign").count(),
         1,

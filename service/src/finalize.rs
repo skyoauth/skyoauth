@@ -169,6 +169,8 @@ pub enum FinalizeError {
     RateLimited { retry_after: Duration },
     /// A GitHub exchange whose claims name no run.
     RunUnidentified,
+    /// The token expired while its record was committed, which it was.
+    Expired,
 }
 
 impl FinalizeError {
@@ -192,6 +194,7 @@ impl FinalizeError {
             Self::Abandoned => "the caller left before a transaction began",
             Self::RateLimited { .. } => "the proof was exchanged too often",
             Self::RunUnidentified => "the claims of a GitHub exchange name no run",
+            Self::Expired => "the token expired before it could be given",
         }
     }
 }
@@ -220,7 +223,8 @@ impl From<sqlx::Error> for FinalizeError {
 pub struct Issued {
     /// The token.
     pub token: SignedToken,
-    /// Its lifetime, `exp` less `iat`, in seconds.
+    /// The whole seconds of its lifetime left after the commit, at least 1
+    /// (RFC 6749, section 5.1: counted from the answer).
     pub expires_in: i64,
     /// Its scopes, as signed.
     pub scopes: Vec<ScopeToken>,
@@ -398,7 +402,7 @@ async fn transact(
     .map_err(FinalizeError::Finish)?;
     let signable = check_signable(permit, &rules).map_err(FinalizeError::Unsignable)?;
     let claims = signable.claims();
-    let expires_in = claims.exp.0 - claims.iat.0;
+    let expires_at = claims.exp.0.saturating_mul(1_000_000);
     let scopes = claims
         .scope
         .iter()
@@ -414,6 +418,13 @@ async fn transact(
         return Err(FinalizeError::Deadline);
     }
     transaction.commit().await.map_err(FinalizeError::Commit)?;
+    // Read anew: the waits above are part of the lifetime already.
+    let expires_in = expires_at
+        .saturating_sub(now(issuance)?.0)
+        .div_euclid(1_000_000);
+    if expires_in < 1 {
+        return Err(FinalizeError::Expired);
+    }
     Ok(Issued {
         token,
         expires_in,

@@ -334,7 +334,6 @@ async fn serve() -> Result<(), String> {
             ),
         ),
     };
-    let exchanges = exchange.as_ref().map(DatabaseConfig::max_connections);
     tracing::info!(database = ?config, "connecting");
     let refused = |err: persistence::StartError| format!("the server refuses to start: {err}");
     let runtime = tokio::select! {
@@ -706,17 +705,13 @@ async fn serve() -> Result<(), String> {
     // Both pools stay open while serving.
     let app = skyoauth_service::app(jwks_pool.clone());
     // Only a token-issuing replica serves the token route.
-    let app = match (&exchange_pool, issuer, exchanges) {
-        (Some(exchange_pool), Some(issuer), Some(concurrent)) => {
+    let app = match (&exchange_pool, issuer) {
+        (Some(exchange_pool), Some(issuer)) => {
             let issuance = signing_key.map(|key| {
                 let clock = Box::new(SystemTime::now);
                 Arc::new(Issuance::new(key, issuer, issuance_bound, clock))
             });
-            app.merge(token_route::router(
-                exchange_pool.clone(),
-                concurrent,
-                issuance,
-            ))
+            app.merge(token_route::router(exchange_pool.clone(), issuance))
         }
         _ => app,
     };
@@ -748,9 +743,15 @@ async fn serve() -> Result<(), String> {
     };
     tokio::join!(local_done, admin_done, sink_done, seal_task.wait());
     jwks_pool.close().await;
-    // Waits for the exchanges whose callers left, each bounded.
-    if let Some(exchange_pool) = exchange_pool {
-        exchange_pool.close().await;
+    // Waits for the exchanges whose callers left: the server bounds the
+    // verifier's read, and a finalize has a deadline. The wait is bounded
+    // here too, so a connection that does not answer cannot hold the stop.
+    if let Some(exchange_pool) = exchange_pool
+        && tokio::time::timeout(Duration::from_secs(10), exchange_pool.close())
+            .await
+            .is_err()
+    {
+        tracing::warn!("the exchange pool did not close in 10 s");
     }
     pool.close().await;
     result

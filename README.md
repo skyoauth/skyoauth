@@ -90,6 +90,13 @@ tokens carry verbatim as `iss`; the server refuses to start without it. Set
 the same value on every token-issuing replica. A replica whose key did not
 load answers 503.
 
+Issuance needs an [audit sink](#audit-sink): every token is recorded for
+delivery to it, and while the instance holds no sink the route answers 503.
+A replica started with no sink, or with a sink configuration it cannot
+build, clears the sink's digest for the whole instance, which **stops
+issuance on every replica** until a start writes a sink again. Give every
+replica the same sink configuration.
+
 A token-issuing replica also connects as a separate **exchange role**, with
 `SKYOAUTH_DATABASE_EXCHANGE_URL` (its pool size is
 `SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS`, default 10), and refuses to
