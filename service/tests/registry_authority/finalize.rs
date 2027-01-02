@@ -281,6 +281,39 @@ async fn an_exchange_that_may_not_be_issued_leaves_nothing() {
     db.drop().await;
 }
 
+/// An assertion that may be used once is refused: nothing is inserted and no
+/// record id is taken.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_single_use_exchange_is_refused_before_any_write() {
+    let db = Db::seeded().await;
+    let issuance = issuance(&db, SystemTime::now).await;
+    run(
+        &db,
+        "UPDATE trust_source SET replay_mode = 'single_use', \
+             assertion_profile = 'on_demand_jwt', revision = revision + 1 \
+         WHERE id = 'src_ci'",
+    )
+    .await;
+    let mut once = exchange(1);
+    once.evidence.source_revision = Revision(2);
+    let err = finalize(db.exchange.clone(), issuance, once)
+        .await
+        .expect_err("no token");
+    assert!(matches!(err, FinalizeError::SingleUse), "{err}");
+    let (records, consumed, revisions, last_id): (i64, i64, i64, Option<i64>) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM issuance_record), \
+             (SELECT count(*) FROM consumed_assertion), \
+             (SELECT count(*) FROM policy_revision), \
+             pg_sequence_last_value(pg_get_serial_sequence('issuance_record', 'id'))",
+    )
+    .fetch_one(&db.owner)
+    .await
+    .unwrap();
+    assert_eq!((records, consumed, revisions, last_id), (0, 0, 0, None));
+    db.drop().await;
+}
+
 /// The final clock is read after the record: a token that has expired by
 /// then is not signed, and its record is rolled back.
 #[tokio::test]
