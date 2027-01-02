@@ -176,8 +176,11 @@ New questions raised by this ADR:
 - **OQ-ADR019-2 — Publishing the private profile.** T20.1 and T20.8 require
   "explicit private token-profile metadata" and published validation rules, but
   not whether the profile is advertised in discovery metadata, a separate
-  document or only the contract (related: OQ-API-8). Open; deferred (lead
-  decision, 2026-11-19).
+  document or only the contract (related: OQ-API-8). **Answered** (M2 decision
+  record): the discovery metadata carries it, as
+  `skyoauth_token_profiles_supported` and
+  `skyoauth_profile_versions_supported`
+  ([public-api section 2](../contracts/public-api.md)).
 
 ## Tests
 

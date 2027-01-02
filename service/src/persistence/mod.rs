@@ -119,10 +119,15 @@ pub use start_checks::{
     check_schema, connect_runtime, is_intended_writer, open_exchange, open_runtime,
 };
 
-use std::time::Duration;
+use std::{
+    sync::{LazyLock, Mutex, PoisonError},
+    time::Duration,
+};
 
 use sqlx::{Postgres, migrate::Migrator, pool::PoolConnection, postgres::PgPoolOptions};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
+
+use crate::http_bounds::Throttled;
 
 /// The longest a connection given back to its pool is tested before it is
 /// dropped. Well above the server's bounds, as the dropped connection frees
@@ -147,8 +152,25 @@ pub(crate) fn release(mut connection: PoolConnection<Postgres>) {
 fn release_in_place(connection: &mut PoolConnection<Postgres>) {
     // Hidden in sqlx's documentation; its version is pinned exactly.
     let returned = connection.return_to_pool();
-    tokio::spawn(timeout(RELEASE_DEADLINE, returned));
+    tokio::spawn(async move {
+        if timeout(RELEASE_DEADLINE, returned).await.is_ok() {
+            return;
+        }
+        let unlogged = TIMED_OUT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .note(Instant::now());
+        if let Some(unlogged) = unlogged {
+            tracing::warn!(
+                unlogged,
+                "a database connection was dropped: its pool's test of it got no reply in time"
+            );
+        }
+    });
 }
+
+/// For the log lines of releases past their deadline.
+static TIMED_OUT: LazyLock<Mutex<Throttled>> = LazyLock::new(Mutex::default);
 
 /// How long a `migrate` run waits for one lock before it fails.
 pub const MIGRATE_LOCK_WAIT: Duration = Duration::from_secs(60);

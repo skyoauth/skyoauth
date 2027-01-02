@@ -88,7 +88,9 @@ proofs of `uploaded_jwks` trust sources only so far. It needs
 `SKYOAUTH_ISSUER_URL`, an `https` URL with no query or fragment, which the
 tokens carry verbatim as `iss`; the server refuses to start without it. Set
 the same value on every token-issuing replica. A replica whose key did not
-load answers 503.
+load answers 503. The same replicas serve the authorization server metadata
+([RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414)) at
+`GET /.well-known/oauth-authorization-server`.
 
 Issuance needs an [audit sink](#audit-sink): every token is recorded for
 delivery to it, and while the instance holds no sink the route answers 503.
