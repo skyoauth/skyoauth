@@ -141,8 +141,7 @@ impl TokenRoute {
             )
             .await
             .map_err(|err| unverified(&err))?;
-        let mut proof_sha256 = [0; 32];
-        proof_sha256.copy_from_slice(digest(&SHA256, request.proof().as_bytes()).as_ref());
+        let proof_signing_input_sha256 = signing_input_sha256(request.proof());
         let mut retried = false;
         loop {
             let exchange = Exchange {
@@ -151,7 +150,7 @@ impl TokenRoute {
                 jti: Opaque::new(self.new_id(IdKind::AccessToken)?.into_bytes()),
                 snapshot_id: self.new_id(IdKind::PolicyRevision)?,
                 skew: i64::try_from(skew.seconds()).map_err(|_| UNAVAILABLE)?,
-                proof_sha256,
+                proof_signing_input_sha256,
             };
             let finalized = finalize(
                 self.pool.clone(),
@@ -176,6 +175,15 @@ impl TokenRoute {
             UNAVAILABLE
         })
     }
+}
+
+/// The SHA-256 of a verified proof's signing input, everything before its
+/// signature ([`Exchange::proof_signing_input_sha256`]).
+fn signing_input_sha256(proof: &str) -> [u8; 32] {
+    let input = proof.rsplit_once('.').map_or(proof, |(input, _)| input);
+    let mut sha256 = [0; 32];
+    sha256.copy_from_slice(digest(&SHA256, input.as_bytes()).as_ref());
+    sha256
 }
 
 fn answered(issued: Issued) -> Result<TokenResponse, TokenError> {
@@ -234,7 +242,15 @@ fn refused(err: &FinalizeError) -> TokenError {
 
 #[cfg(test)]
 mod tests {
-    use super::issuer_url;
+    use super::{issuer_url, signing_input_sha256};
+
+    /// Two forms of one proof's signature are one proof to the limit.
+    #[test]
+    fn a_proof_is_counted_without_its_signature() {
+        let one = signing_input_sha256("eyJhIjoxfQ.eyJiIjoyfQ.c2lnMQ");
+        assert_eq!(one, signing_input_sha256("eyJhIjoxfQ.eyJiIjoyfQ.c2lnMg"));
+        assert_ne!(one, signing_input_sha256("eyJhIjoxfQ.eyJiIjozfQ.c2lnMQ"));
+    }
 
     #[test]
     fn an_issuer_url_is_https_without_query_or_fragment() {
