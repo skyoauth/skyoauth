@@ -6,7 +6,7 @@
 //! is taken, so a client that sends slowly holds none; the request is parsed
 //! ([`crate::oauth_token`]); the proof is verified at the selected source
 //! ([`SourceVerifier`], which takes `uploaded_jwks` sources only); and
-//! [`finalize`] decides, records and signs.
+//! [`finalize`](crate::finalize::finalize) decides, records and signs.
 //!
 //! As many exchanges run at once as the exchange pool has connections; one
 //! past that is 503 at once. The read of the proof's source and the
@@ -33,17 +33,17 @@ use axum::{
         uri::Scheme,
     },
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{any, post},
 };
 use skyoauth_core::{finish::FinishRefusal, opaque::Opaque};
 use sqlx::PgPool;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, oneshot},
-    time::{Instant, timeout},
+    time::{Instant, timeout_at},
 };
 
 use crate::{
-    finalize::{Exchange, FinalizeError, Issuance, Issued, finalize},
+    finalize::{Exchange, FinalizeError, Issuance, Issued, finalize_until},
     http_bounds::Throttled,
     ids::{IdGenerator, IdKind, RandomIds},
     jws::ClockSkew,
@@ -152,6 +152,13 @@ pub fn router(pool: PgPool, issuance: Option<Arc<Issuance>>) -> Router {
         .with_state(Arc::new(route))
 }
 
+/// The router of [`PATH`] on a replica that issues no token: 404, not to be
+/// stored either (ERR-051).
+pub fn unserved() -> Router {
+    let not_served = || async { (StatusCode::NOT_FOUND, [(CACHE_CONTROL, "no-store")]) };
+    Router::new().route(PATH, any(not_served))
+}
+
 /// 405 for another method, not to be stored either (ERR-051).
 async fn not_post() -> impl IntoResponse {
     (
@@ -179,9 +186,10 @@ async fn exchange(State(route): State<Arc<TokenRoute>>, request: Request) -> Res
     }
 }
 
-/// The longest an exchange waits for its verification and transactions,
-/// their connections included. With the body's 10 s it stays inside the
-/// public listener's 30 s for a handler, so the answer is the route's own.
+/// The longest an exchange waits for its verification and to begin its
+/// transaction, their connections included. With the body's 10 s, and the
+/// transaction's own deadline after it, it stays inside the public listener's
+/// 30 s for a handler, so the answer is the route's own.
 const EXCHANGE_BUDGET: Duration = Duration::from_secs(15);
 
 /// 503, to be tried again after a second.
@@ -203,14 +211,7 @@ impl TokenRoute {
         let permit = Arc::new(permit);
         let request = parse_exchange_request(headers, query, body)?;
         let issuance = self.issuance.as_ref().ok_or(UNAVAILABLE)?;
-        // Dropped at the budget, the exchange gives up its wait for a
-        // connection; a transaction already begun goes on, with the permit.
-        timeout(EXCHANGE_BUDGET, self.issue(&request, issuance, &permit))
-            .await
-            .unwrap_or_else(|_| {
-                tracing::warn!("no token: the exchange passed its time budget");
-                Err(UNAVAILABLE)
-            })
+        self.issue(&request, issuance, &permit).await
     }
 
     /// Verifies the request's proof at its source, in a task of its own with
@@ -261,7 +262,15 @@ impl TokenRoute {
         permit: &Arc<OwnedSemaphorePermit>,
     ) -> Result<TokenResponse, TokenError> {
         let skew = ClockSkew::DEFAULT;
-        let verified = self.verified(request, (issuance.clock)(), permit).await?;
+        // Only what comes before the transaction is cut off at the budget:
+        // dropped later, the request would lose a token already recorded.
+        let begin_by = Instant::now() + EXCHANGE_BUDGET;
+        let verified = timeout_at(begin_by, self.verified(request, (issuance.clock)(), permit))
+            .await
+            .map_err(|_| {
+                tracing::warn!("no token: the proof was not verified in time");
+                UNAVAILABLE
+            })??;
         let proof_signing_input_sha256 = signing_input_sha256(request.proof());
         let mut retried = false;
         loop {
@@ -273,7 +282,8 @@ impl TokenRoute {
                 skew: i64::try_from(skew.seconds()).map_err(|_| UNAVAILABLE)?,
                 proof_signing_input_sha256,
             };
-            let finalized = finalize(
+            let finalized = finalize_until(
+                Some(begin_by),
                 self.pool.clone(),
                 Arc::clone(issuance),
                 exchange,
@@ -332,7 +342,7 @@ fn answered(issued: Issued) -> Result<TokenResponse, TokenError> {
 /// The answer for a proof that was not verified.
 fn unverified(err: &VerifyError) -> TokenError {
     match err {
-        VerifyError::Store(_) => {
+        VerifyError::Store(_) | VerifyError::Deadline => {
             tracing::warn!("no token: {err}");
             UNAVAILABLE
         }

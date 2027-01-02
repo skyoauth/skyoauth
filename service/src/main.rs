@@ -713,7 +713,7 @@ async fn serve() -> Result<(), String> {
             });
             app.merge(token_route::router(exchange_pool.clone(), issuance))
         }
-        _ => app,
+        _ => app.merge(token_route::unserved()),
     };
     let http = listen(listener, app, stopped(&stop));
     let (result, local_joined, admin_joined) =

@@ -4,7 +4,10 @@
 
 use std::{
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -290,6 +293,78 @@ async fn a_verification_that_waits_too_long_is_503() {
     db.drop().await;
 }
 
+/// A way to the server of `db` whose open connections can be made to lose
+/// every reply, as on a network path that has died one way.
+async fn lossy_way(db: &Db) -> (SocketAddr, impl Fn() + use<>) {
+    let options = db.exchange.connect_options();
+    let server = (options.get_host().to_owned(), options.get_port());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let open = Arc::new(Mutex::new(Vec::<Arc<AtomicBool>>::new()));
+    let accepted = Arc::clone(&open);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let upstream = TcpStream::connect((server.0.as_str(), server.1))
+                .await
+                .unwrap();
+            let lost = Arc::new(AtomicBool::new(false));
+            accepted.lock().unwrap().push(Arc::clone(&lost));
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = upstream.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+            });
+            tokio::spawn(async move {
+                let mut part = [0; 4096];
+                while let Ok(length @ 1..) = from_server.read(&mut part).await {
+                    if !lost.load(Ordering::SeqCst)
+                        && to_client.write_all(&part[..length]).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let lose = move || {
+        for lost in open.lock().unwrap().iter() {
+            lost.store(true, Ordering::SeqCst);
+        }
+    };
+    (address, lose)
+}
+
+/// A read whose replies stop coming is cut off by the client, its connection
+/// closed, and the next exchange gets a new one.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_verification_with_no_reply_is_503_and_frees_the_pool() {
+    let (db, issuance, key) = seeded().await;
+    let (way, lose) = lossy_way(&db).await;
+    let options = (*db.exchange.connect_options())
+        .clone()
+        .host(&way.ip().to_string())
+        .port(way.port());
+    // No ping at acquire: the reply is lost to the read itself.
+    let one = PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let address = serve(one.clone(), Some(issuance)).await;
+    let form = form(&proof(&key), "grt_direct", "api-1");
+    lose();
+    // Short of the route's 15 s, which would answer and leave the read.
+    let answer = tokio::time::timeout(Duration::from_secs(14), post(address, &form));
+    let (status, _, body) = answer.await.expect("the client bounds the read");
+    assert_eq!(status, 503, "{body}");
+    let (status, _, body) = post(address, &form).await;
+    assert_eq!(status, 200, "{body}");
+    one.close().await;
+    db.drop().await;
+}
+
 /// A wait for a connection ends inside the listener's time for a handler, with
 /// the route's own answer, and frees the permit.
 #[tokio::test]
@@ -315,6 +390,37 @@ async fn a_wait_for_a_connection_is_503_within_the_budget() {
         .expect("the permit is freed while the connection is taken");
     drop(busy);
     assert_eq!(post(address, &form).await.0, 200);
+    one.close().await;
+    db.drop().await;
+}
+
+/// A transaction begun inside the budget is waited for past it: its record
+/// is not left with a token that no one got.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_transaction_begun_in_time_is_answered_past_the_budget() {
+    let (db, issuance, key) = seeded().await;
+    let one = one_connection(&db).await;
+    let address = serve(one.clone(), Some(issuance)).await;
+    let form = form(&proof(&key), "grt_direct", "api-1");
+    // Read by the transaction, not by the verifier.
+    let mut locked = db.owner.begin().await.unwrap();
+    sqlx::query("LOCK TABLE service_grant IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locked)
+        .await
+        .unwrap();
+    let busy = one.acquire().await.unwrap();
+    // The connection comes 1 s inside the budget of 15 s, and the
+    // transaction's wait for the lock, 2 s at most, ends 0.5 s past it.
+    let released = async {
+        tokio::time::sleep(Duration::from_secs(14)).await;
+        drop(busy);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        locked.rollback().await.unwrap();
+    };
+    let ((status, _, body), ()) = tokio::join!(post(address, &form), released);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(records(&db).await, 1);
     one.close().await;
     db.drop().await;
 }

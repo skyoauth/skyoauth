@@ -164,6 +164,8 @@ pub enum FinalizeError {
     Stopped,
     /// The caller stopped waiting before a transaction began.
     Abandoned,
+    /// No transaction was begun in the time its caller had for one.
+    Late,
     /// The proof was exchanged too often; one is admitted again after
     /// `retry_after`.
     RateLimited { retry_after: Duration },
@@ -192,6 +194,7 @@ impl FinalizeError {
             Self::Deadline => "the finalize transaction passed its deadline",
             Self::Stopped => "the finalize transaction was stopped",
             Self::Abandoned => "the caller left before a transaction began",
+            Self::Late => "no transaction was begun in time",
             Self::RateLimited { .. } => "the proof was exchanged too often",
             Self::RunUnidentified => "the claims of a GitHub exchange name no run",
             Self::Expired => "the token expired before it could be given",
@@ -253,10 +256,23 @@ pub async fn finalize<H: Send + 'static>(
     exchange: Exchange,
     held: H,
 ) -> Result<Issued, FinalizeError> {
+    finalize_until(None, pool, issuance, exchange, held).await
+}
+
+/// [`finalize`], with no transaction begun after `begin_by`
+/// ([`FinalizeError::Late`]). One begun before it runs to its own deadline,
+/// so a caller that bounds its wait does not drop a token already recorded.
+pub(crate) async fn finalize_until<H: Send + 'static>(
+    begin_by: Option<Instant>,
+    pool: PgPool,
+    issuance: Arc<Issuance>,
+    exchange: Exchange,
+    held: H,
+) -> Result<Issued, FinalizeError> {
     let (reply, answer) = oneshot::channel();
     tokio::spawn(async move {
         let mut reply = reply;
-        let result = bounded(&pool, &issuance, exchange, &mut reply).await;
+        let result = bounded(&pool, &issuance, exchange, begin_by, &mut reply).await;
         drop(held);
         // A caller that left gets nothing.
         let _ = reply.send(result);
@@ -266,19 +282,30 @@ pub async fn finalize<H: Send + 'static>(
 
 /// The transaction on one connection of `pool`, under the client's deadline.
 /// A connection cut off by it is closed: it may be in the middle of a
-/// statement. None begins once `reply` shows the caller left, which also
-/// ends the wait for a connection.
+/// statement. None begins once `reply` shows the caller left or `begin_by`
+/// has passed, which also ends the wait for a connection.
 async fn bounded(
     pool: &PgPool,
     issuance: &Issuance,
     exchange: Exchange,
+    begin_by: Option<Instant>,
     reply: &mut oneshot::Sender<Result<Issued, FinalizeError>>,
 ) -> Result<Issued, FinalizeError> {
+    let acquire = async {
+        match begin_by {
+            Some(by) => before(by, pool.acquire()).await,
+            None => Some(pool.acquire().await),
+        }
+    };
     let mut connection = tokio::select! {
         biased;
         () = reply.closed() => return Err(FinalizeError::Abandoned),
-        connection = pool.acquire() => connection?,
+        connection = acquire => connection.ok_or(FinalizeError::Late)??,
     };
+    // It may have left while the connection was taken.
+    if reply.is_closed() {
+        return Err(FinalizeError::Abandoned);
+    }
     let deadline = Instant::now() + FINALIZE_DEADLINE;
     let finished = before(
         deadline,

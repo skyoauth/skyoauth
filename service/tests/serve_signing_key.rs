@@ -121,8 +121,8 @@ fn a_signing_key_directory_without_an_issuer_url_refuses_the_start() {
     }
 }
 
-/// The status line of the answer to an empty `POST /oauth/token` of the
-/// server whose output is `lines`.
+/// The answer to an empty `POST /oauth/token` of the server whose output is
+/// `lines`.
 fn empty_exchange(lines: &str) -> String {
     let (_, rest) = lines
         .lines()
@@ -138,7 +138,7 @@ fn empty_exchange(lines: &str) -> String {
         .unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
-    response.lines().next().unwrap().to_owned()
+    response
 }
 
 /// Only a token-issuing replica serves the token route.
@@ -151,10 +151,14 @@ async fn only_a_token_issuing_replica_serves_the_token_route() {
     let mut command = server_command(Some(&runtime.url));
     command.env(DIR_VAR, &dir.0).env(EXCHANGE_VAR, &exchange);
     let (server, lines) = spawn_until_listening(command);
-    assert_eq!(empty_exchange(&lines), "HTTP/1.1 400 Bad Request");
+    let answer = empty_exchange(&lines);
+    assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+    assert!(answer.contains("cache-control: no-store"), "{answer}");
     drop(server);
     let (_server, lines) = spawn_until_listening(server_command(Some(&runtime.url)));
-    assert_eq!(empty_exchange(&lines), "HTTP/1.1 404 Not Found");
+    let answer = empty_exchange(&lines);
+    assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+    assert!(answer.contains("cache-control: no-store"), "{answer}");
     runtime.drop().await;
 }
 

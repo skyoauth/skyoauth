@@ -50,7 +50,7 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{Arc, Mutex, PoisonError},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use serde_json::Value;
@@ -60,7 +60,7 @@ use skyoauth_core::{
     opaque::{Microseconds, Opaque, Revision, Seconds},
 };
 use sqlx::{Connection as _, PgConnection, Postgres, pool::PoolConnection};
-use tokio::sync::OnceCell;
+use tokio::{sync::OnceCell, time::timeout};
 
 use crate::{
     jwk::{
@@ -104,6 +104,12 @@ const READ_BOUNDS: &str = "SELECT set_config('lock_timeout', '2s', true), \
      set_config('statement_timeout', '3s', true), \
      set_config('idle_in_transaction_session_timeout', '3s', true)";
 
+/// The client's deadline for the read, for replies that stop coming, which
+/// the server's bounds cannot end. It is well above them: a connection that
+/// passes it is closed, which frees its place in the pool, so it must not cut
+/// off a read that the server still works on.
+const READ_DEADLINE: Duration = Duration::from_secs(10);
+
 /// Why a proof was not verified. No variant holds a value of the token or
 /// of a key.
 #[derive(Debug)]
@@ -126,6 +132,8 @@ pub enum VerifyError {
     Proof(JwsError),
     /// The store could not be read.
     Store(RegistryError),
+    /// The read passed the client's deadline.
+    Deadline,
     /// A stored row breaks the rules it was written under: an active
     /// version's keys do not parse, or the parent keyset is missing.
     StoredData,
@@ -143,6 +151,7 @@ impl fmt::Display for VerifyError {
             Self::ConflictingKeys => f.write_str("the keyset's active versions conflict"),
             Self::Proof(err) => write!(f, "the proof was refused: {err}"),
             Self::Store(err) => write!(f, "the trust source could not be read: {err}"),
+            Self::Deadline => f.write_str("the trust source was not read in time"),
             Self::StoredData => f.write_str("the stored keyset could not be read"),
         }
     }
@@ -477,7 +486,15 @@ impl SourceVerifier {
         } = {
             // Given back before any key is parsed.
             let mut connection = acquire.await?;
-            read(&mut connection, source_id).await?
+            let finished = timeout(READ_DEADLINE, read(&mut connection, source_id)).await;
+            match finished {
+                Ok(selected) => selected?,
+                Err(_) => {
+                    // It may be in the middle of a statement.
+                    connection.close_on_drop();
+                    return Err(VerifyError::Deadline);
+                }
+            }
         };
         let max_lifetime = max_lifetime(&proof_bounds)?;
         if keyset.status != Status::Enabled {
