@@ -375,16 +375,15 @@ async fn exchange_past_a_lost_release(nth: usize) {
         .clone()
         .hostaddr(way.ip())
         .port(way.port());
+    let armed = Arc::new(AtomicBool::new(false));
     let releases = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&releases);
+    let (counting, counted) = (Arc::clone(&armed), Arc::clone(&releases));
     let lose = Arc::new(lose);
     let one = PgPoolOptions::new()
         .max_connections(1)
         .after_release(move |_, _| {
-            let left = counted.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            });
-            if left == Ok(1) {
+            if counting.load(Ordering::SeqCst) && counted.fetch_add(1, Ordering::SeqCst) + 1 == nth
+            {
                 lose();
             }
             Box::pin(async { Ok(true) })
@@ -394,14 +393,14 @@ async fn exchange_past_a_lost_release(nth: usize) {
         .unwrap();
     // The release of the connection that opened the pool is not counted.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    releases.store(nth, Ordering::SeqCst);
+    armed.store(true, Ordering::SeqCst);
     let address = serve(one.clone(), Some(issuance)).await;
     let form = form(&proof(&key), "grt_direct", "api-1");
     for _ in 0..2 {
         let (status, _, body) = post(address, &form).await;
         assert_eq!(status, 200, "{body}");
     }
-    assert_eq!(releases.load(Ordering::SeqCst), 0);
+    assert!(releases.load(Ordering::SeqCst) >= nth);
     one.close().await;
     db.drop().await;
 }
