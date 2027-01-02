@@ -491,8 +491,8 @@ after a confirmed commit, within the client's 4 s deadline (conditions 11's
 first two parts). It retries nothing; the route that calls it bounds the
 retries. Its signing audiences are the enabled resource servers that allow
 `wif`, read in the transaction, independently of the permit. The registry's
-writers of an issuer key hold the instance key exclusive; the database
-enforces that only from migration 0025, which comes before the route.
+writers of an issuer key hold the instance key exclusive, and the database
+refuses a write without it (migration `0025`).
 
 **Conditions of the route that calls the finalize core** (lead):
 

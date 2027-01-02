@@ -1075,7 +1075,12 @@ async fn every_table_of_the_finalize_transaction_is_guarded() {
     .unwrap();
     // The thirteen the read takes rows of, and `policy_revision`.
     assert!(tables.len() >= 14, "{tables:?}");
-    for table in &tables {
+    // `crate::finalize` reads the loaded key's row as well.
+    for table in tables
+        .iter()
+        .map(String::as_str)
+        .chain(["issuer_key_version"])
+    {
         let triggers: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_trigger WHERE tgrelid = $1::regclass \
              AND tgenabled = 'A' AND tgname IN ($1 || '_authority_key', $1 || '_authority_lock')",
@@ -1107,9 +1112,32 @@ async fn a_write_without_its_key_is_refused() {
     const OTHER: &str = "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_b'))";
     const SHARED: &str = "SELECT pg_advisory_xact_lock_shared(1397446996, hashtext('ten_a'))";
     const INSTANCE: &str = "SELECT pg_advisory_xact_lock(1397446985, 0)";
+    const SHARED_INSTANCE: &str = "SELECT pg_advisory_xact_lock_shared(1397446985, 0)";
     const NEW_TENANT: &str = "INSERT INTO tenant VALUES ('ten_c', 'c', 'ns_c', 'enabled')";
     const ITS_OWN: &str = "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_c'))";
+    const NEW_KEY: &str = "INSERT INTO issuer_key_version (kid, algorithm, public_key, \
+         signing_key_reference, published_at, activate_after, signing_state, status, revision) \
+         VALUES ('ikey_new', 'ES256', '\\x02', 'new.pem', now() - interval '2 days', \
+             now() - interval '1 day', 'standby', 'enabled', 1)";
+    const KEY: &str = "UPDATE issuer_key_version SET status = 'disabled', \
+         revision = revision + 1 WHERE kid = 'ikey_old'";
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        NEW_KEY
+            .replace("ikey_new", "ikey_old")
+            .replace("\\x02", "\\x01"),
+    ))
+    .execute(&db.owner)
+    .await
+    .unwrap();
     for (held, write, allowed) in [
+        (None, NEW_KEY, false),
+        (Some(OWN), NEW_KEY, false),
+        (Some(SHARED_INSTANCE), NEW_KEY, false),
+        (Some(INSTANCE), NEW_KEY, true),
+        (None, KEY, false),
+        (Some(OWN), KEY, false),
+        (Some(SHARED_INSTANCE), KEY, false),
+        (Some(INSTANCE), KEY, true),
         (None, NEW_TENANT, false),
         (Some(ITS_OWN), NEW_TENANT, false),
         (Some(INSTANCE), NEW_TENANT, true),
@@ -1410,9 +1438,8 @@ async fn a_stale_decision_and_an_altered_row_are_refused() {
 /// The files of `service/src` with a statement that writes a table of the
 /// authority. A new one takes the key of what it writes
 /// (`lock_authority_write`) before its first row lock, and a test drives it
-/// as the runtime role, which `0021` refuses without the key.
-/// `issuer_key_version` has no such trigger yet: its writes take the key in
-/// `admin/issuer_key.rs`, which `tests/admin_issuer_key.rs` checks.
+/// as the runtime role, which `0021` refuses without the key (`0025` for
+/// `issuer_key_version`, whose writes take it in `admin/issuer_key.rs`).
 #[test]
 fn the_files_that_write_the_authority_are_reviewed() {
     const REVIEWED: [&str; 8] = [
@@ -1479,8 +1506,7 @@ fn the_files_that_write_the_authority_are_reviewed() {
 }
 
 /// The issuer key's writers are called only by the admin operations, which
-/// take the instance's authority key first: no trigger enforces it on
-/// `issuer_key_version` yet.
+/// take the instance's authority key first, as `0025`'s trigger requires.
 #[test]
 fn only_the_admin_operations_call_the_issuer_key_writers() {
     const WRITERS: [&str; 3] = [

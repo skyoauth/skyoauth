@@ -125,11 +125,8 @@ locks and locks no row:
   one: the write then answers 503, which is accepted, as it changes nothing.
 
 The exchange role needs no `UPDATE` privilege. Migration `0021` enforces the
-writers' side with triggers (migrations README, "What 0021 adds"). For
-issuer keys that side is not enforced yet: it holds once every admin replica
-runs the release whose key writes take the instance key, and the database
-enforces it only with the guard of `issuer_key_version`, a later migration
-(`0025`).
+writers' side with triggers (migrations README, "What 0021 adds"), and
+`0025` puts the same ones on `issuer_key_version` ("What 0025 adds").
 
 What this costs, accepted:
 

@@ -16,9 +16,9 @@
 //! 2. the core's decision on it ([`decide_exchange`]);
 //! 3. the row of the loaded key: it must still be the active, enabled key,
 //!    in its validity ([`FinalizeError::KeyUnavailable`] otherwise, with an
-//!    alert). The registry's writers of a key hold the instance key
-//!    exclusive, so such a write does not land before the commit; the
-//!    database enforces that only from migration 0025;
+//!    alert). A write of a key holds the instance key exclusive, which
+//!    migration `0025` enforces, so the row does not change before the
+//!    commit;
 //! 4. the policy snapshot ([`resolve_policy_revision`]);
 //! 5. the issuance record ([`record_issuance`]), with the digest of the
 //!    signing input the token will have;
