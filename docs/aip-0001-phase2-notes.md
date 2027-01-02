@@ -184,3 +184,4 @@ Nothing was built. Not checked: hosted-runner feasibility of the Envoy/k3s leg, 
 - #692 (7b key cache) under review. Follow-up (not M2): IdPs whose JWKS RSA keys omit alg (e.g. Microsoft Entra) get no usable key; revisit with the source's algorithm list.
 - #691 merged (A38/A23 follow-ups; A26 helper cleanup next batch).
 - #690 merged (SealTask shutdown fix). #692 fixes in progress (M1/M2/L1-L4/L6); L5 and 503 mapping go to 7c.
+- #692 merged (7b key cache). Carried to 7c: per-source flight/permits across revisions; Refused vs Unavailable on the wire; degraded signal/alert; issuer-path [ ] lowercase escapes; alg-less RSA limit in contract; public roots (webpki-roots awaits owner).
