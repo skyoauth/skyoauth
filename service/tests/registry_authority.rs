@@ -1112,6 +1112,7 @@ async fn a_write_without_its_key_is_refused() {
     const OTHER: &str = "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_b'))";
     const SHARED: &str = "SELECT pg_advisory_xact_lock_shared(1397446996, hashtext('ten_a'))";
     const INSTANCE: &str = "SELECT pg_advisory_xact_lock(1397446985, 0)";
+    const SHARED_INSTANCE: &str = "SELECT pg_advisory_xact_lock_shared(1397446985, 0)";
     const NEW_TENANT: &str = "INSERT INTO tenant VALUES ('ten_c', 'c', 'ns_c', 'enabled')";
     const ITS_OWN: &str = "SELECT pg_advisory_xact_lock(1397446996, hashtext('ten_c'))";
     const NEW_KEY: &str = "INSERT INTO issuer_key_version (kid, algorithm, public_key, \
@@ -1131,9 +1132,11 @@ async fn a_write_without_its_key_is_refused() {
     for (held, write, allowed) in [
         (None, NEW_KEY, false),
         (Some(OWN), NEW_KEY, false),
+        (Some(SHARED_INSTANCE), NEW_KEY, false),
         (Some(INSTANCE), NEW_KEY, true),
         (None, KEY, false),
         (Some(OWN), KEY, false),
+        (Some(SHARED_INSTANCE), KEY, false),
         (Some(INSTANCE), KEY, true),
         (None, NEW_TENANT, false),
         (Some(ITS_OWN), NEW_TENANT, false),
