@@ -67,11 +67,14 @@ use tokio::{
 use crate::{
     http_bounds::Throttled,
     jwk::Algorithm,
-    persistence::registry::{
-        AuthorityError, AuthorityKeys, FINALIZE_DEADLINE, GithubRun, IssuanceBound,
-        IssuanceRecordError, MAX_ENVELOPE_INTEGER, NewIssuanceRecord, PolicyRevisionError,
-        UploadedKey, issuer_key_may_sign, read_authority, read_wif_audiences, record_issuance,
-        resolve_policy_revision,
+    persistence::{
+        self,
+        registry::{
+            AuthorityError, AuthorityKeys, FINALIZE_DEADLINE, GithubRun, IssuanceBound,
+            IssuanceRecordError, MAX_ENVELOPE_INTEGER, NewIssuanceRecord, PolicyRevisionError,
+            UploadedKey, issuer_key_may_sign, read_authority, read_wif_audiences, record_issuance,
+            resolve_policy_revision,
+        },
     },
     reexchange_limit::ReexchangeLimit,
     signer::{EncodeError, SignError, SignedToken, SigningKey},
@@ -293,7 +296,7 @@ async fn bounded(
 ) -> Result<Issued, FinalizeError> {
     let acquire = async {
         match begin_by {
-            Some(by) => before(by, pool.acquire()).await,
+            Some(by) => timeout_at(by, pool.acquire()).await.ok(),
             None => Some(pool.acquire().await),
         }
     };
@@ -302,9 +305,18 @@ async fn bounded(
         () = reply.closed() => return Err(FinalizeError::Abandoned),
         connection = acquire => connection.ok_or(FinalizeError::Late)??,
     };
-    // It may have left while the connection was taken.
-    if reply.is_closed() {
-        return Err(FinalizeError::Abandoned);
+    // The caller may have left, or `begin_by` passed, while the connection
+    // was taken; one not used is given back like one that was.
+    let unused = if reply.is_closed() {
+        Some(FinalizeError::Abandoned)
+    } else if begin_by.is_some_and(|by| Instant::now() >= by) {
+        Some(FinalizeError::Late)
+    } else {
+        None
+    };
+    if let Some(error) = unused {
+        persistence::release(connection);
+        return Err(error);
     }
     let deadline = Instant::now() + FINALIZE_DEADLINE;
     let finished = before(
@@ -312,10 +324,17 @@ async fn bounded(
         transact(&mut connection, issuance, exchange, deadline),
     )
     .await;
-    finished.unwrap_or_else(|| {
-        connection.close_on_drop();
-        Err(FinalizeError::Deadline)
-    })
+    match finished {
+        Some(result) => {
+            // The answer does not wait for the pool's test of the connection.
+            persistence::release(connection);
+            result
+        }
+        None => {
+            connection.close_on_drop();
+            Err(FinalizeError::Deadline)
+        }
+    }
 }
 
 /// What `work` gave, if it finished before `deadline`. The clock is read
