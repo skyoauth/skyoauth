@@ -855,11 +855,11 @@ mod tests {
                 }
             }
             assert_eq!(seen.len(), 20 * IdKind::ALL.len());
-            // 55,000 bits (20 of each of the 22 kinds): half are ones, give
-            // or take far fewer than the 2,750 (23 standard deviations) the
+            // 60,000 bits (20 of each of the 24 kinds): half are ones, give
+            // or take far fewer than the 3,000 (24 standard deviations) the
             // bounds allow.
-            assert_eq!(bits, 20 * 22 * 125);
-            assert_eq!(IdKind::ALL.len(), 22);
+            assert_eq!(bits, 20 * 24 * 125);
+            assert_eq!(IdKind::ALL.len(), 24);
             assert!(
                 (bits * 45 / 100..=bits * 55 / 100).contains(&ones),
                 "{ones} of {bits} bits are ones"
