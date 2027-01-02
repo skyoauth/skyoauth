@@ -6,7 +6,7 @@
 
 use super::{
     selection_fixture::DIRECTIONS,
-    token_fixture::{Exchange, JOB_A, Request, audience, proof},
+    token_fixture::{Exchange, JOB_A, Request, audience, proof, selector},
 };
 
 #[tokio::test]
@@ -38,7 +38,9 @@ async fn a29_neg_one_tenants_source_with_the_others_grant_issues_nothing() {
             } else {
                 Request::direct(&proof, side, grant)
             };
-            let crossed = own.clone().with("skyoauth_grant_id", other.id(grant));
+            let crossed = own
+                .clone()
+                .with("skyoauth_grant_id", selector(other, grant));
             for (case, request) in [
                 ("the other's grant", crossed.clone()),
                 (
@@ -47,7 +49,8 @@ async fn a29_neg_one_tenants_source_with_the_others_grant_issues_nothing() {
                 ),
                 (
                     "the other's source",
-                    own.clone().with("skyoauth_trust_source", other.id("src")),
+                    own.clone()
+                        .with("skyoauth_trust_source", selector(other, "src")),
                 ),
             ] {
                 let case = format!("{} {grant}: {case}", side.tenant);

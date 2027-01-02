@@ -5,11 +5,14 @@
 //! exchange `uploaded_jwks` reusable proofs. Not a scenario: it holds no
 //! test.
 //!
-//! `SKYOAUTH_SERVICE_BIN` names the built server ([`service_bin`]); it must
+//! The server is started as `security::a48_server_start` starts it
+//! ([`launch`]): `SKYOAUTH_SERVICE_BIN` names the built binary; it must
 //! be set, so a test fails, never skips, without it. The database state a
 //! running replica needs and no route writes is set by the owner's pool: the
 //! active issuer key before the start, the audit sink digest after it, and
 //! the records through the bare registry writers.
+//!
+//! The source and grant IDs are the service's generated ones ([`selector`]).
 //!
 //! Both tenants have the same object graph, their sources the same issuer,
 //! audience and key, so only the tenant tells their records apart. Every ID
@@ -29,16 +32,10 @@
 //!   no default scopes).
 
 use std::{
-    collections::HashMap,
     ffi::OsString,
     fs,
-    io::{BufRead as _, BufReader},
-    process::{Command, Stdio},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc,
-    },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use aws_lc_rs::{
@@ -51,6 +48,7 @@ use skyoauth_scenarios::{
     jws::{b64url, b64url_decode},
     pg::{TestDb, login_url},
 };
+use skyoauth_service::ids::{IdGenerator as _, IdKind, test_support::SequentialIds};
 use skyoauth_service::persistence::{
     self, PgPool,
     registry::{
@@ -66,7 +64,7 @@ use tokio::{
 };
 
 use super::{
-    a48_server_start::{Server, service_bin},
+    a48_server_start::{Server, launch},
     selection_fixture::{A, B, Side},
     tls_fixture::{DEFAULT_BUNDLES, PrivateDir, listener_variables},
 };
@@ -142,8 +140,8 @@ impl Request {
             ("grant_type", grant_type.into()),
             (names[0], proof.into()),
             (names[1], JWT.into()),
-            ("skyoauth_trust_source", side.id("src")),
-            ("skyoauth_grant_id", side.id(grant)),
+            ("skyoauth_trust_source", selector(side, "src")),
+            ("skyoauth_grant_id", selector(side, grant)),
             ("audience", audience(side, "rs_1")),
         ])
     }
@@ -173,6 +171,34 @@ impl Request {
             .extend_pairs(&self.0)
             .finish()
     }
+}
+
+/// The source and the grants, whose IDs a request names: each has the ID the
+/// service's generator gives it (API-011), the same on every run.
+const SELECTORS: [(IdKind, &str); 9] = [
+    (IdKind::TrustSource, "src"),
+    (IdKind::ServiceGrant, "grt_direct"),
+    (IdKind::ServiceGrant, "grt_svc1"),
+    (IdKind::ServiceGrant, "grt_svc2"),
+    (IdKind::ServiceGrant, "grt_b_svc1"),
+    (IdKind::ServiceGrant, "grt_nodef"),
+    // Created by single tests.
+    (IdKind::ServiceGrant, "grt_both"),
+    (IdKind::ServiceGrant, "grt_match"),
+    (IdKind::ServiceGrant, "grt_multi"),
+];
+
+/// The generated ID of the source or grant `base` of `side`.
+pub(super) fn selector(side: Side, base: &str) -> String {
+    let at = SELECTORS.iter().position(|(_, other)| *other == base);
+    let at = at.unwrap_or_else(|| panic!("{base} has no generated ID"));
+    let ids = SequentialIds::with_seed(if side.tenant == A.tenant { 1 } else { 2 });
+    // Every earlier one is drawn too: each draw moves its kind's counter.
+    let mut id = String::new();
+    for (kind, _) in &SELECTORS[..=at] {
+        id = ids.new_id(*kind).unwrap();
+    }
+    id
 }
 
 /// The audience URI of resource server `base` of `side`.
@@ -278,53 +304,13 @@ async fn activate(pool: &PgPool, spki: &[u8]) {
         .unwrap();
 }
 
-/// Starts the server with `variables` and no other environment: the server
-/// and the public listener's address, once both listeners listen.
-fn start(variables: &HashMap<&'static str, OsString>) -> (Server, String) {
-    let mut command = Command::new(service_bin());
-    command
-        .env_clear()
-        .envs(variables)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut server = Server(command.spawn().expect("the server starts"));
-    let output = server.0.stdout.take().expect("the piped log");
-    let (line, lines) = mpsc::channel();
-    // Reads to the end, so that the server never blocks on a full pipe.
-    std::thread::spawn(move || {
-        for read in BufReader::new(output).lines() {
-            let Ok(read) = read else { break };
-            let _ = line.send(read);
-        }
-    });
-    let deadline = Instant::now() + GUARD;
-    let mut log = Vec::new();
-    let (mut public, mut admin) = (None, false);
-    while public.is_none() || !admin {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let read = match lines.recv_timeout(left) {
-            Ok(read) if !left.is_zero() => read,
-            _ => panic!("the server did not listen: {log:#?}"),
-        };
-        if read.contains("admin listener listening") {
-            admin = true;
-        } else if read.contains(" listening addr=") {
-            let address = read.split("addr=").nth(1).unwrap();
-            public = Some(address.split_whitespace().next().unwrap().to_owned());
-        }
-        log.push(read);
-    }
-    (server, public.unwrap())
-}
-
 impl Exchange {
     /// A replica that issues, with both tenants of the module docs.
     pub(super) async fn start() -> Self {
         let mut db = TestDb::create().await;
         let pool = db.pool().await;
         let runtime_url = db.runtime_login_url().await;
-        let runtime_role = db.runtime_role().await;
+        let runtime_role = db.runtime_role_name();
         let (exchange_login, login_pool) = db.create_login_role(&[], 1).await;
         let password = "0123456789abcdef";
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -368,9 +354,10 @@ impl Exchange {
             ("RUST_LOG", OsString::from("info")),
             ("NO_COLOR", OsString::from("1")),
         ]);
-        let (server, address) = tokio::task::spawn_blocking(move || start(&variables))
+        let (server, address, _) = tokio::task::spawn_blocking(move || launch(&variables, true))
             .await
             .unwrap();
+        let address = address.expect("the public listener");
         // The start wrote the instance's policy row.
         let sinks = sqlx::query(
             "UPDATE instance_security_policy SET audit_sink_config_digest = sha256('sink')",
@@ -479,7 +466,7 @@ pub(super) async fn create_binding(
             id: side.id(base),
             tenant_id: side.tenant.into(),
             name: base.replace('_', "-"),
-            trust_source_id: side.id("src"),
+            trust_source_id: selector(side, "src"),
             profile: BindingProfile::GenericProduction,
             claim_match_policy: [("sub".to_string(), sub.to_string())].into(),
             workload_principal_id: side.id(actor),
@@ -503,7 +490,7 @@ pub(super) async fn create_grant(
     registry::test_support::create_service_grant(
         pool,
         &NewServiceGrant {
-            id: side.id(base),
+            id: selector(side, base),
             tenant_id: side.tenant.into(),
             name: base.replace('_', "-"),
             actor_principal_id: side.id(actor),
@@ -626,7 +613,7 @@ async fn seed(pool: &PgPool, side: Side) {
     write::create_trust_source(
         pool,
         &NewTrustSource {
-            id: side.id("src"),
+            id: selector(side, "src"),
             tenant_id: side.tenant.into(),
             name: "jobs".into(),
             kind: TrustSourceKind::UploadedJwks,

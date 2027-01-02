@@ -16,7 +16,9 @@ use skyoauth_service::persistence::registry::{
 
 use super::{
     selection_fixture::{A, DIRECTIONS, Side},
-    token_fixture::{ACCESS_TOKEN, Exchange, JOB_A, JOB_B, Request, audience, proof},
+    token_fixture::{
+        ACCESS_TOKEN, Exchange, JOB_A, JOB_B, Request, audience, create_grant, proof, selector,
+    },
 };
 
 fn direct(side: Side, grant: &str) -> Request {
@@ -91,7 +93,7 @@ async fn server_scopes(exchange: &Exchange, side: Side, scopes: &[&str]) {
 }
 
 async fn disable_grant(exchange: &Exchange, side: Side, grant: &str) {
-    let (pool, id) = (&exchange.pool, side.id(grant));
+    let (pool, id) = (&exchange.pool, selector(side, grant));
     let current = registry::get_service_grant(pool, side.tenant, &id)
         .await
         .unwrap();
@@ -186,17 +188,38 @@ async fn a26_neg_refused_scopes_are_invalid_scope_and_issue_nothing() {
             reply.assert_refused("invalid_scope", &case);
         }
     }
+    // A grant defaulting to both: issued whole while the ceiling holds both.
+    create_grant(
+        &exchange.pool,
+        A,
+        "grt_both",
+        ("wld_a", None),
+        &["bnd_a"],
+        (&["read", "write"], Some(&["read", "write"])),
+    )
+    .await;
+    let reply = exchange.post(&direct(A, "grt_both")).await;
+    assert_eq!(reply.claims("both defaults")["scope"], "read write");
+
     // A ceiling narrowed below the stored defaults: omission is refused,
     // not answered with what remains; what remains issues when asked for.
     assignment(&exchange, A, &["write"], Status::Enabled).await;
     for (case, request) in [
         ("direct", direct(A, "grt_direct")),
         ("delegation", delegation(A)),
+        ("one default of two left", direct(A, "grt_both")),
     ] {
         let reply = exchange.post(&request).await;
         reply.assert_refused("invalid_scope", case);
     }
-    assert_eq!(exchange.issued().await, 0);
+    assert_eq!(exchange.issued().await, 1);
+    let reply = exchange
+        .post(&direct(A, "grt_both").with("scope", "write"))
+        .await;
+    assert_eq!(
+        reply.claims("the default left, asked for")["scope"],
+        "write"
+    );
     let control = direct(A, "grt_direct").with("scope", "write");
     exchange
         .post(&control)
@@ -307,8 +330,22 @@ async fn a26_neg_an_earlier_error_answers_before_the_scope() {
             "invalid_request",
         ),
         (
+            "an unknown parameter and the other tenant's grant",
+            bad()
+                .with("skyoauth_unknown", "1")
+                .with("skyoauth_grant_id", selector(other, "grt_direct")),
+            "invalid_request",
+        ),
+        (
+            "an unknown parameter and an audience outside the grant",
+            bad()
+                .with("skyoauth_unknown", "1")
+                .with("audience", outside()),
+            "invalid_request",
+        ),
+        (
             "the other tenant's grant",
-            bad().with("skyoauth_grant_id", other.id("grt_direct")),
+            bad().with("skyoauth_grant_id", selector(other, "grt_direct")),
             "invalid_grant",
         ),
         (

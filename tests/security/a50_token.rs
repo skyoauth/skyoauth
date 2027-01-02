@@ -6,11 +6,12 @@
 //! an eligible match the answer is `invalid_grant`. The audit record of an
 //! issuance is its issuance record (docs/proposals/issuance-log.md).
 
-use skyoauth_service::persistence::registry::Status;
+use serde_json::{Value, json};
+use skyoauth_service::persistence::registry::{self, PrincipalBindingChanges, Status};
 
 use super::{
     selection_fixture::{DIRECTIONS, Side},
-    token_fixture::{Exchange, JOB_A, Request, create_binding, create_grant, proof},
+    token_fixture::{Exchange, JOB_A, Request, create_binding, create_grant, proof, selector},
 };
 
 /// Subjects no binding of the fixture names.
@@ -55,6 +56,47 @@ async fn add_matching(exchange: &Exchange, side: Side) {
     }
 }
 
+/// Renames `side`'s `bnd_m1`, which moves its revision and changes nothing
+/// it matches: the new revision.
+async fn rename_selected(exchange: &Exchange, side: Side) -> i64 {
+    let (pool, id) = (&exchange.pool, side.id("bnd_m1"));
+    let current = registry::get_principal_binding(pool, side.tenant, &id)
+        .await
+        .unwrap();
+    let updated = registry::test_support::update_principal_binding(
+        pool,
+        side.tenant,
+        &id,
+        current.revision,
+        &PrincipalBindingChanges {
+            name: format!("{}-renamed", current.name),
+            profile: current.profile,
+            claim_match_policy: current.claim_match_policy,
+            status: current.status,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(updated.revision > current.revision);
+    updated.revision
+}
+
+/// The `binding` dependencies of the policy revision of the token with
+/// `claims`, as (ID, revision).
+async fn bindings_recorded(exchange: &Exchange, claims: &Value) -> Vec<(Value, Value)> {
+    let dependencies: Value =
+        sqlx::query_scalar("SELECT dependency_revisions FROM policy_revision WHERE id = $1")
+            .bind(claims["skyoauth_policy_revision"].as_str().unwrap())
+            .fetch_one(&exchange.pool)
+            .await
+            .unwrap();
+    let entries = dependencies.as_array().unwrap().iter();
+    entries
+        .filter(|entry| entry["role"] == "binding")
+        .map(|entry| (entry["id"].clone(), entry["revision"].clone()))
+        .collect()
+}
+
 #[tokio::test]
 async fn a50_pos_the_grant_actors_binding_issues_despite_anothers_overlap() {
     let exchange = Exchange::start().await;
@@ -65,8 +107,8 @@ async fn a50_pos_the_grant_actors_binding_issues_despite_anothers_overlap() {
         assert_eq!(claims["sub"], side.id("wld_a"));
         let record = exchange.record(&claims).await;
         assert_eq!(record.selected_binding_id, side.id("bnd_a"));
-        assert_eq!(record.revision_grant_id, side.id("grt_match"));
-        assert_eq!(record.grant_id, side.id("grt_match"));
+        assert_eq!(record.revision_grant_id, selector(side, "grt_match"));
+        assert_eq!(record.grant_id, selector(side, "grt_match"));
     }
     exchange.finish().await;
 }
@@ -76,13 +118,18 @@ async fn a50_neg_several_matches_record_the_lowest_id_and_join_no_permissions() 
     let exchange = Exchange::start().await;
     for (side, _) in DIRECTIONS {
         add_matching(&exchange, side).await;
+        let revision = rename_selected(&exchange, side).await;
         let request = || Request::direct(&proof(JOB_A), side, "grt_multi");
         // Listed as bnd_m2, bnd_m1; the ineligible ones sort before both.
         let claims = exchange.post(&request()).await.claims(side.tenant);
         assert_eq!(claims["scope"], "read");
         let record = exchange.record(&claims).await;
         assert_eq!(record.selected_binding_id, side.id("bnd_m1"));
-        assert_eq!(record.revision_grant_id, side.id("grt_multi"));
+        assert_eq!(
+            bindings_recorded(&exchange, &claims).await,
+            [(json!(side.id("bnd_m1")), json!(revision))]
+        );
+        assert_eq!(record.revision_grant_id, selector(side, "grt_multi"));
         assert_eq!(record.effective_scopes, ["read"]);
         // grt_direct of the same actor allows write through bnd_a, which
         // the same proof matches: its scope does not carry over.
