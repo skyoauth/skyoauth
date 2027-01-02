@@ -11,6 +11,7 @@ pub mod algorithm_registry;
 pub mod audit_sink;
 // Crate-private: the reader of the files configuration variables name.
 mod config_file;
+pub mod egress;
 pub mod finalize;
 // Crate-private: the lowercase hex encoder the transports share.
 mod hex;
