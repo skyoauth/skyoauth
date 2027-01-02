@@ -17,7 +17,8 @@ axum = "0.8.9"
 # service adapter. No HTTP/2, no `server-auto`. Both are locked already
 # through `axum`, whose own features enable these, so the lockfile gains
 # edges only.
-hyper = { version = "1.12.0", default-features = false, features = ["http1", "server"] }
+# `client` is the egress fetcher's (`egress`, owner decision U6).
+hyper = { version = "1.12.0", default-features = false, features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["service", "tokio"] }
 serde = { version = "1.0.229", features = ["derive"] }
 # The registry's jsonb list columns (`persistence::registry`).
