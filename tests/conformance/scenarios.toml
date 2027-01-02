@@ -816,8 +816,13 @@ tests = [
 milestone = "M2"
 scope = "exchange"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
-tests = []
+status = "implemented"
+implemented_sha256 = "51d21efb9e123a190bec0bcfacf62f0ab64f8e344ad0e5145125b9189b5d5419"
+tests = [
+  "nextest:skyoauth-scenarios/pg/security::a25_token::a25_pos_each_grant_id_issues_for_its_own_actor_and_target",
+  "nextest:skyoauth-scenarios/pg/security::a25_token::a25_neg_selectors_that_cross_the_grant_are_invalid_grant",
+  "nextest:skyoauth-scenarios/pg/security::a25_token::a25_neg_subject_target_and_mode_overrides_are_refused",
+]
 
 [[scenario]]
 id = "A26"
@@ -854,8 +859,16 @@ tests = [
 milestone = "M2"
 scope = "exchange"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
-tests = []
+status = "implemented"
+implemented_sha256 = "23f44a4cc9320d93b938c0ff26de6d16d35734f7d0ecf8ec88417ac718fc5038"
+tests = [
+  "nextest:skyoauth-scenarios/pg/security::a26_token::a26_pos_omitted_scope_issues_the_grants_explicit_defaults",
+  "nextest:skyoauth-scenarios/pg/security::a26_token::a26_neg_refused_scopes_are_invalid_scope_and_issue_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a26_token::a26_neg_resource_audience_and_token_type_are_refused",
+  "nextest:skyoauth-scenarios/pg/security::a26_token::a26_neg_the_target_service_and_the_server_each_refuse_on_their_own",
+  "nextest:skyoauth-scenarios/pg/security::a26_token::a26_neg_an_earlier_error_answers_before_the_scope",
+  "nextest:skyoauth-scenarios/pg/security::a26_token::a26_neg_a_disabled_grant_or_assignment_issues_nothing",
+]
 
 [[scenario]]
 id = "A27"
@@ -954,8 +967,12 @@ tests = []
 milestone = "M2"
 scope = "exchange"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
-tests = []
+status = "implemented"
+implemented_sha256 = "2239db5ee2bfecc5c1f0a886cd22c4b0ff993a90ec395821c90166f4194aed79"
+tests = [
+  "nextest:skyoauth-scenarios/pg/security::a29_token::a29_pos_one_proof_issues_in_each_tenant_by_its_own_ids",
+  "nextest:skyoauth-scenarios/pg/security::a29_token::a29_neg_one_tenants_source_with_the_others_grant_issues_nothing",
+]
 
 [[scenario]]
 id = "A30"
@@ -1657,8 +1674,13 @@ tests = [
 milestone = "M2"
 scope = "exchange"
 legs = ["scenarios-pg/x86_64"]
-status = "planned"
-tests = []
+status = "implemented"
+implemented_sha256 = "0fb655cf6e0758f2666de57b31b1f8aefa752ae4f6b474aea5e6ab96f21197b5"
+tests = [
+  "nextest:skyoauth-scenarios/pg/security::a50_token::a50_pos_the_grant_actors_binding_issues_despite_anothers_overlap",
+  "nextest:skyoauth-scenarios/pg/security::a50_token::a50_neg_several_matches_record_the_lowest_id_and_join_no_permissions",
+  "nextest:skyoauth-scenarios/pg/security::a50_token::a50_neg_no_eligible_match_is_invalid_grant",
+]
 
 [[scenario]]
 id = "A51"

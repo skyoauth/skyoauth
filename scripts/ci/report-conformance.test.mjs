@@ -1966,7 +1966,9 @@ describe('the resolution check in operator and the recovery-offline chain', () =
     assert.deepEqual(needsOf(body), ['changes']);
     assert.equal(jobIf(body), "needs.changes.outputs.code == 'true'");
     assert.doesNotMatch(body, /continue-on-error/);
-    assert.match(body, /^ {8}run: bash scripts\/ci\/verus-gate\.sh$/m);
+    const [gate, ...more] = stepNamed(body, /^ {8}run: bash scripts\/ci\/verus-gate\.sh$/m);
+    assert.ok(gate && more.length === 0, 'one gate step');
+    assert.doesNotMatch(gate, /^(?: {8}| {6}- )if:/m, 'the gate step has no if: a skipped gate would pass the job');
     assert.ok(needsOf(jobs().get('ci-passed')).includes('verus-proof'), 'ci-passed needs verus-proof');
   });
 
