@@ -11,12 +11,12 @@
 
 use serde_json::{Value, json};
 use skyoauth_service::persistence::registry::{
-    self, ActivationState, GrantMode, NewServiceGrant, ServiceGrantChanges, Status,
+    self, ActivationState, GrantMode, NewServiceGrant, Status,
 };
 
 use super::{
     selection_fixture::{A, Side},
-    token_fixture::{Exchange, ISSUER, JOB_A, Request, proof, selector},
+    token_fixture::{Exchange, ISSUER, JOB_A, Request, proof, selector, set_grant_status},
 };
 
 const DEVICE: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -36,35 +36,11 @@ fn grant_revision(evidence: &Value, side: Side) -> i64 {
     let grant = selector(side, "grt_direct");
     let entry = evidence.as_array().unwrap().iter();
     let mut grants = entry.filter(|entry| entry["id"] == grant.as_str());
-    let revision = grants.next().expect("the grant")["revision"].as_i64();
+    let entry = grants.next().expect("the grant");
     assert!(grants.next().is_none());
-    revision.unwrap()
-}
-
-async fn set_grant(exchange: &Exchange, status: Status) {
-    let id = selector(A, "grt_direct");
-    let now = registry::get_service_grant(&exchange.pool, A.tenant, &id)
-        .await
-        .unwrap();
-    let changes = ServiceGrantChanges {
-        name: now.name,
-        scopes: now.scopes,
-        default_scopes: now.default_scopes,
-        resource_constraints: now.resource_constraints,
-        max_ttl: now.max_ttl,
-        valid_until: now.valid_until,
-        status,
-        activation_state: now.activation_state,
-    };
-    registry::test_support::update_service_grant(
-        &exchange.pool,
-        A.tenant,
-        &id,
-        now.revision,
-        &changes,
-    )
-    .await
-    .unwrap();
+    assert_eq!(entry["role"], "grant", "{entry}");
+    assert_eq!(entry["kind"], "service_grant", "{entry}");
+    entry["revision"].as_i64().unwrap()
 }
 
 /// `grt_imp` of `side`: impersonation of `svc_1` by `wld_a`, disabled and
@@ -150,17 +126,24 @@ async fn a38_neg_device_and_impersonation_requests_issue_nothing() {
 async fn a38_neg_a_reenable_records_new_evidence_and_keeps_the_old() {
     let exchange = Exchange::start().await;
     let request = Request::direct(&proof(JOB_A), A, "grt_direct");
+    let id = selector(A, "grt_direct");
+    let stored = registry::get_service_grant(&exchange.pool, A.tenant, &id)
+        .await
+        .unwrap()
+        .revision;
     let before = exchange.post(&request).await.claims("before");
     let old = evidence(&exchange, &before).await;
+    assert_eq!(grant_revision(&old, A), stored);
 
-    set_grant(&exchange, Status::Disabled).await;
+    set_grant_status(&exchange.pool, A, "grt_direct", Status::Disabled).await;
     let reply = exchange.post(&request).await;
     reply.assert_refused("invalid_grant", "disabled");
-    set_grant(&exchange, Status::Enabled).await;
+    let enabled = set_grant_status(&exchange.pool, A, "grt_direct", Status::Enabled).await;
+    assert_eq!(enabled, stored + 2);
 
     let after = exchange.post(&request).await.claims("after");
     let new = evidence(&exchange, &after).await;
-    assert_eq!(grant_revision(&new, A), grant_revision(&old, A) + 2);
+    assert_eq!(grant_revision(&new, A), enabled);
     assert_eq!(evidence(&exchange, &before).await, old);
     exchange.finish().await;
 }
