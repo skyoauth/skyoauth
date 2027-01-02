@@ -67,11 +67,14 @@ use tokio::{
 use crate::{
     http_bounds::Throttled,
     jwk::Algorithm,
-    persistence::registry::{
-        AuthorityError, AuthorityKeys, FINALIZE_DEADLINE, GithubRun, IssuanceBound,
-        IssuanceRecordError, MAX_ENVELOPE_INTEGER, NewIssuanceRecord, PolicyRevisionError,
-        UploadedKey, issuer_key_may_sign, read_authority, read_wif_audiences, record_issuance,
-        resolve_policy_revision,
+    persistence::{
+        self,
+        registry::{
+            AuthorityError, AuthorityKeys, FINALIZE_DEADLINE, GithubRun, IssuanceBound,
+            IssuanceRecordError, MAX_ENVELOPE_INTEGER, NewIssuanceRecord, PolicyRevisionError,
+            UploadedKey, issuer_key_may_sign, read_authority, read_wif_audiences, record_issuance,
+            resolve_policy_revision,
+        },
     },
     reexchange_limit::ReexchangeLimit,
     signer::{EncodeError, SignError, SignedToken, SigningKey},
@@ -312,10 +315,17 @@ async fn bounded(
         transact(&mut connection, issuance, exchange, deadline),
     )
     .await;
-    finished.unwrap_or_else(|| {
-        connection.close_on_drop();
-        Err(FinalizeError::Deadline)
-    })
+    match finished {
+        Some(result) => {
+            // The answer does not wait for the pool's test of the connection.
+            persistence::release(connection);
+            result
+        }
+        None => {
+            connection.close_on_drop();
+            Err(FinalizeError::Deadline)
+        }
+    }
 }
 
 /// What `work` gave, if it finished before `deadline`. The clock is read
