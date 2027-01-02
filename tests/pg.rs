@@ -198,10 +198,11 @@
 //! (no database needed). Their tests are not scenario tests, no name in them matches `a\d\d_`, and the registry
 //! (`tests/conformance/scenarios.toml`) does not list them.
 //!
-//! The `_token` modules (`security::a25_token`, `a26_token`, `a29_token`
-//! and `a50_token`; Linux on x86_64, aarch64 and riscv64) are the M2
-//! "exchange" stages of their scenarios at `POST /oauth/token` of the built
-//! server, on `security::token_fixture`.
+//! The `_token` modules (`security::a04_token`, `a23_token`, `a25_token`,
+//! `a26_token`, `a29_token`, `a38_token` and `a50_token`; Linux on x86_64,
+//! aarch64 and riscv64) are tests of their scenarios' M2 stages at `POST
+//! /oauth/token` of the built server, on `security::token_fixture`; those of
+//! A23 and A38 cover part of their stage only.
 //!
 //! The `demo` layer (`tests/demo/`) holds the demo walk-through journeys
 //! (docs/proposals/demo-walkthroughs.md §2): `demo::runner`, the journey
@@ -270,6 +271,17 @@ mod security {
     mod a03;
     #[path = "a04.rs"]
     mod a04;
+    // The built server's starts: the same targets as `a48_server_start`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a04_token.rs"]
+    mod a04_token;
     // Runs the built operator binary, as `a22_binary` does.
     #[cfg(all(
         target_os = "linux",
@@ -503,6 +515,17 @@ mod security {
     mod a22_tls_writes;
     #[path = "a22_wire.rs"]
     mod a22_wire;
+    // The built server's starts: the same targets as `a48_server_start`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a23_token.rs"]
+    mod a23_token;
     #[path = "a24.rs"]
     mod a24;
     #[path = "a25.rs"]
@@ -638,6 +661,17 @@ mod security {
     mod a37;
     #[path = "a38.rs"]
     mod a38;
+    // The built server's starts: the same targets as `a48_server_start`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a38_token.rs"]
+    mod a38_token;
     #[path = "a43.rs"]
     mod a43;
     #[path = "a43_admin.rs"]
