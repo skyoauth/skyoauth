@@ -176,7 +176,10 @@
 //!
 //! **Not in A26's M1a stage.** The rest of A26's row needs the in-process
 //! service (UC); these tests reach only the registry and the pure policy
-//! function below it. Still needed, with the owner of each part:
+//! function below it. The M2 items among those below are
+//! `super::a26_token`'s, at the built server's route, where the exchange
+//! decides scopes in `skyoauth-core`, not through this loader and policy.
+//! Left out here, with the owner of each part:
 //!
 //! - The token endpoint calling the loader and [`resolve_scopes`] for a
 //!   WIF exchange, and mapping [`ScopeError::Invalid`] to the wire
