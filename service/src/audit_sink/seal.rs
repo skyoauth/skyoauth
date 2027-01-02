@@ -30,8 +30,9 @@ use std::{future::Future, time::Duration};
 
 use sqlx::PgPool;
 use tokio::{
+    sync::watch,
     task::JoinHandle,
-    time::{Instant, sleep},
+    time::{Instant, sleep, timeout},
 };
 
 use crate::{
@@ -42,9 +43,27 @@ use crate::{
     },
 };
 
-/// The task of the sealing, pruning and backlog loops. It ends when its
-/// shutdown future completes, dropping a seal or a prune in progress, which
-/// is then rolled back or complete.
+tokio::task_local! {
+    /// Closes once the task's shutdown future has completed.
+    static STOPPING: watch::Receiver<()>;
+}
+
+/// Waits `wait`, the pause of a loop between two of its transactions; `false`
+/// once the task is stopping, and the loop then ends.
+async fn pause(wait: Duration) -> bool {
+    let mut stopping = STOPPING.with(Clone::clone);
+    tokio::select! {
+        biased;
+        // Only the sender's drop ends this: nothing is ever sent.
+        _ = stopping.changed() => false,
+        () = sleep(wait) => true,
+    }
+}
+
+/// The task of the sealing, pruning and backlog loops. Once its shutdown
+/// future completes, each loop ends as its transaction in progress does. A
+/// transaction still in progress after [`SealTask::STOP_GRACE`] is dropped,
+/// and is then rolled back or complete.
 #[derive(Debug)]
 pub struct SealTask {
     task: JoinHandle<()>,
@@ -69,6 +88,11 @@ impl SealTask {
     /// How often the task looks for a backlog no lease holder alerts.
     pub const HALF_BOUND_INTERVAL: Duration = Duration::from_secs(60);
 
+    /// How long a stopping task waits for its transactions in progress. A
+    /// `COMMIT` or `ROLLBACK` dropped before its reply leaves the
+    /// connection to send a second one, which PostgreSQL warns about.
+    pub const STOP_GRACE: Duration = Duration::from_secs(2);
+
     /// Spawns the task on `pool` (a handle of the server's runtime pool),
     /// alerting at half of `bound`, the server's configured one, and
     /// returns at once.
@@ -82,17 +106,23 @@ impl SealTask {
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Self {
         let task = tokio::spawn(async move {
+            let (stop, stopping) = watch::channel(());
+            let loops = STOPPING.scope(stopping, async {
+                tokio::join!(
+                    seal_until_dropped(pool.clone()),
+                    prune_until_dropped(pool.clone()),
+                    alert_unheld_until_dropped(pool, bound),
+                );
+            });
+            let mut loops = std::pin::pin!(loops);
             tokio::select! {
                 biased;
                 () = shutdown => {}
-                () = async {
-                    tokio::join!(
-                        seal_until_dropped(pool.clone()),
-                        prune_until_dropped(pool.clone()),
-                        alert_unheld_until_dropped(pool, bound),
-                    );
-                } => {}
+                () = &mut loops => return,
             }
+            drop(stop);
+            // Past the grace the transactions are dropped with the loops.
+            let _ = timeout(Self::STOP_GRACE, loops).await;
         });
         Self { task }
     }
@@ -143,7 +173,9 @@ pub(super) async fn alert_unheld_backlog(pool: &PgPool, bound: &IssuanceBound) {
 async fn alert_unheld_until_dropped(pool: PgPool, bound: IssuanceBound) {
     loop {
         alert_unheld_backlog(&pool, &bound).await;
-        sleep(SealTask::HALF_BOUND_INTERVAL).await;
+        if !pause(SealTask::HALF_BOUND_INTERVAL).await {
+            return;
+        }
     }
 }
 
@@ -160,7 +192,9 @@ async fn prune_until_dropped(pool: PgPool) {
                 SealTask::PRUNE_INTERVAL
             }
         };
-        sleep(wait).await;
+        if !pause(wait).await {
+            return;
+        }
     }
 }
 
@@ -197,6 +231,8 @@ async fn seal_until_dropped(pool: PgPool) {
                 SealTask::SMALL_BATCH_INTERVAL
             }
         };
-        sleep(wait).await;
+        if !pause(wait).await {
+            return;
+        }
     }
 }
