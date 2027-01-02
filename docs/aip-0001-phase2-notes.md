@@ -177,3 +177,4 @@ Nothing was built. Not checked: hosted-runner feasibility of the Envoy/k3s leg, 
 - #684 merged (6b-2 /oauth/token). Follow-ups: pool release helper PR (+ hostaddr test, verifier doc), issuer pinning across replicas, 6c metadata, TEST conformance scenarios A04 A23 A25 A26 A29 A38 A50.
 - WP6 stop-rule raw (open->merge min / core files): 664 98/0; 665 123/0; 666 101/0; 667 262/0; 668 84/4; 669 1299/1; 670 47/0; 671 76/0; 674 168/0; 675 74/0; 676 118/0; 677 101/0; 678 151/0; 679 162/0; 680 58/0; 681 50/0; 682 21/0; 683 48/0; 684 210/0.
 - #685 merged (bounded pool release). Carried: sqlx pin comment, lossy proxy count, release-timeout WARN, admin/pool.begin sites.
+- #686 merged (6c metadata, token-exchange + delegation). Next: #687 scenarios batch 1, batch 2; WP6 wrap-up, then WP7.
