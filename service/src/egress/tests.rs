@@ -116,6 +116,15 @@ async fn a_permitted_destination_is_read() {
     assert!(request.contains(&host), "{request}");
 }
 
+/// Asserts that `server` took no connection before this call, which makes
+/// one: connections are accepted in the order they were made, so one made
+/// earlier has been counted when this one is answered.
+async fn assert_not_connected_to(server: &Server) {
+    let url = format!("https://127.0.0.1:{}/", server.port);
+    egress(LOOPBACK).get(&url).await.unwrap();
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn an_address_that_is_not_permitted_is_not_connected_to() {
     let server = server("server_localhost", ok("", b"{}")).await;
@@ -124,7 +133,7 @@ async fn an_address_that_is_not_permitted_is_not_connected_to() {
         let refused = egress("").get(&url).await.unwrap_err();
         assert_eq!(refused, EgressError::Address, "{host}");
     }
-    assert_eq!(server.connections.load(Ordering::SeqCst), 0);
+    assert_not_connected_to(&server).await;
 }
 
 #[tokio::test]
@@ -136,7 +145,7 @@ async fn one_address_that_is_not_permitted_refuses_the_whole_answer() {
         let outcome = egress(LOOPBACK).connect(&answer).await.unwrap_err();
         assert_eq!(outcome, EgressError::Address, "{answer:?}");
     }
-    assert_eq!(server.connections.load(Ordering::SeqCst), 0);
+    assert_not_connected_to(&server).await;
 }
 
 #[test]
@@ -269,6 +278,14 @@ fn the_kept_time_is_max_age_or_none_to_keep() {
         (&["max-age=0"][..], Some(0)),
         (&["max-age=18446744073709551615"][..], Some(86_400)),
         (&["max-age=99999999999999999999"][..], Some(86_400)),
+        (&["max-age=\"60\""][..], Some(60)),
+        (&["no-cache=\"set-cookie\""][..], Some(0)),
+        // A comma in a quoted string ends no directive.
+        (&["max-age=0, ext=\"a, max-age=600, b\""][..], Some(0)),
+        (&["ext=\"a\\\", no-store, b\", max-age=60"][..], Some(60)),
+        // The shortest of several.
+        (&["max-age=0", "max-age=600"][..], Some(0)),
+        (&["max-age=600, max-age=60"][..], Some(60)),
     ] {
         let mut headers = HeaderMap::new();
         for value in values {

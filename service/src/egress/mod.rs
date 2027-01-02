@@ -284,26 +284,47 @@ async fn bounded(mut body: Incoming) -> Result<Vec<u8>, EgressError> {
 
 /// [`Fetched::max_age`] of `headers`.
 fn max_age(headers: &HeaderMap) -> Option<Duration> {
-    let mut seconds = None;
-    let directives = headers
-        .get_all(CACHE_CONTROL)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','));
-    for directive in directives {
-        let directive = directive.trim().to_ascii_lowercase();
-        if directive == "no-cache" || directive == "no-store" {
-            return Some(Duration::ZERO);
-        }
-        if let Some(value) = directive.strip_prefix("max-age=") {
+    let mut shortest: Option<Duration> = None;
+    for field in headers.get_all(CACHE_CONTROL) {
+        let field = String::from_utf8_lossy(field.as_bytes());
+        for directive in directives(&field) {
+            let (name, value) = directive.split_once('=').unwrap_or((directive, ""));
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("no-cache") || name.eq_ignore_ascii_case("no-store") {
+                return Some(Duration::ZERO);
+            }
+            let value = value.trim().trim_matches('"');
             // Digits too many for a number are a long time all the same.
-            if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+            if name.eq_ignore_ascii_case("max-age")
+                && !value.is_empty()
+                && value.bytes().all(|byte| byte.is_ascii_digit())
+            {
                 let age = Duration::from_secs(value.parse().unwrap_or(u64::MAX));
-                seconds = Some(age.min(LONGEST_MAX_AGE));
+                let age = age.min(LONGEST_MAX_AGE);
+                // Of more than one, the shortest (RFC 9111, section 4.2.1).
+                shortest = Some(shortest.map_or(age, |other| other.min(age)));
             }
         }
     }
-    seconds
+    shortest
+}
+
+/// The directives of a `Cache-Control` field: it is split at the commas that
+/// are in no quoted string.
+fn directives(field: &str) -> impl Iterator<Item = &str> {
+    let (mut quoted, mut escaped) = (false, false);
+    field.split(move |character| {
+        if escaped {
+            escaped = false;
+        } else if quoted && character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            quoted = !quoted;
+        } else {
+            return character == ',' && !quoted;
+        }
+        false
+    })
 }
 
 #[cfg(test)]
