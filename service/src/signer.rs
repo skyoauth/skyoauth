@@ -41,10 +41,11 @@
 //!    (the named curve and the uncompressed point), equals the row's
 //!    `public_key` byte for byte.
 //!
-//! Which row signs, and that it is `active`, `enabled`, past
-//! `activate_after` and before `valid_until`, is the caller's to read and
-//! to lock (`docs/proposals/issuance-log.md`, "Issuance", step 1), as the
-//! directory's configuration is.
+//! Which row signs, and that it is `active`, `enabled` and before
+//! `valid_until`, is the caller's to read and to lock
+//! (`docs/proposals/issuance-log.md`, "Issuance", step 1), as the
+//! directory's configuration is. `activate_after` is enforced when the key
+//! is promoted to `active`.
 //!
 //! # Signing
 //!

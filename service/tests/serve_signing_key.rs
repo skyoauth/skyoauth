@@ -14,17 +14,15 @@
 
 mod common;
 mod runtime_server;
+mod signing_fixture;
 
 use std::{
-    path::PathBuf,
     process::Stdio,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
-use aws_lc_rs::{
-    encoding::AsDer as _,
-    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _},
-};
+use signing_fixture::{KeyDir, generate};
+
 use runtime_server::{RuntimeDb, server_command, spawn_until_listening};
 use skyoauth_service::persistence::registry::read_active_issuer_key;
 
@@ -32,64 +30,6 @@ const DIR_VAR: &str = "SKYOAUTH_SIGNING_KEY_DIR";
 const EXCHANGE_VAR: &str = "SKYOAUTH_DATABASE_EXCHANGE_URL";
 const DEADLINE: Duration = Duration::from_secs(10);
 const ALERT: &str = "alert=\"issuer_key.signing_key_unavailable\"";
-
-/// A directory of its own, removed when dropped.
-struct KeyDir(PathBuf);
-
-impl KeyDir {
-    fn new() -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "skyoauth-serve-signing-key-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for KeyDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Standard base64, padded.
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut text = String::new();
-    for chunk in bytes.chunks(3) {
-        let mut word = [0; 4];
-        word[1..=chunk.len()].copy_from_slice(chunk);
-        let word = u32::from_be_bytes(word);
-        for at in 0..4 {
-            text.push(if at <= chunk.len() {
-                char::from(ALPHABET[(word >> (18 - 6 * at)) as usize & 63])
-            } else {
-                '='
-            });
-        }
-    }
-    text
-}
-
-/// A new P-256 key: its PKCS#8 PEM file and its `SubjectPublicKeyInfo`.
-fn generate() -> (String, Vec<u8>) {
-    let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
-    let der = pair.to_pkcs8v1().unwrap();
-    let spki = pair.public_key().as_der().unwrap().as_ref().to_vec();
-    let body = base64(der.as_ref());
-    let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
-    for line in body.as_bytes().chunks(64) {
-        pem.push_str(std::str::from_utf8(line).unwrap());
-        pem.push('\n');
-    }
-    pem.push_str("-----END PRIVATE KEY-----\n");
-    (pem, spki)
-}
 
 /// The active key `issuer-1`, registered as the file `active.pem`, and the
 /// standby `issuer-2`, whose file no test writes.

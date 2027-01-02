@@ -141,6 +141,30 @@ pub async fn get_issuer_key<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// `$1` the `kid`. The columns the exchange role may read.
+const MAY_SIGN: &str = "SELECT signing_state = 'active' AND status = 'enabled' \
+         AND (valid_until IS NULL OR valid_until > statement_timestamp()) \
+     FROM issuer_key_version WHERE kid = $1";
+
+/// Whether the key `kid` may sign now: the active, enabled key, in its
+/// validity by the database's clock. A `kid` with no row may not. The
+/// finalize transaction asks it under the instance's authority key, which
+/// every write of a key takes, so the answer holds until it ends.
+///
+/// # Errors
+///
+/// A failed statement.
+pub(crate) async fn issuer_key_may_sign<'e>(
+    executor: impl PgExecutor<'e>,
+    kid: &str,
+) -> Result<bool, sqlx::Error> {
+    let may: Option<bool> = sqlx::query_scalar(MAY_SIGN)
+        .bind(kid)
+        .fetch_optional(executor)
+        .await?;
+    Ok(may == Some(true))
+}
+
 /// Lists keys by `kid`, byte-wise.
 pub async fn list_issuer_keys<'e>(
     executor: impl PgExecutor<'e>,

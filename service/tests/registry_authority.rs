@@ -26,6 +26,11 @@
 //! `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, so `scenarios-pg` never selects them.
 
 mod common;
+#[cfg(unix)]
+#[path = "registry_authority/finalize.rs"]
+mod finalizing;
+#[cfg(unix)]
+mod signing_fixture;
 
 use std::time::Duration;
 

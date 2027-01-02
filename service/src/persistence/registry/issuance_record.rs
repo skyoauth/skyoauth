@@ -1,9 +1,10 @@
 //! The signature issuance record (M2 WP19, part 5a;
 //! `docs/proposals/issuance-log.md`; `0022`): [`record_issuance`] inserts
 //! the record of one token in the finalize transaction that signs it,
-//! before the token is signed. Nothing calls it yet: the token route is a
-//! later part, and no production record may be inserted until every
-//! forwarder has sealing (`issuance_seal`) and delivery.
+//! before the token is signed. Its caller is [`crate::finalize`], which
+//! nothing calls yet: the token route is a later part, and no production
+//! record may be inserted until every forwarder has sealing
+//! (`issuance_seal`) and delivery.
 //!
 //! # The record
 //!

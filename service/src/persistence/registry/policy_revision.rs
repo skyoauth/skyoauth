@@ -3,8 +3,9 @@
 //! record, "PolicySnapshot"; `0017`): [`resolve_policy_revision`] takes the
 //! live `policy_revision` row of a decision's snapshot, or inserts it, and
 //! reads it back by its ID as the core's [`PolicySnapshot`], which no
-//! writer changes until the transaction ends. Nothing calls it yet: the
-//! token route is a later change.
+//! writer changes until the transaction ends. Its caller is
+//! [`crate::finalize`], which nothing calls yet: the token route is a later
+//! change.
 //!
 //! # The row
 //!

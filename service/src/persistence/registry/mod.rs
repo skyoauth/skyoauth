@@ -598,8 +598,8 @@ pub use issuer_key::{
     list_issuer_keys, read_active_issuer_key,
 };
 pub(crate) use issuer_key::{
-    NewIssuerKey, create_issuer_key, list_published_issuer_keys, lock_unretired_issuer_keys,
-    update_issuer_key,
+    NewIssuerKey, create_issuer_key, issuer_key_may_sign, list_published_issuer_keys,
+    lock_unretired_issuer_keys, update_issuer_key,
 };
 pub use model::{
     ActivationState, AdminRole, AssertionProfile, AudienceTenantAssignment,
@@ -658,7 +658,7 @@ use operator::insert_admin_credential;
 // authorized writes (S5b); tests reach them through `test_support`.
 pub use authority::{
     AuthorityError, AuthorityKeys, FINALIZE_DEADLINE, FINALIZE_STATEMENT_TIMEOUT, UploadedKey,
-    read_authority,
+    read_authority, read_wif_audiences,
 };
 pub(crate) use authority_lock::{AuthorityScope, lock_authority_write};
 pub(crate) use grant::binding_profiles_of_source;

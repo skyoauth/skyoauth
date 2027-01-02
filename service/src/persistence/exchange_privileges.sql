@@ -21,7 +21,9 @@
 -- `select_columns`, where given, grants `SELECT` on those columns only: on
 -- `instance_security_policy`, the sink digest the finalize transaction reads
 -- before it records an issuance, and nothing else of that row; on
--- `issuance_record`, what the backlog bound reads and `RETURNING id`.
+-- `issuance_record`, what the backlog bound reads and `RETURNING id`; on
+-- `issuer_key_version`, whether the loaded key may still sign, and neither
+-- its public key nor its reference.
 -- The role check refuses any privilege beyond the table, a `SELECT` too,
 -- and a `SELECT` on any column a `select_columns` does not list.
 -- The runtime role keeps its own `INSERT` on `consumed_assertion` for now:
@@ -54,6 +56,8 @@ DECLARE
   "service_grant_binding":            {"select": true,  "insert": false, "delete": false, "update": []},
   "service_grant_resource_server":    {"select": true,  "insert": false, "delete": false, "update": []},
   "consumed_assertion":               {"select": false, "insert": true,  "delete": false, "update": []},
+  "issuer_key_version":               {"select": false, "insert": false, "delete": false, "update": [],
+    "select_columns": ["kid", "signing_state", "status", "valid_until"]},
   "policy_revision":                  {"select": true,  "insert": false, "delete": false, "update": [],
     "insert_columns": ["id", "tenant_id", "profile", "resource_server_id", "dependency_revisions",
       "selected_binding_id", "grant_id", "effective_scopes", "effective_constraints",

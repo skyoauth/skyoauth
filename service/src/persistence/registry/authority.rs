@@ -5,8 +5,9 @@
 //! the core's [`Authority`], holding the locks every writer of those rows
 //! takes, so that no admin write can change a row between the read and the
 //! signing of the token. The policy snapshot is resolved after it
-//! ([`resolve_policy_revision`](super::resolve_policy_revision)). Nothing
-//! calls either yet: the token route is a later change.
+//! ([`resolve_policy_revision`](super::resolve_policy_revision)). Both are
+//! parts of [`crate::finalize`], which nothing calls yet: the token route is
+//! a later change.
 //!
 //! The core's decision and finalizer leave to their callers that the
 //! authority was read "completely, by one tenant", and "the locks, their
@@ -313,6 +314,24 @@ const READ_LISTS: &str = "SELECT 0 AS list, binding_id AS member FROM service_gr
      UNION ALL SELECT 2, resource_server_id FROM service_identity_resource_server \
          WHERE tenant_id = $1 AND service_id = $3 \
      ORDER BY list, member";
+
+const READ_WIF_AUDIENCES: &str = "SELECT audience FROM resource_server \
+     WHERE status = 'enabled' AND allowed_profiles @> '[\"wif\"]' ORDER BY audience";
+
+/// The audiences an exchange's token may name, whatever the exchange: those
+/// of the enabled resource servers that allow `wif` (the decision record,
+/// WP5). Read after [`read_authority`], under the instance key it took.
+///
+/// # Errors
+///
+/// A failed statement.
+pub async fn read_wif_audiences(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(READ_WIF_AUDIENCES)
+        .fetch_all(&mut **transaction)
+        .await
+}
 
 /// Takes the authority locks of the source's tenant and reads the
 /// exchange's authority for `keys` in `transaction` (see the module docs
