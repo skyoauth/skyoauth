@@ -1,8 +1,8 @@
 # Owner items (open only)
 
-Kept by the lead session. Resolved items are not listed here. Last updated 2027-01-01.
+Kept by the lead session. Resolved items are not listed here. Last updated 2027-01-02.
 
-Later in M2 you will also need to make `verus-proof` a required check in the branch ruleset.
+The proof check (`verus-proof`) is being added to `CI passed`, which you already require, so no ruleset change is needed from you.
 
 ## Actions only you can do (you agreed to all three on 2027-01-01)
 
@@ -13,3 +13,11 @@ Later in M2 you will also need to make `verus-proof` a required check in the bra
 ## Signature log follow-up (#676)
 
 - **P. A record too large to send.** Only direct database tampering can create one. Default (built in #676): the log sink gets its hash and an alert is raised; the record counts as delivered, so it cannot block token issuing forever, and it is deleted after 30 days like any other. The alternative is to keep such records forever, which needs one more column.
+
+## Token endpoint (M2)
+
+- **Q. Re-exchange limit.** No number was specified. Default being built: the same proof may be exchanged 30 times in 60 seconds per server; after that it gets 429.
+
+## Stop-rule report (proofs)
+
+- Signing wiring, four PRs: no proof or core edit; each PR open to merge in 1 to 3 hours; CI 21 to 25 minutes. No time estimate without verification was recorded, so no ratio can be given for these figures. Nothing to decide unless you want a baseline set.
