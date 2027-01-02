@@ -211,7 +211,9 @@ async fn a_disabled_entry_ends_the_keys_at_their_refresh_age() {
         advance(seconds(1)).await;
         assert_eq!(kids(&cache, "a").await, Err(KeysError::Refused));
         // Not asked again at once, and no old keys.
-        assert_eq!(kids(&cache, "a").await, Err(KeysError::Unavailable));
+        issuer.asked();
+        assert_eq!(kids(&cache, "a").await, Err(KeysError::Refused));
+        assert!(issuer.asked().is_empty());
     }
 }
 
@@ -228,7 +230,7 @@ async fn a_first_fetch_that_fails_says_why_and_is_not_repeated_at_once() {
         // No request is made for a URL with no entry.
         let requests = usize::from(failure != Failure::NotAllowed);
         assert_eq!(kids(&cache, "a").await, Err(error));
-        assert_eq!(kids(&cache, "a").await, Err(KeysError::Unavailable));
+        assert_eq!(kids(&cache, "a").await, Err(error));
         assert_eq!(issuer.asked().len(), requests);
         advance(seconds(10)).await;
         assert_eq!(kids(&cache, "a").await, Err(error));
@@ -258,7 +260,43 @@ async fn a_forced_fetch_that_finds_the_entry_disabled_drops_the_keys() {
     kids(&cache, "a").await.unwrap();
     issuer.answer(JWKS, Err(Failure::NotAllowed));
     assert_eq!(kids(&cache, "b").await, Err(KeysError::Refused));
-    assert_eq!(kids(&cache, "a").await, Err(KeysError::Unavailable));
+    assert_eq!(kids(&cache, "a").await, Err(KeysError::Refused));
+}
+
+/// A source has one fetch at a time and one bound of waiters, whatever its
+/// revisions.
+#[tokio::test(start_paused = true)]
+async fn a_newer_revision_waits_for_the_older_fetch_to_end() {
+    let issuer = Issuer::new();
+    issuer.0.lock().unwrap().delay = seconds(1);
+    // The callers of the older revisions hold their places while they wait.
+    let cache = Cache::new(issuer.clone(), 3);
+    let revision = |revision| KeySource {
+        revision,
+        ..source()
+    };
+    let newer = revision(2);
+    let newest = revision(3);
+    let (old, superseded, new, ()) = tokio::join!(
+        kids(&cache, "a"),
+        async {
+            sleep(Duration::from_millis(100)).await;
+            cache.keys(&newer, "a").await.map(|_| ())
+        },
+        async {
+            sleep(Duration::from_millis(200)).await;
+            cache.keys(&newest, "a").await.map(|_| ())
+        },
+        async {
+            sleep(Duration::from_millis(500)).await;
+            assert_eq!(issuer.asked(), [DISCOVERY]);
+        },
+    );
+    // Both are of a revision that the source has left.
+    assert_eq!(old, Err(KeysError::Unavailable));
+    assert_eq!(superseded, Err(KeysError::Unavailable));
+    assert_eq!(new, Ok(()));
+    assert_eq!(issuer.asked(), [JWKS, DISCOVERY, JWKS]);
 }
 
 #[tokio::test(start_paused = true)]
