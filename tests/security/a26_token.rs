@@ -4,13 +4,19 @@
 //! a refused one gives `invalid_scope` and no token, never a trimmed set or
 //! the ceiling; a `resource` parameter and an audience outside the grant or
 //! the tenant give `invalid_target`, and another requested token type
-//! `invalid_request` (public-api API-015, identity-registry IR-063).
+//! `invalid_request`, in ERR-024's order (public-api API-015,
+//! identity-registry IR-063). The target service and the resource server
+//! each refuse a scope on their own, and a disabled grant or assignment
+//! issues nothing.
 
-use skyoauth_service::persistence::registry::{self, AudienceTenantAssignmentChanges};
+use skyoauth_service::persistence::registry::{
+    self, AudienceTenantAssignmentChanges, ResourceServerChanges, ServiceGrantChanges,
+    ServiceIdentityChanges, Status,
+};
 
 use super::{
     selection_fixture::{A, DIRECTIONS, Side},
-    token_fixture::{ACCESS_TOKEN, Exchange, JOB_A, Request, audience, proof},
+    token_fixture::{ACCESS_TOKEN, Exchange, JOB_A, JOB_B, Request, audience, proof},
 };
 
 fn direct(side: Side, grant: &str) -> Request {
@@ -21,8 +27,8 @@ fn delegation(side: Side) -> Request {
     Request::delegation(&proof(JOB_A), side, "grt_svc1")
 }
 
-/// Sets the scopes `side`'s assignment of `rs_1` allows.
-async fn allow(exchange: &Exchange, side: Side, scopes: &[&str]) {
+/// Sets the scopes `side`'s assignment of `rs_1` allows, and its status.
+async fn assignment(exchange: &Exchange, side: Side, scopes: &[&str], status: Status) {
     let id = side.id("ata_rs_1");
     let current = registry::get_audience_tenant_assignment(&exchange.pool, &id)
         .await
@@ -33,13 +39,84 @@ async fn allow(exchange: &Exchange, side: Side, scopes: &[&str]) {
         current.revision,
         &AudienceTenantAssignmentChanges {
             allowed_profiles: current.allowed_profiles,
-            allowed_scopes: scopes.iter().map(|scope| scope.to_string()).collect(),
+            allowed_scopes: strings(scopes),
+            constraint_versions: current.constraint_versions,
+            status,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// Sets the most scopes `side`'s service `svc_1` may hold.
+async fn service_scopes(exchange: &Exchange, side: Side, scopes: &[&str]) {
+    let (pool, id) = (&exchange.pool, side.id("svc_1"));
+    let current = registry::get_service_identity(pool, side.tenant, &id)
+        .await
+        .unwrap();
+    registry::test_support::update_service_identity(
+        pool,
+        side.tenant,
+        &id,
+        current.revision,
+        &ServiceIdentityChanges {
+            name: current.name,
+            max_scopes: strings(scopes),
+            max_resource_constraints: current.max_resource_constraints,
+            status: current.status,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// Sets the scopes `side`'s resource server `rs_1` defines.
+async fn server_scopes(exchange: &Exchange, side: Side, scopes: &[&str]) {
+    let (pool, id) = (&exchange.pool, side.id("rs_1"));
+    let current = registry::get_resource_server(pool, &id).await.unwrap();
+    registry::test_support::update_resource_server(
+        pool,
+        &id,
+        current.revision,
+        &ResourceServerChanges {
+            name: current.name,
+            allowed_profiles: current.allowed_profiles,
+            scopes: strings(scopes),
             constraint_versions: current.constraint_versions,
             status: current.status,
         },
     )
     .await
     .unwrap();
+}
+
+async fn disable_grant(exchange: &Exchange, side: Side, grant: &str) {
+    let (pool, id) = (&exchange.pool, side.id(grant));
+    let current = registry::get_service_grant(pool, side.tenant, &id)
+        .await
+        .unwrap();
+    registry::test_support::update_service_grant(
+        pool,
+        side.tenant,
+        &id,
+        current.revision,
+        &ServiceGrantChanges {
+            name: current.name,
+            scopes: current.scopes,
+            default_scopes: current.default_scopes,
+            resource_constraints: current.resource_constraints,
+            max_ttl: current.max_ttl,
+            valid_until: current.valid_until,
+            status: Status::Disabled,
+            activation_state: current.activation_state,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| value.to_string()).collect()
 }
 
 #[tokio::test]
@@ -111,7 +188,7 @@ async fn a26_neg_refused_scopes_are_invalid_scope_and_issue_nothing() {
     }
     // A ceiling narrowed below the stored defaults: omission is refused,
     // not answered with what remains; what remains issues when asked for.
-    allow(&exchange, A, &["write"]).await;
+    assignment(&exchange, A, &["write"], Status::Enabled).await;
     for (case, request) in [
         ("direct", direct(A, "grt_direct")),
         ("delegation", delegation(A)),
@@ -173,5 +250,95 @@ async fn a26_neg_resource_audience_and_token_type_are_refused() {
     for (case, body) in &targets {
         assert_eq!(body, &targets[0].1, "{case}");
     }
+    exchange.finish().await;
+}
+
+#[tokio::test]
+async fn a26_neg_the_target_service_and_the_server_each_refuse_on_their_own() {
+    let exchange = Exchange::start().await;
+    // The grant and the assignment still allow read and write throughout.
+    // First the target service, which bounds the delegation alone, loses
+    // read: the omitted default is refused.
+    service_scopes(&exchange, A, &["write"]).await;
+    for (case, request) in [
+        ("omitted", delegation(A)),
+        ("explicit", delegation(A).with("scope", "read")),
+    ] {
+        let reply = exchange.post(&request).await;
+        reply.assert_refused("invalid_scope", case);
+    }
+    assert_eq!(exchange.issued().await, 0);
+    for (case, request) in [
+        ("inside the service", delegation(A).with("scope", "write")),
+        ("no target", direct(A, "grt_direct")),
+    ] {
+        exchange.post(&request).await.claims(case);
+    }
+
+    // Then the resource server stops defining write.
+    service_scopes(&exchange, A, &["read", "write"]).await;
+    server_scopes(&exchange, A, &["read", "admin"]).await;
+    for (case, request) in [
+        ("direct", direct(A, "grt_direct").with("scope", "write")),
+        ("delegation", delegation(A).with("scope", "read write")),
+    ] {
+        let reply = exchange.post(&request).await;
+        reply.assert_refused("invalid_scope", case);
+    }
+    assert_eq!(exchange.issued().await, 2);
+    let claims = exchange.post(&delegation(A)).await.claims("still defined");
+    assert_eq!(claims["scope"], "read");
+    exchange.finish().await;
+}
+
+#[tokio::test]
+async fn a26_neg_an_earlier_error_answers_before_the_scope() {
+    let exchange = Exchange::start().await;
+    let (side, other) = DIRECTIONS[0];
+    // `admin` alone is invalid_scope; each addition has an earlier error.
+    let bad = || direct(side, "grt_direct").with("scope", "admin");
+    let outside = || audience(side, "rs_2");
+    let stranger = || Request::direct(&proof(JOB_B), side, "grt_direct");
+    for (case, request, code) in [
+        ("the scope alone", bad(), "invalid_scope"),
+        (
+            "an unknown parameter",
+            bad().with("skyoauth_unknown", "1"),
+            "invalid_request",
+        ),
+        (
+            "the other tenant's grant",
+            bad().with("skyoauth_grant_id", other.id("grt_direct")),
+            "invalid_grant",
+        ),
+        (
+            "an audience outside the grant",
+            bad().with("audience", outside()),
+            "invalid_target",
+        ),
+        (
+            "another actor's proof and that audience",
+            stranger().with("audience", outside()),
+            "invalid_grant",
+        ),
+    ] {
+        exchange.post(&request).await.assert_refused(code, case);
+    }
+    assert_eq!(exchange.issued().await, 0);
+    exchange.finish().await;
+}
+
+#[tokio::test]
+async fn a26_neg_a_disabled_grant_or_assignment_issues_nothing() {
+    let exchange = Exchange::start().await;
+    disable_grant(&exchange, A, "grt_direct").await;
+    let reply = exchange.post(&direct(A, "grt_direct")).await;
+    reply.assert_refused("invalid_grant", "a disabled grant");
+    exchange.post(&delegation(A)).await.claims("another grant");
+    // A disabled assignment assigns the audience to no one (API-015).
+    assignment(&exchange, A, &["read", "write"], Status::Disabled).await;
+    let reply = exchange.post(&delegation(A)).await;
+    reply.assert_refused("invalid_target", "a disabled assignment");
+    assert_eq!(exchange.issued().await, 1);
     exchange.finish().await;
 }

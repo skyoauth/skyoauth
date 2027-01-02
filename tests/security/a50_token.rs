@@ -3,7 +3,8 @@
 //! issues despite another actor's overlap; several same-actor matches give
 //! the byte-wise lowest ID, recorded with the grant in the policy revision
 //! and issuance record; the scopes are the selected grant's alone; without
-//! an eligible match the answer is `invalid_grant`.
+//! an eligible match the answer is `invalid_grant`. The audit record of an
+//! issuance is its issuance record (docs/proposals/issuance-log.md).
 
 use skyoauth_service::persistence::registry::Status;
 
