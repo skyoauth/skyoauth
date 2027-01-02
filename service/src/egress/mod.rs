@@ -11,13 +11,18 @@
 //! - **No way around.** No redirect is followed and no proxy is used.
 //! - **Bounds.** [`DEADLINE`] for the whole request, a response head of at
 //!   most [`MAX_HEAD_BYTES`] and a body of at most [`MAX_BODY_BYTES`].
+//! - **Resolutions.** At most [`MAX_RESOLUTIONS`] names are being resolved
+//!   at once in the process. The system's lookup cannot be cancelled, so one
+//!   counts until it returns, its request given up on or not; a request over
+//!   the bound finds its name not resolved.
 
 use std::{
     fmt,
     future::poll_fn,
+    io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -33,7 +38,7 @@ use hyper::{
     client::conn::http1,
 };
 use hyper_util::rt::TokioIo;
-use tokio::{net::TcpStream, task::JoinSet, time::timeout};
+use tokio::{net::TcpStream, sync::Semaphore, task::JoinSet, time::timeout};
 use tokio_rustls::{
     TlsConnector,
     rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerName},
@@ -53,6 +58,12 @@ const CONNECT_DEADLINE: Duration = Duration::from_secs(2);
 pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 /// The largest response body.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// The most names being resolved at once.
+pub const MAX_RESOLUTIONS: usize = 16;
+
+static RESOLUTIONS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_RESOLUTIONS)));
 
 /// What a request answered with 200 brought.
 #[derive(Debug)]
@@ -172,10 +183,12 @@ impl Egress {
             ),
             Host::Domain(domain) => {
                 let name = ServerName::try_from(domain.to_owned()).map_err(|_| EgressError::Url)?;
-                let addresses = tokio::net::lookup_host((domain, port))
-                    .await
-                    .map_err(|_| EgressError::Resolve)?
-                    .collect::<Vec<_>>();
+                let host = domain.to_owned();
+                let addresses = counted(&RESOLUTIONS, async move {
+                    let found = tokio::net::lookup_host((host, port)).await?;
+                    Ok(found.collect())
+                })
+                .await?;
                 (addresses, name)
             }
         };
@@ -229,6 +242,26 @@ impl Egress {
         }
         Err(EgressError::Connect)
     }
+}
+
+/// What `lookup` finds, holding one of `permits` until it returns: it runs in
+/// a task of its own, which a caller that stops waiting leaves running.
+async fn counted(
+    permits: &Arc<Semaphore>,
+    lookup: impl Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
+) -> Result<Vec<SocketAddr>, EgressError> {
+    let permit = Arc::clone(permits)
+        .try_acquire_owned()
+        .map_err(|_| EgressError::Resolve)?;
+    tokio::spawn(async move {
+        let found = lookup.await;
+        drop(permit);
+        found
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or(EgressError::Resolve)
 }
 
 /// The bytes of `body`, at most [`MAX_BODY_BYTES`].

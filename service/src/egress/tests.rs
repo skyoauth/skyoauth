@@ -203,6 +203,31 @@ async fn a_url_that_is_not_https_is_refused() {
     }
 }
 
+#[tokio::test]
+async fn a_lookup_counts_until_it_returns() {
+    let permits = Arc::new(Semaphore::new(1));
+    let address: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let (answer, answered) = tokio::sync::oneshot::channel::<()>();
+    let (done, returned) = tokio::sync::oneshot::channel();
+    let slow = counted(&permits, async move {
+        answered.await.unwrap();
+        done.send(()).unwrap();
+        Ok(vec![address])
+    });
+    // The caller gives up; the lookup goes on.
+    assert!(timeout(Duration::from_millis(10), slow).await.is_err());
+    let over = counted(&permits, async move { Ok(vec![address]) }).await;
+    assert_eq!(over, Err(EgressError::Resolve));
+    answer.send(()).unwrap();
+    returned.await.unwrap();
+    // The permit is given back just after.
+    drop(permits.acquire().await.unwrap());
+    let next = counted(&permits, async move { Ok(vec![address]) }).await;
+    assert_eq!(next, Ok(vec![address]));
+    let failed = counted(&permits, async { Err(io::ErrorKind::NotFound.into()) }).await;
+    assert_eq!(failed, Err(EgressError::Resolve));
+}
+
 #[test]
 fn the_kept_time_is_max_age_or_none_to_keep() {
     for (values, seconds) in [
