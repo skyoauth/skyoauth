@@ -32,6 +32,8 @@ pub mod operation;
 pub mod persistence;
 pub mod policy;
 pub mod public_http;
+// Crate-private: the per-proof limit of `finalize`.
+mod reexchange_limit;
 pub mod replay_keys;
 pub mod runtime;
 pub mod signer;

@@ -19,6 +19,9 @@
 //!    alert). A write of a key holds the instance key exclusive, which
 //!    migration `0025` enforces, so the row does not change before the
 //!    commit;
+//!    then the re-exchange limit of the proof
+//!    ([`FinalizeError::RateLimited`]) and, for a GitHub binding, the run its
+//!    claims name ([`FinalizeError::RunUnidentified`] without one);
 //! 4. the policy snapshot ([`resolve_policy_revision`]);
 //! 5. the issuance record ([`record_issuance`]), with the digest of the
 //!    signing input the token will have;
@@ -36,37 +39,46 @@
 //! deadline, is dropped: the record may exist, which over-reports. So is one
 //! confirmed after the deadline. The work
 //! runs in its own task, so a caller that stops waiting does not cancel it
-//! between the insert and the commit.
+//! between the insert and the commit; one that left before the `BEGIN` gets
+//! no transaction ([`FinalizeError::Abandoned`]).
 
 use std::{
     fmt,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use skyoauth_core::{
+    binding::Claim,
     exchange::{
-        Decision, ExchangeRequest, Proof, Refusal, ReplayFacts, VerifiedEvidence, decide_exchange,
+        Authority, BindingProfile, Decision, Dependencies, ExchangeRequest, Proof, Refusal,
+        ReplayFacts, VerifiedEvidence, decide_exchange,
     },
     finish::{FinishRefusal, finish_reusable},
     issuance::{SigningAlgorithm, SigningRules, Unsignable, check_signable},
     opaque::{Jti, Microseconds, Opaque},
 };
 use sqlx::{Connection, PgConnection, PgPool};
-use tokio::time::{Instant, timeout_at};
+use tokio::{
+    sync::oneshot,
+    time::{Instant, timeout_at},
+};
 
 use crate::{
+    http_bounds::Throttled,
     jwk::Algorithm,
     persistence::registry::{
         AuthorityError, AuthorityKeys, FINALIZE_DEADLINE, GithubRun, IssuanceBound,
-        IssuanceRecordError, NewIssuanceRecord, PolicyRevisionError, UploadedKey,
-        issuer_key_may_sign, read_authority, read_wif_audiences, record_issuance,
+        IssuanceRecordError, MAX_ENVELOPE_INTEGER, NewIssuanceRecord, PolicyRevisionError,
+        UploadedKey, issuer_key_may_sign, read_authority, read_wif_audiences, record_issuance,
         resolve_policy_revision,
     },
+    reexchange_limit::ReexchangeLimit,
     signer::{EncodeError, SignError, SignedToken, SigningKey},
 };
 
-/// What a token-issuing replica signs with, the same for every exchange.
+/// What a token-issuing replica signs with, the same for every exchange, and
+/// what it counts across them.
 pub struct Issuance {
     /// The loaded active key.
     pub key: SigningKey,
@@ -76,6 +88,28 @@ pub struct Issuance {
     pub bound: IssuanceBound,
     /// The application's clock.
     pub clock: Box<dyn Fn() -> SystemTime + Send + Sync>,
+    reexchanges: ReexchangeLimit,
+    cannot_sign: Mutex<Throttled>,
+}
+
+impl Issuance {
+    /// An issuance with nothing counted yet.
+    #[must_use]
+    pub fn new(
+        key: SigningKey,
+        issuer: String,
+        bound: IssuanceBound,
+        clock: Box<dyn Fn() -> SystemTime + Send + Sync>,
+    ) -> Self {
+        Self {
+            key,
+            issuer,
+            bound,
+            clock,
+            reexchanges: ReexchangeLimit::default(),
+            cannot_sign: Mutex::default(),
+        }
+    }
 }
 
 /// One exchange, its proof already verified.
@@ -90,8 +124,9 @@ pub struct Exchange {
     pub snapshot_id: String,
     /// The clock skew, in seconds.
     pub skew: i64,
-    /// The GitHub run, for a GitHub exchange.
-    pub github_run: Option<GithubRun>,
+    /// The SHA-256 of the presented proof, which its re-exchanges are
+    /// counted by.
+    pub proof_sha256: [u8; 32],
 }
 
 /// Why no token was given out. Neither `Display` nor `Debug` names a value
@@ -125,6 +160,13 @@ pub enum FinalizeError {
     Deadline,
     /// The task that ran the transaction was stopped.
     Stopped,
+    /// The caller stopped waiting before a transaction began.
+    Abandoned,
+    /// The proof was exchanged too often; one is admitted again after
+    /// `retry_after`.
+    RateLimited { retry_after: Duration },
+    /// A GitHub exchange whose claims name no run.
+    RunUnidentified,
 }
 
 impl FinalizeError {
@@ -145,6 +187,9 @@ impl FinalizeError {
             Self::Commit(_) => "the commit was not confirmed",
             Self::Deadline => "the finalize transaction passed its deadline",
             Self::Stopped => "the finalize transaction was stopped",
+            Self::Abandoned => "the caller left before a transaction began",
+            Self::RateLimited { .. } => "the proof was exchanged too often",
+            Self::RunUnidentified => "the claims of a GitHub exchange name no run",
         }
     }
 }
@@ -173,28 +218,42 @@ impl From<sqlx::Error> for FinalizeError {
 /// signed token once the transaction that recorded it has committed (see the
 /// module docs).
 ///
+/// `held` is dropped when the work ends, which is after this future when its
+/// caller stops waiting: a caller bounding its concurrent exchanges passes
+/// its permit.
+///
 /// # Errors
 ///
 /// [`FinalizeError`]. No token is given out with any of them.
-pub async fn finalize(
+pub async fn finalize<H: Send + 'static>(
     pool: PgPool,
     issuance: Arc<Issuance>,
     exchange: Exchange,
+    held: H,
 ) -> Result<SignedToken, FinalizeError> {
-    tokio::spawn(async move { bounded(&pool, &issuance, exchange).await })
-        .await
-        .unwrap_or(Err(FinalizeError::Stopped))
+    let (reply, answer) = oneshot::channel();
+    tokio::spawn(async move {
+        let result = bounded(&pool, &issuance, exchange, &reply).await;
+        drop(held);
+        // A caller that left gets nothing.
+        let _ = reply.send(result);
+    });
+    answer.await.unwrap_or(Err(FinalizeError::Stopped))
 }
 
 /// The transaction on one connection of `pool`, under the client's deadline.
 /// A connection cut off by it is closed: it may be in the middle of a
-/// statement.
+/// statement. None begins once `reply` shows the caller left.
 async fn bounded(
     pool: &PgPool,
     issuance: &Issuance,
     exchange: Exchange,
+    reply: &oneshot::Sender<Result<SignedToken, FinalizeError>>,
 ) -> Result<SignedToken, FinalizeError> {
     let mut connection = pool.acquire().await?;
+    if reply.is_closed() {
+        return Err(FinalizeError::Abandoned);
+    }
     let deadline = Instant::now() + FINALIZE_DEADLINE;
     let finished = before(
         deadline,
@@ -248,7 +307,18 @@ async fn transact(
     };
 
     let key = &issuance.key;
-    check_key(&mut transaction, key).await?;
+    check_key(&mut transaction, issuance).await?;
+    // Counted only for an exchange that would otherwise succeed, and before
+    // anything is written (ERR-013).
+    issuance
+        .reexchanges
+        .admit(exchange.proof_sha256, Instant::now())
+        .map_err(|retry_after| FinalizeError::RateLimited { retry_after })?;
+    let github_run = github_run(
+        &authority,
+        candidate.dependencies(),
+        &exchange.evidence.claims,
+    )?;
     let proposed = candidate.proposed();
     let snapshot = resolve_policy_revision(
         &mut transaction,
@@ -272,7 +342,7 @@ async fn transact(
             snapshot: &snapshot.id,
             kid: key.kid(),
             signing_input_sha256: &digest,
-            github_run: exchange.github_run,
+            github_run,
         },
         issuance.bound,
     )
@@ -280,7 +350,7 @@ async fn transact(
     .map_err(FinalizeError::Record)?;
     // Again, at a later statement's time: the key's validity may have ended
     // while the snapshot or the record waited.
-    check_key(&mut transaction, key).await?;
+    check_key(&mut transaction, issuance).await?;
 
     let algorithm = || match key.algorithm() {
         Algorithm::Es256 => Some(SigningAlgorithm::Es256),
@@ -321,17 +391,70 @@ async fn transact(
     Ok(token)
 }
 
-/// `key` is still the one that may sign, at this statement's time.
-async fn check_key(connection: &mut PgConnection, key: &SigningKey) -> Result<(), FinalizeError> {
-    if issuer_key_may_sign(connection, key.kid()).await? {
+/// The loaded key is still the one that may sign, at this statement's time.
+/// The alert of one that is not is logged at most once in 10 s, with the
+/// number of exchanges since the last line.
+async fn check_key(
+    connection: &mut PgConnection,
+    issuance: &Issuance,
+) -> Result<(), FinalizeError> {
+    let kid = issuance.key.kid();
+    if issuer_key_may_sign(connection, kid).await? {
         return Ok(());
     }
-    tracing::error!(
-        alert = "issuer_key.cannot_sign",
-        kid = key.kid(),
-        "the loaded signing key is not the active, enabled key in its validity"
-    );
+    let unlogged = issuance
+        .cannot_sign
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .note(Instant::now());
+    if let Some(unlogged) = unlogged {
+        tracing::error!(
+            alert = "issuer_key.cannot_sign",
+            kid,
+            unlogged,
+            "the loaded signing key is not the active, enabled key in its validity"
+        );
+    }
     Err(FinalizeError::KeyUnavailable)
+}
+
+/// The run of an exchange whose selected binding is a GitHub one, from the
+/// verified claims `run_id` and `run_attempt`; `None` for another.
+fn github_run(
+    authority: &Authority,
+    dependencies: &Dependencies,
+    claims: &[Claim],
+) -> Result<Option<GithubRun>, FinalizeError> {
+    let github = authority.bindings.iter().any(|row| {
+        row.binding.id.bytes == dependencies.binding.id.bytes
+            && matches!(row.profile, BindingProfile::GithubProduction)
+    });
+    if !github {
+        return Ok(None);
+    }
+    let number = |name: &str| {
+        claims
+            .iter()
+            .find(|claim| claim.name.bytes == name.as_bytes())
+            .and_then(|claim| run_number(&claim.value.bytes))
+            .ok_or(FinalizeError::RunUnidentified)
+    };
+    Ok(Some(GithubRun {
+        id: number("run_id")?,
+        attempt: number("run_attempt")?,
+    }))
+}
+
+/// A run ID or attempt: decimal digits naming 1 to `2^53 - 1`.
+fn run_number(value: &[u8]) -> Option<i64> {
+    if !value.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(value)
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|number| (1..=MAX_ENVELOPE_INTEGER).contains(number))
 }
 
 /// What the request and the evidence name, for the authority read. A name
@@ -373,7 +496,16 @@ fn now(issuance: &Issuance) -> Result<Microseconds, FinalizeError> {
 mod tests {
     use std::time::Duration;
 
-    use super::{Instant, before};
+    use super::{Instant, before, run_number};
+
+    #[test]
+    fn a_run_number_is_decimal_from_one_to_the_largest_envelope_integer() {
+        assert_eq!(run_number(b"1"), Some(1));
+        assert_eq!(run_number(b"9007199254740991"), Some(9_007_199_254_740_991));
+        for not in ["", "0", "-1", "+1", " 1", "1.0", "9007199254740992", "x"] {
+            assert_eq!(run_number(not.as_bytes()), None, "{not:?}");
+        }
+    }
 
     #[tokio::test]
     async fn work_that_finishes_after_the_deadline_is_discarded() {

@@ -190,7 +190,10 @@ so only a body that exceeds the bound as it streams is `invalid_request`.
 - A grant whose constraints cannot be issued for the audience is
   `invalid_target`.
 - The limit on reusable re-exchange of a proof (ADR-016 item 5) answers 429
-  `rate_limited` with `Retry-After`.
+  `rate_limited` with `Retry-After`. The default, which the owner can change,
+  is 30 exchanges in any 60 s for a proof digest, counted by each replica for
+  itself. A replica remembers at most 10 000 proofs; past that it first
+  forgets those unused for 60 s, then the one used longest ago.
 
 Native token requirements (design §5.2, §5.2.2):
 
