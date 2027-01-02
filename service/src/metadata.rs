@@ -58,6 +58,23 @@ fn at_every_path<H: Handler<T, ()>, T: 'static>(handler: H) -> Router {
         .route(&format!("{PATH}/{{*issuer_path}}"), any(handler))
 }
 
+/// `path` with the digits of its percent escapes in upper case, which a
+/// client may write either way (RFC 3986, section 6.2.2.1).
+fn escapes_uppercased(path: &str) -> String {
+    let mut digits = 0;
+    path.chars()
+        .map(|c| {
+            if c == '%' {
+                digits = 2;
+            } else if digits > 0 {
+                digits -= 1;
+                return c.to_ascii_uppercase();
+            }
+            c
+        })
+        .collect()
+}
+
 /// The router of the metadata of `issuer`, an URL that
 /// [`token_route::issuer_url`] took.
 pub fn router(issuer: &str) -> Router {
@@ -68,9 +85,9 @@ pub fn router(issuer: &str) -> Router {
         .parse::<Uri>()
         .map(|url| url.path().trim_end_matches('/').to_owned())
         .unwrap_or_default();
-    let of_the_issuer = format!("{PATH}{path}");
+    let of_the_issuer = escapes_uppercased(&format!("{PATH}{path}"));
     at_every_path(move |method: Method, url: Uri| async move {
-        if url.path() != PATH && url.path() != of_the_issuer {
+        if url.path() != PATH && escapes_uppercased(url.path()) != of_the_issuer {
             not_stored(StatusCode::NOT_FOUND)
         } else if method == Method::GET || method == Method::HEAD {
             let cached = [(CACHE_CONTROL, "public, max-age=300")];
@@ -159,6 +176,22 @@ mod tests {
                 "https://id.example/a:*b",
                 "/.well-known/oauth-authorization-server/a:*b",
                 StatusCode::OK,
+            ),
+            // The digits of an escape in either case, and nothing else.
+            (
+                "https://id.example/caf%c3%a9",
+                "/.well-known/oauth-authorization-server/caf%C3%A9",
+                StatusCode::OK,
+            ),
+            (
+                "https://id.example/caf%c3%a9",
+                "/.well-known/oauth-authorization-server/caf%c3%a9",
+                StatusCode::OK,
+            ),
+            (
+                "https://id.example/caf%c3%a9",
+                "/.well-known/oauth-authorization-server/CAF%c3%a9",
+                StatusCode::NOT_FOUND,
             ),
             (
                 "https://id.example/a",

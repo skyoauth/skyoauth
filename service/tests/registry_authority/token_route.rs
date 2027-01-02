@@ -12,11 +12,29 @@ use std::{
 };
 
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
-use skyoauth_service::{finalize::Issuance, persistence::PgPool, public_http, token_route};
+use skyoauth_service::{
+    egress::{Egress, PrivateNetworks},
+    finalize::Issuance,
+    persistence::{
+        PgPool,
+        registry::{
+            EgressPurpose, NewEgressAllowlistEntry, Status,
+            test_support::create_egress_allowlist_entry,
+        },
+    },
+    public_http, token_route,
+};
 use sqlx::postgres::PgPoolOptions;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
+};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        RootCertStore, ServerConfig, crypto,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _},
+    },
 };
 
 use super::{
@@ -86,11 +104,35 @@ async fn enrol(db: &Db, key: &Ed25519KeyPair) {
     .await;
 }
 
+/// The certificate or private key `member` of the committed TLS fixture
+/// `name`.
+fn fixture(name: &str, member: &str) -> String {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../tests/conformance/fixtures/_tls/tls.test-key.json"
+    );
+    let set: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let certificates = set["certificates"].as_array().unwrap();
+    let entry = certificates.iter().find(|entry| entry["name"] == name);
+    entry.unwrap()[member].as_str().unwrap().to_owned()
+}
+
+/// A fetcher that trusts the fixtures' server CA, on loopback.
+fn egress() -> Egress {
+    let pem = fixture("server_ca", "certificate");
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(pem.as_bytes()).unwrap())
+        .unwrap();
+    Egress::new(roots, PrivateNetworks::parse("127.0.0.0/8").unwrap())
+}
+
 /// The route served by the public listener, until the test ends.
 async fn serve(pool: PgPool, issuance: Option<Arc<Issuance>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = token_route::router(pool, issuance);
+    let router = token_route::router(pool, issuance, egress());
     tokio::spawn(public_http::serve(listener, router, std::future::pending()));
     address
 }
@@ -839,5 +881,184 @@ async fn a_client_that_leaves_cannot_outrun_the_pool() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(records(&db).await, 0);
     one.close().await;
+    db.drop().await;
+}
+
+/// An issuer on loopback with the fixtures' `server_localhost` certificate,
+/// serving the discovery document of the seed's `src_up` and `key` as its
+/// JWK Set.
+struct Issuer {
+    port: u16,
+    requests: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Issuer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Issuer {
+    async fn start(key: &Ed25519KeyPair) -> Self {
+        let certificate = fixture("server_localhost", "certificate");
+        let private = fixture("server_localhost", "private_key");
+        let config =
+            ServerConfig::builder_with_provider(Arc::new(crypto::aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from_pem_slice(certificate.as_bytes()).unwrap()],
+                    PrivateKeyDer::from_pem_slice(private.as_bytes()).unwrap(),
+                )
+                .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let x = base64url(key.public_key().as_ref());
+        let discovery = format!(
+            r#"{{"issuer":"https://jobs.example.com","jwks_uri":"https://127.0.0.1:{port}/jwks"}}"#
+        );
+        let set = format!(r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","kid":"k1","x":"{x}"}}]}}"#);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        let task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    match stream.read_u8().await {
+                        Ok(byte) => request.push(byte),
+                        Err(_) => break,
+                    }
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+                let body = if request.starts_with(b"GET /jwks ") {
+                    &set
+                } else {
+                    &discovery
+                };
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        Self {
+            port,
+            requests,
+            task,
+        }
+    }
+
+    fn discovery_url(&self) -> String {
+        format!(
+            "https://127.0.0.1:{}/.well-known/openid-configuration",
+            self.port
+        )
+    }
+
+    fn jwks_uri(&self) -> String {
+        format!("https://127.0.0.1:{}/jwks", self.port)
+    }
+}
+
+/// Makes `src_up` an `oidc_discovery` source of `discovery_url`.
+async fn discovered(db: &Db, discovery_url: &str) {
+    run(
+        db,
+        &format!(
+            "ALTER TABLE trust_source DISABLE TRIGGER USER; \
+             UPDATE trust_source SET kind = 'oidc_discovery', jwks_keyset_id = NULL, \
+                 discovery_url = '{discovery_url}' WHERE id = 'src_up'; \
+             ALTER TABLE trust_source ENABLE TRIGGER USER"
+        ),
+    )
+    .await;
+}
+
+async fn allow(db: &Db, id: &str, purpose: EgressPurpose, url: &str) {
+    let entry = NewEgressAllowlistEntry {
+        id: id.into(),
+        purpose,
+        exact_destination: url.into(),
+        status: Status::Enabled,
+    };
+    create_egress_allowlist_entry(&db.owner, &entry)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_proof_of_a_discovered_key_is_exchanged_for_a_token() {
+    let (db, address, key) = served().await;
+    let issuer = Issuer::start(&key).await;
+    discovered(&db, &issuer.discovery_url()).await;
+    allow(
+        &db,
+        "egr_disc",
+        EgressPurpose::OidcDiscovery,
+        &issuer.discovery_url(),
+    )
+    .await;
+    allow(&db, "egr_jwks", EgressPurpose::Jwks, &issuer.jwks_uri()).await;
+    for _ in 0..2 {
+        let (status, _, body) = post(address, &form(&proof(&key), "grt_direct", "api-1")).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    // The second exchange is answered from the cache.
+    assert_eq!(issuer.requests.load(Ordering::SeqCst), 2);
+    // A proof that another key signed under the same `kid` is refused, and
+    // calls for no fetch.
+    let other = Ed25519KeyPair::generate().unwrap();
+    let (status, _, body) = post(address, &form(&proof(&other), "grt_direct", "api-1")).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_grant"))
+    );
+    assert_eq!(issuer.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(records(&db).await, 2);
+    db.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_destination_with_no_entry_is_not_requested_and_refuses_the_proof() {
+    let (db, address, key) = served().await;
+    let issuer = Issuer::start(&key).await;
+    discovered(&db, &issuer.discovery_url()).await;
+    let (status, _, body) = post(address, &form(&proof(&key), "grt_direct", "api-1")).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_grant"))
+    );
+    assert_eq!(issuer.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(records(&db).await, 0);
+    db.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_issuer_that_does_not_answer_is_503() {
+    let (db, address, key) = served().await;
+    // Nothing listens on port 1.
+    let url = "https://127.0.0.1:1/.well-known/openid-configuration";
+    discovered(&db, url).await;
+    allow(&db, "egr_silent", EgressPurpose::OidcDiscovery, url).await;
+    // Also while no other fetch is started.
+    for _ in 0..2 {
+        let (status, head, body) = post(address, &form(&proof(&key), "grt_direct", "api-1")).await;
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["error"], "temporarily_unavailable");
+        assert!(head.contains("retry-after:"), "{head}");
+    }
+    assert_eq!(records(&db).await, 0);
     db.drop().await;
 }

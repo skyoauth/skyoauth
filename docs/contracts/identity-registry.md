@@ -1265,6 +1265,10 @@ from `workflow_ref`, only if the binding pins it. A binding MAY pin
     entries enabled, whether or not the caller waited for the refresh, so a
     disabled entry's keys can serve up to 10 seconds past that age, and none
     past it are served while the allowlist cannot be read.
+  - An RSA key of a fetched JWK Set is used only where it names its `alg`:
+    each key is bound to one algorithm (RFC 8725 section 3.1), and none is
+    guessed. A proof signed with any other RSA key is refused, so an issuer
+    that publishes no `alg` for its RSA keys is not supported in v0.1.
   - Degraded is a derived health signal, not a stored `TrustSource.status`
     value: source reads show it with a reason, it is a metric with an alert,
     and the audit event of the entry write lists the affected source IDs.

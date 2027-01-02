@@ -5,13 +5,15 @@
 //! One request: its body is read, under the listener's bounds; then a permit
 //! is taken, so a client that sends slowly holds none; the request is parsed
 //! ([`crate::oauth_token`]); the proof is verified at the selected source
-//! ([`SourceVerifier`], which takes `uploaded_jwks` sources only); and
+//! ([`SourceVerifier`], which takes `uploaded_jwks` and `oidc_discovery`
+//! sources, the latter's keys fetched); and
 //! [`finalize`](crate::finalize::finalize) decides, records and signs.
 //!
 //! As many exchanges run at once as the exchange pool has connections; one
-//! past that is 503 at once. The read of the proof's source and the
+//! past that is 503 at once. The verification of the proof and the
 //! transaction each run in a task of their own that holds the permit until it
-//! ends, also when the caller leaves.
+//! ends, also when the caller leaves. A quarter of the permits, one at least,
+//! may wait for the fetch of one source's keys.
 //!
 //! A transaction that had inserted its record is not retried. One whose
 //! authority read failed as a retry is retried once.
@@ -43,6 +45,8 @@ use tokio::{
 };
 
 use crate::{
+    egress::Egress,
+    fetched_keys::FetchedKeys,
     finalize::{Exchange, FinalizeError, Issuance, Issued, finalize_until},
     http_bounds::Throttled,
     ids::{IdGenerator, IdKind, RandomIds},
@@ -68,7 +72,7 @@ const MAX_ISSUER_URL_BYTES: usize = 1024;
 /// tokens' `iss`: an `https` URL of at most 1024 bytes with a host, a port
 /// from 1 to 65535 if it names one, the characters of a URI (RFC 3986) and
 /// complete percent escapes, without user information, a query or a
-/// fragment.
+/// fragment, and with no `[` or `]` in its path.
 ///
 /// # Errors
 ///
@@ -98,6 +102,10 @@ pub fn issuer_url(value: Option<OsString>) -> Result<String, &'static str> {
     let normalized = url::Url::parse(&url).map_err(|_| "must be an https URL")?;
     if !url.starts_with("https://") || parsed.scheme() != Some(&Scheme::HTTPS) || host.is_empty() {
         return Err("must be an https URL");
+    }
+    // Only a host takes them (RFC 3986), and a client would escape them here.
+    if parsed.path().contains(['[', ']']) {
+        return Err("must have no [ or ] in its path");
     }
     // A client removes `.` and `..` segments, escaped ones too, and would ask
     // for another path than this one.
@@ -137,14 +145,16 @@ struct TokenRoute {
 }
 
 /// The router of [`PATH`], exchanging on `pool`, the exchange role's, as
-/// many at once as it has connections.
-pub fn router(pool: PgPool, issuance: Option<Arc<Issuance>>) -> Router {
+/// many at once as it has connections, with issuers' keys fetched with
+/// `egress`.
+pub fn router(pool: PgPool, issuance: Option<Arc<Issuance>>, egress: Egress) -> Router {
     let concurrent = pool.options().get_max_connections() as usize;
+    let fetched = FetchedKeys::new(pool.clone(), egress, (concurrent / 4).max(1));
     let route = TokenRoute {
         pool,
         issuance,
         permits: Arc::new(Semaphore::new(concurrent)),
-        verifier: SourceVerifier::new(),
+        verifier: SourceVerifier::new().with_fetched_keys(fetched),
         ids: RandomIds::new(),
         full: Mutex::default(),
         unrecorded: Mutex::default(),
@@ -348,6 +358,11 @@ fn unverified(err: &VerifyError) -> TokenError {
             tracing::warn!("no token: {err}");
             UNAVAILABLE
         }
+        // The fetch logs its failures, once per source and interval.
+        VerifyError::KeysUnavailable => {
+            tracing::debug!("no token: {err}");
+            UNAVAILABLE
+        }
         VerifyError::StoredData => {
             tracing::warn!("no token: {err}");
             TokenError::InvalidGrant
@@ -412,6 +427,11 @@ mod tests {
             assert_eq!(refused(&err), UNAVAILABLE, "{err}");
         }
         assert_eq!(unverified(&VerifyError::from(store())), UNAVAILABLE);
+        assert_eq!(unverified(&VerifyError::KeysUnavailable), UNAVAILABLE);
+        assert_eq!(
+            unverified(&VerifyError::KeysRefused),
+            TokenError::InvalidGrant
+        );
         for (err, answer) in [
             (
                 FinalizeError::Finish(FinishRefusal::Target),
@@ -445,7 +465,8 @@ mod tests {
             "https://[::1]/",
             "https://[::1]:65535",
             "https://auth.example/a%20b",
-            "https://auth.example/a.b/..c/[d]",
+            "https://auth.example/a.b/..c/d",
+            "https://auth.example/caf%c3%a9",
         ] {
             assert_eq!(issuer_url(Some(url.into())).as_deref(), Ok(url));
         }
@@ -476,6 +497,8 @@ mod tests {
             "https://auth.example/a/%2e%2e/b",
             "https://auth.example/a/.",
             "https://auth.example\n",
+            "https://auth.example/a.b/..c/[d]",
+            "https://auth.example/]",
         ] {
             assert!(issuer_url(Some(url.into())).is_err(), "{url:?}");
         }

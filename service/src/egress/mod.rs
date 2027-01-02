@@ -46,8 +46,10 @@ use tokio_rustls::{
 use url::{Host, Position, Url};
 
 mod address;
+mod config;
 
 pub use address::{InvalidNetwork, PrivateNetworks};
+pub use config::{CA_FILE_VAR, EgressConfigError, PRIVATE_NETWORKS_VAR};
 
 /// The longest a request takes, from the name's resolution to the body's
 /// last byte.

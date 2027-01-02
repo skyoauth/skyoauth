@@ -84,13 +84,21 @@ when its row cannot be read, the server refuses to start.
 A token-issuing replica serves the workload token exchange at
 `POST /oauth/token` on its public listener
 ([public API](docs/contracts/public-api.md), section 2.1), for reusable
-proofs of `uploaded_jwks` trust sources only so far. It needs
-`SKYOAUTH_ISSUER_URL`, an `https` URL with no query or fragment, which the
+proofs of `uploaded_jwks` and `oidc_discovery` trust sources only so far. It
+needs `SKYOAUTH_ISSUER_URL`, an `https` URL with no query or fragment, which the
 tokens carry verbatim as `iss`; the server refuses to start without it. Set
 the same value on every token-issuing replica. A replica whose key did not
 load answers 503. The same replicas serve the authorization server metadata
 ([RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414)) at
 `GET /.well-known/oauth-authorization-server`.
+
+The keys of an `oidc_discovery` source are fetched from its issuer, and only
+from URLs that enabled entries of the egress allowlist name. The issuer's
+certificate must chain to a CA of `SKYOAUTH_EGRESS_CA_FILE`: **without that
+file no certificate is trusted**, so no such source's proof is accepted (503).
+Issuers with private or loopback addresses are reached only inside the
+networks of `SKYOAUTH_EGRESS_PRIVATE_NETWORKS`. A JWK Set's RSA keys are used
+only where they name their `alg`.
 
 Issuance needs an [audit sink](#audit-sink): every token is recorded for
 delivery to it, and while the instance holds no sink the route answers 503.
@@ -204,7 +212,9 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
 | `SKYOAUTH_DATABASE_MIGRATE_URL`          | The migrate role's URL, read by `migrate` only; when set and nonempty, `migrate` uses it and applies the runtime role's grants                                     |
 | `SKYOAUTH_DATABASE_RUNTIME_ROLE`         | The runtime group role, read by `migrate` only; required, with no default, whenever `SKYOAUTH_DATABASE_MIGRATE_URL` is set                                         |
 | `SKYOAUTH_DATABASE_EXCHANGE_URL`         | The exchange role's URL, read by the server only, and required by it when `SKYOAUTH_SIGNING_KEY_DIR` is set |
-| `SKYOAUTH_ISSUER_URL`                    | The instance's issuer URL, the tokens' `iss`: `https`, no query or fragment; required by the server when `SKYOAUTH_SIGNING_KEY_DIR` is set |
+| `SKYOAUTH_ISSUER_URL`                    | The instance's issuer URL, the tokens' `iss`: `https`, no query or fragment, no `[` or `]` in its path; required by the server when `SKYOAUTH_SIGNING_KEY_DIR` is set |
+| `SKYOAUTH_EGRESS_CA_FILE`                | A PEM file of the CA certificates that `oidc_discovery` issuers' certificates must chain to, the only trust anchors; unset, no such issuer is trusted. Read at start by token-issuing replicas |
+| `SKYOAUTH_EGRESS_PRIVATE_NETWORKS`       | Comma-separated `address/prefix` networks inside the private or loopback ranges that issuers may be reached in; unset, public addresses only. Read at start by token-issuing replicas |
 | `SKYOAUTH_DATABASE_EXCHANGE_ROLE`        | The exchange group role; `migrate` grants it the exchange privileges when `SKYOAUTH_DATABASE_MIGRATE_URL` is set, and the server takes the inserts its exchange privileges list as expected |
 | `SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS` | Size of the exchange pool, 1 to 100, default 10 |
 | `SKYOAUTH_DATABASE_MAX_CONNECTIONS`      | Pool size, 1 to 100, default 10                                                                                                                                    |

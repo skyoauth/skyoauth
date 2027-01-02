@@ -25,6 +25,7 @@ use skyoauth_service::{
     algorithm_enforcement::{BLOCKED_ALERT, FLAGGED_ALERT},
     algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey},
     audit_sink::{self, MirroredDigest, SealTask, SinkConfig, SinkTask},
+    egress::Egress,
     ids::RandomIds,
     metadata,
     persistence::{
@@ -119,7 +120,11 @@ const USAGE: &str = "usage: skyoauth-service [migrate]
                 absolute path), serves the token exchange at
                 POST /oauth/token, and requires the issuer URL of
                 $SKYOAUTH_ISSUER_URL (https, no query or fragment; the
-                tokens' iss) and the exchange role's
+                tokens' iss), fetches the keys of oidc_discovery trust
+                sources from servers whose certificates the CAs of
+                $SKYOAUTH_EGRESS_CA_FILE sign (unset: from none), at public
+                addresses and those of $SKYOAUTH_EGRESS_PRIVATE_NETWORKS,
+                requires the exchange role's
                 $SKYOAUTH_DATABASE_EXCHANGE_URL
                 ($SKYOAUTH_DATABASE_EXCHANGE_MAX_CONNECTIONS, default 10),
                 expects $SKYOAUTH_DATABASE_EXCHANGE_ROLE, when set, to
@@ -314,12 +319,12 @@ async fn serve() -> Result<(), String> {
     // bound issuance is refused past.
     let issuance_bound = IssuanceBound::from_lookup(|var| std::env::var_os(var))
         .map_err(|err| format!("the server refuses to start: {err}"))?;
-    // A token-issuing replica also names its issuer and connects as the
-    // exchange role.
-    let (issuer, exchange) = match signing_key_dir {
+    // A token-issuing replica also names its issuer, connects as the
+    // exchange role and fetches trust sources' keys.
+    let (issuing, exchange) = match signing_key_dir {
         None => (None, None),
         Some(_) => (
-            Some(
+            Some((
                 token_route::issuer_url(std::env::var_os(token_route::ISSUER_URL_VAR)).map_err(
                     |err| {
                         format!(
@@ -328,7 +333,8 @@ async fn serve() -> Result<(), String> {
                         )
                     },
                 )?,
-            ),
+                egress()?,
+            )),
             Some(
                 DatabaseConfig::exchange_from_env()
                     .map_err(|err| format!("the server refuses to start: {err}"))?,
@@ -707,14 +713,14 @@ async fn serve() -> Result<(), String> {
     let app = skyoauth_service::app(jwks_pool.clone());
     // Only a token-issuing replica serves the token route and the metadata
     // that names it.
-    let app = match (&exchange_pool, issuer) {
-        (Some(exchange_pool), Some(issuer)) => {
+    let app = match (&exchange_pool, issuing) {
+        (Some(exchange_pool), Some((issuer, egress))) => {
             let app = app.merge(metadata::router(&issuer));
             let issuance = signing_key.map(|key| {
                 let clock = Box::new(SystemTime::now);
                 Arc::new(Issuance::new(key, issuer, issuance_bound, clock))
             });
-            app.merge(token_route::router(exchange_pool.clone(), issuance))
+            app.merge(token_route::router(exchange_pool.clone(), issuance, egress))
         }
         _ => app
             .merge(metadata::unserved())
@@ -942,6 +948,13 @@ async fn open_exchange_pool(
             Err(format!("the server refuses to start: {err}"))
         }
     }
+}
+
+/// The egress fetcher of the `SKYOAUTH_EGRESS_*` variables
+/// ([`Egress::from_lookup`]).
+fn egress() -> Result<Egress, String> {
+    Egress::from_lookup(|var| std::env::var_os(var))
+        .map_err(|err| format!("the server refuses to start: {err}"))
 }
 
 /// The signing key directory (`SKYOAUTH_SIGNING_KEY_DIR`; U3): set, this
