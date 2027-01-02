@@ -14,19 +14,22 @@
 //!   answer, or answers with what cannot be used, the keys last read serve
 //!   for up to [`OUTAGE_WINDOW`] after they were read. A fetch that finds an
 //!   allowlist entry gone or disabled drops them.
+//! - **Past their age** keys are given only where both entries were read
+//!   enabled at most [`RETRY_INTERVAL`] before, so a disabled entry's keys
+//!   serve no longer than that past it, and an allowlist that cannot be read
+//!   ends them. A fetch the issuer fails reads the entries again as it ends.
 //! - **A silent issuer.** Once a refresh has gone unanswered, a caller whose
 //!   `kid` is cached does not wait for the next one's requests: it gets the
 //!   old keys as soon as both entries have been read enabled, and the
-//!   requests go on without it. Past their age, keys are so given only on
-//!   such a reading at most [`RETRY_INTERVAL`] old, or after the wait for a
-//!   refresh: a disabled entry's keys can serve that long past their age.
+//!   requests go on without it.
 //! - **An unknown `kid`** fetches the JWK Set again at once, at most once per
 //!   [`FORCED_INTERVAL`] for a source.
 //! - **Bounds.** One fetch per source revision at a time, in a task of its
 //!   own that its callers' leaving does not end. After a failed one, none is
 //!   started for [`RETRY_INTERVAL`], counted from its start where there are
 //!   keys to serve and from its end where there are none. A bounded number of
-//!   callers wait for it.
+//!   callers wait for it. A caller with an older revision than one already
+//!   asked for gets no keys and starts nothing.
 //!
 //! No database connection is held while a request is out.
 
@@ -94,12 +97,15 @@ enum Failure {
     Refused,
     /// No enabled allowlist entry names the URL.
     NotAllowed,
+    /// The allowlist could not be read.
+    Unread,
 }
 
 /// The allowlist and the requests the cache makes.
 trait Upstream: Send + Sync + 'static {
     /// Reads whether an enabled allowlist entry of `purpose` names `url`:
-    /// [`Failure::NotAllowed`] if none does.
+    /// [`Failure::NotAllowed`] if none does, [`Failure::Unread`] if that
+    /// cannot be read.
     fn allowed(
         &self,
         url: &str,
@@ -123,7 +129,7 @@ impl Upstream for Outbound {
         match timeout(READ_DEADLINE, read).await {
             Ok(Ok(true)) => Ok(()),
             Ok(Ok(false)) => Err(Failure::NotAllowed),
-            Ok(Err(_)) | Err(_) => Err(Failure::Unanswered),
+            Ok(Err(_)) | Err(_) => Err(Failure::Unread),
         }
     }
 
@@ -165,17 +171,24 @@ struct State {
 }
 
 impl State {
-    /// The keys, if they hold `kid` and are within the outage window.
-    fn usable(&self, kid: &str, now: Instant) -> Option<Arc<JwkSet>> {
-        let good = self.good.as_ref()?;
-        (now < good.read_at + OUTAGE_WINDOW && good.keys.get(kid).is_some())
-            .then(|| Arc::clone(&good.keys))
+    /// Whether the entries were read enabled at most [`RETRY_INTERVAL`] ago.
+    fn read_lately(&self, now: Instant) -> bool {
+        self.enabled_at.is_some_and(|at| now <= at + RETRY_INTERVAL)
     }
 
-    /// [`State::usable`], if the entries were read enabled lately.
+    /// The keys, if they hold `kid` and may be given: within the outage
+    /// window, and past their age only if the entries were read lately.
+    fn usable(&self, kid: &str, now: Instant) -> Option<Arc<JwkSet>> {
+        let good = self.good.as_ref()?;
+        (now < good.read_at + OUTAGE_WINDOW
+            && (now < good.fresh_until || self.read_lately(now))
+            && good.keys.get(kid).is_some())
+        .then(|| Arc::clone(&good.keys))
+    }
+
+    /// [`State::usable`], if the entries were read lately.
     fn lately_enabled(&self, kid: &str, now: Instant) -> Option<Arc<JwkSet>> {
-        self.enabled_at
-            .is_some_and(|at| now <= at + RETRY_INTERVAL)
+        self.read_lately(now)
             .then(|| self.usable(kid, now))
             .flatten()
     }
@@ -237,29 +250,25 @@ impl<U: Upstream> Cache<U> {
         }
     }
 
-    /// The entry of `source`. A caller with an older revision than the one
-    /// kept gets an entry of its own, which is not kept.
-    fn entry(&self, source: &KeySource) -> Arc<Entry> {
+    /// The entry of `source`, made anew for a newer revision than the one
+    /// kept. None for an older one.
+    fn entry(&self, source: &KeySource) -> Option<Arc<Entry>> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let kept = entries.get(&source.id);
-        if let Some((revision, entry)) = kept
-            && *revision == source.revision
+        if let Some((revision, entry)) = entries.get(&source.id)
+            && *revision >= source.revision
         {
-            return Arc::clone(entry);
+            return (*revision == source.revision).then(|| Arc::clone(entry));
         }
-        let older = kept.is_some_and(|(revision, _)| *revision > source.revision);
         let entry = Arc::new(Entry {
             state: Mutex::default(),
             waiters: Semaphore::new(self.max_waiters),
         });
-        if !older {
-            entries.insert(source.id.clone(), (source.revision, Arc::clone(&entry)));
-        }
-        entry
+        entries.insert(source.id.clone(), (source.revision, Arc::clone(&entry)));
+        Some(entry)
     }
 
     async fn keys(&self, source: &KeySource, kid: &str) -> Result<Arc<JwkSet>, KeysError> {
-        let entry = self.entry(source);
+        let entry = self.entry(source).ok_or(KeysError::Unavailable)?;
         let mut flight = {
             let mut state = entry.state();
             let now = Instant::now();
@@ -341,14 +350,34 @@ impl<U: Upstream> Cache<U> {
                     entry.state().enabled_at = Some(started);
                     let _ = done.send(());
                 };
-                let read = read(upstream, source, known, forced, enabled);
+                let read = read(
+                    Arc::clone(&upstream),
+                    source.clone(),
+                    known,
+                    forced,
+                    enabled,
+                );
                 // A task of its own, so that a panic is a failure too.
                 tokio::spawn(timeout(FETCH_DEADLINE, read))
             };
-            let read = match reading.await {
+            let mut read = match reading.await {
                 Ok(Ok(read)) => read,
                 Ok(Err(_)) | Err(_) => Err(Failure::Unanswered),
             };
+            // The issuer may have taken long over failing: whether the keys
+            // kept may still be given is read as of now.
+            let kept = entry.state().good.as_ref().map(|g| g.jwks_uri.clone());
+            if matches!(read, Err(Failure::Unanswered | Failure::Refused))
+                && let Some(jwks_uri) = kept
+            {
+                let at = Instant::now();
+                match entries_enabled(&*upstream, &source.discovery_url, &jwks_uri).await {
+                    Ok(()) => entry.state().enabled_at = Some(at),
+                    Err(Failure::NotAllowed) => read = Err(Failure::NotAllowed),
+                    // What was read before stands, as long as it is recent.
+                    Err(_) => {}
+                }
+            }
             let mut state = entry.state();
             match read {
                 Ok(good) => {
@@ -374,6 +403,18 @@ impl<U: Upstream> Cache<U> {
     }
 }
 
+/// Reads that both entries of a source's keys are enabled.
+async fn entries_enabled<U: Upstream>(
+    upstream: &U,
+    discovery_url: &str,
+    jwks_uri: &str,
+) -> Result<(), Failure> {
+    upstream
+        .allowed(discovery_url, EgressPurpose::OidcDiscovery)
+        .await?;
+    upstream.allowed(jwks_uri, EgressPurpose::Jwks).await
+}
+
 /// Reads `source`'s keys. Where keys are known, `enabled` is called once the
 /// entries of both their URLs have been read enabled.
 async fn read<U: Upstream>(
@@ -384,14 +425,13 @@ async fn read<U: Upstream>(
     enabled: impl FnOnce(),
 ) -> Result<Good, Failure> {
     let discovery = &source.discovery_url;
-    upstream
-        .allowed(discovery, EgressPurpose::OidcDiscovery)
-        .await?;
     if let Some(known) = &known {
-        upstream
-            .allowed(&known.jwks_uri, EgressPurpose::Jwks)
-            .await?;
+        entries_enabled(&*upstream, discovery, &known.jwks_uri).await?;
         enabled();
+    } else {
+        upstream
+            .allowed(discovery, EgressPurpose::OidcDiscovery)
+            .await?;
     }
     let (jwks_uri, fresh_until) = match &known {
         // The discovery document stays due when it was.

@@ -68,7 +68,8 @@ impl Issuer {
 }
 
 impl Upstream for Issuer {
-    /// A URL answered with [`Failure::NotAllowed`] has no enabled entry.
+    /// A URL answered with [`Failure::NotAllowed`] has no enabled entry, and
+    /// the entry of one answered with [`Failure::Unread`] cannot be read.
     async fn allowed(&self, url: &str, purpose: EgressPurpose) -> Result<(), Failure> {
         let expected = if url == DISCOVERY {
             EgressPurpose::OidcDiscovery
@@ -77,7 +78,7 @@ impl Upstream for Issuer {
         };
         assert_eq!(purpose, expected, "{url}");
         match self.0.lock().unwrap().by_url[url] {
-            Err(Failure::NotAllowed) => Err(Failure::NotAllowed),
+            Err(failure @ (Failure::NotAllowed | Failure::Unread)) => Err(failure),
             _ => Ok(()),
         }
     }
@@ -284,6 +285,57 @@ async fn a_silent_issuer_does_not_hold_the_callers_of_cached_keys() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unreadable_allowlist_ends_the_keys_at_their_refresh_age() {
+    for url in BOTH {
+        let issuer = Issuer::new();
+        let cache = Cache::new(issuer.clone(), 1);
+        kids(&cache, "a").await.unwrap();
+        issuer.asked();
+        issuer.answer(url, Err(Failure::Unread));
+        advance(seconds(3600)).await;
+        assert_eq!(kids(&cache, "a").await, Err(KeysError::Unavailable));
+        assert_eq!(kids(&cache, "a").await, Err(KeysError::Unavailable));
+        assert!(issuer.asked().is_empty());
+        // The keys are kept for when it can be read again.
+        issuer.answer(url, Err(Failure::Unanswered));
+        advance(seconds(10)).await;
+        assert_eq!(kids(&cache, "a").await.unwrap(), ["a"]);
+    }
+}
+
+/// A cache whose keys are due, with an issuer that takes a minute to answer.
+async fn hanging() -> (Issuer, Cache<Issuer>) {
+    let issuer = Issuer::new();
+    let cache = Cache::new(issuer.clone(), 1);
+    kids(&cache, "a").await.unwrap();
+    issuer.0.lock().unwrap().delay = seconds(60);
+    advance(seconds(3600)).await;
+    (issuer, cache)
+}
+
+/// The caller of a refresh that hangs gets the old keys only on a reading of
+/// the entries made as the fetch ends.
+#[tokio::test(start_paused = true)]
+async fn a_hanging_refresh_reads_the_entries_again_as_it_ends() {
+    for (entry, answer) in [
+        (None, Ok(vec!["a".to_owned()])),
+        (Some(Failure::NotAllowed), Err(KeysError::Refused)),
+        (Some(Failure::Unread), Err(KeysError::Unavailable)),
+    ] {
+        let (issuer, cache) = hanging().await;
+        let before = Instant::now();
+        let (got, ()) = tokio::join!(kids(&cache, "a"), async {
+            sleep(seconds(1)).await;
+            if let Some(failure) = entry {
+                issuer.answer(JWKS, Err(failure));
+            }
+        });
+        assert_eq!(got, answer, "{entry:?}");
+        assert_eq!(before.elapsed(), seconds(15));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_shorter_max_age_read_for_an_unknown_kid_is_kept_to() {
     let issuer = Issuer::new();
     let cache = Cache::new(issuer.clone(), 1);
@@ -301,7 +353,7 @@ async fn a_shorter_max_age_read_for_an_unknown_kid_is_kept_to() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_caller_with_an_older_revision_does_not_replace_the_entry() {
+async fn a_caller_with_an_older_revision_gets_nothing_and_asks_nothing() {
     let issuer = Issuer::new();
     let cache = Cache::new(issuer.clone(), 1);
     let newer = KeySource {
@@ -310,8 +362,8 @@ async fn a_caller_with_an_older_revision_does_not_replace_the_entry() {
     };
     cache.keys(&newer, "a").await.unwrap();
     assert_eq!(issuer.asked(), BOTH);
-    kids(&cache, "a").await.unwrap();
-    assert_eq!(issuer.asked(), BOTH);
+    assert_eq!(kids(&cache, "a").await, Err(KeysError::Unavailable));
+    assert!(issuer.asked().is_empty());
     cache.keys(&newer, "a").await.unwrap();
     assert!(issuer.asked().is_empty());
 }
